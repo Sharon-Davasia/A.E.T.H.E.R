@@ -224,6 +224,8 @@ def test_input_payload_is_never_read_or_retained() -> None:
             "hooks",
             "generation",
             "input_events",
+            "pending_events",
+            "consumer_busy_ms",
             "dropped_events",
             "overflowed",
             "consumer_failures",
@@ -295,6 +297,7 @@ def test_foreground_identity_resolution_and_unknown_is_conservative() -> None:
         # Unknown foreground during an active operation is treated
         # conservatively by the focus coordinator (takeover).
         focus._active_operation_window = WINDOW_ID
+        focus.set_expected_activity_generation(source.monitoring_generation)
         focus.note_activity(foreground[-1])
         assert focus.takeover_detected(WINDOW_ID)
     finally:
@@ -309,6 +312,9 @@ def test_same_window_and_foreground_takeover_still_detected() -> None:
     )
     focus._active_operation_window = WINDOW_ID
     source.start()
+    # The monitoring cycle's generation must be bound before its
+    # signals are evidence for an operation (unbound = rejected).
+    focus.set_expected_activity_generation(source.monitoring_generation)
     try:
         api.fire_ll(0, 0x200, 0)  # input while operation window focused
         assert _wait_for(lambda: focus.takeover_detected(WINDOW_ID))
@@ -516,6 +522,84 @@ def test_queue_overflow_is_latched_and_fails_health() -> None:
     finally:
         release_resolver.set()
         source.stop()
+
+
+def test_single_pending_event_fails_health_without_overflow() -> None:
+    api = FakeActivityApi()
+    release_resolver = threading.Event()
+
+    def blocking_resolver(hwnd: int) -> str | None:
+        release_resolver.wait(timeout=5)
+        return WINDOW_ID
+
+    source = NativeActivitySource.for_testing(
+        api, emit_to=lambda s: None, resolve_window_id=blocking_resolver
+    )
+    source.start()
+    try:
+        assert source.healthy() is True
+        api.fire_foreground(FG_HWND)  # ONE pending event, no overflow
+        assert _wait_for(lambda: source.diagnostics()["pending_events"] >= 1)
+        diagnostics = source.diagnostics()
+        assert diagnostics["overflowed"] is False
+        # Unacknowledged takeover evidence is not clean authority.
+        assert source.healthy() is False
+        release_resolver.set()
+        assert _wait_for(lambda: source.healthy())
+    finally:
+        release_resolver.set()
+        assert source.stop() is True
+
+
+def test_transient_monitoring_loss_stays_latched_for_operation(tmp_path: object) -> None:
+    from types import SimpleNamespace as _NS
+
+    from test_phase3_controlled_native import _harness, _setup_to_activation, _start
+
+    h = _harness(tmp_path)  # type: ignore[arg-type]
+    _setup_to_activation(h, None, None)
+    comp = _start(h)
+    real_activity = comp.activity_source
+    state = {"healthy": False, "monitoring": False}
+
+    def _start() -> None:
+        state["healthy"] = True
+        state["monitoring"] = True
+
+    def _stop() -> bool:
+        state["healthy"] = False
+        state["monitoring"] = False
+        return True
+
+    stub = _NS(
+        start=_start,
+        stop=_stop,
+        healthy=lambda: state["healthy"],
+        diagnostics=lambda: {
+            "hooks": {"mouse": False, "keyboard": False, "foreground": False, "focus": False},
+            "thread_alive": False,
+            "consumer_alive": False,
+        },
+        monitoring_generation=1,
+    )
+    try:
+        out = comp.bridge.set_privacy({"optedIn": True, "mode": "metadata_only", "paused": False})
+        assert out["status"] == "ready", out
+        comp.activity_source = stub  # type: ignore[assignment]
+        assert comp.ensure_activity_monitoring() is True
+        state["healthy"] = False  # transient loss mid-operation
+        assert comp.ensure_activity_monitoring() is False
+        state["healthy"] = True  # apparent recovery
+        # Recovery does NOT restore authority for this operation.
+        assert comp.ensure_activity_monitoring() is False
+        assert comp.activity_diagnostics()["monitoring_lost"] is True
+        comp.release_activity_monitoring()
+        # A NEW operation may establish fresh monitoring.
+        assert comp.ensure_activity_monitoring() is True
+        comp.release_activity_monitoring()
+    finally:
+        comp.activity_source = real_activity
+        assert comp.shutdown() is True
 
 
 # -- N3-R5: cleanup accounting ------------------------------------------------
@@ -754,34 +838,117 @@ def test_owner_diagnostic_tool_reports_cleanup(tmp_path: object, capsys: object)
     import json
     from pathlib import Path
 
-    storage = Path(str(tmp_path)) / "synthetic-storage"
-    storage.mkdir()
-    (storage / "activity-diagnostics.json").write_text(
-        json.dumps(
-            {
-                "stage": "idle",
-                "hooks": {
-                    "mouse": False,
-                    "keyboard": False,
-                    "foreground": False,
-                    "focus": False,
-                },
-                "thread_alive": False,
-                "consumer_alive": False,
-                "cleanup_unresolved": False,
-                "healthy": False,
-            }
-        ),
-        encoding="utf-8",
-    )
+    evidence = Path(str(tmp_path)) / "aether-diagnostics"
+    evidence.mkdir()
+    record = {
+        "candidate_commit": "c" * 40,
+        "campaign_id": "campaign:test",
+        "session_id": "session:test",
+        "monitoring_generation": 3,
+        "published_at": "2999-01-01T00:00:00+00:00",
+        "stage": "idle",
+        "hooks": {"mouse": False, "keyboard": False, "foreground": False, "focus": False},
+        "thread_alive": False,
+        "consumer_alive": False,
+        "cleanup_unresolved": False,
+        "cleanup_failures": 0,
+        "dropped_events": 0,
+        "overflowed": False,
+        "healthy": False,
+        "monitoring_operation_active": False,
+        "pump_heartbeat_age_ms": None,
+        "lifecycle_error": None,
+    }
+    (evidence / "activity-diagnostics.json").write_text(json.dumps(record), encoding="utf-8")
     tool_path = Path(__file__).resolve().parents[2] / "tools" / "windows_input_safety_diagnostic.py"
     spec = importlib.util.spec_from_file_location("input_safety_diagnostic", tool_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert module.main(["diagnostic", str(storage)]) == 0
+    # Historical cleanup record: valid cleanup evidence.
+    assert module.main(["diagnostic", str(evidence)]) == 0
     out = capsys.readouterr().out  # type: ignore[attr-defined]
-    assert "low-level hooks installed: False" in out
-    assert "cleanup confirmed" in out and "True" in out
-    # Missing diagnostics are reported, never invented.
+    assert "HISTORICAL CLEANUP RECORD" in out
+    # Expectations bind the record to the exact candidate/session.
+    assert module.main(["diagnostic", str(evidence), "--expect-commit", "c" * 40]) == 0
+    assert module.main(["diagnostic", str(evidence), "--expect-session", "other"]) == 1
+    assert module.main(["diagnostic", str(evidence), "--expect-generation", "9"]) == 1
+    # Stage A established when no low-level monitoring is installed.
+    assert module.main(["diagnostic", str(evidence), "--stage-a"]) == 0
+    # Empty / missing-field / unresolved evidence is never success.
+    (evidence / "activity-diagnostics.json").write_text("{}", encoding="utf-8")
+    assert module.main(["diagnostic", str(evidence)]) == 1
+    broken = dict(record)
+    broken["cleanup_unresolved"] = True
+    broken["published_at"] = "2000-01-01T00:00:00+00:00"
+    (evidence / "activity-diagnostics.json").write_text(json.dumps(broken), encoding="utf-8")
+    assert module.main(["diagnostic", str(evidence)]) == 1
+    # Missing file is NOT ESTABLISHED, never invented.
     assert module.main(["diagnostic", str(Path(str(tmp_path)) / "empty")]) == 1
+
+
+def test_activity_diagnostics_destination_substitution_rejected(tmp_path: object) -> None:
+    import os
+    from pathlib import Path
+
+    from test_phase3_controlled_native import _harness, _setup_to_activation, _start
+
+    h = _harness(tmp_path)  # type: ignore[arg-type]
+    _setup_to_activation(h, None, None)
+    comp = _start(h)
+    try:
+        target = Path(str(comp.activity_diagnostics_file))
+        assert target.name == "activity-diagnostics.json"
+        assert target.parent.name == "aether-diagnostics"
+        assert target.is_file()
+        record = __import__("json").loads(target.read_text(encoding="utf-8"))
+        # Published evidence is bound to candidate/session/generation.
+        assert record["session_id"]
+        assert record["published_at"]
+        assert "monitoring_generation" in record
+        # Substituted directory (symlink swap) is rejected and the
+        # failure is recorded, never mistaken for publication.
+        evidence_dir = target.parent
+        moved = evidence_dir.with_name("aether-diagnostics-original")
+        evidence_dir.rename(moved)
+        elsewhere = Path(str(tmp_path)) / "elsewhere"
+        elsewhere.mkdir()
+        os.symlink(elsewhere, evidence_dir, target_is_directory=True)
+        comp._publish_activity_diagnostics()
+        assert comp._diagnostics_publication_ok is False
+        assert not (elsewhere / "activity-diagnostics.json").exists()
+        assert comp.activity_diagnostics()["diagnostics_publication"] == "failed"
+    finally:
+        assert comp.shutdown() is True
+
+
+def test_integrated_routing_does_not_discard_preownership_activity(
+    tmp_path: object,
+) -> None:
+    """C1 regression through the ACTUAL composition routing +
+    executor: activity injected after monitoring starts but before
+    lock ownership exists must reach the precheck and deny dispatch
+    with zero effect (the previous route discarded it)."""
+    from test_phase3_controlled_native import _harness, _setup_to_activation, _start
+
+    h = _harness(tmp_path)  # type: ignore[arg-type]
+    _setup_to_activation(h, None, None)
+    comp = _start(h)
+    try:
+        out = comp.bridge.set_privacy({"optedIn": True, "mode": "metadata_only", "paused": False})
+        assert out["status"] == "ready", out
+        assert comp.focus is not None and comp.authority is not None
+        # Any window identity works for the routing assertion: the
+        # production route forwards to the coordinator, which marks
+        # the signalled window as taken over.
+        window_id = comp.fixture_window_id or "window:fixture"
+        # Monitoring established as the executor's gate will do;
+        # activity now arrives BEFORE any operation ownership/locks.
+        assert comp.ensure_activity_monitoring() is True
+        assert comp.focus.active_operation_window is None
+        h["activity"].manual_activity(window_id)
+        # The production route must have recorded the takeover.
+        assert comp.focus.takeover_detected(window_id)
+        comp.release_activity_monitoring()
+    finally:
+        assert comp.shutdown() is True

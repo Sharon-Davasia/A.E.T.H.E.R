@@ -225,19 +225,40 @@ class UiOperationExecutor:
             finally:
                 # Operation-scoped monitoring ends with the operation,
                 # including denial and failure outcomes: no replay and
-                # no lingering system-wide input monitoring.
+                # no lingering system-wide input monitoring. Operation
+                # ownership tracking is likewise cleared on every
+                # exit, so neither monitoring nor ownership can leak
+                # into a later operation.
+                with contextlib.suppress(Exception):
+                    self.focus.clear_operation_tracking()
                 release = getattr(self, "takeover_monitor_release", None)
                 if release is not None:
                     with contextlib.suppress(Exception):
                         release()
 
     def _execute_locked(self, task_id: UUID, step_id: UUID, *, binding_id: str) -> UiOutcome:
+        # N3-R2 C1: the operation target and its focus generation are
+        # established BEFORE monitoring becomes authoritative (the
+        # availability check below is what starts monitoring in
+        # production wiring), so activity between monitoring
+        # startup, precheck, commitment and dispatch is attributed
+        # to this operation. Tracking is cleared on every exit by
+        # clear_operation_tracking in execute(); loading the target
+        # consumes nothing.
+        try:
+            _task, _plan, step, arguments = self._load_step(task_id, step_id)
+        except Exception:
+            # Unavailable monitoring still denies before anything is
+            # consumed or dispatched, even if the step cannot load.
+            if not self._takeover_available():
+                raise UiDenied("takeover_monitoring_unavailable") from None
+            raise
+        window_id = str(arguments["resource_id"])
+        self.focus.begin_operation_tracking(window_id)
         # Unknown/unavailable takeover evidence denies effectful ops
         # before any binding is consumed or effect dispatched (A04).
         if not self._takeover_available():
             raise UiDenied("takeover_monitoring_unavailable")
-        _task, _plan, step, arguments = self._load_step(task_id, step_id)
-        window_id = str(arguments["resource_id"])
         snapshot_id = str(arguments["snapshot_id"])
         element_ref = str(arguments["element_ref"])
         binding = self._binding_row(binding_id)

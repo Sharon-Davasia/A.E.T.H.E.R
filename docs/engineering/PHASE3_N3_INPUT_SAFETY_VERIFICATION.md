@@ -103,6 +103,82 @@ explicitly authorizes a fixture operation.
    independent session's process listing. Confirm input normality
    once more.
 
+
+## Mechanism evaluation (N3-R2 C3): why low-level hooks are retained
+
+Alternatives evaluated against the Master Specification's manual
+takeover requirements (stop on relevant keyboard/mouse focus change
+or manual activity during a desktop-controlled sequence) and the
+privacy restrictions (no key codes, typed text, pointer coordinates
+or input history may be collected or retained):
+
+- **Raw Input (`RegisterRawInputDevices` / `WM_INPUT`)**: rejected.
+  It delivers `RAWINPUT` payloads - which contain key codes and
+  pointer deltas - into the process for every device event; even
+  "receiving in order to ignore" puts the exact content this design
+  forbids into process memory, at higher volume than the LL counter
+  path, and sink mode (`RIDEV_INPUTSINK`) collects input while
+  other applications are foreground. It also offers no way to prove
+  continued registration from userspace, so it does not remove the
+  silent-loss problem; it only enlarges the content surface.
+- **WinEvent hooks only**: retained as part of the current design
+  (foreground/focus) but insufficient alone: they cannot observe
+  manual input inside an already-focused, already-active window,
+  which is a required takeover case; dropping the LL signal would
+  weaken same-window takeover detection, which is not permitted.
+- **Polling (`GetAsyncKeyState`, cursor polling)**: rejected.
+  It reads key-state content, is polling (prohibited by the
+  established architecture for this subsystem), and gives coarser,
+  racier evidence than event signals.
+- **Low-level hooks with an O(1) counter (current design)**: the
+  callback reads no event fields, forwards first, and cannot delay
+  input beyond the chain call itself; resolution and emission occur
+  on a separate bounded consumer thread.
+
+**Residual risk, stated plainly:** Windows can remove a low-level
+hook silently after a callback timeout, and no userspace predicate
+- cached handles, thread liveness, pump heartbeat, repeated
+re-evaluation - can positively prove the hook is still installed.
+The design therefore never treats the health predicate as proof of
+continuous coverage. Automation fails closed around the gap:
+monitoring must be healthy (full contract, including a drained
+consumer) before dispatch and again before a verified success is
+recorded; any loss, pending evidence, overflow or uncertainty
+after dispatch is recorded as uncertainty - never success, never
+replay. Native verification must treat any observed coverage gap
+against that contract as candidate failure.
+
+## External recovery without a second computer (C6)
+
+Two independently reviewable options; either must be in place
+before any Stage B execution, and Stage A requires only the
+baseline Task Manager route because no hooks are installed there:
+
+1. **Independent session/device** (preferred when available):
+   control from a separate device or session that does not traverse
+   the input path under test.
+2. **Dead-man watchdog** (no second computer required): before
+   AETHER is launched, the operator starts a standalone, bounded
+   watchdog from a separate shell, owned by no AETHER process. It
+   is given (a) a hard deadline (for example 10 minutes) and (b) a
+   pre-registered manifest of the exact synthetic test processes -
+   full executable paths recorded from the verified test tree, with
+   process IDs captured immediately after launch. If the operator
+   does not explicitly disarm it before the deadline (which they
+   can only do while input is healthy), it terminates ONLY the
+   manifest processes whose current image path still exactly
+   matches the registered path, then exits. It never matches by
+   process name alone, never touches processes outside the
+   manifest, never opens any storage, and is a plain, reviewable
+   script the reviewer can inspect line by line beforehand. If
+   input remains healthy, the operator disarms it and confirms
+   normal shutdown instead. This mechanism is independent of
+   AETHER's renderer, backend and input path, and requires no
+   Windows security changes.
+
+Neither option is executed as part of this candidate; both are
+procedures for a future, separately approved campaign.
+
 ## Cleanup confirmation (required before reporting)
 
 - Process inspection shows no remaining AETHER processes.

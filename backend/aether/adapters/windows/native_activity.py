@@ -272,6 +272,7 @@ class NativeActivitySource:
         self._consumer_failures = 0
         self._consumer_failed = False
         self._last_pump_tick: float = 0.0
+        self._consumer_busy_since: float = 0.0
 
     @property
     def monitoring_generation(self) -> int:
@@ -358,6 +359,7 @@ class NativeActivitySource:
                 kind, hwnd, generation = self._events.get(timeout=0.05)
             except queue.Empty:
                 continue
+            self._consumer_busy_since = time.monotonic()
             try:
                 if kind == "foreground":
                     window_id = self._resolve(hwnd)
@@ -407,7 +409,10 @@ class NativeActivitySource:
                 self._callback_failures += 1
                 if self._consumer_failures >= 8:
                     self._consumer_failed = True
+                    self._consumer_busy_since = 0.0
                     return
+            finally:
+                self._consumer_busy_since = 0.0
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -570,6 +575,14 @@ class NativeActivitySource:
             return False
         if time.monotonic() - self._last_pump_tick > 2.0:
             return False
+        # Pending or overdue consumer work is not clean authority:
+        # unprocessed takeover evidence sitting in the queue (or a
+        # consumer stuck processing one event) means coverage is
+        # not currently established, even without overflow.
+        if self._events.qsize() > 0:
+            return False
+        if self._consumer_busy_since and (time.monotonic() - self._consumer_busy_since > 2.0):
+            return False
         return all(self._hooks.get(name) for name in ("mouse", "keyboard", "foreground", "focus"))
 
     def stop(self, *, timeout: float = 5.0) -> bool:
@@ -645,6 +658,12 @@ class NativeActivitySource:
             },
             "generation": self._generation,
             "input_events": self._input_events,
+            "pending_events": self._events.qsize() + (1 if self._consumer_busy_since else 0),
+            "consumer_busy_ms": (
+                int((time.monotonic() - self._consumer_busy_since) * 1000)
+                if self._consumer_busy_since
+                else 0
+            ),
             "dropped_events": self._dropped_events,
             "overflowed": self._overflowed,
             "consumer_failures": self._consumer_failures,

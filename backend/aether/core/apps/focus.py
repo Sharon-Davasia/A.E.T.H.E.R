@@ -220,6 +220,31 @@ class FocusCoordinator:
             held = self._held.get(("window", window_id))
             return held.handle.owner_task if held else None
 
+    # -- operation tracking (established before monitoring) --------------
+
+    def begin_operation_tracking(self, window_id: str) -> int:
+        """Establish the operation target + generation BEFORE any
+        monitoring becomes authoritative for it (N3-R2 C1).
+
+        Called by the executor as soon as the target is loaded and
+        before the first monitoring availability check, so activity
+        between monitoring startup, precheck, commitment and lock
+        acquisition is attributed to this operation - never dropped
+        for lack of an active marker, and never inherited from a
+        previous operation (the generation increments every time).
+        Returns the new operation generation."""
+        with self._lock:
+            self._active_operation_window = window_id
+            self._operation_generation += 1
+            return self._operation_generation
+
+    def clear_operation_tracking(self, window_id: str | None = None) -> None:
+        """Clear tracking on operation exit, unless locks still held."""
+        with self._lock:
+            if window_id is not None and self._active_operation_window != window_id:
+                return
+            self._clear_active_if_unheld_locked()
+
     # -- manual takeover ---------------------------------------------------
 
     def note_activity(self, signal: ActivitySignal) -> None:
@@ -240,11 +265,14 @@ class FocusCoordinator:
             # evidence from an earlier operation - it is ignored, so
             # it can neither authorize nor contaminate this one.
             signal_generation = getattr(signal, "generation", 0)
-            if (
-                signal_generation
-                and self._expected_activity_generation
-                and signal_generation != self._expected_activity_generation
+            if signal_generation and (
+                not self._expected_activity_generation
+                or signal_generation != self._expected_activity_generation
             ):
+                # A generation-stamped (native) signal is only ever
+                # evidence for the monitoring cycle currently bound
+                # to an operation. Unbound or stale generations are
+                # rejected outright (N3-R2 C1).
                 return
             active = self._active_operation_window
             if signal.kind == "foreground_changed":
