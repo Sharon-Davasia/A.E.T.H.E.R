@@ -81,6 +81,13 @@ export function Phase3Surface(props: Phase3SurfaceProps): React.JSX.Element {
               {state.privacy.paused ? ' · paused' : ''}
             </p>
             <p>
+              Authorization profile: {state.activityMonitoring?.profile ?? 'unknown'}
+              {' · '}Input monitoring: {(state.activityMonitoring?.monitoringInstalled ?? 'unknown') === 'unknown'
+                ? 'unknown'
+                : state.activityMonitoring?.monitoringInstalled ? 'installed' : 'not installed'}
+              {' · '}Monitoring cleanup: {state.activityMonitoring?.cleanupStatus ?? 'unknown'}
+            </p>
+            <p>
               Capabilities: {Object.entries(state.capabilities)
                 .map(([name, on]) => `${name}=${on ? 'ready' : 'off'}`).join(' · ') || 'none'}
             </p>

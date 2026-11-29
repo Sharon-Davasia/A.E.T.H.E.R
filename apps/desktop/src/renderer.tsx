@@ -130,7 +130,7 @@ function App(): React.JSX.Element {
       // Backend disconnect invalidates retained evidence AND any
       // in-flight check response (epoch bump), not just storage.
       invalidateProjectContext();
-      setPhase3State({ status: 'unavailable', reason: 'backend_unavailable', nativeAvailable: false, executionAvailable: false, expiresAtMs: null, disabledReason: 'backend_unavailable', privacy: { optedIn: false, mode: 'off', paused: false, generation: 0 }, projects: [], windows: [], capabilities: {} });
+      setPhase3State({ status: 'unavailable', reason: 'backend_unavailable', nativeAvailable: false, executionAvailable: false, expiresAtMs: null, disabledReason: 'backend_unavailable', privacy: { optedIn: false, mode: 'off', paused: false, generation: 0 }, projects: [], windows: [], capabilities: {}, activityMonitoring: { status: 'unknown', profile: 'unknown', monitoringInstalled: 'unknown', cleanupStatus: 'unknown', generation: 0 } });
     }
   }, [invalidateProjectContext]);
 
@@ -144,7 +144,7 @@ function App(): React.JSX.Element {
             status: 'unavailable', reason: 'backend_unavailable', nativeAvailable: false,
             executionAvailable: false, expiresAtMs: null,
             disabledReason: 'backend_unavailable', privacy: { optedIn: false, mode: 'off', paused: false, generation: 0 },
-            projects: [], windows: [], capabilities: {},
+            projects: [], windows: [], capabilities: {}, activityMonitoring: { status: 'unknown', profile: 'unknown', monitoringInstalled: 'unknown', cleanupStatus: 'unknown', generation: 0 },
           });
         }
       });

@@ -118,6 +118,22 @@ MAX_CAPABILITIES = frozenset(
     }
 )
 REQUIRED_PRIVACY_MODE = "metadata_only"
+
+# Acceptance profiles (Stage A unblocking): the profile is part of
+# the owner-signed authorization artifact and is validated here, in
+# the trusted startup boundary - never from environment or renderer
+# state. "controlled" is the full Stage B profile; "observation_only"
+# is the Stage A profile under which application launching, window
+# activation and effectful UI interaction are unavailable and
+# low-level activity monitoring can never start.
+PROFILE_CONTROLLED = "controlled"
+PROFILE_OBSERVATION_ONLY = "observation_only"
+ACCEPTANCE_PROFILES = frozenset({PROFILE_CONTROLLED, PROFILE_OBSERVATION_ONLY})
+# Read-only capabilities an observation-only authorization may hold:
+# discovery/window metadata inspection only. Anything effectful
+# (app.launch, window.activate, uia.invoke_fixture) is forbidden.
+OBSERVATION_ONLY_CAPABILITIES = frozenset({"uia.inspect_snapshot", "uia.inspect_element"})
+EFFECTFUL_CAPABILITIES = frozenset({"app.launch", "window.activate", "uia.invoke_fixture"})
 # Documented maximum campaign authorization lifetime.
 MAX_AUTHORIZATION_LIFETIME = __import__("datetime").timedelta(hours=4)
 
@@ -151,6 +167,10 @@ class ControlledAcceptanceAuthorization:
     # as created by the authorization tool; substitution or identity
     # drift is refused at startup and registration.
     workspace_identity: tuple[int, int] | None = None
+    # Stage A/B acceptance profile (see ACCEPTANCE_PROFILES). The
+    # default preserves the semantics of artifacts issued before
+    # profiles existed; the generator now always writes it.
+    profile: str = PROFILE_CONTROLLED
 
     @classmethod
     def load(cls, path: Path) -> ControlledAcceptanceAuthorization:
@@ -188,6 +208,7 @@ class ControlledAcceptanceAuthorization:
                 and len(raw_identity) == 2
                 else None
             ),
+            profile=str(raw.get("profile", PROFILE_CONTROLLED)),
         )
 
     def validate(
@@ -215,8 +236,17 @@ class ControlledAcceptanceAuthorization:
         )
         if directory_error is not None:
             raise StartupDenied(directory_error)
+        if self.profile not in ACCEPTANCE_PROFILES:
+            raise StartupDenied("acceptance_profile_unknown")
         if not self.capability_allowlist or not self.capability_allowlist <= MAX_CAPABILITIES:
             raise StartupDenied("capability_allowlist_exceeds_build_ceiling")
+        if self.profile == PROFILE_OBSERVATION_ONLY and (
+            not self.capability_allowlist <= OBSERVATION_ONLY_CAPABILITIES
+            or self.capability_allowlist & EFFECTFUL_CAPABILITIES
+        ):
+            # An observation-only authorization holding any effectful
+            # capability is malformed, however it was produced.
+            raise StartupDenied("observation_profile_holds_effectful_capability")
         if not self.authorized_app_ids:
             raise StartupDenied("app_allowlist_empty")
         if self.fixture_app_id not in self.authorized_app_ids:

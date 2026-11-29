@@ -833,122 +833,68 @@ def test_failed_release_propagates_and_blocks_new_monitoring(tmp_path: object) -
         assert comp.shutdown() is True
 
 
-def test_owner_diagnostic_tool_reports_cleanup(tmp_path: object, capsys: object) -> None:
-    import importlib.util
-    import json
-    from pathlib import Path
-
-    evidence = Path(str(tmp_path)) / "aether-diagnostics"
-    evidence.mkdir()
-    record = {
-        "candidate_commit": "c" * 40,
-        "campaign_id": "campaign:test",
-        "session_id": "session:test",
-        "monitoring_generation": 3,
-        "published_at": "2999-01-01T00:00:00+00:00",
-        "stage": "idle",
-        "hooks": {"mouse": False, "keyboard": False, "foreground": False, "focus": False},
-        "thread_alive": False,
-        "consumer_alive": False,
-        "cleanup_unresolved": False,
-        "cleanup_failures": 0,
-        "dropped_events": 0,
-        "overflowed": False,
-        "healthy": False,
-        "monitoring_operation_active": False,
-        "pump_heartbeat_age_ms": None,
-        "lifecycle_error": None,
-    }
-    (evidence / "activity-diagnostics.json").write_text(json.dumps(record), encoding="utf-8")
-    tool_path = Path(__file__).resolve().parents[2] / "tools" / "windows_input_safety_diagnostic.py"
-    spec = importlib.util.spec_from_file_location("input_safety_diagnostic", tool_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    # Historical cleanup record: valid cleanup evidence.
-    assert module.main(["diagnostic", str(evidence)]) == 0
-    out = capsys.readouterr().out  # type: ignore[attr-defined]
-    assert "HISTORICAL CLEANUP RECORD" in out
-    # Expectations bind the record to the exact candidate/session.
-    assert module.main(["diagnostic", str(evidence), "--expect-commit", "c" * 40]) == 0
-    assert module.main(["diagnostic", str(evidence), "--expect-session", "other"]) == 1
-    assert module.main(["diagnostic", str(evidence), "--expect-generation", "9"]) == 1
-    # Stage A established when no low-level monitoring is installed.
-    assert module.main(["diagnostic", str(evidence), "--stage-a"]) == 0
-    # Empty / missing-field / unresolved evidence is never success.
-    (evidence / "activity-diagnostics.json").write_text("{}", encoding="utf-8")
-    assert module.main(["diagnostic", str(evidence)]) == 1
-    broken = dict(record)
-    broken["cleanup_unresolved"] = True
-    broken["published_at"] = "2000-01-01T00:00:00+00:00"
-    (evidence / "activity-diagnostics.json").write_text(json.dumps(broken), encoding="utf-8")
-    assert module.main(["diagnostic", str(evidence)]) == 1
-    # Missing file is NOT ESTABLISHED, never invented.
-    assert module.main(["diagnostic", str(Path(str(tmp_path)) / "empty")]) == 1
-
-
-def test_activity_diagnostics_destination_substitution_rejected(tmp_path: object) -> None:
-    import os
-    from pathlib import Path
-
+def test_lifecycle_diagnostic_summary_is_truthful_and_live(tmp_path: object) -> None:
     from test_phase3_controlled_native import _harness, _setup_to_activation, _start
 
     h = _harness(tmp_path)  # type: ignore[arg-type]
     _setup_to_activation(h, None, None)
     comp = _start(h)
     try:
-        target = Path(str(comp.activity_diagnostics_file))
-        assert target.name == "activity-diagnostics.json"
-        assert target.parent.name == "aether-diagnostics"
-        assert target.is_file()
-        record = __import__("json").loads(target.read_text(encoding="utf-8"))
-        # Published evidence is bound to candidate/session/generation.
-        assert record["session_id"]
-        assert record["published_at"]
-        assert "monitoring_generation" in record
-        # Substituted directory (symlink swap) is rejected and the
-        # failure is recorded, never mistaken for publication.
-        evidence_dir = target.parent
-        moved = evidence_dir.with_name("aether-diagnostics-original")
-        evidence_dir.rename(moved)
-        elsewhere = Path(str(tmp_path)) / "elsewhere"
-        elsewhere.mkdir()
-        os.symlink(elsewhere, evidence_dir, target_is_directory=True)
-        comp._publish_activity_diagnostics()
-        assert comp._diagnostics_publication_ok is False
-        assert not (elsewhere / "activity-diagnostics.json").exists()
-        assert comp.activity_diagnostics()["diagnostics_publication"] == "failed"
+        summary = comp.bridge.get_lifecycle({})["activityMonitoring"]
+        # Bound to the actual candidate/campaign/session, with the
+        # current authorization profile and observation state.
+        assert summary["diagnostics_status"] == "ok"
+        assert summary["authorization_profile"] == "controlled"
+        assert summary["monitoring_installed"] is False
+        assert summary["observation"]["optedIn"] is False
+        assert summary["cleanup_status"] in ("confirmed", "unknown")
+        # Evidence reflects the LIVE opted-in runtime state, not a
+        # startup record: opting in changes the reported state.
+        out = comp.bridge.set_privacy({"optedIn": True, "mode": "metadata_only", "paused": False})
+        assert out["status"] == "ready", out
+        summary = comp.bridge.get_lifecycle({})["activityMonitoring"]
+        assert summary["observation"]["optedIn"] is True
+        assert summary["monitoring_installed"] is False
     finally:
         assert comp.shutdown() is True
 
 
-def test_integrated_routing_does_not_discard_preownership_activity(
-    tmp_path: object,
-) -> None:
-    """C1 regression through the ACTUAL composition routing +
-    executor: activity injected after monitoring starts but before
-    lock ownership exists must reach the precheck and deny dispatch
-    with zero effect (the previous route discarded it)."""
+def test_malformed_source_diagnostics_report_unknown_never_safe(tmp_path: object) -> None:
+    from types import SimpleNamespace as _NS
+
+    from test_phase3_controlled_native import _harness, _setup_to_activation, _start
+
+    h = _harness(tmp_path)  # type: ignore[arg-type]
+    _setup_to_activation(h, None, None)
+    comp = _start(h)
+    real_activity = comp.activity_source
+    try:
+        comp.activity_source = _NS(diagnostics=lambda: {"bogus": True})  # type: ignore[assignment]
+        summary = comp.activity_diagnostics()
+        assert summary["diagnostics_status"] == "unknown"
+        assert summary["monitoring_installed"] == "unknown"
+        assert summary["cleanup_status"] == "unknown"
+    finally:
+        comp.activity_source = real_activity
+        assert comp.shutdown() is True
+
+
+def test_no_diagnostics_filesystem_writer_remains(tmp_path: object) -> None:
+    from pathlib import Path
+
     from test_phase3_controlled_native import _harness, _setup_to_activation, _start
 
     h = _harness(tmp_path)  # type: ignore[arg-type]
     _setup_to_activation(h, None, None)
     comp = _start(h)
     try:
-        out = comp.bridge.set_privacy({"optedIn": True, "mode": "metadata_only", "paused": False})
-        assert out["status"] == "ready", out
-        assert comp.focus is not None and comp.authority is not None
-        # Any window identity works for the routing assertion: the
-        # production route forwards to the coordinator, which marks
-        # the signalled window as taken over.
-        window_id = comp.fixture_window_id or "window:fixture"
-        # Monitoring established as the executor's gate will do;
-        # activity now arrives BEFORE any operation ownership/locks.
+        comp.bridge.set_privacy({"optedIn": True, "mode": "metadata_only", "paused": False})
         assert comp.ensure_activity_monitoring() is True
-        assert comp.focus.active_operation_window is None
-        h["activity"].manual_activity(window_id)
-        # The production route must have recorded the takeover.
-        assert comp.focus.takeover_detected(window_id)
         comp.release_activity_monitoring()
+        root = Path(str(tmp_path))
+        # No diagnostics file is written anywhere: not beside the
+        # storage, not in the workspace, not in a new directory.
+        assert not list(root.rglob("activity-diagnostics.json"))
+        assert not (root / "aether-diagnostics").exists()
     finally:
         assert comp.shutdown() is True

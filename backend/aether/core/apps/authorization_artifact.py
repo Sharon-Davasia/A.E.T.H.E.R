@@ -67,12 +67,21 @@ def build_authorization(
     integrity_verifier: object | None = None,
     commit: str | None = None,
     app_ids: list[str] | None = None,
+    profile: str = "controlled",
 ) -> tuple[dict[str, object], Path]:
     """Compose the artifact dict + storage path from discovered apps."""
     from aether.core.apps.launch_authority import app_version_token
 
     if not (0 < expires_hours <= MAX_HOURS):
         raise ValueError("authorization lifetime must be within (0, 4] hours")
+    from aether.core.apps.acceptance_startup import (
+        OBSERVATION_ONLY_CAPABILITIES,
+        PROFILE_CONTROLLED,
+        PROFILE_OBSERVATION_ONLY,
+    )
+
+    if profile not in (PROFILE_CONTROLLED, PROFILE_OBSERVATION_ONLY):
+        raise ValueError(f"unknown acceptance profile: {profile!r}")
     if discovered_records is None or fixture_executable is None or integrity_verifier is None:
         raise ValueError("discovery, fixture executable and verifier are required")
     wanted = {name.casefold() for name in app_display_names}
@@ -125,13 +134,22 @@ def build_authorization(
         "storage_path": str(storage_path),
         "workspace_path": str(workspace_path),
         "authorized_app_ids": sorted({r.app_id for r in selected} | {fixture.app_id}),
-        "capability_allowlist": [
-            "app.launch",
-            "window.activate",
-            "uia.inspect_snapshot",
-            "uia.inspect_element",
-            "uia.invoke_fixture",
-        ],
+        # The profile decides the capability grant; it is never
+        # unconditional. Observation-only (Stage A) receives only
+        # read-only inspection capabilities - launching, activation
+        # and effectful interaction are not granted at all.
+        "capability_allowlist": (
+            sorted(OBSERVATION_ONLY_CAPABILITIES)
+            if profile == PROFILE_OBSERVATION_ONLY
+            else [
+                "app.launch",
+                "window.activate",
+                "uia.inspect_snapshot",
+                "uia.inspect_element",
+                "uia.invoke_fixture",
+            ]
+        ),
+        "profile": profile,
         "session_id": f"session-{uuid.uuid4()}",
         "activation_epoch": f"epoch-{uuid.uuid4()}",
         "expires_at": (now + timedelta(hours=expires_hours)).isoformat(),
@@ -150,6 +168,12 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - owner CLI
     parser.add_argument("--app-ids", default="")
     parser.add_argument("--acceptance-root", required=True)
     parser.add_argument("--expires-hours", type=float, default=4.0)
+    parser.add_argument(
+        "--profile",
+        choices=["controlled", "observation-only"],
+        default="controlled",
+        help="acceptance profile (Stage A: observation-only; Stage B: controlled)",
+    )
     args = parser.parse_args(argv)
     if sys.platform != "win32":
         print("authorization tool requires Windows (native discovery)", file=sys.stderr)
@@ -183,6 +207,7 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - owner CLI
         fixture_executable=fixture_executable,
         integrity_verifier=NativeIntegrityProvider(),
         app_ids=[item.strip() for item in args.app_ids.split(",") if item.strip()] or None,
+        profile="observation_only" if args.profile == "observation-only" else "controlled",
     )
     root.mkdir(parents=True, exist_ok=True)
     # Campaign-scoped artifact path: each campaign writes its own

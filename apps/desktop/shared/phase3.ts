@@ -38,6 +38,46 @@ export interface Phase3Prepared {
   preview?: Record<string, string>;
 }
 
+/** Owner-observable activity-monitoring diagnostic summary (A2).
+ * Parsed fail-closed: anything missing or malformed is 'unknown',
+ * never a safe/installed=false claim. */
+export interface Phase3MonitoringSummary {
+  status: 'ok' | 'unknown';
+  profile: string;
+  monitoringInstalled: boolean | 'unknown';
+  cleanupStatus: 'confirmed' | 'unresolved' | 'unknown';
+  generation: number;
+}
+
+export const UNKNOWN_MONITORING: Phase3MonitoringSummary = {
+  status: 'unknown', profile: 'unknown', monitoringInstalled: 'unknown',
+  cleanupStatus: 'unknown', generation: 0,
+};
+
+export function parsePhase3Monitoring(value: unknown): Phase3MonitoringSummary {
+  if (value === null || typeof value !== 'object') return UNKNOWN_MONITORING;
+  const item = value as Record<string, unknown>;
+  const hooks = item.hooks;
+  if (item.diagnostics_status !== 'ok' || hooks === null || typeof hooks !== 'object') {
+    return UNKNOWN_MONITORING;
+  }
+  const hookMap = hooks as Record<string, unknown>;
+  const names = ['mouse', 'keyboard', 'foreground', 'focus'];
+  if (!names.every((name) => typeof hookMap[name] === 'boolean')) return UNKNOWN_MONITORING;
+  if (typeof item.thread_alive !== 'boolean' || typeof item.consumer_alive !== 'boolean') {
+    return UNKNOWN_MONITORING;
+  }
+  return {
+    status: 'ok',
+    profile: typeof item.authorization_profile === 'string' ? item.authorization_profile : 'unknown',
+    monitoringInstalled: names.some((name) => hookMap[name] === true),
+    cleanupStatus: item.cleanup_unresolved === true
+      ? 'unresolved'
+      : (item.cleanup_status === 'confirmed' ? 'confirmed' : 'unknown'),
+    generation: typeof item.monitoring_generation === 'number' ? item.monitoring_generation : 0,
+  };
+}
+
 export interface Phase3State {
   status: 'ready' | 'unavailable';
   reason?: string;
@@ -52,6 +92,7 @@ export interface Phase3State {
   projects: Phase3ProjectCandidate[];
   windows: Phase3Window[];
   capabilities: Record<string, boolean>;
+  activityMonitoring?: Phase3MonitoringSummary;
 }
 
 export interface Phase3AppResult {
@@ -138,7 +179,7 @@ export function parsePhase3State(value: unknown): Phase3State {
       status: 'unavailable', reason: reason(item), nativeAvailable: false,
       executionAvailable: false, expiresAtMs: null,
       disabledReason: reason(item), privacy: { optedIn: false, mode: 'off', paused: false, generation: 0 },
-      projects: [], windows: [], capabilities: {},
+      projects: [], windows: [], capabilities: {}, activityMonitoring: UNKNOWN_MONITORING,
     };
   }
   const privacy = record(item.privacy ?? {});
@@ -166,6 +207,7 @@ export function parsePhase3State(value: unknown): Phase3State {
     }),
     projects: projects.map(projectCandidate),
     capabilities: (item.capabilities ?? {}) as Record<string, boolean>,
+    activityMonitoring: parsePhase3Monitoring(item.activityMonitoring),
   };
 }
 

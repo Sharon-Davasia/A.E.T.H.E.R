@@ -154,13 +154,10 @@ class Phase3Composition:
     _monitoring_operation_active: bool = False
     _monitoring_lost: bool = False
     _activity_cleanup_unresolved: bool = False
-    # Owner-observable bounded diagnostics file (dedicated campaign
-    # evidence directory only; written safely by
-    # _publish_activity_diagnostics - see _diagnostics_dir_identity).
-    activity_diagnostics_file: object = None
     candidate_commit: str | None = None
-    _diagnostics_dir_identity: tuple[int, int] | None = None
-    _diagnostics_publication_ok: bool | None = None
+    # Stage A/B acceptance profile from the trusted authorization
+    # (set by _build_controlled; "controlled" outside it).
+    authorization_profile: str = "controlled"
 
     # -- lifecycle ------------------------------------------------------
 
@@ -218,6 +215,11 @@ class Phase3Composition:
         with self._activity_lock:
             if self._revoked or self.activity_source is None:
                 return False
+            if self.authorization_profile == "observation_only":
+                # Stage A: low-level activity monitoring can never
+                # start under an observation-only authorization,
+                # regardless of caller.
+                return False
             if self._activity_cleanup_unresolved:
                 return False
             if self.privacy is not None and not self.privacy.collection_enabled:
@@ -250,7 +252,6 @@ class Phase3Composition:
             if _is_healthy():
                 self._monitoring_operation_active = True
                 self._bind_activity_generation()
-                self._publish_activity_diagnostics()
                 return True
             start = getattr(self.activity_source, "start", None)
             if start is None:
@@ -270,7 +271,6 @@ class Phase3Composition:
             self._monitoring_operation_active = True
             self._monitoring_lost = False
             self._bind_activity_generation()
-            self._publish_activity_diagnostics()
             return True
 
     def _bind_activity_generation(self) -> None:
@@ -301,7 +301,6 @@ class Phase3Composition:
                 result = stop()
             except Exception:
                 self._activity_cleanup_unresolved = True
-                self._publish_activity_diagnostics()
                 return False
             diagnostics = getattr(self.activity_source, "diagnostics", None)
             hooks_remain = False
@@ -311,31 +310,43 @@ class Phase3Composition:
                     hooks_remain = bool(hooks and any(hooks.values()))
             if result is False or hooks_remain:
                 self._activity_cleanup_unresolved = True
-                self._publish_activity_diagnostics()
                 return False
             self._activity_cleanup_unresolved = False
-            self._publish_activity_diagnostics()
             return True
 
     def activity_diagnostics(self) -> dict[str, object]:
-        """Bounded, content-free monitoring diagnostics for owners.
+        """Bounded, content-free owner diagnostic summary (A2).
 
-        Safe to expose through the read-only lifecycle channel and
-        the diagnostics file: stages, booleans and counters only -
-        never input content, identities of typed data, or paths.
+        Exposed through the existing authenticated read-only
+        lifecycle interface (and presented by the desktop panel).
+        Missing or malformed source diagnostics report ``unknown``
+        - never a safe state. No filesystem writer is involved.
         """
-        source: dict[str, object] = {"installed": False, "stage": "not_started"}
+        source: dict[str, object] = {}
+        status = "unknown"
         if self.activity_source is not None:
             diagnostics = getattr(self.activity_source, "diagnostics", None)
             if diagnostics is not None:
                 with contextlib.suppress(Exception):
-                    source = dict(diagnostics())
+                    candidate = diagnostics()
+                    hooks = candidate.get("hooks") if isinstance(candidate, dict) else None
+                    if (
+                        isinstance(candidate, dict)
+                        and isinstance(candidate.get("stage"), str)
+                        and isinstance(hooks, dict)
+                        and all(
+                            isinstance(hooks.get(name), bool)
+                            for name in ("mouse", "keyboard", "foreground", "focus")
+                        )
+                        and isinstance(candidate.get("thread_alive"), bool)
+                        and isinstance(candidate.get("consumer_alive"), bool)
+                    ):
+                        source = dict(candidate)
+                        status = "ok"
             else:
+                monitoring = bool(getattr(self.activity_source, "monitoring", False))
                 source = {
-                    "installed": bool(getattr(self.activity_source, "monitoring", False)),
-                    "stage": "running"
-                    if getattr(self.activity_source, "monitoring", False)
-                    else "idle",
+                    "stage": "running" if monitoring else "idle",
                     "hooks": {
                         "mouse": False,
                         "keyboard": False,
@@ -344,89 +355,38 @@ class Phase3Composition:
                     },
                     "thread_alive": False,
                     "consumer_alive": False,
+                    "healthy": monitoring,
                 }
+                status = "ok"
+        hooks = source.get("hooks", {})
+        installed = bool(isinstance(hooks, dict) and any(hooks.values()))
         generation = source.get("generation")
+        observation: dict[str, object] = {"state": "unknown"}
+        if self.privacy is not None:
+            with contextlib.suppress(Exception):
+                observation = dict(self.privacy.snapshot_dict())
+                observation["collection_enabled"] = self.privacy.collection_enabled
         return {
             **source,
-            # Evidence binding (N3-R2 C5): every diagnostics record
-            # names the exact candidate, campaign, session and
-            # monitoring generation it describes, plus when it was
-            # published, so stale or mismatched evidence is
-            # detectable rather than silently believed.
+            "diagnostics_status": status,
+            "monitoring_installed": installed if status == "ok" else "unknown",
             "candidate_commit": self.candidate_commit,
             "campaign_id": (self.surface.activation_scope if self.surface is not None else None),
             "session_id": self.surface.session_id if self.surface is not None else None,
             "monitoring_generation": generation if isinstance(generation, int) else 0,
-            "published_at": datetime.now(UTC).isoformat(),
-            "diagnostics_publication": (
-                "ok"
-                if self._diagnostics_publication_ok
-                else ("failed" if self._diagnostics_publication_ok is False else "pending")
-            ),
+            "reported_at": datetime.now(UTC).isoformat(),
+            "authorization_profile": self.authorization_profile,
+            "observation": observation,
             "monitoring_operation_active": self._monitoring_operation_active,
             "monitoring_lost": self._monitoring_lost,
             "cleanup_unresolved": self._activity_cleanup_unresolved,
+            "cleanup_status": (
+                "unresolved"
+                if self._activity_cleanup_unresolved
+                else ("confirmed" if status == "ok" and not installed else "unknown")
+            ),
             "revoked": self._revoked,
         }
-
-    def _publish_activity_diagnostics(self) -> None:
-        """Safely write the bounded diagnostics JSON (N3-R2 C4).
-
-        The destination is a dedicated campaign evidence directory
-        prepared at composition construction (outside the registered
-        workspace and outside the acceptance database directory).
-        Every publication revalidates: the directory's recorded
-        (device, inode) identity, that neither directory nor target
-        is a symlink/reparse point, and that an existing target is a
-        regular, singly-linked file. Writes go through an
-        O_NOFOLLOW descriptor. Any failure is recorded as
-        ``diagnostics_publication = failed`` in the live diagnostics
-        (and therefore visible through the lifecycle channel) -
-        never silently mistaken for a successful publication.
-        """
-        target = self.activity_diagnostics_file
-        if target is None:
-            return
-        import json
-        import os
-        import stat
-        from pathlib import Path
-
-        try:
-            path = Path(str(target))
-            parent = path.parent
-            parent_stat = os.lstat(parent)
-            if not stat.S_ISDIR(parent_stat.st_mode) or stat.S_ISLNK(parent_stat.st_mode):
-                raise OSError("diagnostics_directory_unsafe")
-            if getattr(parent_stat, "st_file_attributes", 0) & 0x400:  # reparse point
-                raise OSError("diagnostics_directory_reparse")
-            identity = (parent_stat.st_dev, parent_stat.st_ino)
-            if (
-                self._diagnostics_dir_identity is not None
-                and identity != self._diagnostics_dir_identity
-            ):
-                raise OSError("diagnostics_directory_substituted")
-            if path.exists() or os.path.islink(path):
-                target_stat = os.lstat(path)
-                if (
-                    not stat.S_ISREG(target_stat.st_mode)
-                    or stat.S_ISLNK(target_stat.st_mode)
-                    or target_stat.st_nlink > 1
-                    or getattr(target_stat, "st_file_attributes", 0) & 0x400
-                ):
-                    raise OSError("diagnostics_target_unsafe")
-            fd = os.open(
-                path,
-                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps(self.activity_diagnostics(), sort_keys=True))
-                handle.flush()
-                os.fsync(handle.fileno())
-            self._diagnostics_publication_ok = True
-        except Exception:
-            self._diagnostics_publication_ok = False
 
     def begin_observation(self) -> None:
         """Start metadata observation (privacy opt-in only).
@@ -523,7 +483,6 @@ class Phase3Composition:
                     or (hooks and any(hooks.values()))
                 ):
                     confirmed = False
-        self._publish_activity_diagnostics()
         if self.store is not None:
             self.store.close()
         return confirmed
@@ -1237,6 +1196,7 @@ class Phase3Composition:
                 authority=authority,
             )
             composition.world_state = world_state
+            composition.authorization_profile = getattr(authorization, "profile", "controlled")
             composition.observer_service = observer_service
             composition.project_context_capture = _capture_foreground
             composition.project_context_cancel = _cancel_project_context
@@ -1363,42 +1323,7 @@ class Phase3Composition:
         except Exception:
             store.close()
             raise
-        # N3-R6/R2: owner-observable diagnostics live in a dedicated
-        # campaign evidence directory - a sibling of the synthetic
-        # storage directory, outside the registered project
-        # workspace and outside the strictly-allowlisted database
-        # directory - created and identity-recorded here, then
-        # revalidated on every publication.
-        import os as _os
-        import stat as _stat
-
-        evidence_dir = _Path(str(storage_dir)).parent / "aether-diagnostics"
-        if evidence_dir.exists() or _os.path.islink(evidence_dir):
-            dir_stat = _os.lstat(evidence_dir)
-            if not _stat.S_ISDIR(dir_stat.st_mode) or _stat.S_ISLNK(dir_stat.st_mode):
-                raise CompositionUnavailable("activity_diagnostics_destination_unsafe")
-            if getattr(dir_stat, "st_file_attributes", 0) & 0x400:
-                raise CompositionUnavailable("activity_diagnostics_destination_unsafe")
-        else:
-            evidence_dir.mkdir(parents=False, exist_ok=False)
-            dir_stat = _os.lstat(evidence_dir)
-        diagnostics_target = evidence_dir / "activity-diagnostics.json"
-        if diagnostics_target.exists() or _os.path.islink(diagnostics_target):
-            target_stat = _os.lstat(diagnostics_target)
-            if (
-                not _stat.S_ISREG(target_stat.st_mode)
-                or _stat.S_ISLNK(target_stat.st_mode)
-                or target_stat.st_nlink > 1
-            ):
-                raise CompositionUnavailable("activity_diagnostics_destination_unsafe")
         composition.candidate_commit = current_commit
-        composition.activity_diagnostics_file = diagnostics_target
-        composition._diagnostics_dir_identity = (dir_stat.st_dev, dir_stat.st_ino)
-        composition._publish_activity_diagnostics()
-        if composition._diagnostics_publication_ok is not True:
-            with contextlib.suppress(Exception):
-                composition.shutdown()
-            raise CompositionUnavailable("activity_diagnostics_publication_failed")
         return composition
 
     @classmethod
