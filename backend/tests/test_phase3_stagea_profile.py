@@ -133,6 +133,8 @@ def _observation_comp(tmp_path: Path):  # type: ignore[no-untyped-def]
 
 
 def test_stagea_observation_works_but_hooks_and_effects_are_denied(tmp_path: Path) -> None:
+    from test_phase3_controlled_native import _registered_window
+
     h, comp = _observation_comp(tmp_path)
     try:
         activity = h["activity"]
@@ -145,28 +147,78 @@ def test_stagea_observation_works_but_hooks_and_effects_are_denied(tmp_path: Pat
         assert out["status"] == "ready", out
         state = comp.bridge.get_state({})
         assert state["status"] == "ready", state
+        # EXACT capability map after opt-in (A6): only the two
+        # read-only inspection capabilities are on; every effectful
+        # capability stays off, and the generic native label does
+        # not imply effectful work is enabled.
+        assert state["capabilities"] == {
+            "app.launch": False,
+            "window.activate": False,
+            "uia.inspect_snapshot": True,
+            "uia.inspect_element": True,
+            "uia.invoke_fixture": False,
+        }
+        assert state["nativeAvailable"] is False
+        assert state["effectfulAvailable"] is False
+        assert state["authorizationProfile"] == "observation_only"
         # Low-level activity monitoring can NEVER start.
         assert activity.start_calls == 0
         assert comp.ensure_activity_monitoring() is False
         assert activity.start_calls == 0
-        # Direct backend effectful requests are denied even though
-        # they bypass every renderer control: executor denial first.
-        window_id = comp.fixture_window_id or "window:fixture"
+        # A VALID target identity (registered fixture window) and a
+        # VALID planned operation: backend denial must still hold.
+        window_id = _registered_window(h, comp, hwnd=1001, app_identity="C:/Apps/Fixture App.exe")
+        # Prohibited preparations are REFUSED at the backend
+        # boundary (exact refusal, no task created, no approval).
+        created: list[int] = []
+        store = comp.store
+        assert store is not None
+        original_create = store.create_task
+
+        def counting_create(*args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+            created.append(1)
+            return original_create(*args, **kwargs)  # type: ignore[arg-type]
+
+        store.create_task = counting_create  # type: ignore[method-assign]
+        try:
+            for prepare, payload in (
+                (comp.bridge.prepare_launch, {"appId": h["notepad_id"]}),
+                (comp.bridge.prepare_activation, {"windowId": window_id}),
+                (comp.bridge.prepare_fixture_interaction, {"windowId": window_id}),
+            ):
+                refused = prepare(payload)
+                assert refused == {
+                    "status": "unavailable",
+                    "reason": "capability_not_authorized",
+                }, refused
+            assert created == [], "a refused preparation must not create a task"
+        finally:
+            store.create_task = original_create  # type: ignore[method-assign]
+        # Direct executor dispatch of a valid planned fixture
+        # operation against the valid window is denied, with zero
+        # platform dispatch and zero monitoring starts.
+        from aether.core.apps.ui_executor import UiDenied
+        from aether.core.planning.planner import PlanGoal
+
+        task_id, planned = comp.bridge._create_planned_task(
+            goal=PlanGoal.INVOKE_FIXTURE_ELEMENT,
+            resource_id=window_id,
+            arguments={
+                "resource_id": window_id,
+                "snapshot_id": "11111111-1111-4111-8111-111111111111",
+                "element_ref": "el:1",
+            },
+            summary="Stage A denial probe",
+        )
         executor = comp.executor
         assert executor is not None
-        from uuid import uuid4
-
-        from aether.core.apps.ui_executor import UiDenied
-
         with pytest.raises(UiDenied):
-            executor.execute(uuid4(), uuid4(), binding_id="denied")
-        # Launch and activation are not granted by the profile.
-        launch = comp.bridge.prepare_launch({"appId": h["notepad_id"]})
-        assert launch.get("status") != "ready" or launch.get("outcome") != "SUCCEEDED"
-        activation = comp.bridge.prepare_activation({"windowId": window_id})
-        assert activation.get("status") != "ready" or activation.get("outcome") != "SUCCEEDED"
-        # Nothing effectful happened on the fake platform.
+            executor.execute(task_id, planned.step_id, binding_id="stage-a-denied")
+        # Zero effectful dispatch anywhere on the fake platform.
         assert h["adapter"].calls == 0  # type: ignore[attr-defined]
+        assert h["backend"].invoked == []  # type: ignore[attr-defined]
+        assert h["platform"].windows == []  # type: ignore[attr-defined]
+        assert activity.start_calls == 0
     finally:
         assert comp.shutdown() is True
 

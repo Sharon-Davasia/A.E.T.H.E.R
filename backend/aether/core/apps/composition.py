@@ -383,7 +383,14 @@ class Phase3Composition:
             "cleanup_status": (
                 "unresolved"
                 if self._activity_cleanup_unresolved
-                else ("confirmed" if status == "ok" and not installed else "unknown")
+                else (
+                    "confirmed"
+                    if status == "ok"
+                    and not installed
+                    and source.get("thread_alive") is False
+                    and source.get("consumer_alive") is False
+                    else "unknown"
+                )
             ),
             "revoked": self._revoked,
         }
@@ -1169,6 +1176,8 @@ class Phase3Composition:
             surface.project_context_cancel = _cancel_project_context
             surface.project_context_captured = _project_context_captured
             surface.activity_diagnostics = lambda: _activity_diagnostics()
+            surface.authorized_capabilities = lambda: authorization.capability_allowlist
+            surface.authorization_profile = lambda: getattr(authorization, "profile", "controlled")
             surface.clock = now_fn
             surface.planner = planner
             surface.launch_coordinator = coordinator

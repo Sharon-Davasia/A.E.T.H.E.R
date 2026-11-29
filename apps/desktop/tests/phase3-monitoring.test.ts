@@ -25,6 +25,25 @@ test('missing or malformed diagnostics are unknown, never safe', () => {
   assert.equal(parsePhase3Monitoring({ diagnostics_status: 'ok', hooks: HOOKS }).status, 'unknown');
 });
 
+test('cleanup is never confirmed while hook or consumer threads live', () => {
+  const base = {
+    diagnostics_status: 'ok', hooks: HOOKS, authorization_profile: 'controlled',
+    monitoring_generation: 1, cleanup_unresolved: false, cleanup_status: 'confirmed',
+  };
+  assert.equal(
+    parsePhase3Monitoring({ ...base, thread_alive: true, consumer_alive: false }).cleanupStatus,
+    'unresolved',
+  );
+  assert.equal(
+    parsePhase3Monitoring({ ...base, thread_alive: false, consumer_alive: true }).cleanupStatus,
+    'unresolved',
+  );
+  assert.equal(
+    parsePhase3Monitoring({ ...base, thread_alive: false, consumer_alive: false }).cleanupStatus,
+    'confirmed',
+  );
+});
+
 test('state parser attaches the monitoring summary', () => {
   const state = parsePhase3State({
     status: 'ready', nativeAvailable: false, privacy: {}, projects: [], windows: [],

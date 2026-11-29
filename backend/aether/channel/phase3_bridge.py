@@ -106,6 +106,14 @@ class Phase3Surface:
     # lifecycle state so owners can confirm monitoring state and
     # cleanup without any new channel.
     activity_diagnostics: Callable[[], dict[str, object]] | None = None
+    # Authoritative authorization capability allowlist + profile,
+    # wired by trusted composition from the owner authorization
+    # artifact (A6). Capability presentation and preparation
+    # refusals consult exactly this allowlist - component existence
+    # alone never makes a capability ready. Absent (non-controlled
+    # test surfaces) = no profile restriction beyond existing gates.
+    authorized_capabilities: Callable[[], frozenset[str]] | None = None
+    authorization_profile: Callable[[], str] | None = None
 
     @classmethod
     def disabled(cls) -> Phase3Surface:
@@ -166,6 +174,27 @@ class Phase3Bridge:
             and not bool(privacy.get("paused", False))
         )
 
+    def _capability_allowed(self, capability: str) -> bool:
+        """Authoritative profile check: is this capability in the
+        owner authorization's allowlist? Without a wired allowlist
+        (non-controlled surfaces) there is no profile restriction."""
+        provider = self.surface.authorized_capabilities
+        if provider is None:
+            return True
+        try:
+            return capability in provider()
+        except Exception:
+            return False  # an unreadable allowlist authorizes nothing
+
+    def _authorization_profile(self) -> str:
+        provider = self.surface.authorization_profile
+        if provider is None:
+            return "controlled"
+        try:
+            return str(provider())
+        except Exception:
+            return "unknown"
+
     def _guarded(self, run: Callable[[], dict[str, object]]) -> dict[str, object]:
         try:
             return run()
@@ -195,8 +224,18 @@ class Phase3Bridge:
             if surface.privacy_authority is not None
             else dict(surface.privacy)
         )
+        # The generic native-availability label describes EFFECTFUL
+        # execution only: under an observation-only profile it is
+        # false even though metadata observation may be available,
+        # so the label can never imply effectful work is enabled.
+        effectful_available = execution_available and any(
+            self._capability_allowed(capability)
+            for capability in ("app.launch", "window.activate", "uia.invoke_fixture")
+        )
         return {
-            "nativeAvailable": execution_available,
+            "nativeAvailable": effectful_available,
+            "effectfulAvailable": effectful_available,
+            "authorizationProfile": self._authorization_profile(),
             "executionAvailable": execution_available,
             "expiresAtMs": (int(expires_at.timestamp() * 1000) if expires_at is not None else None),
             "disabledReason": None if surface.executor is not None else surface.native_reason,
@@ -265,11 +304,21 @@ class Phase3Bridge:
                 "projects": projects,
                 "windows": windows,
                 "capabilities": {
-                    "app.launch": permitted and surface.launch_coordinator is not None,
-                    "window.activate": permitted and surface.activation_service is not None,
-                    "uia.inspect_snapshot": permitted and surface.snapshots is not None,
-                    "uia.inspect_element": permitted and surface.snapshots is not None,
-                    "uia.invoke_fixture": permitted and surface.executor is not None,
+                    "app.launch": permitted
+                    and surface.launch_coordinator is not None
+                    and self._capability_allowed("app.launch"),
+                    "window.activate": permitted
+                    and surface.activation_service is not None
+                    and self._capability_allowed("window.activate"),
+                    "uia.inspect_snapshot": permitted
+                    and surface.snapshots is not None
+                    and self._capability_allowed("uia.inspect_snapshot"),
+                    "uia.inspect_element": permitted
+                    and surface.snapshots is not None
+                    and self._capability_allowed("uia.inspect_element"),
+                    "uia.invoke_fixture": permitted
+                    and surface.executor is not None
+                    and self._capability_allowed("uia.invoke_fixture"),
                 },
             }
 
@@ -778,6 +827,10 @@ class Phase3Bridge:
 
     def prepare_launch(self, payload: object) -> dict[str, object]:
         def run() -> dict[str, object]:
+            if not self._capability_allowed("app.launch"):
+                # Authoritative profile refusal BEFORE any task is
+                # created or approval requested (A6).
+                return self._unavailable("capability_not_authorized")
             if self.surface.launch_coordinator is None:
                 return self._unavailable()
             if not isinstance(payload, dict) or not set(payload) <= {"appId", "postcondition"}:
@@ -826,6 +879,8 @@ class Phase3Bridge:
 
     def prepare_activation(self, payload: object) -> dict[str, object]:
         def run() -> dict[str, object]:
+            if not self._capability_allowed("window.activate"):
+                return self._unavailable("capability_not_authorized")
             if self.surface.activation_service is None:
                 return self._unavailable()
             if not isinstance(payload, dict) or set(payload) != {"windowId"}:
@@ -868,6 +923,8 @@ class Phase3Bridge:
 
     def prepare_fixture_interaction(self, payload: object) -> dict[str, object]:
         def run() -> dict[str, object]:
+            if not self._capability_allowed("uia.invoke_fixture"):
+                return self._unavailable("capability_not_authorized")
             if self.surface.snapshots is None or self.surface.executor is None:
                 return self._unavailable()
             if not isinstance(payload, dict) or not set(payload) <= {"windowId", "elementRef"}:

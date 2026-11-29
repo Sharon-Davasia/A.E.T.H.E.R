@@ -879,6 +879,38 @@ def test_malformed_source_diagnostics_report_unknown_never_safe(tmp_path: object
         assert comp.shutdown() is True
 
 
+def test_cleanup_not_confirmed_while_threads_alive(tmp_path: object) -> None:
+    from types import SimpleNamespace as _NS
+
+    from test_phase3_controlled_native import _harness, _setup_to_activation, _start
+
+    h = _harness(tmp_path)  # type: ignore[arg-type]
+    _setup_to_activation(h, None, None)
+    comp = _start(h)
+    real_activity = comp.activity_source
+    try:
+        for thread_alive, consumer_alive in ((True, False), (False, True)):
+            comp.activity_source = _NS(  # type: ignore[assignment]
+                diagnostics=lambda ta=thread_alive, ca=consumer_alive: {
+                    "stage": "stopped",
+                    "hooks": {
+                        "mouse": False,
+                        "keyboard": False,
+                        "foreground": False,
+                        "focus": False,
+                    },
+                    "thread_alive": ta,
+                    "consumer_alive": ca,
+                }
+            )
+            summary = comp.activity_diagnostics()
+            assert summary["diagnostics_status"] == "ok"
+            assert summary["cleanup_status"] != "confirmed", summary
+    finally:
+        comp.activity_source = real_activity
+        assert comp.shutdown() is True
+
+
 def test_no_diagnostics_filesystem_writer_remains(tmp_path: object) -> None:
     from pathlib import Path
 

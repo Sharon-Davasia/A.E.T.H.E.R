@@ -72,9 +72,11 @@ export function Phase3Surface(props: Phase3SurfaceProps): React.JSX.Element {
         {state?.status === 'ready' && (
           <>
             <p>
-              Native execution: {state.nativeAvailable
-                ? 'available under controlled activation'
-                : `disabled (${state.disabledReason ?? 'phase3_native_disabled'})`}
+              {(state.activityMonitoring?.profile ?? 'unknown') === 'observation_only'
+                ? 'Effectful native execution: off under the observation-only authorization (Stage A) — metadata observation only'
+                : state.nativeAvailable
+                  ? 'Native execution: available under controlled activation'
+                  : `Native execution: disabled (${state.disabledReason ?? 'phase3_native_disabled'})`}
             </p>
             <p>
               Observation: {state.privacy.optedIn ? `opted in · ${state.privacy.mode}` : 'sensors off (not opted in)'}
@@ -148,7 +150,7 @@ export function Phase3Surface(props: Phase3SurfaceProps): React.JSX.Element {
               Discovery alone never authorizes a launch: eligibility is verified again,
               with fresh integrity evidence, when a launch is prepared.
             </p>
-            <button type="button" className="ping-button" disabled={busy || !appId}
+            <button type="button" className="ping-button" disabled={busy || !appId || state.capabilities['app.launch'] !== true}
               onClick={() => props.onPrepareLaunch(appId)}>
               Prepare launch plan…
             </button>
@@ -166,11 +168,11 @@ export function Phase3Surface(props: Phase3SurfaceProps): React.JSX.Element {
               ))}
             </ul>
             <div>
-              <button type="button" className="ping-button" disabled={busy || !windowId}
+              <button type="button" className="ping-button" disabled={busy || !windowId || state.capabilities['uia.inspect_snapshot'] !== true}
                 onClick={() => props.onInspect(windowId)}>Inspect bounded UIA snapshot</button>
-              <button type="button" className="ping-button" disabled={busy || !windowId}
+              <button type="button" className="ping-button" disabled={busy || !windowId || state.capabilities['window.activate'] !== true}
                 onClick={() => props.onPrepareActivation(windowId)}>Prepare window activation…</button>
-              <button type="button" className="ping-button" disabled={busy || !windowId}
+              <button type="button" className="ping-button" disabled={busy || !windowId || state.capabilities['uia.invoke_fixture'] !== true}
                 onClick={() => props.onPrepareFixture(windowId)}>Prepare fixture interaction…</button>
             </div>
             {snapshot?.status === 'ready' && (

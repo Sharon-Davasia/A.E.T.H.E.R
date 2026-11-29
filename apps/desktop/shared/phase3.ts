@@ -67,11 +67,15 @@ export function parsePhase3Monitoring(value: unknown): Phase3MonitoringSummary {
   if (typeof item.thread_alive !== 'boolean' || typeof item.consumer_alive !== 'boolean') {
     return UNKNOWN_MONITORING;
   }
+  // Cleanup is never "confirmed" while the hook thread or the
+  // consumer thread is still alive, while cleanup is unresolved,
+  // or (handled above) when required diagnostics are malformed.
+  const threadsAlive = item.thread_alive === true || item.consumer_alive === true;
   return {
     status: 'ok',
     profile: typeof item.authorization_profile === 'string' ? item.authorization_profile : 'unknown',
     monitoringInstalled: names.some((name) => hookMap[name] === true),
-    cleanupStatus: item.cleanup_unresolved === true
+    cleanupStatus: item.cleanup_unresolved === true || threadsAlive
       ? 'unresolved'
       : (item.cleanup_status === 'confirmed' ? 'confirmed' : 'unknown'),
     generation: typeof item.monitoring_generation === 'number' ? item.monitoring_generation : 0,
