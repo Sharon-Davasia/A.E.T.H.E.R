@@ -14,6 +14,7 @@ ambiguity is UNVERIFIED, never success, and never replayed.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import threading
 from collections.abc import Callable
@@ -98,6 +99,11 @@ class UiOperationExecutor:
     dialog_present: Callable[[str], str | None] | None = None
     # A04: unknown/unavailable takeover evidence denies effectful ops.
     takeover_monitor_available: bool | Callable[[], bool] = True
+    # N3: controlled-operation activity monitoring is operation
+    # scoped. The availability gate establishes it before dispatch;
+    # this release is invoked when the operation ends (any outcome),
+    # so system-wide monitoring never outlives the operation.
+    takeover_monitor_release: Callable[[], None] | None = None
     # Current privacy authorization, rechecked immediately before
     # dispatch when wired by composition.
     privacy_check: Callable[[], bool] | None = None
@@ -214,7 +220,16 @@ class UiOperationExecutor:
 
     def execute(self, task_id: UUID, step_id: UUID, *, binding_id: str) -> UiOutcome:
         with self._lock:
-            return self._execute_locked(task_id, step_id, binding_id=binding_id)
+            try:
+                return self._execute_locked(task_id, step_id, binding_id=binding_id)
+            finally:
+                # Operation-scoped monitoring ends with the operation,
+                # including denial and failure outcomes: no replay and
+                # no lingering system-wide input monitoring.
+                release = getattr(self, "takeover_monitor_release", None)
+                if release is not None:
+                    with contextlib.suppress(Exception):
+                        release()
 
     def _execute_locked(self, task_id: UUID, step_id: UUID, *, binding_id: str) -> UiOutcome:
         # Unknown/unavailable takeover evidence denies effectful ops

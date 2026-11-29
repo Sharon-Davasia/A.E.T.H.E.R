@@ -1,24 +1,71 @@
-"""Privacy-preserving native activity signals (CP6), disabled.
+"""Privacy-preserving native activity signals (CP6 + N3), disabled.
 
 Real source behind the same activation gate as the other native
-adapters: a Win32 event-hook source (EVENT_SYSTEM_FOREGROUND and
-same-window focus/input-origin *signals* only). It records no
-keystrokes, typed text, pointer histories or clipboard content, and
-runs only while a controlled operation is active in production
-wiring. On any other platform, or without trusted activation,
-construction raises. ``FakeActivitySource`` serves tests.
+adapters. Its job is manual-takeover evidence for *controlled
+operations only*: WinEvent foreground/focus signals plus - solely
+while a controlled operation is being executed - low-level
+mouse/keyboard hooks that produce one content-free activity signal
+per input event. It records no keystrokes, key codes, typed text,
+pointer coordinates/histories or clipboard content.
+
+N3 input-safety contract (after the b89ce6d campaign freeze):
+- Metadata observation opt-in never starts this source and never
+  installs global input hooks. Composition starts it only through
+  the operation-scoped monitoring gate, before dispatch, and
+  releases it when the operation ends.
+- Low-level callbacks are strictly minimal: negative hook codes are
+  forwarded immediately; otherwise the hook chain is called FIRST
+  and its result returned unchanged, with only an O(1) counter
+  increment as bookkeeping. No authority lookup, foreground query,
+  database, IPC, filesystem, waiting or logging happens inside an
+  input callback, and callback failures can never alter, delay or
+  consume the user's input event. Foreground identity resolution
+  happens later, on the hook thread's pump tick.
+- All Win32 signatures are declared pointer-width (HHOOK/HWND/
+  LRESULT/WPARAM/LPARAM), verified against the official Windows
+  documentation for LowLevelMouseProc / LowLevelKeyboardProc /
+  CallNextHookEx.
+- Lifecycle: the owning thread initializes its message queue before
+  startup is acknowledged; partial installation rolls back every
+  installed hook on the owning thread; ``healthy()`` requires the
+  full monitoring coverage (both WinEvent hooks AND both low-level
+  hooks, live thread, ready queue); ``stop()`` is bounded and
+  retains the thread reference when termination cannot be
+  confirmed, so no duplicate monitoring instance can start over an
+  unresolved one. Diagnostics are bounded and content-free.
+
+On any non-Windows platform, or without trusted activation,
+construction raises. ``FakeActivitySource`` serves tests; fake
+evidence is never native evidence. The precise native mechanism of
+the b89ce6d freeze remains unconfirmed; this module removes the
+identified unsafe conditions without claiming a reproduced cause.
 """
 
 from __future__ import annotations
 
+import contextlib
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol
 
 from aether.adapters.windows.native_observer import ActivationContext
 from aether.core.apps.focus import ActivitySignal
+
+WH_MOUSE_LL = 14
+WH_KEYBOARD_LL = 13
+EVENT_SYSTEM_FOREGROUND = 0x0003
+EVENT_OBJECT_FOCUS = 0x8005
+
+# Bounded, content-free lifecycle stage names (diagnostics only).
+_STAGE_IDLE = "idle"
+_STAGE_QUEUE = "message_queue"
+_STAGE_HOOKS = "installing_hooks"
+_STAGE_RUNNING = "running"
+_STAGE_STOP_TIMEOUT = "stop_timeout"
+_STAGE_FAILED = "startup_failed"
 
 
 class NativeActivityDisabled(RuntimeError):
@@ -31,6 +78,9 @@ class FakeActivitySource:
 
     emit_to: Callable[[ActivitySignal], None] | None = None
     _signals: list[ActivitySignal] = field(default_factory=list)
+    start_calls: int = 0
+    stop_calls: int = 0
+    monitoring: bool = False
 
     def emit(self, signal: ActivitySignal) -> None:
         self._signals.append(signal)
@@ -49,12 +99,126 @@ class FakeActivitySource:
             )
         )
 
-    def healthy(self) -> bool:
+    def start(self) -> None:
+        self.start_calls += 1
+        self.monitoring = True
+
+    def stop(self) -> bool:
+        self.stop_calls += 1
+        self.monitoring = False
         return True
+
+    def healthy(self) -> bool:
+        return self.monitoring
+
+
+def _make_ll_callback(
+    *,
+    note_activity: Callable[[], None],
+    call_next: Callable[[int, int, int], int],
+) -> Callable[[int, int, int], int]:
+    """Build the low-level hook callback body (pure, testable).
+
+    Input transparency is structural here:
+    - ``n_code < 0``: forwarded immediately, nothing else happens
+      (per the LowLevelMouseProc/LowLevelKeyboardProc contract).
+    - Otherwise the hook chain is invoked FIRST and its result is
+      returned unchanged; the only bookkeeping is ``note_activity``
+      (an O(1) counter increment supplied by the caller).
+    - ``w_param``/``l_param`` are passed to the chain and never
+      inspected, so no key code, coordinate or payload is read.
+    - A bookkeeping failure cannot change the forwarded result.
+    """
+
+    def _callback(n_code: int, w_param: int, l_param: int) -> int:
+        if n_code < 0:
+            return call_next(n_code, w_param, l_param)
+        result = call_next(n_code, w_param, l_param)
+        with contextlib.suppress(Exception):
+            note_activity()
+        return result
+
+    return _callback
+
+
+def _configure_activity_user32(user32: Any, kernel32: Any, ctypes_module: Any) -> None:
+    """Declare pointer-width Win32 signatures for the activity API.
+
+    Verified against the official Windows documentation:
+    SetWindowsHookExW returns HHOOK and takes (idHook, lpfn,
+    hmod, dwThreadId); CallNextHookEx returns LRESULT and takes
+    (hhk, nCode, wParam, lParam); UnhookWindowsHookEx returns BOOL
+    and takes HHOOK. Handles/results are pointer-sized and must
+    never pass through a default C-int signature.
+    """
+    c = ctypes_module
+    user32.SetWindowsHookExW.restype = c.c_void_p  # HHOOK
+    user32.SetWindowsHookExW.argtypes = [c.c_int, c.c_void_p, c.c_void_p, c.c_uint]
+    user32.CallNextHookEx.restype = c.c_ssize_t  # LRESULT
+    user32.CallNextHookEx.argtypes = [c.c_void_p, c.c_int, c.c_size_t, c.c_ssize_t]
+    user32.UnhookWindowsHookEx.restype = c.c_bool
+    user32.UnhookWindowsHookEx.argtypes = [c.c_void_p]
+    user32.SetWinEventHook.restype = c.c_void_p  # HWINEVENTHOOK
+    user32.SetWinEventHook.argtypes = [
+        c.c_uint,
+        c.c_uint,
+        c.c_void_p,
+        c.c_void_p,
+        c.c_uint,
+        c.c_uint,
+        c.c_uint,
+    ]
+    user32.UnhookWinEvent.restype = c.c_bool
+    user32.UnhookWinEvent.argtypes = [c.c_void_p]
+    user32.GetForegroundWindow.restype = c.c_void_p  # HWND
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetMessageW.restype = c.c_int
+    user32.GetMessageW.argtypes = [c.c_void_p, c.c_void_p, c.c_uint, c.c_uint]
+    user32.PeekMessageW.restype = c.c_bool
+    user32.PeekMessageW.argtypes = [c.c_void_p, c.c_void_p, c.c_uint, c.c_uint, c.c_uint]
+    user32.PostThreadMessageW.restype = c.c_bool
+    user32.PostThreadMessageW.argtypes = [c.c_uint, c.c_uint, c.c_size_t, c.c_ssize_t]
+    user32.TranslateMessage.restype = c.c_bool
+    user32.TranslateMessage.argtypes = [c.c_void_p]
+    user32.DispatchMessageW.restype = c.c_ssize_t
+    user32.DispatchMessageW.argtypes = [c.c_void_p]
+    kernel32.GetCurrentThreadId.restype = c.c_uint
+    kernel32.GetCurrentThreadId.argtypes = []
+
+
+class ActivityWin32Api(Protocol):
+    """Bounded Win32 surface the activity source depends on."""
+
+    def initialize_message_queue(self) -> None: ...
+
+    def thread_id(self) -> int: ...
+
+    def set_win_event_hook(self, event_type: int, callback: Callable[[int], None]) -> int: ...
+
+    def unhook_win_event(self, handle: int) -> bool: ...
+
+    def set_low_level_hook(self, hook_id: int, callback: Callable[[int, int, int], int]) -> int: ...
+
+    def unhook_low_level_hook(self, handle: int) -> bool: ...
+
+    def call_next_hook(self, n_code: int, w_param: int, l_param: int) -> int: ...
+
+    def get_foreground_window(self) -> int: ...
+
+    def message_pump(
+        self, should_stop: Callable[[], bool], on_tick: Callable[[], None]
+    ) -> None: ...
+
+    def post_pump_quit(self) -> None: ...
 
 
 class NativeActivitySource:
-    """WinEvent-hook activity source (Windows, activation-gated)."""
+    """Operation-scoped activity monitoring (Windows, gated).
+
+    The owning hook thread installs and removes every hook.
+    Composition starts this source only for controlled operations;
+    metadata observation never touches it.
+    """
 
     def __init__(
         self,
@@ -62,222 +226,355 @@ class NativeActivitySource:
         activation: ActivationContext | None,
         emit_to: Callable[[ActivitySignal], None],
         resolve_window_id: Callable[[int], str | None] | None = None,
+        api: ActivityWin32Api | None = None,
     ) -> None:
-        if sys.platform != "win32" or activation is None:
+        if activation is None or (api is None and sys.platform != "win32"):
             raise NativeActivityDisabled(
                 "native activity monitoring requires Windows + trusted activation; disabled"
             )
-        self._emit_to: Callable[[ActivitySignal], None] = emit_to
-        # G04: actual foreground HWND -> authorized window resource id,
-        # resolved only through the app/window authority (injected by
-        # trusted composition). Unresolvable foreground = None, which
-        # the focus coordinator treats conservatively.
-        self._resolve_window_id: Callable[[int], str | None] | None = resolve_window_id
-        self._hook: int | None = None
-        self._focus_hook: int | None = None
-        self._mouse_hook: int | None = None
-        self._keyboard_hook: int | None = None
-        self._callback: object = None
-        self._focus_callback: object = None
-        self._ll_callback: object = None
-        self._thread: object = None
-        self._thread_id: int | None = None
-        self._started: bool = False
+        self._emit_to = emit_to
+        # Authoritative HWND -> authorized window resource id,
+        # resolved only through the app/window authority (injected
+        # by trusted composition via bind_window_id_resolver). An
+        # unresolvable foreground stays unknown (None), which the
+        # focus coordinator treats conservatively.
+        self._resolve_window_id = resolve_window_id
+        self._api: ActivityWin32Api | None = api
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._started = False
+        self._queue_ready = False
+        self._stage = _STAGE_IDLE
+        self._hooks: dict[str, int] = {}
+        self._cleanup_failures = 0
+        self._callback_failures = 0
+        self._input_events = 0
+        self._emitted_events = 0
+        self._foreground_window_id: str | None = None
+        self._lifecycle_error: str | None = None
 
-    def start(self) -> None:  # pragma: no cover - Windows-only
-        """Install hooks on a dedicated hook thread and pump messages.
+    @classmethod
+    def for_testing(
+        cls,
+        api: ActivityWin32Api,
+        *,
+        emit_to: Callable[[ActivitySignal], None],
+        resolve_window_id: Callable[[int], str | None] | None = None,
+    ) -> NativeActivitySource:
+        """Explicit test seam for fake APIs (never native evidence)."""
+        return cls(
+            activation=ActivationContext(issuer="test-fake-api"),
+            emit_to=emit_to,
+            resolve_window_id=resolve_window_id,
+            api=api,
+        )
 
-        WinEvent hooks with a thread filter require a message loop on
-        the installing thread; that thread owns the hooks and is the
-        only thread that removes them. ``stop`` posts WM_QUIT to it
-        and joins it, so no hook or thread outlives the source.
+    def bind_window_id_resolver(self, resolver: Callable[[int], str | None]) -> None:
+        """Inject the authoritative HWND->window-id resolver.
+
+        Called by trusted composition, which owns the app/window
+        authority the factory cannot see at construction time.
         """
-        import threading
+        self._resolve_window_id = resolver
 
-        if self._started:
+    # -- signal handlers (hook thread only, except the LL counter) -------
+
+    def _resolve(self, hwnd: int) -> str | None:
+        resolver = self._resolve_window_id
+        if resolver is None or not hwnd:
+            return None
+        with contextlib.suppress(Exception):
+            return resolver(hwnd)
+        return None
+
+    def _on_foreground_event(self, hwnd: int) -> None:
+        window_id = self._resolve(hwnd)
+        self._foreground_window_id = window_id
+        self._emit_to(
+            ActivitySignal(kind="foreground_changed", window_id=window_id, at=datetime.now(UTC))
+        )
+
+    def _on_focus_event(self, hwnd: int) -> None:
+        window_id = self._resolve(hwnd)
+        if window_id is not None:
+            self._emit_to(
+                ActivitySignal(
+                    kind="manual_activity_in_window", window_id=window_id, at=datetime.now(UTC)
+                )
+            )
+
+    def _note_input_activity(self) -> None:
+        # The entire low-level callback bookkeeping: one counter.
+        # Coalescing is safe - any input in the operation window
+        # produces a takeover signal on the next pump tick; nothing
+        # about the event itself is read or retained.
+        self._input_events += 1
+
+    def _drain_input_activity(self) -> None:
+        """Pump-tick handler (hook thread): resolve + emit, off the
+        input path. At most one signal per tick regardless of event
+        volume, so no input burst becomes unbounded work."""
+        if self._emitted_events == self._input_events:
             return
-        ready: list[BaseException | None] = []
-
-        def _run() -> None:
-            import ctypes
-
-            windll: Any = getattr(ctypes, "windll", None)
-            user32 = windll.user32
-            kernel32 = windll.kernel32
-            self._thread_id = int(kernel32.GetCurrentThreadId())
-            EVENT_SYSTEM_FOREGROUND = 0x0003
-            EVENT_OBJECT_FOCUS = 0x8005
-            WINEVENT_OUTOFCONTEXT = 0x0000
-            callback_type = ctypes.__dict__["WINFUNCTYPE"](
-                None,
-                ctypes.c_void_p,
-                ctypes.c_uint,
-                ctypes.c_void_p,
-                ctypes.c_long,
-                ctypes.c_long,
-                ctypes.c_uint,
-                ctypes.c_uint,
+        self._emitted_events = self._input_events
+        api = self._api
+        window_id: str | None = None
+        if api is not None:
+            with contextlib.suppress(Exception):
+                window_id = self._resolve(api.get_foreground_window())
+        if window_id is None:
+            window_id = self._foreground_window_id
+        self._emit_to(
+            ActivitySignal(
+                kind="manual_activity_in_window", window_id=window_id, at=datetime.now(UTC)
             )
-            emit = self._emit_to
-            resolve = self._resolve_window_id
+        )
 
-            def _window_id(hwnd: object) -> str | None:
+    # -- lifecycle ---------------------------------------------------------
+
+    def start(self, *, timeout: float = 5.0) -> None:
+        with self._lock:
+            if self._thread is not None:
+                if self._started and self.healthy():
+                    return  # already monitoring: no duplicate instance
+                raise NativeActivityDisabled(
+                    "activity monitoring lifecycle unresolved; refusing duplicate instance"
+                )
+            api = self._api
+            if api is None:  # pragma: no cover - Windows production path
+                api = _CtypesActivityApi()
+                self._api = api
+            self._stop.clear()
+            self._stage = _STAGE_QUEUE
+            self._lifecycle_error = None
+            ready = threading.Event()
+            failure: list[BaseException] = []
+
+            def _run() -> None:
+                hooks: dict[str, int] = {}
+
+                def _unhook_all() -> None:
+                    for name, handle in hooks.items():
+                        try:
+                            if name in ("foreground", "focus"):
+                                ok = api.unhook_win_event(handle)
+                            else:
+                                ok = api.unhook_low_level_hook(handle)
+                            if not ok:
+                                self._cleanup_failures += 1
+                        except Exception:
+                            self._cleanup_failures += 1
+                    hooks.clear()
+                    self._hooks = {}
+
                 try:
-                    return resolve(hwnd) if resolve is not None and isinstance(hwnd, int) else None
-                except Exception:
-                    return None
-
-            def _foreground(
-                hook: object,
-                event: object,
-                hwnd: object,
-                id_object: object,
-                id_child: object,
-                thread: object,
-                time_ms: object,
-            ) -> None:
-                # Content-free: foreground identity only, no input data.
-                emit(
-                    ActivitySignal(
-                        kind="foreground_changed", window_id=_window_id(hwnd), at=datetime.now(UTC)
+                    # Message queue exists before hooks are installed
+                    # and before startup can be acknowledged.
+                    api.initialize_message_queue()
+                    self._queue_ready = True
+                    self._stage = _STAGE_HOOKS
+                    ll_callback = _make_ll_callback(
+                        note_activity=self._note_input_activity,
+                        call_next=api.call_next_hook,
                     )
-                )
-
-            def _focus(
-                hook: object,
-                event: object,
-                hwnd: object,
-                id_object: object,
-                id_child: object,
-                thread: object,
-                time_ms: object,
-            ) -> None:
-                # Same-window activity *signal* only: that focus moved
-                # inside a window. No key/pointer/clipboard content.
-                window_id = _window_id(hwnd)
-                if window_id is not None:
-                    emit(
-                        ActivitySignal(
-                            kind="manual_activity_in_window",
-                            window_id=window_id,
-                            at=datetime.now(UTC),
-                        )
+                    hooks["mouse"] = api.set_low_level_hook(WH_MOUSE_LL, ll_callback)
+                    if not hooks["mouse"]:
+                        raise NativeActivityDisabled("mouse activity hook unavailable")
+                    hooks["keyboard"] = api.set_low_level_hook(WH_KEYBOARD_LL, ll_callback)
+                    if not hooks["keyboard"]:
+                        raise NativeActivityDisabled("keyboard activity hook unavailable")
+                    hooks["foreground"] = api.set_win_event_hook(
+                        EVENT_SYSTEM_FOREGROUND, self._on_foreground_event
                     )
-
-            # A04: same-window manual interaction cannot be detected
-            # from focus events alone (the window is already focused).
-            # Low-level mouse/keyboard hooks emit one content-free
-            # signal per event while installed; the event data itself
-            # (key code, coordinates) is never read or retained.
-            ll_callback_type = ctypes.__dict__["WINFUNCTYPE"](
-                ctypes.c_longlong,
-                ctypes.c_int,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-            )
-
-            def _ll_activity(n_code: object, w_param: object, l_param: object) -> int:
+                    if not hooks["foreground"]:
+                        raise NativeActivityDisabled("foreground event hook unavailable")
+                    hooks["focus"] = api.set_win_event_hook(
+                        EVENT_OBJECT_FOCUS, self._on_focus_event
+                    )
+                    if not hooks["focus"]:
+                        raise NativeActivityDisabled("focus event hook unavailable")
+                except BaseException as exc:
+                    # Exception-safe rollback: hooks installed so far
+                    # are removed here, on their owning thread.
+                    self._stage = _STAGE_FAILED
+                    self._lifecycle_error = type(exc).__name__
+                    _unhook_all()
+                    self._queue_ready = False
+                    failure.append(exc)
+                    ready.set()
+                    return
+                self._hooks = hooks
+                self._started = True
+                self._stage = _STAGE_RUNNING
+                ready.set()  # startup acknowledged only with full coverage live
                 try:
-                    hwnd = user32.GetForegroundWindow()
-                    window_id = _window_id(hwnd)
-                    if window_id is not None:
-                        emit(
-                            ActivitySignal(
-                                kind="manual_activity_in_window",
-                                window_id=window_id,
-                                at=datetime.now(UTC),
-                            )
-                        )
-                except Exception:
-                    pass
-                return int(user32.CallNextHookEx(None, n_code, w_param, l_param))
+                    api.message_pump(self._stop.is_set, self._drain_input_activity)
+                finally:
+                    _unhook_all()
+                    self._started = False
+                    self._queue_ready = False
 
-            try:
-                self._callback = callback_type(_foreground)
-                self._focus_callback = callback_type(_focus)
-                self._ll_callback = ll_callback_type(_ll_activity)
-                WH_MOUSE_LL = 14
-                WH_KEYBOARD_LL = 13
-                self._mouse_hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._ll_callback, None, 0)
-                self._keyboard_hook = user32.SetWindowsHookExW(
-                    WH_KEYBOARD_LL, self._ll_callback, None, 0
+            thread = threading.Thread(target=_run, name="aether-activity-hook", daemon=True)
+            self._thread = thread
+            thread.start()
+            if not ready.wait(timeout=timeout):
+                self._stop.set()
+                with contextlib.suppress(Exception):
+                    api.post_pump_quit()
+                self._stage = _STAGE_FAILED
+                self._lifecycle_error = "startup_timeout"
+                raise NativeActivityDisabled("activity monitoring startup timed out")
+            if failure:
+                thread.join(timeout=timeout)
+                if not thread.is_alive():
+                    self._thread = None
+                raise NativeActivityDisabled(
+                    f"activity monitoring failed to start ({type(failure[0]).__name__})"
                 )
-                if not self._mouse_hook or not self._keyboard_hook:
-                    raise NativeActivityDisabled("same-window activity monitoring is unavailable")
-                self._hook = user32.SetWinEventHook(
-                    EVENT_SYSTEM_FOREGROUND,
-                    EVENT_SYSTEM_FOREGROUND,
-                    None,
-                    self._callback,
-                    0,
-                    0,
-                    WINEVENT_OUTOFCONTEXT,
-                )
-                if not self._hook:
-                    raise NativeActivityDisabled("activity hook could not be installed")
-                self._focus_hook = user32.SetWinEventHook(
-                    EVENT_OBJECT_FOCUS,
-                    EVENT_OBJECT_FOCUS,
-                    None,
-                    self._focus_callback,
-                    0,
-                    0,
-                    WINEVENT_OUTOFCONTEXT,
-                )
-                ready.append(None)
-            except BaseException as exc:  # surfaced to start() caller
-                ready.append(exc)
-                return
-            # Message pump owned by this hook thread.
-            msg = ctypes.create_string_buffer(48)
-            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                user32.TranslateMessage(ctypes.byref(msg))
-                user32.DispatchMessageW(ctypes.byref(msg))
-            if self._hook:
-                user32.UnhookWinEvent(self._hook)
-                self._hook = None
-            if self._focus_hook:
-                user32.UnhookWinEvent(self._focus_hook)
-                self._focus_hook = None
-            if self._mouse_hook:
-                user32.UnhookWindowsHookEx(self._mouse_hook)
-                self._mouse_hook = None
-            if self._keyboard_hook:
-                user32.UnhookWindowsHookEx(self._keyboard_hook)
-                self._keyboard_hook = None
-
-        thread = threading.Thread(target=_run, name="aether-activity-hook", daemon=True)
-        self._thread = thread
-        thread.start()
-        # Bounded wait for hook installation outcome.
-        import time as _time
-
-        deadline = _time.monotonic() + 5.0
-        while not ready and _time.monotonic() < deadline:
-            _time.sleep(0.01)
-        if not ready or ready[0] is not None:
-            self.stop()
-            raise NativeActivityDisabled("activity hook could not be installed")
-        self._started = True
 
     def healthy(self) -> bool:
-        """Verified runtime health: hook thread alive, hooks installed."""
+        """Full monitoring coverage, not merely a surviving hook."""
         thread = self._thread
-        if thread is None or not thread.is_alive():  # type: ignore[attr-defined]
+        if not self._started or thread is None or not thread.is_alive():
             return False
-        return bool(self._hook or self._mouse_hook or self._keyboard_hook)
+        if not self._queue_ready or self._stop.is_set():
+            return False
+        return all(self._hooks.get(name) for name in ("mouse", "keyboard", "foreground", "focus"))
 
-    def stop(self) -> None:  # pragma: no cover - Windows-only
-        import ctypes
+    def stop(self, *, timeout: float = 5.0) -> bool:
+        """Bounded stop with confirmed termination.
 
+        Returns True only when the hook thread has terminated (it
+        removes its own hooks before exiting). On timeout the
+        thread/stage references are RETAINED, health reports False,
+        and a later start is refused rather than overlapping a
+        second monitoring instance.
+        """
+        self._stop.set()
+        api = self._api
+        if api is not None:
+            with contextlib.suppress(Exception):
+                api.post_pump_quit()
         thread = self._thread
         if thread is None:
-            return
-        if self._thread_id is not None:
-            WM_QUIT = 0x0012
-            user32: Any = getattr(getattr(ctypes, "windll", None), "user32", None)
-            user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
-        thread.join(timeout=5.0)  # type: ignore[attr-defined]
+            self._started = False
+            return True
+        thread.join(timeout=timeout)
+        if thread.is_alive():
+            self._stage = _STAGE_STOP_TIMEOUT
+            self._lifecycle_error = "stop_timeout"
+            self._started = False
+            return False  # references retained; never discarded
         self._thread = None
-        self._thread_id = None
         self._started = False
+        self._stage = _STAGE_IDLE
+        return True
+
+    def diagnostics(self) -> dict[str, object]:
+        """Bounded, content-free lifecycle diagnostics (no payload)."""
+        thread = self._thread
+        return {
+            "stage": self._stage,
+            "thread_alive": bool(thread is not None and thread.is_alive()),
+            "queue_ready": self._queue_ready,
+            "hooks": {
+                name: bool(self._hooks.get(name))
+                for name in ("mouse", "keyboard", "foreground", "focus")
+            },
+            "input_events": self._input_events,
+            "cleanup_failures": self._cleanup_failures,
+            "callback_failures": self._callback_failures,
+            "lifecycle_error": self._lifecycle_error,
+        }
+
+
+class _CtypesActivityApi:  # pragma: no cover - exercised only on Windows
+    """Real ctypes Win32 implementation (Windows only, not activated).
+
+    Every signature is pointer-width via
+    ``_configure_activity_user32``. Callback objects are retained
+    for the life of their hooks. The message pump polls so input
+    activity can be drained (resolved and emitted) on the hook
+    thread, never inside a low-level input callback.
+    """
+
+    def __init__(self) -> None:
+        if sys.platform != "win32":
+            raise NativeActivityDisabled("native_activity_requires_windows")
+        import ctypes
+
+        self._ctypes: Any = ctypes
+        self._user32: Any = ctypes.windll.user32
+        self._kernel32: Any = ctypes.windll.kernel32
+        _configure_activity_user32(self._user32, self._kernel32, ctypes)
+        self._winevent_type: Any = ctypes.WINFUNCTYPE(
+            None,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_long,
+            ctypes.c_long,
+            ctypes.c_uint,
+            ctypes.c_uint,
+        )
+        self._ll_type: Any = ctypes.WINFUNCTYPE(
+            ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t, ctypes.c_ssize_t
+        )
+        self._callbacks: list[object] = []
+        self._thread_id: int = 0
+
+    def initialize_message_queue(self) -> None:
+        ctypes = self._ctypes
+        self._thread_id = int(self._kernel32.GetCurrentThreadId())
+        msg = ctypes.create_string_buffer(48)
+        self._user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)  # create the queue
+
+    def thread_id(self) -> int:
+        return self._thread_id
+
+    def set_win_event_hook(self, event_type: int, callback: Callable[[int], None]) -> int:
+        def _hook(_h: object, _event: object, hwnd: object, *_rest: object) -> None:
+            with contextlib.suppress(Exception):
+                callback(hwnd if isinstance(hwnd, int) else 0)
+
+        c_callback = self._winevent_type(_hook)
+        self._callbacks.append(c_callback)
+        handle = self._user32.SetWinEventHook(event_type, event_type, None, c_callback, 0, 0, 0)
+        return int(handle or 0)
+
+    def unhook_win_event(self, handle: int) -> bool:
+        return bool(self._user32.UnhookWinEvent(handle))
+
+    def set_low_level_hook(self, hook_id: int, callback: Callable[[int, int, int], int]) -> int:
+        c_callback = self._ll_type(callback)
+        self._callbacks.append(c_callback)
+        handle = self._user32.SetWindowsHookExW(hook_id, c_callback, None, 0)
+        return int(handle or 0)
+
+    def unhook_low_level_hook(self, handle: int) -> bool:
+        return bool(self._user32.UnhookWindowsHookEx(handle))
+
+    def call_next_hook(self, n_code: int, w_param: int, l_param: int) -> int:
+        return int(self._user32.CallNextHookEx(None, n_code, w_param, l_param))
+
+    def get_foreground_window(self) -> int:
+        return int(self._user32.GetForegroundWindow() or 0)
+
+    def message_pump(self, should_stop: Callable[[], bool], on_tick: Callable[[], None]) -> None:
+        import time
+
+        ctypes = self._ctypes
+        PM_REMOVE = 0x0001
+        msg = ctypes.create_string_buffer(48)
+        while not should_stop():
+            while self._user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
+                self._user32.TranslateMessage(ctypes.byref(msg))
+                self._user32.DispatchMessageW(ctypes.byref(msg))
+            on_tick()
+            time.sleep(0.01)
+
+    def post_pump_quit(self) -> None:
+        if self._thread_id:
+            WM_QUIT = 0x0012
+            self._user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)

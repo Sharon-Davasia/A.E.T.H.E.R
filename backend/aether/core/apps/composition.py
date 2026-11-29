@@ -181,11 +181,64 @@ class Phase3Composition:
         if self.worker is not None:
             self.worker.shutdown()
 
-    def begin_observation(self) -> None:
-        """Start observer + activity source (privacy opt-in only).
+    # -- controlled-operation activity monitoring (N3) -------------------
+    # Metadata observation and activity monitoring are deliberately
+    # separate lifecycles. Opting in to metadata observation starts
+    # only the (non-intercepting) window observer; the activity
+    # source - which on Windows installs system-wide low-level input
+    # hooks - is started solely for the bounded duration of a
+    # controlled operation, through ensure_activity_monitoring(),
+    # and released when that operation ends. It never runs merely
+    # because observation is opted in.
 
-        A revoked composition (shutdown/expiry) can never restart
-        collection through a later privacy update.
+    def ensure_activity_monitoring(self) -> bool:
+        """Establish activity monitoring before operation dispatch.
+
+        Fail-closed: revoked, privacy-paused or lifetime-expired
+        compositions, a missing source, a failed start, or unhealthy
+        monitoring all return False, and no effectful operation may
+        proceed. (The user's physical input is never affected by
+        this gate either way.)
+        """
+        if self._revoked or self.activity_source is None:
+            return False
+        if self.privacy is not None and not self.privacy.collection_enabled:
+            return False
+        if (
+            self.surface is not None
+            and self.surface.collection_permitted is not None
+            and not self.surface.collection_permitted()
+        ):
+            return False
+        healthy = getattr(self.activity_source, "healthy", None)
+        if healthy is not None and healthy():
+            return True
+        start = getattr(self.activity_source, "start", None)
+        if start is None:
+            return bool(healthy()) if healthy is not None else False
+        try:
+            start()
+        except Exception:
+            return False
+        return bool(healthy()) if healthy is not None else True
+
+    def release_activity_monitoring(self) -> None:
+        """Stop activity monitoring (operation end / pause / revoke)."""
+        if self.activity_source is None:
+            return
+        stop = getattr(self.activity_source, "stop", None)
+        if stop is not None:
+            with contextlib.suppress(Exception):
+                stop()
+
+    def begin_observation(self) -> None:
+        """Start metadata observation (privacy opt-in only).
+
+        N3: this starts the window observer only. It never starts
+        the activity source and therefore never installs global
+        input hooks as a consequence of metadata opt-in. A revoked
+        composition (shutdown/expiry) can never restart collection
+        through a later privacy update.
         """
         if self._revoked:
             return
@@ -228,10 +281,8 @@ class Phase3Composition:
         reconcile = getattr(self.observer_service, "reconcile", None)
         if reconcile is not None:
             reconcile()
-        if self.activity_source is not None:
-            start = getattr(self.activity_source, "start", None)
-            if start is not None:
-                start()
+        # N3: activity monitoring is NOT started here. It is scoped
+        # to controlled operations (see ensure_activity_monitoring).
 
     def pause_observation(self) -> None:
         if self.observer_service is not None:
@@ -261,6 +312,13 @@ class Phase3Composition:
             confirmed = bool(self.worker.shutdown())
         if self.observer_service is not None and getattr(self.observer_service, "running", False):
             confirmed = False
+        if self.activity_source is not None:
+            # N3: an activity hook thread that could not be confirmed
+            # stopped means shutdown is not confirmed (its lifecycle
+            # reference is retained by the source, never discarded).
+            diagnostics = getattr(self.activity_source, "diagnostics", None)
+            if diagnostics is not None and diagnostics().get("thread_alive"):
+                confirmed = False
         if self.store is not None:
             self.store.close()
         return confirmed
@@ -733,6 +791,42 @@ class Phase3Composition:
                         snapshots.on_takeover(binding.window_id)
 
             activity = providers.activity_factory(_route_activity_early)
+
+            # N3-C: authoritative HWND -> window-resource identity,
+            # resolved only through the app/window authority's known
+            # bindings. Unresolvable HWNDs yield None (unknown), which
+            # the focus coordinator treats conservatively.
+            bind_resolver = getattr(activity, "bind_window_id_resolver", None)
+            if bind_resolver is not None:
+
+                def _resolve_window_id(hwnd: int) -> str | None:
+                    try:
+                        for binding in authority.known_windows():
+                            if binding.hwnd == hwnd:
+                                return binding.window_id
+                    except Exception:
+                        return None
+                    return None
+
+                bind_resolver(_resolve_window_id)
+
+            # N3-B: takeover monitoring is established by the first
+            # executor availability check inside execute() - before
+            # any binding is consumed or effect dispatched - and is
+            # released when the operation ends. The composition may
+            # not exist yet during construction, so resolution is
+            # deferred to call time and fails closed until then.
+            def _takeover_monitor_available() -> bool:
+                current = _gate_holder.get("composition")
+                if current is None:
+                    return False
+                return current.ensure_activity_monitoring()
+
+            def _takeover_monitor_release() -> None:
+                current = _gate_holder.get("composition")
+                if current is not None:
+                    current.release_activity_monitoring()
+
             executor = UiOperationExecutor(
                 store=store,
                 snapshots=snapshots,
@@ -748,9 +842,8 @@ class Phase3Composition:
                 approved_fixture_identity_token=providers.fixture_identity_token,
                 dialog_present=_dialog_present,
                 worker=worker,
-                takeover_monitor_available=lambda: bool(
-                    getattr(activity, "healthy", lambda: False)()
-                ),
+                takeover_monitor_available=_takeover_monitor_available,
+                takeover_monitor_release=_takeover_monitor_release,
                 privacy_check=lambda: privacy.collection_enabled,
                 live_process_verifier=lambda window_id: _live_fixture_process_verified(window_id),
             )
