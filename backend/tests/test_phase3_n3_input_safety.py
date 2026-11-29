@@ -35,6 +35,7 @@ class FakeActivityApi:
     """In-memory ActivityWin32Api fake with failure injection."""
 
     def __init__(self) -> None:
+        self.fail_unhook: set[int] = set()
         self.order: list[str] = []
         self.fail: dict[str, str] = {}
         self.block_pump = threading.Event()
@@ -72,7 +73,7 @@ class FakeActivityApi:
 
     def unhook_win_event(self, handle: int) -> bool:
         self.unhook_calls.append(("winevent", handle))
-        return True
+        return handle not in self.fail_unhook
 
     def set_low_level_hook(self, hook_id: int, callback: object) -> int:
         name = "mouse" if hook_id == WH_MOUSE_LL else "keyboard"
@@ -82,7 +83,7 @@ class FakeActivityApi:
 
     def unhook_low_level_hook(self, handle: int) -> bool:
         self.unhook_calls.append(("ll", handle))
-        return True
+        return handle not in self.fail_unhook
 
     def call_next_hook(self, n_code: int, w_param: int, l_param: int) -> int:
         self.next_calls.append((n_code, w_param, l_param))
@@ -217,12 +218,19 @@ def test_input_payload_is_never_read_or_retained() -> None:
         assert set(diagnostics) == {
             "stage",
             "thread_alive",
+            "consumer_alive",
             "queue_ready",
+            "pump_heartbeat_age_ms",
             "hooks",
+            "generation",
             "input_events",
+            "dropped_events",
+            "overflowed",
+            "consumer_failures",
             "cleanup_failures",
             "callback_failures",
             "lifecycle_error",
+            "healthy",
         }
         assert "0xaaaa" not in repr(diagnostics).lower()
         assert "0xbbbb" not in repr(diagnostics).lower()
@@ -281,6 +289,7 @@ def test_foreground_identity_resolution_and_unknown_is_conservative() -> None:
     try:
         api.fire_foreground(FG_HWND)
         api.fire_foreground(999)  # unresolvable HWND -> unknown
+        assert _wait_for(lambda: len([s for s in signals if s.kind == "foreground_changed"]) == 2)
         foreground = [s for s in signals if s.kind == "foreground_changed"]
         assert [s.window_id for s in foreground] == [WINDOW_ID, None]
         # Unknown foreground during an active operation is treated
@@ -434,3 +443,345 @@ def test_executor_releases_monitoring_on_denial(tmp_path: object) -> None:
         assert world.fixture.state.count == 0
     finally:
         world.close()
+
+
+# -- N3-R1/R2: consumer isolation, overflow, failure -------------------------
+
+
+def test_hook_thread_never_waits_on_authority_resolution() -> None:
+    api = FakeActivityApi()
+    release_resolver = threading.Event()
+    signals: list[ActivitySignal] = []
+
+    def blocking_resolver(hwnd: int) -> str | None:
+        release_resolver.wait(timeout=5)
+        return WINDOW_ID if hwnd == FG_HWND else None
+
+    source = NativeActivitySource.for_testing(
+        api, emit_to=signals.append, resolve_window_id=blocking_resolver
+    )
+    source.start()
+    try:
+        api.fire_foreground(FG_HWND)  # consumer now blocks in resolution
+        started = time.monotonic()
+        # The hook thread still forwards input immediately while the
+        # consumer is stuck: callbacks and pump never wait on it.
+        assert api.fire_ll(0, 0x200, 0) == 4242
+        assert time.monotonic() - started < 1.0
+        assert source.diagnostics()["input_events"] == 1
+    finally:
+        release_resolver.set()
+        assert source.stop() is True
+
+
+def test_consumer_failure_is_bounded_and_fails_health() -> None:
+    api = FakeActivityApi()
+
+    def exploding_emit(_signal: ActivitySignal) -> None:
+        raise RuntimeError("consumer sink failed")
+
+    source = NativeActivitySource.for_testing(
+        api, emit_to=exploding_emit, resolve_window_id=lambda hwnd: WINDOW_ID
+    )
+    source.start()
+    try:
+        for _ in range(10):
+            api.fire_foreground(FG_HWND)
+        assert _wait_for(lambda: source.diagnostics()["consumer_failures"] >= 8)
+        assert source.healthy() is False
+    finally:
+        source.stop()
+
+
+def test_queue_overflow_is_latched_and_fails_health() -> None:
+    api = FakeActivityApi()
+    release_resolver = threading.Event()
+
+    def blocking_resolver(hwnd: int) -> str | None:
+        release_resolver.wait(timeout=5)
+        return WINDOW_ID
+
+    source = NativeActivitySource.for_testing(
+        api, emit_to=lambda s: None, resolve_window_id=blocking_resolver
+    )
+    source.start()
+    try:
+        api.fire_foreground(FG_HWND)  # occupy the consumer
+        for _ in range(300):
+            api.fire_foreground(FG_HWND)
+        diagnostics = source.diagnostics()
+        assert diagnostics["overflowed"] is True
+        assert diagnostics["dropped_events"] > 0
+        assert source.healthy() is False
+    finally:
+        release_resolver.set()
+        source.stop()
+
+
+# -- N3-R5: cleanup accounting ------------------------------------------------
+
+
+def test_failed_unhook_retains_handle_and_refuses_restart() -> None:
+    api = FakeActivityApi()
+    api.fail_unhook.add(api._handles["mouse"])
+    source = _source(api, [])
+    source.start()
+    assert source.stop() is False  # cleanup unconfirmed, propagated
+    diagnostics = source.diagnostics()
+    assert diagnostics["hooks"]["mouse"] is True  # handle retained
+    assert diagnostics["cleanup_failures"] >= 1
+    assert diagnostics["stage"] == "cleanup_unresolved"
+    with pytest.raises(NativeActivityDisabled):
+        source.start()
+
+
+# -- N3-R3/R4: generation, unknown identity, lifecycle --------------------------
+
+
+def test_unknown_manual_activity_during_active_operation_is_takeover() -> None:
+    from datetime import UTC, datetime
+
+    focus = FocusCoordinator()
+    locks = focus.acquire_operation(window_id=WINDOW_ID, owner_task="t1", owner_session="s1")
+    assert locks is not None
+    focus.note_activity(
+        ActivitySignal(
+            kind="manual_activity_in_window",
+            window_id=None,
+            at=datetime.now(UTC),
+        )
+    )
+    assert focus.takeover_detected(WINDOW_ID)
+    for handle in locks:
+        focus.release(handle)
+    # Release paths cleared the active-operation marker.
+    assert focus.active_operation_window is None
+
+
+def test_stale_generation_signals_are_ignored() -> None:
+    from datetime import UTC, datetime
+
+    focus = FocusCoordinator()
+    focus.set_expected_activity_generation(2)
+    locks = focus.acquire_operation(window_id=WINDOW_ID, owner_task="t1", owner_session="s1")
+    assert locks is not None
+    focus.note_activity(
+        ActivitySignal(
+            kind="manual_activity_in_window",
+            window_id=WINDOW_ID,
+            at=datetime.now(UTC),
+            generation=1,  # previous operation's monitoring cycle
+        )
+    )
+    assert focus.takeover_detected(WINDOW_ID) is False
+    focus.note_activity(
+        ActivitySignal(
+            kind="manual_activity_in_window",
+            window_id=WINDOW_ID,
+            at=datetime.now(UTC),
+            generation=2,
+        )
+    )
+    assert focus.takeover_detected(WINDOW_ID) is True
+    focus.release_task("t1")
+    assert focus.active_operation_window is None
+
+
+def test_monitoring_loss_before_dispatch_dispatches_nothing(tmp_path: object) -> None:
+    from test_phase3_cp5_interaction import _World
+
+    world = _World(tmp_path)  # type: ignore[arg-type]
+    try:
+        task_id, step_id = world.plan_task()
+        binding_id = world.executor.issue_binding(task_id, step_id)
+        checks = {"count": 0}
+
+        def available() -> bool:
+            checks["count"] += 1
+            return checks["count"] <= 2  # lost at the pre-dispatch recheck
+
+        world.executor.takeover_monitor_available = available
+        outcome = world.executor.execute(task_id, step_id, binding_id=binding_id)
+        assert outcome.status != "SUCCEEDED"
+        assert world.fixture.state.count == 0
+    finally:
+        world.close()
+
+
+def test_takeover_during_final_verification_is_uncertain_not_success(
+    tmp_path: object,
+) -> None:
+    from test_phase3_cp5_interaction import _World
+
+    world = _World(tmp_path)  # type: ignore[arg-type]
+    try:
+        task_id, step_id = world.plan_task()
+        binding_id = world.executor.issue_binding(task_id, step_id)
+        checks = {"count": 0}
+
+        def available() -> bool:
+            checks["count"] += 1
+            return checks["count"] <= 3  # lost only at the final recheck
+
+        world.executor.takeover_monitor_available = available
+        outcome = world.executor.execute(task_id, step_id, binding_id=binding_id)
+        # The effect may have been dispatched, so the outcome is
+        # preserved as uncertain - never a successful receipt, and
+        # the consumed binding makes any replay impossible.
+        assert outcome.status == "UNVERIFIED"
+        assert world.fixture.state.count == 1
+        from aether.core.apps.ui_executor import UiDenied
+
+        with pytest.raises(UiDenied):
+            world.executor.execute(task_id, step_id, binding_id=binding_id)
+        assert world.fixture.state.count == 1
+    finally:
+        world.close()
+
+
+def test_activity_before_final_precheck_blocks_dispatch(tmp_path: object) -> None:
+    from datetime import UTC, datetime
+
+    from test_phase3_cp5_interaction import _World
+
+    from aether.core.apps.focus import ActivitySignal as _Signal
+    from aether.core.apps.ui_executor import UiDenied
+
+    world = _World(tmp_path)  # type: ignore[arg-type]
+    try:
+        task_id, step_id = world.plan_task()
+        binding_id = world.executor.issue_binding(task_id, step_id)
+        # Intervening user activity after monitoring started but
+        # before the operation's precheck: takeover is already
+        # recorded, so dispatch is denied with zero effect.
+        world.focus.note_activity(
+            _Signal(
+                kind="manual_activity_in_window",
+                window_id=world.window_id,
+                at=datetime.now(UTC),
+            )
+        )
+        world.focus.on_takeover(world.window_id)
+        with pytest.raises(UiDenied):
+            world.executor.execute(task_id, step_id, binding_id=binding_id)
+        assert world.fixture.state.count == 0
+    finally:
+        world.close()
+
+
+# -- N3-R5/R6: composition propagation and diagnostics --------------------------
+
+
+def test_revocation_racing_monitor_startup_installs_nothing(tmp_path: object) -> None:
+    from types import SimpleNamespace as _NS
+
+    from test_phase3_controlled_native import _harness, _setup_to_activation, _start
+
+    h = _harness(tmp_path)  # type: ignore[arg-type]
+    _setup_to_activation(h, None, None)
+    comp = _start(h)
+    real_activity = comp.activity_source
+    stub = _NS(monitoring=False)
+
+    def _stub_start() -> None:
+        # Revocation lands while startup is in progress.
+        comp.revoke("race-test")
+        stub.monitoring = True
+
+    def _stub_stop() -> bool:
+        stub.monitoring = False
+        return True
+
+    stub.start = _stub_start
+    stub.stop = _stub_stop
+    stub.healthy = lambda: stub.monitoring
+    stub.diagnostics = lambda: {
+        "hooks": {"mouse": False, "keyboard": False, "foreground": False, "focus": False},
+        "thread_alive": False,
+        "consumer_alive": False,
+    }
+    try:
+        out = comp.bridge.set_privacy({"optedIn": True, "mode": "metadata_only", "paused": False})
+        assert out["status"] == "ready", out
+        comp.activity_source = stub  # type: ignore[assignment]
+        assert comp.ensure_activity_monitoring() is False
+        # Nothing remains installed under revoked authority.
+        assert stub.monitoring is False
+        assert comp.ensure_activity_monitoring() is False
+    finally:
+        comp.activity_source = real_activity
+        comp.shutdown()
+
+
+def test_failed_release_propagates_and_blocks_new_monitoring(tmp_path: object) -> None:
+    from types import SimpleNamespace as _NS
+
+    from test_phase3_controlled_native import _harness, _setup_to_activation, _start
+
+    h = _harness(tmp_path)  # type: ignore[arg-type]
+    _setup_to_activation(h, None, None)
+    comp = _start(h)
+    real_activity = comp.activity_source
+    stub = _NS(
+        start=lambda: None,
+        healthy=lambda: True,
+        stop=lambda: False,  # cleanup cannot be confirmed
+        diagnostics=lambda: {
+            "hooks": {"mouse": False, "keyboard": False, "foreground": False, "focus": False},
+            "thread_alive": False,
+            "consumer_alive": False,
+        },
+    )
+    try:
+        out = comp.bridge.set_privacy({"optedIn": True, "mode": "metadata_only", "paused": False})
+        assert out["status"] == "ready", out
+        comp.activity_source = stub  # type: ignore[assignment]
+        assert comp.ensure_activity_monitoring() is True
+        assert comp.release_activity_monitoring() is False
+        assert comp.activity_diagnostics()["cleanup_unresolved"] is True
+        # No new monitoring instance while cleanup is unresolved.
+        assert comp.ensure_activity_monitoring() is False
+        lifecycle = comp.bridge.get_lifecycle({})
+        assert lifecycle["activityMonitoring"]["cleanup_unresolved"] is True
+    finally:
+        comp.activity_source = real_activity
+        comp._activity_cleanup_unresolved = False
+        assert comp.shutdown() is True
+
+
+def test_owner_diagnostic_tool_reports_cleanup(tmp_path: object, capsys: object) -> None:
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    storage = Path(str(tmp_path)) / "synthetic-storage"
+    storage.mkdir()
+    (storage / "activity-diagnostics.json").write_text(
+        json.dumps(
+            {
+                "stage": "idle",
+                "hooks": {
+                    "mouse": False,
+                    "keyboard": False,
+                    "foreground": False,
+                    "focus": False,
+                },
+                "thread_alive": False,
+                "consumer_alive": False,
+                "cleanup_unresolved": False,
+                "healthy": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    tool_path = Path(__file__).resolve().parents[2] / "tools" / "windows_input_safety_diagnostic.py"
+    spec = importlib.util.spec_from_file_location("input_safety_diagnostic", tool_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.main(["diagnostic", str(storage)]) == 0
+    out = capsys.readouterr().out  # type: ignore[attr-defined]
+    assert "low-level hooks installed: False" in out
+    assert "cleanup confirmed" in out and "True" in out
+    # Missing diagnostics are reported, never invented.
+    assert module.main(["diagnostic", str(Path(str(tmp_path)) / "empty")]) == 1

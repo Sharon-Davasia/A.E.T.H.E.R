@@ -462,6 +462,17 @@ class UiOperationExecutor:
         fresh_status = _status_element(fresh.snapshot)
         if fresh_status is None or fresh_status.name is None:
             return self._finish(task_id, step_id, binding_id, attempt_id, "uncertain", None)
+        # Final authority recheck AFTER the verification snapshot
+        # and immediately before any successful receipt (N3-R4):
+        # monitoring loss, takeover during verification, or a dialog
+        # surfacing during verification means the post-dispatch state
+        # is uncertain - never a verified success, never a replay.
+        if (
+            not self._takeover_available()
+            or self.focus.takeover_detected(window_id)
+            or (self.dialog_present is not None and self.dialog_present(window_id))
+        ):
+            return self._finish(task_id, step_id, binding_id, attempt_id, "uncertain", None)
         if fresh_status.name == expected:
             return self._finish(
                 task_id,

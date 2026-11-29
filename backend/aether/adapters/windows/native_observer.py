@@ -364,7 +364,8 @@ class _CtypesWin32Api:  # pragma: no cover - exercised only on Windows
             ctypes.c_uint,
             ctypes.c_uint,
         ]
-        user32.UnhookWinEvent.restype = ctypes.c_bool
+        # Win32 BOOL is a 4-byte int, not a 1-byte C bool (N3-R5).
+        user32.UnhookWinEvent.restype = ctypes.c_int
         user32.UnhookWinEvent.argtypes = [ctypes.c_void_p]
         user32.GetWindowThreadProcessId.restype = ctypes.c_uint
         user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
@@ -372,8 +373,8 @@ class _CtypesWin32Api:  # pragma: no cover - exercised only on Windows
         # Handle-width safety: process handles are pointer-width and
         # must never be truncated through a default C-int restype.
         kernel32.OpenProcess.restype = ctypes.c_void_p
-        kernel32.OpenProcess.argtypes = [ctypes.c_uint, ctypes.c_bool, ctypes.c_uint]
-        kernel32.CloseHandle.restype = ctypes.c_bool
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_uint]  # BOOL as int
+        kernel32.CloseHandle.restype = ctypes.c_int  # BOOL
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         kernel32.GetApplicationUserModelId.restype = ctypes.c_long
         kernel32.GetApplicationUserModelId.argtypes = [

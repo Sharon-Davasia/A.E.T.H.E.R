@@ -54,6 +54,13 @@ class ActivitySignal:
     kind: str  # "foreground_changed" | "manual_activity_in_window" | "focus_lost"
     window_id: str | None
     at: datetime
+    # Monitoring-cycle generation (N3-R): signals stamped by an
+    # activity source with the generation of the monitoring cycle
+    # that produced them. 0 means unbound (test fakes); a coordinator
+    # with an expected generation ignores any other generation, so
+    # pending signals from an earlier operation can never authorize
+    # or contaminate a later one.
+    generation: int = 0
 
 
 @dataclass(slots=True)
@@ -67,13 +74,26 @@ class FocusCoordinator:
     _takeover_windows: set[str] = field(default_factory=set)
     _invalidated_snapshots: set[str] = field(default_factory=set)
     _active_operation_window: str | None = field(default=None)
+    _operation_generation: int = 0
+    _expected_activity_generation: int = 0
 
     # -- acquisition ----------------------------------------------------
+
+    def _clear_active_if_unheld_locked(self) -> None:
+        """The active-operation marker lives exactly as long as an
+        operation lock for that window is held - every release path
+        (release, release_task, takeover, expiry reconciliation)
+        funnels through here so no stale ownership survives."""
+        if self._active_operation_window is None:
+            return
+        if not any(v.window_id == self._active_operation_window for v in self._held.values()):
+            self._active_operation_window = None
 
     def _reconcile_expired_locked(self) -> None:
         now = self.monotonic()
         for key in [k for k, v in self._held.items() if v.handle.expires_at <= now]:
             self._held.pop(key, None)
+        self._clear_active_if_unheld_locked()
 
     def acquire_window(
         self, *, window_id: str, owner_task: str, owner_session: str, duration: float | None = None
@@ -136,6 +156,7 @@ class FocusCoordinator:
             return None
         with self._lock:
             self._active_operation_window = window_id
+            self._operation_generation += 1
         foreground_lock = self.acquire_foreground(
             owner_task=owner_task, owner_session=owner_session, window_id=window_id
         )
@@ -161,6 +182,7 @@ class FocusCoordinator:
             ):
                 return False  # another owner's lock: not ours to release
             self._held.pop(slot, None)
+            self._clear_active_if_unheld_locked()
             return True
 
     def is_valid(self, handle: LockHandle) -> bool:
@@ -182,6 +204,7 @@ class FocusCoordinator:
             keys = [k for k, v in self._held.items() if v.handle.owner_task == owner_task]
             for key in keys:
                 self._held.pop(key, None)
+            self._clear_active_if_unheld_locked()
             return len(keys)
 
     def reconcile_after_crash(self) -> int:
@@ -212,16 +235,45 @@ class FocusCoordinator:
         it marks the active operation, conservatively.
         """
         with self._lock:
+            # Generation binding: a signal stamped by a monitoring
+            # cycle other than the currently expected one is stale
+            # evidence from an earlier operation - it is ignored, so
+            # it can neither authorize nor contaminate this one.
+            signal_generation = getattr(signal, "generation", 0)
+            if (
+                signal_generation
+                and self._expected_activity_generation
+                and signal_generation != self._expected_activity_generation
+            ):
+                return
             active = self._active_operation_window
             if signal.kind == "foreground_changed":
                 if (active is not None and signal.window_id != active) or (
                     signal.window_id is None and active is not None
                 ):
                     self._takeover_windows.add(active)
-            elif signal.kind in ("manual_activity_in_window", "focus_lost") and (
-                signal.window_id is not None
-            ):
-                self._takeover_windows.add(signal.window_id)
+            elif signal.kind in ("manual_activity_in_window", "focus_lost"):
+                if signal.window_id is not None:
+                    self._takeover_windows.add(signal.window_id)
+                elif active is not None:
+                    # Unknown identity during an active operation is
+                    # conservative, exactly as documented: it marks
+                    # the ACTIVE operation as taken over. It never
+                    # clears or creates permission.
+                    self._takeover_windows.add(active)
+
+    def set_expected_activity_generation(self, generation: int) -> None:
+        """Bind the monitoring cycle whose signals are current.
+
+        Called by trusted composition when operation monitoring is
+        established (and with 0 when it is released)."""
+        with self._lock:
+            self._expected_activity_generation = generation
+
+    @property
+    def active_operation_window(self) -> str | None:
+        with self._lock:
+            return self._active_operation_window
 
     def takeover_detected(self, window_id: str) -> bool:
         with self._lock:
@@ -233,6 +285,7 @@ class FocusCoordinator:
             self._takeover_windows.add(window_id)
             for key in [k for k, v in self._held.items() if v.window_id == window_id]:
                 self._held.pop(key, None)
+            self._clear_active_if_unheld_locked()
             self._invalidated_snapshots.update(snapshot_ids)
 
     def snapshot_invalidated(self, snapshot_id: str) -> bool:

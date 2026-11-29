@@ -26,6 +26,7 @@ sensors, workers or executable capabilities.
 from __future__ import annotations
 
 import contextlib
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -146,6 +147,16 @@ class Phase3Composition:
     project_context_cancel: Callable[[], None] | None = None
     _started: bool = False
     _revoked: bool = False
+    # N3-R: activity-monitoring lifecycle state. The lock serializes
+    # monitor startup against privacy revocation/expiry/shutdown so
+    # hooks can never be installed after authority has been revoked.
+    _activity_lock: threading.RLock = field(default_factory=threading.RLock)
+    _monitoring_operation_active: bool = False
+    _monitoring_lost: bool = False
+    _activity_cleanup_unresolved: bool = False
+    # Owner-observable bounded diagnostics file (synthetic storage
+    # directory only; written by _publish_activity_diagnostics).
+    activity_diagnostics_file: object = None
 
     # -- lifecycle ------------------------------------------------------
 
@@ -174,10 +185,7 @@ class Phase3Composition:
                 self.project_context_cancel()
         if self.snapshots is not None:
             self.snapshots.note_privacy_change()
-        if self.activity_source is not None:
-            stop = getattr(self.activity_source, "stop", None)
-            if stop is not None:
-                stop()
+        self.release_activity_monitoring()
         if self.worker is not None:
             self.worker.shutdown()
 
@@ -195,41 +203,156 @@ class Phase3Composition:
         """Establish activity monitoring before operation dispatch.
 
         Fail-closed: revoked, privacy-paused or lifetime-expired
-        compositions, a missing source, a failed start, or unhealthy
-        monitoring all return False, and no effectful operation may
-        proceed. (The user's physical input is never affected by
-        this gate either way.)
+        compositions, a missing source, a failed start, unhealthy
+        monitoring, unresolved cleanup, or monitoring lost earlier
+        in the SAME operation all return False, and no effectful
+        operation may proceed. Monitoring is established at most
+        once per operation: a mid-operation loss is never silently
+        restarted (N3-R4). (The user's physical input is never
+        affected by this gate either way.)
         """
-        if self._revoked or self.activity_source is None:
-            return False
-        if self.privacy is not None and not self.privacy.collection_enabled:
-            return False
-        if (
-            self.surface is not None
-            and self.surface.collection_permitted is not None
-            and not self.surface.collection_permitted()
-        ):
-            return False
-        healthy = getattr(self.activity_source, "healthy", None)
-        if healthy is not None and healthy():
-            return True
-        start = getattr(self.activity_source, "start", None)
-        if start is None:
-            return bool(healthy()) if healthy is not None else False
-        try:
-            start()
-        except Exception:
-            return False
-        return bool(healthy()) if healthy is not None else True
+        with self._activity_lock:
+            if self._revoked or self.activity_source is None:
+                return False
+            if self._activity_cleanup_unresolved:
+                return False
+            if self.privacy is not None and not self.privacy.collection_enabled:
+                return False
+            if (
+                self.surface is not None
+                and self.surface.collection_permitted is not None
+                and not self.surface.collection_permitted()
+            ):
+                return False
+            healthy = getattr(self.activity_source, "healthy", None)
 
-    def release_activity_monitoring(self) -> None:
-        """Stop activity monitoring (operation end / pause / revoke)."""
-        if self.activity_source is None:
+            def _is_healthy() -> bool:
+                return bool(healthy()) if healthy is not None else False
+
+            if self._monitoring_operation_active:
+                if _is_healthy():
+                    return True
+                # Lost during this operation: latch the loss and
+                # deny; do NOT restart monitoring mid-operation.
+                self._monitoring_lost = True
+                return False
+            if _is_healthy():
+                self._monitoring_operation_active = True
+                self._bind_activity_generation()
+                self._publish_activity_diagnostics()
+                return True
+            start = getattr(self.activity_source, "start", None)
+            if start is None:
+                return False
+            try:
+                start()
+            except Exception:
+                return False
+            if self._revoked:
+                # Revocation raced with startup (serialized by the
+                # lifecycle lock where possible): never leave hooks
+                # installed under revoked authority.
+                self.release_activity_monitoring()
+                return False
+            if not _is_healthy():
+                return False
+            self._monitoring_operation_active = True
+            self._monitoring_lost = False
+            self._bind_activity_generation()
+            self._publish_activity_diagnostics()
+            return True
+
+    def _bind_activity_generation(self) -> None:
+        if self.focus is None or self.activity_source is None:
             return
-        stop = getattr(self.activity_source, "stop", None)
-        if stop is not None:
-            with contextlib.suppress(Exception):
-                stop()
+        generation = getattr(self.activity_source, "monitoring_generation", 0)
+        self.focus.set_expected_activity_generation(int(generation or 0))
+
+    def release_activity_monitoring(self) -> bool:
+        """Stop activity monitoring (operation end / pause / revoke).
+
+        Returns True only when cleanup is confirmed. A failed or
+        unconfirmed stop is PROPAGATED (recorded as unresolved
+        cleanup): confirmed shutdown is then denied and no new
+        monitoring instance may start (N3-R5).
+        """
+        with self._activity_lock:
+            self._monitoring_operation_active = False
+            self._monitoring_lost = False
+            if self.focus is not None:
+                self.focus.set_expected_activity_generation(0)
+            if self.activity_source is None:
+                return True
+            stop = getattr(self.activity_source, "stop", None)
+            if stop is None:
+                return True
+            try:
+                result = stop()
+            except Exception:
+                self._activity_cleanup_unresolved = True
+                self._publish_activity_diagnostics()
+                return False
+            diagnostics = getattr(self.activity_source, "diagnostics", None)
+            hooks_remain = False
+            if diagnostics is not None:
+                with contextlib.suppress(Exception):
+                    hooks = diagnostics().get("hooks", {})
+                    hooks_remain = bool(hooks and any(hooks.values()))
+            if result is False or hooks_remain:
+                self._activity_cleanup_unresolved = True
+                self._publish_activity_diagnostics()
+                return False
+            self._activity_cleanup_unresolved = False
+            self._publish_activity_diagnostics()
+            return True
+
+    def activity_diagnostics(self) -> dict[str, object]:
+        """Bounded, content-free monitoring diagnostics for owners.
+
+        Safe to expose through the read-only lifecycle channel and
+        the diagnostics file: stages, booleans and counters only -
+        never input content, identities of typed data, or paths.
+        """
+        source: dict[str, object] = {"installed": False, "stage": "not_started"}
+        if self.activity_source is not None:
+            diagnostics = getattr(self.activity_source, "diagnostics", None)
+            if diagnostics is not None:
+                with contextlib.suppress(Exception):
+                    source = dict(diagnostics())
+            else:
+                source = {
+                    "installed": bool(getattr(self.activity_source, "monitoring", False)),
+                    "stage": "running"
+                    if getattr(self.activity_source, "monitoring", False)
+                    else "idle",
+                }
+        return {
+            **source,
+            "monitoring_operation_active": self._monitoring_operation_active,
+            "monitoring_lost": self._monitoring_lost,
+            "cleanup_unresolved": self._activity_cleanup_unresolved,
+            "revoked": self._revoked,
+        }
+
+    def _publish_activity_diagnostics(self) -> None:
+        """Write the bounded diagnostics JSON for external tooling.
+
+        Written only inside the composition's separate synthetic
+        workspace; read by tools/windows_input_safety_diagnostic.py
+        without opening any database. Failures are recorded in the
+        diagnostics themselves rather than raised into operations.
+        """
+        target = self.activity_diagnostics_file
+        if target is None:
+            return
+        import json
+        from pathlib import Path
+
+        with contextlib.suppress(Exception):
+            Path(str(target)).write_text(
+                json.dumps(self.activity_diagnostics(), sort_keys=True),
+                encoding="utf-8",
+            )
 
     def begin_observation(self) -> None:
         """Start metadata observation (privacy opt-in only).
@@ -287,10 +410,7 @@ class Phase3Composition:
     def pause_observation(self) -> None:
         if self.observer_service is not None:
             self.observer_service.stop()  # type: ignore[attr-defined]
-        if self.activity_source is not None:
-            stop = getattr(self.activity_source, "stop", None)
-            if stop is not None:
-                stop()
+        self.release_activity_monitoring()
         if self.world_state is not None:
             self.world_state.pause()  # type: ignore[attr-defined]
         if self.snapshots is not None:
@@ -312,13 +432,24 @@ class Phase3Composition:
             confirmed = bool(self.worker.shutdown())
         if self.observer_service is not None and getattr(self.observer_service, "running", False):
             confirmed = False
+        if self._activity_cleanup_unresolved:
+            confirmed = False
         if self.activity_source is not None:
-            # N3: an activity hook thread that could not be confirmed
-            # stopped means shutdown is not confirmed (its lifecycle
-            # reference is retained by the source, never discarded).
+            # N3: an activity hook/consumer thread or hook handle
+            # that could not be confirmed removed means shutdown is
+            # not confirmed (references are retained by the source,
+            # never discarded).
             diagnostics = getattr(self.activity_source, "diagnostics", None)
-            if diagnostics is not None and diagnostics().get("thread_alive"):
-                confirmed = False
+            if diagnostics is not None:
+                state = diagnostics()
+                hooks = state.get("hooks", {})
+                if (
+                    state.get("thread_alive")
+                    or state.get("consumer_alive")
+                    or (hooks and any(hooks.values()))
+                ):
+                    confirmed = False
+        self._publish_activity_diagnostics()
         if self.store is not None:
             self.store.close()
         return confirmed
@@ -973,6 +1104,12 @@ class Phase3Composition:
                     if focus.takeover_detected(binding.window_id):
                         snapshots.on_takeover(binding.window_id)
 
+            def _activity_diagnostics() -> dict[str, object]:
+                current = _gate_holder.get("composition")
+                if current is None:
+                    return {"installed": False, "stage": "not_started"}
+                return current.activity_diagnostics()
+
             surface = Phase3Surface(
                 store=store,
                 snapshots=snapshots,
@@ -996,6 +1133,7 @@ class Phase3Composition:
             surface.project_context_arm = _arm_project_context
             surface.project_context_cancel = _cancel_project_context
             surface.project_context_captured = _project_context_captured
+            surface.activity_diagnostics = lambda: _activity_diagnostics()
             surface.clock = now_fn
             surface.planner = planner
             surface.launch_coordinator = coordinator
@@ -1138,7 +1276,7 @@ class Phase3Composition:
             now=moment,
         )
         try:
-            return cls._build_controlled(
+            composition = cls._build_controlled(
                 store=store,
                 providers=providers,
                 authorization=authorization,
@@ -1149,6 +1287,16 @@ class Phase3Composition:
         except Exception:
             store.close()
             raise
+        # N3-R6: owner-observable diagnostics live in the separate
+        # synthetic workspace (never the acceptance database
+        # directory, whose contents are strictly allowlisted, and
+        # never a real-user location) and are published on every
+        # monitoring lifecycle transition.
+        composition.activity_diagnostics_file = (
+            _Path(str(authorization.workspace_path)) / "activity-diagnostics.json"
+        )
+        composition._publish_activity_diagnostics()
+        return composition
 
     @classmethod
     def simulated(

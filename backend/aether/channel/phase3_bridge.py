@@ -101,6 +101,11 @@ class Phase3Surface:
     # Trusted composition clock; freshness/resolution are evaluated
     # on the same time source as the rest of the composition.
     clock: Callable[[], datetime] | None = None
+    # Bounded, content-free activity-monitoring diagnostics (N3-R6),
+    # wired by trusted composition; surfaced read-only through the
+    # lifecycle state so owners can confirm monitoring state and
+    # cleanup without any new channel.
+    activity_diagnostics: Callable[[], dict[str, object]] | None = None
 
     @classmethod
     def disabled(cls) -> Phase3Surface:
@@ -196,6 +201,13 @@ class Phase3Bridge:
             "expiresAtMs": (int(expires_at.timestamp() * 1000) if expires_at is not None else None),
             "disabledReason": None if surface.executor is not None else surface.native_reason,
             "privacy": privacy_state,
+            # N3-R6: owner-observable, bounded, content-free
+            # activity-monitoring state + cleanup confirmation.
+            "activityMonitoring": (
+                surface.activity_diagnostics()
+                if surface.activity_diagnostics is not None
+                else {"installed": False, "stage": "not_installed"}
+            ),
         }
 
     def get_lifecycle(self, payload: object) -> dict[str, object]:

@@ -44,8 +44,10 @@ identified unsafe conditions without claiming a reproduced cause.
 from __future__ import annotations
 
 import contextlib
+import queue
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -156,7 +158,10 @@ def _configure_activity_user32(user32: Any, kernel32: Any, ctypes_module: Any) -
     user32.SetWindowsHookExW.argtypes = [c.c_int, c.c_void_p, c.c_void_p, c.c_uint]
     user32.CallNextHookEx.restype = c.c_ssize_t  # LRESULT
     user32.CallNextHookEx.argtypes = [c.c_void_p, c.c_int, c.c_size_t, c.c_ssize_t]
-    user32.UnhookWindowsHookEx.restype = c.c_bool
+    # Win32 BOOL is a 4-byte int, not a 1-byte C bool: every BOOL
+    # return below is declared c_int so no result byte is truncated
+    # or misread through a _Bool-width signature.
+    user32.UnhookWindowsHookEx.restype = c.c_int  # BOOL
     user32.UnhookWindowsHookEx.argtypes = [c.c_void_p]
     user32.SetWinEventHook.restype = c.c_void_p  # HWINEVENTHOOK
     user32.SetWinEventHook.argtypes = [
@@ -168,17 +173,17 @@ def _configure_activity_user32(user32: Any, kernel32: Any, ctypes_module: Any) -
         c.c_uint,
         c.c_uint,
     ]
-    user32.UnhookWinEvent.restype = c.c_bool
+    user32.UnhookWinEvent.restype = c.c_int  # BOOL
     user32.UnhookWinEvent.argtypes = [c.c_void_p]
     user32.GetForegroundWindow.restype = c.c_void_p  # HWND
     user32.GetForegroundWindow.argtypes = []
     user32.GetMessageW.restype = c.c_int
     user32.GetMessageW.argtypes = [c.c_void_p, c.c_void_p, c.c_uint, c.c_uint]
-    user32.PeekMessageW.restype = c.c_bool
+    user32.PeekMessageW.restype = c.c_int  # BOOL
     user32.PeekMessageW.argtypes = [c.c_void_p, c.c_void_p, c.c_uint, c.c_uint, c.c_uint]
-    user32.PostThreadMessageW.restype = c.c_bool
+    user32.PostThreadMessageW.restype = c.c_int  # BOOL
     user32.PostThreadMessageW.argtypes = [c.c_uint, c.c_uint, c.c_size_t, c.c_ssize_t]
-    user32.TranslateMessage.restype = c.c_bool
+    user32.TranslateMessage.restype = c.c_int  # BOOL
     user32.TranslateMessage.argtypes = [c.c_void_p]
     user32.DispatchMessageW.restype = c.c_ssize_t
     user32.DispatchMessageW.argtypes = [c.c_void_p]
@@ -242,7 +247,9 @@ class NativeActivitySource:
         self._api: ActivityWin32Api | None = api
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._consumer_stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._consumer_thread: threading.Thread | None = None
         self._started = False
         self._queue_ready = False
         self._stage = _STAGE_IDLE
@@ -253,6 +260,23 @@ class NativeActivitySource:
         self._emitted_events = 0
         self._foreground_window_id: str | None = None
         self._lifecycle_error: str | None = None
+        # N3-R1: all authority resolution and signal emission happen
+        # on a separate bounded consumer thread. The hook-owning
+        # thread only enqueues content-free (kind, hwnd) items and
+        # increments the input counter - no lookups, locks that can
+        # block on authority state, IPC, storage or logging.
+        self._events: queue.Queue[tuple[str, int, int]] = queue.Queue(maxsize=256)
+        self._generation = 0
+        self._overflowed = False
+        self._dropped_events = 0
+        self._consumer_failures = 0
+        self._consumer_failed = False
+        self._last_pump_tick: float = 0.0
+
+    @property
+    def monitoring_generation(self) -> int:
+        """Generation of the current monitoring cycle (0 = none)."""
+        return self._generation if self._started else 0
 
     @classmethod
     def for_testing(
@@ -278,9 +302,10 @@ class NativeActivitySource:
         """
         self._resolve_window_id = resolver
 
-    # -- signal handlers (hook thread only, except the LL counter) -------
+    # -- hook-thread handlers: enqueue only, never process --------------
 
     def _resolve(self, hwnd: int) -> str | None:
+        """Authoritative resolution - CONSUMER thread only."""
         resolver = self._resolve_window_id
         if resolver is None or not hwnd:
             return None
@@ -288,21 +313,23 @@ class NativeActivitySource:
             return resolver(hwnd)
         return None
 
+    def _enqueue(self, kind: str, hwnd: int) -> None:
+        """Bounded, non-blocking handoff from the hook thread.
+
+        On overflow the event is dropped and the overflow is
+        latched: health() then denies automation (unknown coverage
+        fails closed for AETHER, never for the user's input)."""
+        try:
+            self._events.put_nowait((kind, hwnd, self._generation))
+        except queue.Full:
+            self._overflowed = True
+            self._dropped_events += 1
+
     def _on_foreground_event(self, hwnd: int) -> None:
-        window_id = self._resolve(hwnd)
-        self._foreground_window_id = window_id
-        self._emit_to(
-            ActivitySignal(kind="foreground_changed", window_id=window_id, at=datetime.now(UTC))
-        )
+        self._enqueue("foreground", hwnd)
 
     def _on_focus_event(self, hwnd: int) -> None:
-        window_id = self._resolve(hwnd)
-        if window_id is not None:
-            self._emit_to(
-                ActivitySignal(
-                    kind="manual_activity_in_window", window_id=window_id, at=datetime.now(UTC)
-                )
-            )
+        self._enqueue("focus", hwnd)
 
     def _note_input_activity(self) -> None:
         # The entire low-level callback bookkeeping: one counter.
@@ -312,34 +339,92 @@ class NativeActivitySource:
         self._input_events += 1
 
     def _drain_input_activity(self) -> None:
-        """Pump-tick handler (hook thread): resolve + emit, off the
-        input path. At most one signal per tick regardless of event
-        volume, so no input burst becomes unbounded work."""
+        """Pump tick (hook thread): heartbeat + enqueue only.
+
+        No foreground query, no authority resolution, no emission
+        happens here; the consumer thread does that work. At most
+        one input item per tick regardless of event volume."""
+        self._last_pump_tick = time.monotonic()
         if self._emitted_events == self._input_events:
             return
         self._emitted_events = self._input_events
-        api = self._api
-        window_id: str | None = None
-        if api is not None:
-            with contextlib.suppress(Exception):
-                window_id = self._resolve(api.get_foreground_window())
-        if window_id is None:
-            window_id = self._foreground_window_id
-        self._emit_to(
-            ActivitySignal(
-                kind="manual_activity_in_window", window_id=window_id, at=datetime.now(UTC)
-            )
-        )
+        self._enqueue("input", 0)
+
+    # -- consumer thread: resolution + emission, bounded -----------------
+
+    def _consume(self) -> None:
+        while not self._consumer_stop.is_set():
+            try:
+                kind, hwnd, generation = self._events.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            try:
+                if kind == "foreground":
+                    window_id = self._resolve(hwnd)
+                    self._foreground_window_id = window_id
+                    self._emit_to(
+                        ActivitySignal(
+                            kind="foreground_changed",
+                            window_id=window_id,
+                            at=datetime.now(UTC),
+                            generation=generation,
+                        )
+                    )
+                elif kind == "focus":
+                    window_id = self._resolve(hwnd)
+                    if window_id is not None:
+                        self._emit_to(
+                            ActivitySignal(
+                                kind="manual_activity_in_window",
+                                window_id=window_id,
+                                at=datetime.now(UTC),
+                                generation=generation,
+                            )
+                        )
+                else:  # input: resolve the CURRENT foreground here
+                    window_id = None
+                    api = self._api
+                    if api is not None:
+                        with contextlib.suppress(Exception):
+                            window_id = self._resolve(api.get_foreground_window())
+                    # N3-R3: an unresolved current identity stays
+                    # unknown (None). A stale foreground identity is
+                    # never substituted for it.
+                    self._emit_to(
+                        ActivitySignal(
+                            kind="manual_activity_in_window",
+                            window_id=window_id,
+                            at=datetime.now(UTC),
+                            generation=generation,
+                        )
+                    )
+                self._consumer_failures = 0
+            except Exception:
+                # Bounded consumer failure: repeated failures mark
+                # monitoring failed (health denies automation) and
+                # the consumer exits rather than spinning.
+                self._consumer_failures += 1
+                self._callback_failures += 1
+                if self._consumer_failures >= 8:
+                    self._consumer_failed = True
+                    return
 
     # -- lifecycle ---------------------------------------------------------
 
     def start(self, *, timeout: float = 5.0) -> None:
         with self._lock:
-            if self._thread is not None:
+            if self._thread is not None or self._consumer_thread is not None:
                 if self._started and self.healthy():
                     return  # already monitoring: no duplicate instance
                 raise NativeActivityDisabled(
                     "activity monitoring lifecycle unresolved; refusing duplicate instance"
+                )
+            if self._hooks:
+                # A previous cycle left hooks whose removal was never
+                # confirmed: cleanup is unresolved and no new instance
+                # may be layered over it.
+                raise NativeActivityDisabled(
+                    "activity monitoring cleanup unresolved; refusing new instance"
                 )
             api = self._api
             if api is None:  # pragma: no cover - Windows production path
@@ -351,22 +436,38 @@ class NativeActivitySource:
             ready = threading.Event()
             failure: list[BaseException] = []
 
+            # Fresh monitoring cycle: new generation, empty bounded
+            # queue (pending signals from any earlier cycle are
+            # discarded, never carried into this operation).
+            self._generation += 1
+            self._events = queue.Queue(maxsize=256)
+            self._overflowed = False
+            self._dropped_events = 0
+            self._consumer_failures = 0
+            self._consumer_failed = False
+            self._consumer_stop.clear()
+
             def _run() -> None:
-                hooks: dict[str, int] = {}
+                hooks = self._hooks
 
                 def _unhook_all() -> None:
-                    for name, handle in hooks.items():
+                    # Cleanup accounting (N3-R5): a hook reference is
+                    # cleared ONLY when its removal is confirmed. A
+                    # failed removal keeps the handle recorded, so
+                    # diagnostics and health keep reporting it and no
+                    # later cycle can pretend cleanup succeeded.
+                    for name, handle in list(hooks.items()):
                         try:
                             if name in ("foreground", "focus"):
                                 ok = api.unhook_win_event(handle)
                             else:
                                 ok = api.unhook_low_level_hook(handle)
-                            if not ok:
-                                self._cleanup_failures += 1
                         except Exception:
+                            ok = False
+                        if ok:
+                            hooks.pop(name, None)
+                        else:
                             self._cleanup_failures += 1
-                    hooks.clear()
-                    self._hooks = {}
 
                 try:
                     # Message queue exists before hooks are installed
@@ -415,6 +516,11 @@ class NativeActivitySource:
                     self._started = False
                     self._queue_ready = False
 
+            consumer = threading.Thread(
+                target=self._consume, name="aether-activity-consumer", daemon=True
+            )
+            self._consumer_thread = consumer
+            consumer.start()
             thread = threading.Thread(target=_run, name="aether-activity-hook", daemon=True)
             self._thread = thread
             thread.start()
@@ -427,18 +533,42 @@ class NativeActivitySource:
                 raise NativeActivityDisabled("activity monitoring startup timed out")
             if failure:
                 thread.join(timeout=timeout)
+                self._consumer_stop.set()
+                consumer.join(timeout=timeout)
                 if not thread.is_alive():
                     self._thread = None
+                if not consumer.is_alive():
+                    self._consumer_thread = None
                 raise NativeActivityDisabled(
                     f"activity monitoring failed to start ({type(failure[0]).__name__})"
                 )
 
     def healthy(self) -> bool:
-        """Full monitoring coverage, not merely a surviving hook."""
+        """Defensible monitoring-health contract (N3-R2).
+
+        Cached handles alone never establish coverage. Health
+        requires ALL of: the full hook set recorded installed, the
+        hook thread alive AND its message pump heartbeat fresh
+        (a silently stalled pump is not coverage), the bounded
+        consumer alive and not failed, no queue overflow, no
+        unresolved cleanup, and no stop in progress. Unknown or
+        stale coverage denies automation. (A low-level hook removed
+        silently by Windows after a callback timeout cannot be
+        positively distinguished from this side; the contract
+        therefore also requires the executor to revalidate health
+        and takeover immediately before dispatch and again before
+        verified success, and treats post-dispatch loss as
+        uncertainty - see the verification doc's limitations.)
+        """
         thread = self._thread
+        consumer = self._consumer_thread
         if not self._started or thread is None or not thread.is_alive():
             return False
-        if not self._queue_ready or self._stop.is_set():
+        if consumer is None or not consumer.is_alive() or self._consumer_failed:
+            return False
+        if not self._queue_ready or self._stop.is_set() or self._overflowed:
+            return False
+        if time.monotonic() - self._last_pump_tick > 2.0:
             return False
         return all(self._hooks.get(name) for name in ("mouse", "keyboard", "foreground", "focus"))
 
@@ -451,41 +581,77 @@ class NativeActivitySource:
         and a later start is refused rather than overlapping a
         second monitoring instance.
         """
-        self._stop.set()
-        api = self._api
-        if api is not None:
-            with contextlib.suppress(Exception):
-                api.post_pump_quit()
-        thread = self._thread
-        if thread is None:
+        with self._lock:
+            self._stop.set()
+            api = self._api
+            if api is not None:
+                with contextlib.suppress(Exception):
+                    api.post_pump_quit()
+            thread = self._thread
+            hook_alive = False
+            if thread is not None:
+                thread.join(timeout=timeout)
+                hook_alive = thread.is_alive()
+                if not hook_alive:
+                    self._thread = None
+            # The consumer stops only after the hook thread is done
+            # enqueueing; pending items are discarded, not emitted
+            # into a later operation.
+            self._consumer_stop.set()
+            consumer = self._consumer_thread
+            consumer_alive = False
+            if consumer is not None:
+                consumer.join(timeout=timeout)
+                consumer_alive = consumer.is_alive()
+                if not consumer_alive:
+                    self._consumer_thread = None
             self._started = False
+            if hook_alive or consumer_alive:
+                self._stage = _STAGE_STOP_TIMEOUT
+                self._lifecycle_error = "stop_timeout"
+                return False  # references retained; never discarded
+            if self._hooks:
+                # Thread exited but some hook removals were never
+                # confirmed (handles retained above): cleanup is
+                # unresolved, shutdown is not confirmed, and start()
+                # will refuse a new instance.
+                self._stage = "cleanup_unresolved"
+                self._lifecycle_error = "unhook_unconfirmed"
+                return False
+            # Invalidate the cycle: queued leftovers and the
+            # generation stamp can never leak into a later operation.
+            self._generation += 1
+            self._events = queue.Queue(maxsize=256)
+            self._stage = _STAGE_IDLE
             return True
-        thread.join(timeout=timeout)
-        if thread.is_alive():
-            self._stage = _STAGE_STOP_TIMEOUT
-            self._lifecycle_error = "stop_timeout"
-            self._started = False
-            return False  # references retained; never discarded
-        self._thread = None
-        self._started = False
-        self._stage = _STAGE_IDLE
-        return True
 
     def diagnostics(self) -> dict[str, object]:
         """Bounded, content-free lifecycle diagnostics (no payload)."""
         thread = self._thread
+        consumer = self._consumer_thread
         return {
             "stage": self._stage,
             "thread_alive": bool(thread is not None and thread.is_alive()),
+            "consumer_alive": bool(consumer is not None and consumer.is_alive()),
             "queue_ready": self._queue_ready,
+            "pump_heartbeat_age_ms": (
+                int((time.monotonic() - self._last_pump_tick) * 1000)
+                if self._last_pump_tick
+                else None
+            ),
             "hooks": {
                 name: bool(self._hooks.get(name))
                 for name in ("mouse", "keyboard", "foreground", "focus")
             },
+            "generation": self._generation,
             "input_events": self._input_events,
+            "dropped_events": self._dropped_events,
+            "overflowed": self._overflowed,
+            "consumer_failures": self._consumer_failures,
             "cleanup_failures": self._cleanup_failures,
             "callback_failures": self._callback_failures,
             "lifecycle_error": self._lifecycle_error,
+            "healthy": self.healthy(),
         }
 
 

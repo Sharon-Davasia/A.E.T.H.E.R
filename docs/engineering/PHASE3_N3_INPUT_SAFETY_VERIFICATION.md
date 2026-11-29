@@ -27,14 +27,20 @@ corrected conditions, it does not claim a reproduced root cause.
 3. Fresh isolated synthetic storage and synthetic workspace per the
    standing campaign restrictions; no real-user database is opened,
    copied, or inspected.
-4. A **second, independent input path** is available and tested
-   before launch (e.g., a second physical mouse/keyboard or a
-   remote session from another device), so control never depends on
-   the input path under test.
-5. Windows Task Manager is open on a reachable display, sorted to
-   show AETHER/Electron/Python processes, as the external recovery
-   mechanism. The operator has rehearsed ending the AETHER process
-   tree with the secondary input path.
+4. An **external recovery mechanism independent of AETHER's
+   renderer, backend, and the affected input path** is available
+   and tested before launch: control of the machine from a
+   separate device/session (for example, a remote-desktop session
+   from another computer that does not traverse the input path
+   under test). A second mouse on the same Windows desktop is NOT
+   sufficient by itself.
+5. From that independent session, Windows Task Manager (or an
+   equivalent process tool) is open and rehearsed. Before launch,
+   the exact synthetic test process tree is recorded (process IDs
+   plus full executable paths of the AETHER backend/Electron/
+   fixture processes once started). Recovery may terminate ONLY
+   those verified processes - never processes matched by generic
+   name alone, and never unrelated applications.
 6. A hard time bound for the whole procedure (suggested: 20
    minutes), with a named operator and a named reviewer contact.
 7. New bounded evidence directory for this run only; the frozen
@@ -42,44 +48,77 @@ corrected conditions, it does not claim a reproduced root cause.
 
 ## Procedure (bounded, stop-at-first-anomaly)
 
+Diagnostics evidence throughout comes from the read-only tool,
+run from any shell (it never opens a database):
+
+    python tools/windows_input_safety_diagnostic.py <synthetic-workspace-dir>
+
+### Stage A - metadata observation only (no fixture operation)
+
+Proves the low-level monitoring subsystem is NOT installed while
+ordinary opted-in observation runs.
+
 1. **Baseline input check (no AETHER running).** Confirm normal
    mouse/keyboard behavior for 60 seconds, including clicking,
    typing in a neutral application, and window switching.
 2. **Launch, no opt-in.** Start the candidate under the standing
    restrictions. Confirm: observation off, capabilities off, no
    fixture interaction prepared. Repeat the 60-second input check.
-   Any input anomaly: stop the procedure, use Task Manager via the
-   secondary input path, preserve logs, do not retry.
-3. **Metadata opt-in only.** Opt in to metadata observation. This
-   step must not install low-level input hooks. Repeat the input
-   check for 120 seconds across at least two applications,
-   including typing, clicking, dragging, and foreground switching.
-   Any cursor freeze, lost input, or injected input: abort via
-   Task Manager; the run is a failure and ends the procedure.
+   Any input anomaly: stop the procedure, recover externally,
+   preserve logs, do not retry.
+3. **Metadata opt-in only.** Opt in to metadata observation. Run
+   the diagnostic: it must report low-level hooks NOT installed,
+   no hook thread alive, stage other than a running monitoring
+   stage. Repeat the input check for 120 seconds across at least
+   two applications, including typing, clicking, dragging, and
+   foreground switching. Any cursor freeze, lost input, or
+   injected input: abort via the external recovery mechanism; the
+   run is a failure and ends the procedure.
 4. **Opt-out.** Pause/opt out of observation; confirm collection
-   state reports off and input remains normal for 60 seconds.
-5. **Operation-scoped monitoring (only if a future approval
-   explicitly authorizes a fixture operation).** Prepare exactly one
-   approved fixture interaction against the preserved fixture.
-   Monitoring may exist only inside that operation's execution.
-   During it, deliberately move the mouse and type in the fixture
-   window: automation must stop (manual takeover) while the
-   physical input itself remains fully effective. After the
-   operation ends (any outcome), monitoring must be gone: confirm
-   via the backend diagnostics that no activity hooks remain
-   installed and no activity thread is alive, then repeat the
-   60-second input check.
-6. **Shutdown.** Close AETHER normally. Confirm no `electron`,
-   `python`, `pythonw`, or fixture processes remain (Task Manager /
-   process listing). Confirm input normality once more.
+   state reports off, the diagnostic still shows no low-level
+   monitoring, and input remains normal for 60 seconds.
+
+Stage B may only begin if every Stage A step passes.
+
+### Stage B - bounded fixture-operation monitoring (future approval only)
+
+Proves operation-scoped monitoring, takeover behavior, and
+cleanup. Only under a future exact-commit campaign approval that
+explicitly authorizes a fixture operation.
+
+5. **One fixture operation.** Prepare exactly one approved fixture
+   interaction against the preserved fixture. Monitoring may exist
+   only inside that operation's execution: during execution the
+   diagnostic must show the full hook set installed, both threads
+   alive, and a fresh pump heartbeat. Deliberately move the mouse
+   and type in the fixture window: automation must stop (manual
+   takeover) while the physical input itself remains fully
+   effective.
+6. **Post-operation cleanup.** After the operation ends (any
+   outcome), run the diagnostic again: it must report no hooks,
+   no live threads, ``cleanup_unresolved`` false - the cleanup
+   confirmation. Then repeat the 60-second input check.
+7. **Shutdown.** Close AETHER normally. Confirm the recorded
+   synthetic process tree (and nothing else) has exited, via the
+   independent session's process listing. Confirm input normality
+   once more.
 
 ## Cleanup confirmation (required before reporting)
 
 - Process inspection shows no remaining AETHER processes.
-- Activity diagnostics (bounded, content-free) report stage `idle`,
-  no live hook thread, and zero cleanup failures; if any cleanup
-  failure or a retained hook thread is reported, record it as a
-  failure — do not clear it by launching again.
+- The read-only diagnostic tool reports no hooks, no live hook or
+  consumer threads, and ``cleanup_unresolved`` false; if any cleanup
+  failure or retained thread is reported, record it as a failure -
+  do not clear it by launching again.
+- Coverage honesty: the health contract requires installed hooks,
+  live hook/consumer threads, a fresh pump heartbeat, no overflow
+  and no unresolved cleanup. A low-level hook removed silently by
+  Windows after a callback timeout cannot be positively detected
+  from userspace; the design therefore also revalidates health and
+  takeover immediately before dispatch and again before declaring
+  verified success, and treats post-dispatch loss as uncertainty
+  (never success, never replay). Native verification should treat
+  any observed gap against that contract as a failure.
 - No authorization artifact from any prior campaign was used.
 - Evidence kept: candidate SHA, gate outputs, bounded diagnostics
   output, and timestamps. No input content, key codes, coordinates,
