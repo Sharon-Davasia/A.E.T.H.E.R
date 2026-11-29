@@ -56,6 +56,39 @@ def _bound(value: object) -> str:
     return str(value)[:MAX_FIELD_CHARS]
 
 
+class _EnumShellItemsLike(Protocol):
+    """Narrow structural type for pywin32's untyped IEnumIDList.
+
+    Only the single method discovery uses is declared; the real
+    pywin32 object satisfies this implicitly at the Windows-only
+    boundary where it is produced.
+    """
+
+    def Next(self, count: int) -> list[object]: ...
+
+
+class _ShellFolderLike(Protocol):
+    """Narrow structural type for pywin32's untyped IShellFolder.
+
+    Declares only the methods discovery calls, with the pinned
+    b312 contracts (ParseDisplayName returns
+    ``(eaten, pidl, attributes)``). This keeps strict mypy honest
+    on win32 without suppressions: COM references held across the
+    CoInitialize/CoUninitialize lifetime are this type (or None
+    before acquisition / after release), never bare ``object``.
+    """
+
+    def ParseDisplayName(
+        self, hwnd: int, bind_ctx: object, name: str
+    ) -> tuple[int, object, int]: ...
+
+    def BindToObject(self, pidl: object, bind_ctx: object, riid: object) -> _ShellFolderLike: ...
+
+    def EnumObjects(self, hwnd: int, flags: int) -> _EnumShellItemsLike | None: ...
+
+    def GetDisplayNameOf(self, pidl: object, flags: int) -> str: ...
+
+
 class StdlibWindowsDiscoveryProviders:
     """Real read-only providers (Windows only; inert elsewhere)."""
 
@@ -170,9 +203,9 @@ class StdlibWindowsDiscoveryProviders:
         except Exception:
             return [], SourceStatus("apps_folder", "unavailable", "shell_com_unavailable")
         initialized = False
-        desktop: object = None
-        folder: object = None
-        enumerator: object = None
+        desktop: _ShellFolderLike | None = None
+        folder: _ShellFolderLike | None = None
+        enumerator: _EnumShellItemsLike | None = None
         pidl: object = None
         try:  # pragma: no cover - Windows only
             pythoncom.CoInitialize()
