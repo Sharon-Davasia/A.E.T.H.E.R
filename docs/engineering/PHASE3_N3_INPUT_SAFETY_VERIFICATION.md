@@ -64,41 +64,68 @@ python tools/windows_input_safety_watchdog.py supervise ^
 
 Semantics, all executable and regression-tested against fakes:
 
-1. The supervisor writes `<run>.armed` FIRST. The procedure does
-   not proceed until that file exists - it is the arming proof.
-2. It then launches the runtime root and retains its process
-   handle for the whole run. Identity (PID + process creation
-   FILETIME + full image path) is read through that handle.
-3. It polls the process tree and attaches children created after
-   launch, opening and retaining a verified handle per child.
-4. Disarm by creating `<run>.disarm` (any shell) while input is
+1. The CLI is parsed with proper subcommands and an explicit `--`
+   separator: supervisor options are never swallowed into the
+   runtime command, and runtime options after `--` are never
+   parsed as supervisor options. Invalid commands, option-token
+   executables, pre-existing disarm markers, and reused arming
+   (ready) marker destinations are rejected before anything
+   launches (exit code 2 from the CLI).
+2. The deadline starts BEFORE launch. The supervisor writes
+   `<run>.armed`, then creates the runtime root SUSPENDED,
+   assigns it to a supervisor-owned Job Object, and only then
+   resumes it. If containment cannot be established, the launch
+   fails closed - the suspended root is terminated and the
+   runtime never executes. Nested jobs (Windows 8+) mean an
+   Electron/Chromium tree that maintains its own jobs is not
+   forced to change any sandbox/security setting; a platform
+   refusal to assign aborts the run instead of being assumed
+   compatible.
+3. Job membership - not polling - is the containment guarantee:
+   children created by members (including late children a polling
+   sweep has not yet discovered) belong to the job, and breakaway
+   is not permitted by the job's limits. The job is terminated as
+   backstop at fire time. (No kill-on-close limit is set, so
+   disarming never kills the runtime.)
+4. For identity and confirmation, the supervisor retains each
+   process handle. It polls the tree (pointer-width Toolhelp
+   enumeration; enumeration failure is an error, never an empty
+   snapshot) and attaches a child only when the identity read
+   through the child's own retained handle exactly matches the
+   snapshot identity - closing the parent-PID attachment race,
+   so a newly opened unrelated process is never terminated.
+5. Disarm by creating `<run>.disarm` (any shell) while input is
    healthy: the supervisor exits 0 without terminating anything.
-5. If the deadline (finite, positive, at most 14400 s) passes
-   undisposed, it fires: identity is re-read through the SAME
-   retained handle immediately before `TerminateProcess` on that
-   handle, children before parents. PID reuse between verification
-   and termination cannot redirect termination - a handle pins its
-   process object, and a re-verification mismatch refuses
-   termination for that process.
-6. Unknown or inaccessible identity/state is never a confirmed
-   exit. Failed termination, a refused identity, an unknown tree
-   member, or any process not confirmed gone makes the outcome
-   `fired_unconfirmed` and the exit code nonzero. Exit 0 is
-   reserved for `disarmed`, `completed` (all handles confirm
-   exit), and `fired_confirmed`.
+   A pre-existing disarm file is rejected at arm time.
+6. At the deadline (finite, positive, at most 14400 s), identity
+   is re-read through the SAME retained handle immediately before
+   `TerminateProcess` on that handle, children before parents.
+   Because termination is asynchronous, each process must then
+   confirm exit through a bounded `WaitForSingleObject` on that
+   handle; cleanup is confirmed only when every handle confirms
+   exit, no unknown member remains, and the job reports zero
+   active processes. Unknown/inaccessible state, a refused
+   identity, a failed or unconfirmed termination, or an internal
+   supervisor error (which triggers emergency retained-handle
+   recovery, never silent abandonment) yields `fired_unconfirmed`
+   / an unresolved report and a nonzero exit code. Nothing is
+   ever terminated by process name or path alone.
 
-A Windows Job Object supervisor was evaluated and NOT chosen:
-assigning an Electron/Chromium tree (which creates its own job
-objects and breakaway children) to an external job cannot be
-verified compatible from non-native evidence, and a failed or
-escaped assignment would silently defeat containment. The
-retained-handle design needs no job assignment, no administrator
-privileges, and no security changes; its residual limit is
-polling-based child discovery, mitigated by a final discovery
-sweep at fire time and by reporting any unknown remainder as
-unconfirmed failure. Nothing is ever terminated by process name
-or path alone. The manifest `verify` mode remains available as a
-non-effectful targeting check; it is not the arming path.
+## Benign recovery preflight (inspect before any owner execution)
+
+`tools/windows_recovery_preflight.py` is a standalone Windows
+preflight using only harmless Python sleeper processes (with
+`tools/windows_recovery_preflight_target.py`). It never launches
+AETHER, installs input hooks, creates authorization artifacts, or
+opens any AETHER database. It demonstrates, live: correct CLI
+handling of the documented invocation; the arming marker existing
+before process creation; deadline-triggered recovery with no
+operator input; late-created child handling; termination confirmed
+(not merely requested); preservation of an unrelated control
+sleeper; and a truthful nonzero result when cleanup cannot be
+confirmed (fake provider, in-process). It exits 0 only if every
+check passes. Run `python tools/windows_recovery_preflight.py`
+on Windows (`--selftest` runs the CLI/fake checks anywhere).
 
 ## Stage A procedure (bounded, stop-at-first-anomaly)
 

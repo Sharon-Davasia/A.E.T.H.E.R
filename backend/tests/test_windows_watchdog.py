@@ -57,6 +57,9 @@ class FakeHandle:
         self.terminate_calls += 1
         return self._provider.terminate(self._pid)
 
+    def wait_confirmed(self, timeout_seconds: float):  # type: ignore[no-untyped-def]
+        return self._provider.wait_confirmed(self._pid)
+
     def close(self) -> None:
         self.closed = True
 
@@ -75,6 +78,14 @@ class FakeProvider:
         self.launch_exited = False
         self.events: list[str] = []
         self.next_pid = 10
+        self.wait_unconfirmed: set[int] = set()
+        self.terminated: list[int] = []
+        self.containment_active_count: int | None = 0
+        self.containment_terminated = False
+        self.snapshots_error: Exception | None = None
+        self.on_launch = None  # type: ignore[var-annotated]
+        self.ready_probe: Path | None = None
+        self.ready_existed_at_launch: bool | None = None
 
     # -- fixture helpers --
     def add(self, info, parent_pid: int = 0, *, exited: bool = False):  # type: ignore[no-untyped-def]
@@ -85,6 +96,10 @@ class FakeProvider:
     def launch(self, argv: list[str]):  # type: ignore[no-untyped-def]
         self.events.append("launch")
         self.launch_calls.append(list(argv))
+        if self.ready_probe is not None:
+            self.ready_existed_at_launch = self.ready_probe.exists()
+        if self.on_launch is not None:
+            self.on_launch()
         pid = self.next_pid
         info = wd.ProcessInfo(pid=pid, image_path=r"C:\synthetic\python.exe", creation_token="1000")
         return self.add(info, exited=self.launch_exited)
@@ -95,6 +110,8 @@ class FakeProvider:
         return FakeHandle(self, pid)
 
     def snapshots(self):  # type: ignore[no-untyped-def]
+        if self.snapshots_error is not None:
+            raise self.snapshots_error
         return [
             wd.TreeSnapshot(
                 pid=pid,
@@ -121,8 +138,28 @@ class FakeProvider:
     def terminate(self, pid: int) -> bool:
         if pid in self.terminate_fails or pid not in self.processes:
             return False
+        self.terminated.append(pid)
         self.processes[pid]["exited"] = True
         return True
+
+    def wait_confirmed(self, pid: int):  # type: ignore[no-untyped-def]
+        if pid in self.wait_unconfirmed or pid in self.inaccessible:
+            return None
+        if pid not in self.processes:
+            return None
+        return bool(self.processes[pid]["exited"])
+
+    # -- containment (Job Object analogue) --
+    def containment_active(self):  # type: ignore[no-untyped-def]
+        return self.containment_active_count
+
+    def terminate_containment(self) -> bool:
+        self.containment_terminated = True
+        self.containment_active_count = 0
+        return True
+
+    def release_containment(self) -> None:
+        pass
 
 
 def _supervisor(provider: FakeProvider, tmp_path: Path, deadline: float = 0.2):  # type: ignore[no-untyped-def]
@@ -159,13 +196,34 @@ def test_genuine_pre_launch_arming_launches_runtime_itself(tmp_path: Path) -> No
     assert wd.report_exit_code(report) == 0
 
 
-def test_disarm_prevents_any_termination(tmp_path: Path) -> None:
+def test_preexisting_disarm_marker_is_rejected_before_launch(tmp_path: Path) -> None:
+    # W1: a stale/pre-existing disarm marker is unsafe - nothing launches.
     provider = FakeProvider()
     (tmp_path / "run.disarm").write_text("", encoding="utf-8")
     supervisor = _supervisor(provider, tmp_path, deadline=5)
+    with pytest.raises(ValueError):
+        supervisor.run(["python", "runtime.py"])
+    assert provider.launch_calls == []
+    assert provider.terminated == []
+
+
+def test_preexisting_ready_marker_is_rejected_before_launch(tmp_path: Path) -> None:
+    provider = FakeProvider()
+    (tmp_path / "run.armed").write_text("stale", encoding="utf-8")
+    supervisor = _supervisor(provider, tmp_path, deadline=5)
+    with pytest.raises(ValueError):
+        supervisor.run(["python", "runtime.py"])
+    assert provider.launch_calls == []
+
+
+def test_disarm_during_run_prevents_any_termination(tmp_path: Path) -> None:
+    provider = FakeProvider()
+    supervisor = _supervisor(provider, tmp_path, deadline=5)
+    provider.on_launch = lambda: (tmp_path / "run.disarm").write_text("", encoding="utf-8")
     report = supervisor.run(["python", "runtime.py"])
     assert report["outcome"] == "disarmed"
     assert provider.processes[10]["exited"] is False  # type: ignore[index]
+    assert provider.terminated == []
 
 
 def test_pid_reuse_at_termination_boundary_is_refused(tmp_path: Path) -> None:
@@ -253,3 +311,309 @@ def test_manifest_validation_rejects_malformed(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert wd.load_manifest(good)[0].pid == 42
+
+
+# ---------------------------------------------------------------- W1 CLI
+
+
+def test_cli_supervise_parses_options_and_command(tmp_path: Path) -> None:
+    request = wd.parse_cli(
+        [
+            "supervise",
+            "--deadline-seconds",
+            "12.5",
+            "--disarm-file",
+            str(tmp_path / "a.disarm"),
+            "--ready-file",
+            str(tmp_path / "a.armed"),
+            "--",
+            "python",
+            "runtime.py",
+            "--runtime-flag",
+            "value",
+        ]
+    )
+    assert request.mode == "supervise"
+    assert request.deadline_seconds == 12.5
+    assert request.disarm_file == tmp_path / "a.disarm"
+    assert request.ready_file == tmp_path / "a.armed"
+    # Supervisor options are NOT swallowed into the command, and
+    # runtime options after -- are NOT parsed as supervisor options.
+    assert request.command == ("python", "runtime.py", "--runtime-flag", "value")
+
+
+def test_cli_verify_and_run_parse(tmp_path: Path) -> None:
+    manifest = tmp_path / "m.json"
+    for mode in ("verify", "run"):
+        request = wd.parse_cli([mode, "--manifest", str(manifest), "--deadline-seconds", "30"])
+        assert request.mode == mode
+        assert request.manifest == manifest
+        assert request.deadline_seconds == 30.0
+
+
+def test_cli_rejects_invalid_supervise_requests(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):  # no '--' separator
+        wd.parse_cli(["supervise", "--deadline-seconds", "5", "python", "x.py"])
+    with pytest.raises(SystemExit):  # empty runtime command
+        wd.parse_cli(["supervise", "--", "--deadline-seconds", "5"])
+    with pytest.raises(SystemExit):  # option token as the executable
+        wd.parse_cli(["supervise", "--", "--python"])
+    with pytest.raises(SystemExit):  # unbounded deadline
+        wd.parse_cli(["supervise", "--deadline-seconds", "99999", "--", "python", "x.py"])
+    stale = tmp_path / "stale.disarm"
+    stale.write_text("", encoding="utf-8")
+    with pytest.raises(SystemExit):  # pre-existing disarm marker
+        wd.parse_cli(["supervise", "--disarm-file", str(stale), "--", "python", "x.py"])
+    armed = tmp_path / "stale.armed"
+    armed.write_text("", encoding="utf-8")
+    with pytest.raises(SystemExit):  # reused arming-marker destination
+        wd.parse_cli(
+            [
+                "supervise",
+                "--disarm-file",
+                str(tmp_path / "d"),
+                "--ready-file",
+                str(armed),
+                "--",
+                "python",
+                "x.py",
+            ]
+        )
+
+
+def test_main_supervise_verify_and_run_with_fake_provider(tmp_path: Path) -> None:
+    # supervise: the actual CLI entry point, supervisor-launched root.
+    provider = FakeProvider()
+    provider.launch_exited = True
+    provider.ready_probe = tmp_path / "m.armed"
+    code = wd.main(
+        [
+            "supervise",
+            "--deadline-seconds",
+            "5",
+            "--disarm-file",
+            str(tmp_path / "m.disarm"),
+            "--ready-file",
+            str(tmp_path / "m.armed"),
+            "--",
+            "python",
+            "runtime.py",
+        ],
+        provider=provider,
+    )
+    assert code == 0
+    assert provider.launch_calls == [["python", "runtime.py"]]
+    assert provider.ready_existed_at_launch is True
+
+    # verify: non-effectful; run: retained-handle deadline recovery.
+    provider2 = FakeProvider()
+    provider2.add(ROOT_INFO)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "processes": [
+                    {
+                        "pid": 10,
+                        "image_path": ROOT_INFO.image_path,
+                        "creation_token": ROOT_INFO.creation_token,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert wd.main(["verify", "--manifest", str(manifest)], provider=provider2) == 0
+    assert provider2.terminated == []
+    code = wd.main(
+        [
+            "run",
+            "--manifest",
+            str(manifest),
+            "--deadline-seconds",
+            "0.2",
+            "--disarm-file",
+            str(tmp_path / "r.disarm"),
+        ],
+        provider=provider2,
+    )
+    assert code == 0
+    assert provider2.terminated == [10]
+    # Pre-existing disarm marker at the CLI: refused, exit 2.
+    stale_disarm = tmp_path / "stale.disarm"
+    stale_disarm.write_text("", encoding="utf-8")
+    assert (
+        wd.main(
+            [
+                "run",
+                "--manifest",
+                str(manifest),
+                "--disarm-file",
+                str(stale_disarm),
+            ],
+            provider=provider2,
+        )
+        == 2
+    )
+
+
+# ---------------------------------------------------------------- W2 ABI
+
+
+def test_enumeration_error_contract() -> None:
+    assert wd.enumeration_step(True, 0) == "entry"
+    assert wd.enumeration_step(False, wd.ERROR_NO_MORE_FILES) == "done"
+    assert wd.enumeration_step(False, 5) == "error"
+    assert wd.handle_is_invalid(0)
+    assert wd.handle_is_invalid(wd.invalid_handle_value())
+    assert not wd.handle_is_invalid(1234)
+
+
+class _FakeKernel32:
+    def __init__(self, *, snapshot: int = 4321, first_error: int = 0) -> None:
+        self._snapshot = snapshot
+        self._first_error = first_error
+        self.closed: list[int] = []
+        self.last_error = 0
+
+    def last_error_code(self) -> int:
+        return self.last_error
+
+    def CreateToolhelp32Snapshot(self, _flags: int, _pid: int) -> int:
+        return self._snapshot
+
+    def Process32FirstW(self, _snap: int, entry_ptr: object) -> int:
+        import ctypes as _ctypes
+
+        if self._first_error:
+            self.last_error = self._first_error
+            return 0
+        entry = _ctypes.cast(entry_ptr, _ctypes.POINTER(wd._ProcessEntry32W)).contents
+        entry.th32ProcessID = 77
+        entry.th32ParentProcessID = 10
+        return 1
+
+    def Process32NextW(self, _snap: int, _entry_ptr: object) -> int:
+        self.last_error = wd.ERROR_NO_MORE_FILES
+        return 0
+
+    def OpenProcess(self, _a: int, _b: int, _pid: int) -> int:
+        return 0
+
+    def CloseHandle(self, handle: int) -> int:
+        self.closed.append(handle)
+        return 1
+
+
+def _windows_provider_with_kernel(kernel: _FakeKernel32):  # type: ignore[no-untyped-def]
+    import ctypes as _ctypes
+
+    provider = object.__new__(wd.WindowsProcessProvider)
+    provider._kernel32 = kernel  # type: ignore[attr-defined]
+    provider._ctypes = _ctypes  # type: ignore[attr-defined]
+    provider._job = 0  # type: ignore[attr-defined]
+    return provider
+
+
+def test_snapshot_invalid_handle_raises_not_empty() -> None:
+    provider = _windows_provider_with_kernel(_FakeKernel32(snapshot=wd.invalid_handle_value()))
+    with pytest.raises(wd.EnumerationError):
+        provider.snapshots()
+
+
+def test_snapshot_enumeration_failure_raises_not_empty() -> None:
+    provider = _windows_provider_with_kernel(_FakeKernel32(first_error=5))
+    with pytest.raises(wd.EnumerationError):
+        provider.snapshots()
+
+
+def test_snapshot_clean_completion_and_entries() -> None:
+    provider = _windows_provider_with_kernel(_FakeKernel32(first_error=0))
+    snapshots = provider.snapshots()
+    assert [(s.pid, s.parent_pid) for s in snapshots] == [(77, 10)]
+    empty = _windows_provider_with_kernel(_FakeKernel32(first_error=wd.ERROR_NO_MORE_FILES))
+    assert empty.snapshots() == []
+
+
+# ---------------------------------------------------------------- W3 waits
+
+
+def test_unconfirmed_wait_is_not_reported_as_cleanup(tmp_path: Path) -> None:
+    provider = FakeProvider()
+    supervisor = _supervisor(provider, tmp_path)
+    root = provider.add(ROOT_INFO)
+    assert supervisor._track(root) is True
+    provider.wait_unconfirmed.add(10)  # termination requested, never confirmed
+    report = supervisor.fire()
+    assert report["terminated"] == [10]
+    assert report["outcome"] == "fired_unconfirmed"
+    assert 10 in report["unconfirmed"]  # type: ignore[operator]
+    assert wd.report_exit_code(report) != 0
+
+
+def test_deadline_starts_before_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(wd.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(wd.time, "sleep", lambda _s: None)
+    provider = FakeProvider()
+    provider.on_launch = lambda: clock.__setitem__("now", clock["now"] + 10.0)
+    supervisor = _supervisor(provider, tmp_path, deadline=0.2)
+    report = supervisor.run(["python", "runtime.py"])
+    # Launch itself consumed the deadline: recovery fires immediately.
+    assert report["outcome"] == "fired_confirmed"
+    assert provider.terminated == [10]
+
+
+def test_supervisor_error_recovers_and_reports_unresolved(tmp_path: Path) -> None:
+    provider = FakeProvider()
+    provider.snapshots_error = RuntimeError("enumeration blew up")
+    supervisor = _supervisor(provider, tmp_path, deadline=5)
+    report = supervisor.run(["python", "runtime.py"])
+    assert report["outcome"] == "supervisor_error"
+    assert provider.processes[10]["exited"] is True  # emergency recovery ran
+    assert wd.report_exit_code(report) != 0
+
+
+# ---------------------------------------------------------------- W4 membership
+
+
+def test_child_attachment_requires_snapshot_identity_match(tmp_path: Path) -> None:
+    provider = FakeProvider()
+    supervisor = _supervisor(provider, tmp_path)
+    root = provider.add(ROOT_INFO)
+    assert supervisor._track(root) is True
+    provider.add(CHILD_INFO, parent_pid=10)
+    # The opened child's identity does NOT match the snapshot
+    # identity (PID reused between enumeration and open): it must
+    # never be attached and never terminated.
+    provider.describe_override[11] = wd.ProcessInfo(
+        pid=11, image_path=r"C:\other\unrelated.exe", creation_token="9999"
+    )
+    report = supervisor.fire()
+    assert provider.processes[11]["exited"] is False
+    assert 11 not in provider.terminated
+    assert 11 in report["unconfirmed"]  # type: ignore[operator]
+    assert report["outcome"] == "fired_unconfirmed"
+
+
+def test_containment_backstop_covers_undiscovered_processes(tmp_path: Path) -> None:
+    provider = FakeProvider()
+    supervisor = _supervisor(provider, tmp_path)
+    root = provider.add(ROOT_INFO)
+    assert supervisor._track(root) is True
+    provider.containment_active_count = 1  # a descendant polling never saw
+    report = supervisor.fire()
+    assert provider.containment_terminated is True
+    assert report["containment_terminated"] is True
+    assert report["outcome"] == "fired_confirmed"
+
+
+def test_containment_unknown_is_unconfirmed(tmp_path: Path) -> None:
+    provider = FakeProvider()
+    supervisor = _supervisor(provider, tmp_path)
+    root = provider.add(ROOT_INFO)
+    assert supervisor._track(root) is True
+    provider.containment_active_count = None  # job accounting unreadable
+    report = supervisor.fire()
+    assert report["outcome"] == "fired_unconfirmed"
+    assert wd.report_exit_code(report) != 0

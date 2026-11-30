@@ -9,51 +9,57 @@ the supervisor itself launches the runtime root:
         --deadline-seconds 600 --disarm-file run.disarm \
         --ready-file run.armed -- <runtime command...>
 
-The supervisor writes the ready file first (that file is the
-arming proof the procedure waits for), then launches the root
-process and RETAINS its process handle. It polls for child
-processes of the tracked tree - including children created after
-launch - opens each one, verifies its exact process-instance
-identity (PID + process creation FILETIME + full image path)
-through the retained handle, and keeps that handle. At the
-deadline it terminates ONLY through retained, re-verified handles:
-identity is re-read through the same handle immediately before
-termination, so PID reuse between verification and termination
-cannot redirect termination to an unrelated process. A process
-whose identity is inaccessible or no longer matches is never
-terminated and is reported as unconfirmed - unknown state is never
-reported as a confirmed exit. Failed termination or any
-unconfirmed cleanup yields a nonzero exit code.
+Containment model (W4): on Windows the runtime root is created
+SUSPENDED, assigned to a supervisor-owned Job Object, and only
+then resumed. Processes created by a job member belong to the job
+unless they break away; breakaway is not permitted by this job's
+limits, so descendants - including children created after launch
+and children a polling sweep has not yet discovered - are
+contained from creation. If the assignment fails (for example an
+incompatible pre-existing job arrangement), launch fails closed:
+the suspended root is terminated and the runtime never runs.
+Nested jobs are supported on Windows 8+; no Electron/Chromium
+sandbox or security setting is changed. Electron compatibility is
+therefore not assumed either way - an assignment the platform
+refuses aborts the run before anything executes.
 
-Why not a Windows Job Object: containing the tree in an external
-job from creation would require assigning the runtime root (and,
-in the desktop case, an Electron/Chromium process tree that
-creates its own job objects and breakaway children) to the
-supervisor's job. That compatibility cannot be verified from the
-available non-native evidence, and a job assignment failure or a
-breakaway child would silently defeat containment. The retained-
-handle supervisor needs no job assignment, no administrator
-privileges, and no Windows security changes; its residual limit
-is polling-based child discovery, mitigated by a final discovery
-sweep at fire time and by reporting any undiscovered/unknown
-remainder as unconfirmed failure rather than success.
+Containment is the backstop, not the confirmation mechanism. The
+supervisor also polls the process tree, attaches children only
+when the identity read through the child's own retained handle
+exactly matches the snapshot identity (closing the parent-PID
+attachment race), and terminates through retained handles:
+identity is re-read through the SAME handle immediately before
+termination (PID reuse cannot redirect it), and `TerminateProcess`
+- which is asynchronous - is confirmed with a bounded
+`WaitForSingleObject` on that same handle. Termination is never
+reported as cleanup merely because it was requested. At fire time
+the job is also terminated as the containment backstop, and
+cleanup is confirmed only when every retained handle confirms
+exit, no unknown tree member remains, and the job reports no
+active processes. Any failure or unknown yields a nonzero exit
+code. The deadline starts BEFORE the runtime is launched, and an
+internal supervisor error after launch triggers emergency
+retained-handle recovery and an unresolved report - a running
+runtime is never silently abandoned.
 
-The manifest ``verify`` mode remains available as a non-effectful
-targeting check for already-registered process identities; it
-terminates nothing. Manifest ``run`` mode is retained for
-completeness and uses the same retained-handle termination path,
-but the Stage A procedure uses ``supervise`` because only it can
-be armed before the runtime exists.
+The manifest ``verify`` mode remains a non-effectful targeting
+check for already-registered process identities; it terminates
+nothing. Manifest ``run`` mode uses the same retained-handle
+termination path, but the Stage A procedure uses ``supervise``.
 
 Deadlines are finite, positive, and bounded by
-MAX_DEADLINE_SECONDS. Disarming is creating the disarm file (from
-any shell the operator can still use). The supervisor never opens
-any AETHER storage or database.
+MAX_DEADLINE_SECONDS. Pre-existing disarm or ready (arming)
+markers are rejected before anything launches: a stale marker is
+an unsafe, reused destination. Disarming during a run is creating
+the disarm file from any shell the operator can still use. The
+supervisor never opens any AETHER storage or database and makes
+no Windows security changes.
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
 import sys
@@ -64,6 +70,16 @@ from typing import Protocol
 
 MAX_DEADLINE_SECONDS = 14_400.0  # never longer than the 4h authorization ceiling
 MIN_POLL_SECONDS = 0.05
+CONFIRM_TIMEOUT_SECONDS = 5.0
+ERROR_NO_MORE_FILES = 18
+
+
+class EnumerationError(RuntimeError):
+    """Process enumeration failed; never an empty successful snapshot."""
+
+
+class ContainmentError(RuntimeError):
+    """Job Object containment could not be established pre-launch."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,8 +106,9 @@ class TreeSnapshot:
 
 
 class ProcessHandle(Protocol):
-    """A retained OS process handle: identity and termination are
-    bound to the exact process object the handle was opened for."""
+    """A retained OS process handle: identity, termination, and
+    exit confirmation are bound to the exact process object the
+    handle was opened for."""
 
     @property
     def pid(self) -> int: ...
@@ -105,6 +122,11 @@ class ProcessHandle(Protocol):
         ...
 
     def terminate(self) -> bool: ...
+
+    def wait_confirmed(self, timeout_seconds: float) -> bool | None:
+        """Bounded wait THROUGH this handle: True only when the
+        process object is confirmed exited; None = unknown."""
+        ...
 
     def close(self) -> None: ...
 
@@ -138,6 +160,40 @@ def identity_matches(expected: ProcessInfo, actual: ProcessInfo | None) -> bool:
         and actual.creation_token == expected.creation_token
         and _normalize_path(actual.image_path) == _normalize_path(expected.image_path)
     )
+
+
+def invalid_handle_value() -> int:
+    """INVALID_HANDLE_VALUE in pointer-width representation."""
+    return int(ctypes.c_void_p(-1).value or 0)
+
+
+def handle_is_invalid(value: int) -> bool:
+    return value == 0 or value == invalid_handle_value()
+
+
+def last_error_code(kernel32: object) -> int:
+    """Win32 last-error for an enumeration step. The production
+    kernel32 (loaded with use_last_error=True) reports through
+    ctypes.get_last_error(); test doubles expose last_error_code
+    directly."""
+    probe = getattr(kernel32, "last_error_code", None)
+    if callable(probe):
+        return int(probe())
+    get_last_error = getattr(ctypes, "get_last_error", None)
+    if get_last_error is None:
+        raise EnumerationError("Win32 last-error API unavailable")
+    return int(get_last_error())
+
+
+def enumeration_step(ok: bool, last_error: int) -> str:
+    """Documented Toolhelp iteration contract: a step succeeds with
+    an entry, ends cleanly only on ERROR_NO_MORE_FILES, and any
+    other failure is an enumeration error - never an empty success."""
+    if ok:
+        return "entry"
+    if last_error == ERROR_NO_MORE_FILES:
+        return "done"
+    return "error"
 
 
 def load_manifest(path: Path) -> list[ManifestEntry]:
@@ -205,9 +261,9 @@ class _Tracked:
 class Supervisor:
     """Dead-man supervisor over one launched synthetic process tree.
 
-    Armed before the runtime exists: ``run`` writes the ready file
-    and only then launches the root through the provider, retaining
-    the root handle for the whole run.
+    Armed before the runtime exists: ``run`` starts the deadline,
+    writes the ready file, and only then launches the root through
+    the provider, retaining the root handle for the whole run.
     """
 
     provider: ProcessProvider
@@ -237,9 +293,13 @@ class Supervisor:
     def discover_children(self) -> None:
         """Attach late-created children of any tracked process.
 
-        Children are opened and identity-verified through their own
-        retained handles. A child whose identity is inaccessible is
-        recorded as unknown - never as absent or exited.
+        Membership is validated per process INSTANCE: the identity
+        read through the newly opened child's own retained handle
+        must exactly match the identity in the enumeration snapshot
+        (same PID, creation token, and full image path). A snapshot
+        entry whose PID was reused before the handle was opened, an
+        inaccessible identity, or any mismatch is never attached
+        and never terminated - it is recorded unknown.
         """
         known = set(self._tracked) | self._unknown_pids
         for snapshot in self.provider.snapshots():
@@ -250,8 +310,20 @@ class Supervisor:
                 self._unknown_pids.add(snapshot.pid)
                 continue
             parent = self._tracked[snapshot.parent_pid]
-            if not self._track(handle, depth=parent.depth + 1):
+            opened = handle.describe()
+            if (
+                snapshot.info is None
+                or opened is None
+                or opened.pid != snapshot.pid
+                or not identity_matches(snapshot.info, opened)
+            ):
+                self._unknown_pids.add(snapshot.pid)
                 handle.close()
+                continue
+            self._tracked[snapshot.pid] = _Tracked(
+                handle=handle, info=opened, depth=parent.depth + 1
+            )
+            self._unknown_pids.discard(snapshot.pid)
             known.add(snapshot.pid)
 
     def _tree_exited(self) -> bool | None:
@@ -266,77 +338,140 @@ class Supervisor:
                 return False
         return None if unknown else True
 
+    def _containment_active(self) -> int | None:
+        probe = getattr(self.provider, "containment_active", None)
+        if probe is None:
+            return 0  # provider has no containment layer to account for
+        result = probe()
+        return int(result) if isinstance(result, int) else None
+
     # -- termination --------------------------------------------------
 
-    def fire(self) -> dict[str, object]:
-        """Terminate the tracked tree through retained handles only.
+    def fire(self, *, discover: bool = True) -> dict[str, object]:
+        """Terminate the tracked tree, confirmed through handles.
 
         Identity is re-read through the SAME retained handle
         immediately before termination; a mismatch or inaccessible
-        identity refuses termination for that process. Children are
-        terminated before parents. Anything not confirmed gone -
-        failed terminate, refused identity, unknown member - makes
-        the outcome unconfirmed.
+        identity refuses termination for that process. Because
+        termination is asynchronous, each terminated process must
+        then confirm exit through a bounded wait on that handle,
+        and the Job Object containment (when present) is terminated
+        as backstop and must report zero active processes. Anything
+        not confirmed gone - failed terminate, unconfirmed wait,
+        refused identity, unknown member, active containment -
+        makes the outcome unconfirmed.
         """
-        self.discover_children()  # final sweep for late children
+        if discover:
+            self.discover_children()  # final sweep for late children
         terminated: list[int] = []
+        confirmed_gone: list[int] = []
         refused: list[int] = []
         failed: list[int] = []
+        unconfirmed: set[int] = set(self._unknown_pids)
         for pid, tracked in sorted(
             self._tracked.items(), key=lambda item: item[1].depth, reverse=True
         ):
             if tracked.handle.has_exited() is True:
+                confirmed_gone.append(pid)
                 continue
             if not identity_matches(tracked.info, tracked.handle.describe()):
                 refused.append(pid)  # never terminate an unverified instance
+                unconfirmed.add(pid)
                 continue
-            if tracked.handle.terminate():
-                terminated.append(pid)
-            else:
+            if not tracked.handle.terminate():
                 failed.append(pid)
-        unconfirmed: list[int] = sorted(self._unknown_pids)
-        for pid, tracked in self._tracked.items():
-            if tracked.handle.has_exited() is not True:
-                unconfirmed.append(pid)
-        confirmed = not refused and not failed and not unconfirmed
+                unconfirmed.add(pid)
+                continue
+            terminated.append(pid)
+            # TerminateProcess is asynchronous: confirm through the
+            # same retained handle with a bounded wait.
+            if tracked.handle.wait_confirmed(CONFIRM_TIMEOUT_SECONDS) is True:
+                confirmed_gone.append(pid)
+            else:
+                unconfirmed.add(pid)
+        containment_terminated = False
+        active = self._containment_active()
+        if active is None:
+            unconfirmed.update(self._tracked)
+        elif active > 0:
+            terminator = getattr(self.provider, "terminate_containment", None)
+            if terminator is not None and terminator():
+                containment_terminated = True
+                deadline = time.monotonic() + CONFIRM_TIMEOUT_SECONDS
+                while time.monotonic() < deadline:
+                    active = self._containment_active()
+                    if active == 0:
+                        break
+                    time.sleep(MIN_POLL_SECONDS)
+            if self._containment_active() != 0:
+                unconfirmed.update(self._tracked)
+        confirmed = (
+            not refused
+            and not failed
+            and not unconfirmed
+            and len(confirmed_gone) == len(self._tracked)
+        )
         return {
             "outcome": "fired_confirmed" if confirmed else "fired_unconfirmed",
             "terminated": terminated,
+            "confirmed_gone": sorted(confirmed_gone),
             "refused_identity": refused,
             "failed": failed,
-            "unconfirmed": sorted(set(unconfirmed)),
+            "unconfirmed": sorted(unconfirmed),
+            "containment_terminated": containment_terminated,
+        }
+
+    def _emergency_recovery(self) -> dict[str, object]:
+        """Best-effort retained-handle recovery after an internal
+        error: a running synthetic runtime is never silently
+        abandoned without an unresolved report."""
+        try:
+            report = self.fire(discover=False)
+        except Exception:  # noqa: BLE001 - report unresolved, never hide it
+            return {"terminated": [], "unconfirmed": sorted(self._tracked)}
+        return {
+            "terminated": report.get("terminated", []),
+            "unconfirmed": report.get("unconfirmed", sorted(self._tracked)),
         }
 
     def close(self) -> None:
         for tracked in self._tracked.values():
             tracked.handle.close()
         self._tracked.clear()
+        release = getattr(self.provider, "release_containment", None)
+        if release is not None:
+            release()  # closing the job handle never kills members
 
     # -- main loop ----------------------------------------------------
 
     def run(self, argv: list[str]) -> dict[str, object]:
-        if not argv:
-            raise ValueError("supervisor requires a runtime command")
-        # Genuine pre-launch arming: the ready marker exists BEFORE
-        # the controlled runtime is launched, and this same process
-        # performs the launch - no already-running identities are
-        # needed from the operator.
-        if self.ready_file is not None:
-            self.ready_file.write_text("armed\n", encoding="utf-8")
-        root = self.provider.launch(list(argv))
-        if not self._track(root):
-            # The root handle itself pins the process we just
-            # created, but its identity is unverifiable: terminate
-            # through that handle and report unconfirmed.
-            root.terminate()
-            self.close()
-            return {
-                "outcome": "launch_identity_unknown",
-                "terminated": [],
-                "unconfirmed": [root.pid],
-            }
+        validate_supervise_request(
+            command=list(argv),
+            disarm_file=self.disarm_file,
+            ready_file=self.ready_file,
+        )
+        # The deadline starts BEFORE the runtime is launched (and
+        # before arming completes), so launch time is bounded too.
         started = time.monotonic()
+        launched = False
         try:
+            # Genuine pre-launch arming: the ready marker exists
+            # before the controlled runtime is launched.
+            if self.ready_file is not None:
+                self.ready_file.write_text("armed\n", encoding="utf-8")
+            root = self.provider.launch(list(argv))
+            launched = True
+            if not self._track(root):
+                # The root handle pins the process we just created,
+                # but its identity is unverifiable: terminate through
+                # that handle and report unconfirmed.
+                root.terminate()
+                root.wait_confirmed(CONFIRM_TIMEOUT_SECONDS)
+                return {
+                    "outcome": "launch_identity_unknown",
+                    "terminated": [],
+                    "unconfirmed": [root.pid],
+                }
             while True:
                 if self.disarm_file.exists():
                     return {"outcome": "disarmed", "terminated": []}
@@ -346,8 +481,44 @@ class Supervisor:
                 if time.monotonic() - started >= self.deadline_seconds:
                     return self.fire()
                 time.sleep(self.poll_seconds)
+        except Exception as exc:  # noqa: BLE001 - recovery must not be silent
+            if not launched:
+                return {
+                    "outcome": "launch_failed",
+                    "error": type(exc).__name__,
+                    "terminated": [],
+                    "unconfirmed": [],
+                }
+            recovery = self._emergency_recovery()
+            return {
+                "outcome": "supervisor_error",
+                "error": type(exc).__name__,
+                **recovery,
+            }
         finally:
             self.close()
+
+
+def validate_supervise_request(
+    *,
+    command: list[str],
+    disarm_file: Path,
+    ready_file: Path | None,
+) -> None:
+    """Reject unsafe supervise requests BEFORE launching anything."""
+    if not command or any(not isinstance(token, str) or not token for token in command):
+        raise ValueError("supervisor requires a non-empty runtime command")
+    if command[0].startswith("-"):
+        raise ValueError("runtime executable must not be an option token")
+    if Path(disarm_file).exists():
+        raise ValueError("disarm marker already exists; refusing to arm")
+    if ready_file is not None:
+        if Path(ready_file).exists():
+            raise ValueError(
+                "ready marker already exists; refusing a reused destination"
+            )
+        if Path(ready_file).resolve() == Path(disarm_file).resolve():
+            raise ValueError("ready and disarm markers must be distinct files")
 
 
 @dataclass(slots=True)
@@ -374,12 +545,15 @@ class ManifestWatchdog:
         return decide_targets(self.entries, current)
 
     def run(self) -> dict[str, object]:
+        if Path(self.disarm_file).exists():
+            raise ValueError("disarm marker already exists; refusing to arm")
         supervisor = Supervisor(
             provider=self.provider,
             deadline_seconds=self.deadline_seconds,
             disarm_file=self.disarm_file,
             poll_seconds=self.poll_seconds,
         )
+        started = time.monotonic()
         matched = {target.pid: target for target in self.verify()}
         for entry in self.entries:
             if entry.pid not in matched:
@@ -398,7 +572,6 @@ class ManifestWatchdog:
             else:
                 supervisor._unknown_pids.add(entry.pid)
                 handle.close()
-        started = time.monotonic()
         try:
             while True:
                 if self.disarm_file.exists():
@@ -423,6 +596,21 @@ def report_exit_code(report: dict[str, object]) -> int:
     )
 
 
+class _ProcessEntry32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_uint),
+        ("cntUsage", ctypes.c_uint),
+        ("th32ProcessID", ctypes.c_uint),
+        ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+        ("th32ModuleID", ctypes.c_uint),
+        ("cntThreads", ctypes.c_uint),
+        ("th32ParentProcessID", ctypes.c_uint),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", ctypes.c_uint),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
 class _WindowsHandle:  # pragma: no cover - exercised only on Windows
     def __init__(
         self, kernel32: object, ctypes_mod: object, pid: int, handle: int
@@ -437,21 +625,21 @@ class _WindowsHandle:  # pragma: no cover - exercised only on Windows
         return self._pid
 
     def describe(self) -> ProcessInfo | None:
-        ctypes = self._ctypes
-        creation = ctypes.c_ulonglong(0)
-        other = ctypes.c_ulonglong(0)
+        ctypes_mod = self._ctypes
+        creation = ctypes_mod.c_ulonglong(0)
+        other = ctypes_mod.c_ulonglong(0)
         if not self._kernel32.GetProcessTimes(  # type: ignore[attr-defined]
             self._handle,
-            ctypes.byref(creation),
-            ctypes.byref(other),
-            ctypes.byref(other),
-            ctypes.byref(other),
+            ctypes_mod.byref(creation),
+            ctypes_mod.byref(other),
+            ctypes_mod.byref(other),
+            ctypes_mod.byref(other),
         ):
             return None
-        buffer = ctypes.create_unicode_buffer(1024)
-        size = ctypes.c_uint(len(buffer))
+        buffer = ctypes_mod.create_unicode_buffer(1024)
+        size = ctypes_mod.c_uint(len(buffer))
         if not self._kernel32.QueryFullProcessImageNameW(  # type: ignore[attr-defined]
-            self._handle, 0, buffer, ctypes.byref(size)
+            self._handle, 0, buffer, ctypes_mod.byref(size)
         ):
             return None
         return ProcessInfo(
@@ -459,14 +647,31 @@ class _WindowsHandle:  # pragma: no cover - exercised only on Windows
         )
 
     def has_exited(self) -> bool | None:
-        ctypes = self._ctypes
-        code = ctypes.c_uint(0)
-        if not self._kernel32.GetExitCodeProcess(self._handle, ctypes.byref(code)):  # type: ignore[attr-defined]
+        ctypes_mod = self._ctypes
+        code = ctypes_mod.c_uint(0)
+        if not self._kernel32.GetExitCodeProcess(  # type: ignore[attr-defined]
+            self._handle, ctypes_mod.byref(code)
+        ):
             return None
         return code.value != 259  # STILL_ACTIVE
 
     def terminate(self) -> bool:
         return bool(self._kernel32.TerminateProcess(self._handle, 1))  # type: ignore[attr-defined]
+
+    def wait_confirmed(self, timeout_seconds: float) -> bool | None:
+        """Bounded WaitForSingleObject on THIS retained handle."""
+        WAIT_OBJECT_0 = 0
+        WAIT_TIMEOUT = 0x00000102
+        WAIT_FAILED = 0xFFFFFFFF
+        timeout_ms = max(0, int(timeout_seconds * 1000))
+        result = int(self._kernel32.WaitForSingleObject(self._handle, timeout_ms))  # type: ignore[attr-defined]
+        if result == WAIT_OBJECT_0:
+            return True
+        if result == WAIT_TIMEOUT:
+            return False
+        if result == WAIT_FAILED:
+            return None
+        return None
 
     def close(self) -> None:
         if self._handle:
@@ -475,15 +680,15 @@ class _WindowsHandle:  # pragma: no cover - exercised only on Windows
 
 
 class WindowsProcessProvider:  # pragma: no cover - exercised only on Windows
-    """Real provider: retained Win32 handles + Toolhelp tree walks."""
+    """Real provider: Job Object containment, retained Win32 handles
+    created suspended/assigned/resumed, and Toolhelp tree walks."""
 
     def __init__(self) -> None:
         if sys.platform != "win32":
             raise RuntimeError("watchdog process provider requires Windows")
-        import ctypes
-
-        self._ctypes = ctypes
-        kernel32 = ctypes.windll.kernel32
+        ctypes_mod = ctypes
+        self._ctypes = ctypes_mod
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.OpenProcess.restype = ctypes.c_void_p
         kernel32.OpenProcess.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_uint]
         kernel32.CloseHandle.restype = ctypes.c_int
@@ -510,64 +715,277 @@ class WindowsProcessProvider:  # pragma: no cover - exercised only on Windows
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_uint),
         ]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
         kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
         kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint, ctypes.c_uint]
+        # Pointer-width Toolhelp iteration signatures (W2).
+        kernel32.Process32FirstW.restype = ctypes.c_int
+        kernel32.Process32FirstW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_ProcessEntry32W),
+        ]
+        kernel32.Process32NextW.restype = ctypes.c_int
+        kernel32.Process32NextW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_ProcessEntry32W),
+        ]
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        kernel32.SetInformationJobObject.restype = ctypes.c_int
+        kernel32.SetInformationJobObject.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+        ]
+        kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+        kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.TerminateJobObject.restype = ctypes.c_int
+        kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        kernel32.QueryInformationJobObject.restype = ctypes.c_int
+        kernel32.QueryInformationJobObject.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        kernel32.CreateProcessW.restype = ctypes.c_int
+        kernel32.CreateProcessW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        kernel32.ResumeThread.restype = ctypes.c_uint
+        kernel32.ResumeThread.argtypes = [ctypes.c_void_p]
         self._kernel32 = kernel32
-        self._launched: list[object] = []
+        self._job: int = 0
+
+    # -- containment (Job Object) ------------------------------------
+
+    def _create_job(self) -> int:
+        ctypes_mod = self._ctypes
+        kernel32 = self._kernel32
+
+        class _BasicLimit(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", ctypes.c_uint),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint),
+                ("Affinity", ctypes.POINTER(ctypes.c_ulong)),
+                ("PriorityClass", ctypes.c_uint),
+                ("SchedulingClass", ctypes.c_uint),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_ulonglong),
+                ("WriteOperationCount", ctypes.c_ulonglong),
+                ("OtherOperationCount", ctypes.c_ulonglong),
+                ("ReadTransferCount", ctypes.c_ulonglong),
+                ("WriteTransferCount", ctypes.c_ulonglong),
+                ("OtherTransferCount", ctypes.c_ulonglong),
+            ]
+
+        class _ExtendedLimit(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimit),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if handle_is_invalid(int(job or 0)):
+            raise ContainmentError("CreateJobObjectW failed")
+        # LimitFlags = 0: no kill-on-close (disarm must not kill the
+        # runtime) and no breakaway permission, so children created
+        # by members stay in the job unless the platform itself
+        # refuses the arrangement - which fails the launch closed.
+        info = _ExtendedLimit()
+        JobObjectExtendedLimitInformation = 9
+        if not kernel32.SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            ctypes_mod.byref(info),
+            ctypes_mod.sizeof(info),
+        ):
+            kernel32.CloseHandle(job)
+            raise ContainmentError("SetInformationJobObject failed")
+        return int(job)
+
+    def containment_active(self) -> int | None:
+        if not self._job:
+            return None
+        ctypes_mod = self._ctypes
+
+        class _Accounting(ctypes.Structure):
+            _fields_ = [
+                ("TotalUserTime", ctypes.c_longlong),
+                ("TotalKernelTime", ctypes.c_longlong),
+                ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+                ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+                ("TotalPageFaultCount", ctypes.c_uint),
+                ("TotalProcesses", ctypes.c_uint),
+                ("ActiveProcesses", ctypes.c_uint),
+                ("TotalTerminatedProcesses", ctypes.c_uint),
+            ]
+
+        accounting = _Accounting()
+        JobObjectBasicAccountingInformation = 1
+        if not self._kernel32.QueryInformationJobObject(
+            self._job,
+            JobObjectBasicAccountingInformation,
+            ctypes_mod.byref(accounting),
+            ctypes_mod.sizeof(accounting),
+            None,
+        ):
+            return None
+        return int(accounting.ActiveProcesses)
+
+    def terminate_containment(self) -> bool:
+        if not self._job:
+            return False
+        return bool(self._kernel32.TerminateJobObject(self._job, 1))
+
+    def release_containment(self) -> None:
+        # No kill-on-close limit is set, so closing the job handle
+        # ends supervision without terminating any member.
+        if self._job:
+            self._kernel32.CloseHandle(self._job)
+            self._job = 0
+
+    # -- process operations -------------------------------------------
 
     def launch(self, argv: list[str]) -> ProcessHandle:
+        """Create the root SUSPENDED, assign it to the job, then
+        resume it. Any containment failure terminates the suspended
+        root and raises before the runtime executes."""
         import subprocess
 
-        process = subprocess.Popen(argv)  # operator-supplied runtime command
-        self._launched.append(process)
-        # Popen retains the process handle on Windows; wrap a
-        # duplicate so supervisor close() cannot invalidate Popen's
-        # own bookkeeping, while identity/termination still use a
-        # handle opened for this exact process instance.
-        handle = self.open(process.pid)
-        if handle is None:
-            process.terminate()
-            raise RuntimeError("launched process handle unavailable")
-        return handle
+        ctypes_mod = self._ctypes
+        kernel32 = self._kernel32
+        job = self._create_job()
+
+        class _StartupInfo(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_uint),
+                ("lpReserved", ctypes.c_wchar_p),
+                ("lpDesktop", ctypes.c_wchar_p),
+                ("lpTitle", ctypes.c_wchar_p),
+                ("dwX", ctypes.c_uint),
+                ("dwY", ctypes.c_uint),
+                ("dwXSize", ctypes.c_uint),
+                ("dwYSize", ctypes.c_uint),
+                ("dwXCountChars", ctypes.c_uint),
+                ("dwYCountChars", ctypes.c_uint),
+                ("dwFillAttribute", ctypes.c_uint),
+                ("dwFlags", ctypes.c_uint),
+                ("wShowWindow", ctypes.c_ushort),
+                ("cbReserved2", ctypes.c_ushort),
+                ("lpReserved2", ctypes.POINTER(ctypes.c_ubyte)),
+                ("hStdInput", ctypes.c_void_p),
+                ("hStdOutput", ctypes.c_void_p),
+                ("hStdError", ctypes.c_void_p),
+            ]
+
+        class _ProcessInformation(ctypes.Structure):
+            _fields_ = [
+                ("hProcess", ctypes.c_void_p),
+                ("hThread", ctypes.c_void_p),
+                ("dwProcessId", ctypes.c_uint),
+                ("dwThreadId", ctypes.c_uint),
+            ]
+
+        startup = _StartupInfo()
+        startup.cb = ctypes_mod.sizeof(startup)
+        process_info = _ProcessInformation()
+        CREATE_SUSPENDED = 0x00000004
+        command_line = ctypes_mod.create_unicode_buffer(subprocess.list2cmdline(argv))
+        created = kernel32.CreateProcessW(
+            None,
+            command_line,
+            None,
+            None,
+            0,
+            CREATE_SUSPENDED,
+            None,
+            None,
+            ctypes_mod.byref(startup),
+            ctypes_mod.byref(process_info),
+        )
+        if not created:
+            kernel32.CloseHandle(job)
+            raise ContainmentError("CreateProcessW failed")
+        if not kernel32.AssignProcessToJobObject(job, process_info.hProcess):
+            # Fail closed BEFORE the runtime executes: the still-
+            # suspended root is terminated and never resumed.
+            kernel32.TerminateProcess(process_info.hProcess, 1)
+            kernel32.CloseHandle(process_info.hThread)
+            kernel32.CloseHandle(process_info.hProcess)
+            kernel32.CloseHandle(job)
+            raise ContainmentError("AssignProcessToJobObject failed")
+        self._job = job
+        kernel32.ResumeThread(process_info.hThread)
+        kernel32.CloseHandle(process_info.hThread)
+        return _WindowsHandle(
+            kernel32,
+            ctypes_mod,
+            int(process_info.dwProcessId),
+            int(process_info.hProcess),
+        )
 
     def open(self, pid: int) -> ProcessHandle | None:
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         PROCESS_TERMINATE = 0x0001
         SYNCHRONIZE = 0x00100000
         raw = self._kernel32.OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, 0, pid
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+            0,
+            pid,
         )
         if not raw:
             return None
         return _WindowsHandle(self._kernel32, self._ctypes, pid, int(raw))
 
     def snapshots(self) -> list[TreeSnapshot]:
-        ctypes = self._ctypes
-
-        class _Entry(ctypes.Structure):
-            _fields_ = [  # noqa: RUF012 - ctypes structure layout
-                ("dwSize", ctypes.c_uint),
-                ("cntUsage", ctypes.c_uint),
-                ("th32ProcessID", ctypes.c_uint),
-                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
-                ("th32ModuleID", ctypes.c_uint),
-                ("cntThreads", ctypes.c_uint),
-                ("th32ParentProcessID", ctypes.c_uint),
-                ("pcPriClassBase", ctypes.c_long),
-                ("dwFlags", ctypes.c_uint),
-                ("szExeFile", ctypes.c_wchar * 260),
-            ]
-
+        """Toolhelp enumeration honoring the Win32 error contract:
+        failure raises EnumerationError, never an empty success."""
+        ctypes_mod = self._ctypes
+        kernel32 = self._kernel32
         TH32CS_SNAPPROCESS = 0x00000002
-        snap = self._kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if handle_is_invalid(int(snap or 0)):
+            raise EnumerationError("CreateToolhelp32Snapshot failed")
         result: list[TreeSnapshot] = []
-        if not snap or snap == -1:
-            return result
         try:
-            entry = _Entry()
-            entry.dwSize = ctypes.sizeof(_Entry)
-            ok = self._kernel32.Process32FirstW(snap, ctypes.byref(entry))
-            while ok:
+            entry = _ProcessEntry32W()
+            entry.dwSize = ctypes_mod.sizeof(_ProcessEntry32W)
+            first = True
+            while True:
+                if first:
+                    ok = kernel32.Process32FirstW(snap, ctypes_mod.byref(entry))
+                    first = False
+                else:
+                    ok = kernel32.Process32NextW(snap, ctypes_mod.byref(entry))
+                step = enumeration_step(bool(ok), last_error_code(kernel32))
+                if step == "done":
+                    break
+                if step == "error":
+                    raise EnumerationError("Process32 enumeration failed")
                 pid = int(entry.th32ProcessID)
                 handle = self.open(pid)
                 info = handle.describe() if handle is not None else None
@@ -575,12 +993,13 @@ class WindowsProcessProvider:  # pragma: no cover - exercised only on Windows
                     handle.close()
                 result.append(
                     TreeSnapshot(
-                        pid=pid, parent_pid=int(entry.th32ParentProcessID), info=info
+                        pid=pid,
+                        parent_pid=int(entry.th32ParentProcessID),
+                        info=info,
                     )
                 )
-                ok = self._kernel32.Process32NextW(snap, ctypes.byref(entry))
         finally:
-            self._kernel32.CloseHandle(snap)
+            kernel32.CloseHandle(snap)
         return result
 
 
@@ -591,53 +1010,121 @@ def _bounded_deadline(text: str) -> float:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
-def main(argv: list[str] | None = None) -> int:  # pragma: no cover - owner CLI
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["verify", "run", "supervise"])
-    parser.add_argument("--manifest")
-    parser.add_argument("--deadline-seconds", type=_bounded_deadline, default=600.0)
-    parser.add_argument("--disarm-file", default="watchdog.disarm")
-    parser.add_argument("--ready-file")
-    parser.add_argument("command", nargs=argparse.REMAINDER)
-    args = parser.parse_args(argv)
-    if sys.platform != "win32":
-        print("watchdog requires Windows", file=sys.stderr)
-        return 2
-    provider = WindowsProcessProvider()
+@dataclass(frozen=True, slots=True)
+class CliRequest:
+    mode: str
+    manifest: Path | None = None
+    deadline_seconds: float = 600.0
+    disarm_file: Path = Path("watchdog.disarm")
+    ready_file: Path | None = None
+    command: tuple[str, ...] = ()
+
+
+def parse_cli(argv: list[str]) -> CliRequest:
+    """Parse the watchdog CLI with proper subcommands.
+
+    `supervise` options are parsed by its subparser; the runtime
+    command is taken only from after an explicit ``--`` separator,
+    so supervisor options can never be swallowed into the command
+    (and runtime options after ``--`` are never parsed as ours).
+    """
+    parser = argparse.ArgumentParser(description="Phase 3 external recovery watchdog")
+    sub = parser.add_subparsers(dest="mode", required=True)
+    for name in ("verify", "run"):
+        subparser = sub.add_parser(name)
+        subparser.add_argument("--manifest", required=True)
+        subparser.add_argument(
+            "--deadline-seconds", type=_bounded_deadline, default=600.0
+        )
+        subparser.add_argument("--disarm-file", default="watchdog.disarm")
+    supervise = sub.add_parser("supervise")
+    supervise.add_argument("--deadline-seconds", type=_bounded_deadline, default=600.0)
+    supervise.add_argument("--disarm-file", default="watchdog.disarm")
+    supervise.add_argument("--ready-file")
+    # Explicit split at the command separator.
+    tokens = list(argv)
+    command: tuple[str, ...] = ()
+    if tokens and tokens[0] == "supervise":
+        if "--" not in tokens:
+            parser.error("supervise requires '--' before the runtime command")
+        separator = tokens.index("--")
+        command = tuple(tokens[separator + 1 :])
+        tokens = tokens[:separator]
+    args = parser.parse_args(tokens)
     if args.mode == "supervise":
-        command = [c for c in args.command if c != "--"]
-        if not command:
-            print("supervise requires a runtime command after --", file=sys.stderr)
-            return 2
-        supervisor = Supervisor(
-            provider=provider,
+        try:
+            validate_supervise_request(
+                command=list(command),
+                disarm_file=Path(args.disarm_file),
+                ready_file=Path(args.ready_file) if args.ready_file else None,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        return CliRequest(
+            mode="supervise",
             deadline_seconds=args.deadline_seconds,
             disarm_file=Path(args.disarm_file),
             ready_file=Path(args.ready_file) if args.ready_file else None,
+            command=command,
         )
-        report = supervisor.run(command)
+    return CliRequest(
+        mode=args.mode,
+        manifest=Path(args.manifest),
+        deadline_seconds=args.deadline_seconds,
+        disarm_file=Path(args.disarm_file),
+    )
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    provider: ProcessProvider | None = None,
+) -> int:
+    try:
+        request = parse_cli(list(argv) if argv is not None else sys.argv[1:])
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    if provider is None:
+        if sys.platform != "win32":
+            print("watchdog requires Windows", file=sys.stderr)
+            return 2
+        provider = WindowsProcessProvider()
+    if request.mode == "supervise":
+        assert request.command
+        supervisor = Supervisor(
+            provider=provider,
+            deadline_seconds=request.deadline_seconds,
+            disarm_file=request.disarm_file,
+            ready_file=request.ready_file,
+        )
+        report = supervisor.run(list(request.command))
         print(json.dumps(report, sort_keys=True))
         return report_exit_code(report)
-    if not args.manifest:
-        print("--manifest is required for verify/run", file=sys.stderr)
-        return 2
+    assert request.manifest is not None
     try:
-        entries = load_manifest(Path(args.manifest))
+        entries = load_manifest(request.manifest)
     except (ValueError, TypeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     watchdog = ManifestWatchdog(
         provider=provider,
         entries=entries,
-        deadline_seconds=args.deadline_seconds,
-        disarm_file=Path(args.disarm_file),
+        deadline_seconds=request.deadline_seconds,
+        disarm_file=request.disarm_file,
     )
-    if args.mode == "verify":
-        targets = watchdog.verify()
+    if request.mode == "verify":
+        try:
+            targets = watchdog.verify()
+        except EnumerationError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         for target in targets:
             print(f"verified target: pid={target.pid} image={target.image_path}")
         print(f"{len(targets)} verified synthetic process(es) currently live")
         return 0
+    if request.disarm_file.exists():
+        print("disarm marker already exists; refusing to arm", file=sys.stderr)
+        return 2
     report = watchdog.run()
     print(json.dumps(report, sort_keys=True))
     return report_exit_code(report)
