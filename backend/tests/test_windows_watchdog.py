@@ -11,6 +11,7 @@ terminated by these tests.
 
 from __future__ import annotations
 
+import ctypes
 import importlib.util
 import json
 import math
@@ -42,6 +43,7 @@ class FakeHandle:
         self._pid = pid
         self.terminate_calls = 0
         self.closed = False
+        self.wait_timeouts: list[float] = []
 
     @property
     def pid(self) -> int:
@@ -58,7 +60,8 @@ class FakeHandle:
         return self._provider.terminate(self._pid)
 
     def wait_confirmed(self, timeout_seconds: float):  # type: ignore[no-untyped-def]
-        return self._provider.wait_confirmed(self._pid)
+        self.wait_timeouts.append(timeout_seconds)
+        return self._provider.wait_confirmed(self._pid, timeout_seconds)
 
     def close(self) -> None:
         self.closed = True
@@ -82,14 +85,25 @@ class FakeProvider:
         self.terminated: list[int] = []
         self.containment_active_count: int | None = 0
         self.containment_terminated = False
+        self.containment_termination_calls = 0
+        self.containment_query_fails = False
+        self.containment_termination_fails = False
+        self.job_enabled = False
         self.snapshots_error: Exception | None = None
+        self.snapshot_calls = 0
+        self.root_state_error = False
         self.on_launch = None  # type: ignore[var-annotated]
         self.ready_probe: Path | None = None
         self.ready_existed_at_launch: bool | None = None
+        self.release_calls = 0
+        self.wait_timeouts: list[float] = []
+        self.launched_handle: FakeHandle | None = None
 
     # -- fixture helpers --
     def add(self, info, parent_pid: int = 0, *, exited: bool = False):  # type: ignore[no-untyped-def]
         self.processes[info.pid] = {"info": info, "parent": parent_pid, "exited": exited}
+        if self.job_enabled and not exited and self.containment_active_count is not None:
+            self.containment_active_count += 1
         return FakeHandle(self, info.pid)
 
     # -- provider protocol --
@@ -98,11 +112,15 @@ class FakeProvider:
         self.launch_calls.append(list(argv))
         if self.ready_probe is not None:
             self.ready_existed_at_launch = self.ready_probe.exists()
-        if self.on_launch is not None:
-            self.on_launch()
+        self.job_enabled = True
+        self.containment_active_count = 0
         pid = self.next_pid
         info = wd.ProcessInfo(pid=pid, image_path=r"C:\synthetic\python.exe", creation_token="1000")
-        return self.add(info, exited=self.launch_exited)
+        root = self.add(info, exited=self.launch_exited)
+        self.launched_handle = root
+        if self.on_launch is not None:
+            self.on_launch()
+        return root
 
     def open(self, pid: int):  # type: ignore[no-untyped-def]
         if pid not in self.processes:
@@ -110,6 +128,7 @@ class FakeProvider:
         return FakeHandle(self, pid)
 
     def snapshots(self):  # type: ignore[no-untyped-def]
+        self.snapshot_calls += 1
         if self.snapshots_error is not None:
             raise self.snapshots_error
         return [
@@ -131,6 +150,8 @@ class FakeProvider:
         return self.processes[pid]["info"]
 
     def has_exited(self, pid: int):  # type: ignore[no-untyped-def]
+        if self.root_state_error and pid == 10:
+            raise RuntimeError("root state unavailable")
         if pid in self.inaccessible or pid not in self.processes:
             return None
         return bool(self.processes[pid]["exited"])
@@ -142,7 +163,8 @@ class FakeProvider:
         self.processes[pid]["exited"] = True
         return True
 
-    def wait_confirmed(self, pid: int):  # type: ignore[no-untyped-def]
+    def wait_confirmed(self, pid: int, timeout_seconds: float = 0.0):  # type: ignore[no-untyped-def]
+        self.wait_timeouts.append(timeout_seconds)
         if pid in self.wait_unconfirmed or pid in self.inaccessible:
             return None
         if pid not in self.processes:
@@ -150,16 +172,28 @@ class FakeProvider:
         return bool(self.processes[pid]["exited"])
 
     # -- containment (Job Object analogue) --
-    def containment_active(self):  # type: ignore[no-untyped-def]
-        return self.containment_active_count
-
     def terminate_containment(self) -> bool:
+        self.containment_termination_calls += 1
+        if self.containment_termination_fails:
+            return False
         self.containment_terminated = True
-        self.containment_active_count = 0
+        for record in self.processes.values():
+            record["exited"] = True
+        if not self.containment_query_fails:
+            self.containment_active_count = 0
         return True
 
     def release_containment(self) -> None:
-        pass
+        self.release_calls += 1
+        if self.job_enabled:
+            for record in self.processes.values():
+                record["exited"] = True
+            self.containment_active_count = 0
+
+    def containment_active(self):  # type: ignore[no-untyped-def]
+        if self.containment_query_fails:
+            return None
+        return self.containment_active_count
 
 
 def _supervisor(provider: FakeProvider, tmp_path: Path, deadline: float = 0.2):  # type: ignore[no-untyped-def]
@@ -216,14 +250,20 @@ def test_preexisting_ready_marker_is_rejected_before_launch(tmp_path: Path) -> N
     assert provider.launch_calls == []
 
 
-def test_disarm_during_run_prevents_any_termination(tmp_path: Path) -> None:
+def test_premature_disarm_is_rejected_and_job_recovery_is_confirmed(
+    tmp_path: Path,
+) -> None:
     provider = FakeProvider()
     supervisor = _supervisor(provider, tmp_path, deadline=5)
     provider.on_launch = lambda: (tmp_path / "run.disarm").write_text("", encoding="utf-8")
     report = supervisor.run(["python", "runtime.py"])
-    assert report["outcome"] == "disarmed"
-    assert provider.processes[10]["exited"] is False  # type: ignore[index]
-    assert provider.terminated == []
+    assert report["outcome"] == "disarm_rejected_active"
+    assert report["disarm_rejected"] is True
+    assert report["cleanup_confirmed"] is True
+    assert provider.containment_termination_calls == 1
+    assert provider.terminated == [], "supervise must terminate only at the Job boundary"
+    assert provider.processes[10]["exited"] is True  # type: ignore[index]
+    assert wd.report_exit_code(report) != 0
 
 
 def test_pid_reuse_at_termination_boundary_is_refused(tmp_path: Path) -> None:
@@ -561,16 +601,19 @@ def test_deadline_starts_before_launch(tmp_path: Path, monkeypatch: pytest.Monke
     report = supervisor.run(["python", "runtime.py"])
     # Launch itself consumed the deadline: recovery fires immediately.
     assert report["outcome"] == "fired_confirmed"
-    assert provider.terminated == [10]
+    assert provider.containment_termination_calls == 1
+    assert provider.terminated == [], "supervise recovery is Job Object-only"
 
 
 def test_supervisor_error_recovers_and_reports_unresolved(tmp_path: Path) -> None:
     provider = FakeProvider()
-    provider.snapshots_error = RuntimeError("enumeration blew up")
+    provider.root_state_error = True
     supervisor = _supervisor(provider, tmp_path, deadline=5)
     report = supervisor.run(["python", "runtime.py"])
     assert report["outcome"] == "supervisor_error"
-    assert provider.processes[10]["exited"] is True  # emergency recovery ran
+    assert report["cleanup_confirmed"] is True
+    assert provider.containment_termination_calls == 1
+    assert provider.processes[10]["exited"] is True  # emergency job recovery ran
     assert wd.report_exit_code(report) != 0
 
 
@@ -617,3 +660,329 @@ def test_containment_unknown_is_unconfirmed(tmp_path: Path) -> None:
     report = supervisor.fire()
     assert report["outcome"] == "fired_unconfirmed"
     assert wd.report_exit_code(report) != 0
+
+
+# ---------------------------------------------------------------- J1-J4 Job Object lifecycle
+
+
+def test_undiscovered_job_descendant_blocks_premature_completion(
+    tmp_path: Path,
+) -> None:
+    provider = FakeProvider()
+    provider.launch_exited = True  # root exits before its child
+    provider.on_launch = lambda: provider.add(CHILD_INFO, parent_pid=10)
+    report = _supervisor(provider, tmp_path, deadline=0.1).run(["python", "root.py"])
+    assert report["outcome"] == "fired_confirmed"
+    assert report["termination_boundary"] == "job_object"
+    assert provider.containment_termination_calls == 1
+    assert provider.snapshot_calls == 0, "Job accounting, not Toolhelp, is the Stage A boundary"
+    assert provider.terminated == [], "no parent-PID tree kill is allowed in supervise mode"
+    assert provider.processes[11]["exited"] is True  # type: ignore[index]
+    assert len(provider.wait_timeouts) == 1
+    assert provider.wait_timeouts[0] <= wd.CONFIRM_TIMEOUT_SECONDS
+    assert wd.report_exit_code(report) == 0
+
+
+def test_unknown_job_accounting_never_confirms_completion_or_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(wd, "CONFIRM_TIMEOUT_SECONDS", 0.02)
+    provider = FakeProvider()
+    provider.launch_exited = True
+    provider.containment_query_fails = True
+    report = _supervisor(provider, tmp_path, deadline=0.05).run(["python", "root.py"])
+    assert report["outcome"] == "fired_unconfirmed"
+    assert report["active_processes"] is None
+    assert report["cleanup_confirmed"] is False
+    assert provider.containment_termination_calls == 1
+    assert wd.report_exit_code(report) != 0
+
+
+def test_disarm_succeeds_only_after_job_and_root_are_gone(tmp_path: Path) -> None:
+    provider = FakeProvider()
+    provider.launch_exited = True
+    provider.on_launch = lambda: (tmp_path / "run.disarm").write_text("", encoding="utf-8")
+    report = _supervisor(provider, tmp_path, deadline=1).run(["python", "root.py"])
+    assert report["outcome"] == "disarmed"
+    assert report["active_processes"] == 0
+    assert report["root_exit_confirmed"] is True
+    assert provider.containment_termination_calls == 0
+    assert wd.report_exit_code(report) == 0
+
+
+def test_unknown_accounting_rejects_disarm_and_stays_nonzero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(wd, "CONFIRM_TIMEOUT_SECONDS", 0.02)
+    provider = FakeProvider()
+    provider.launch_exited = True
+    provider.containment_query_fails = True
+    provider.on_launch = lambda: (tmp_path / "run.disarm").write_text("", encoding="utf-8")
+    report = _supervisor(provider, tmp_path, deadline=1).run(["python", "root.py"])
+    assert report["outcome"] == "disarm_rejected_unconfirmed"
+    assert report["disarm_rejected"] is True
+    assert report["cleanup_confirmed"] is False
+    assert wd.report_exit_code(report) != 0
+
+
+def test_kill_on_close_is_backstop_not_cleanup_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(wd, "CONFIRM_TIMEOUT_SECONDS", 0.02)
+    provider = FakeProvider()
+    provider.containment_termination_fails = True
+    report = _supervisor(provider, tmp_path, deadline=0.05).run(["python", "root.py"])
+    # `close()` models JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and kills
+    # the still-live member, but that post-report backstop is not proof.
+    assert provider.release_calls == 1
+    assert provider.containment_active_count == 0
+    assert provider.processes[10]["exited"] is True  # type: ignore[index]
+    assert report["outcome"] == "fired_unconfirmed"
+    assert report["cleanup_confirmed"] is False
+    assert wd.report_exit_code(report) != 0
+
+
+def test_supervise_fails_closed_without_job_boundary(tmp_path: Path) -> None:
+    provider = FakeProvider()
+    provider.containment_active = None  # type: ignore[method-assign]
+    report = _supervisor(provider, tmp_path).run(["python", "root.py"])
+    assert report["outcome"] == "launch_failed"
+    assert provider.launch_calls == []
+
+
+class _FakeProcessInformation(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", ctypes.c_void_p),
+        ("hThread", ctypes.c_void_p),
+        ("dwProcessId", ctypes.c_uint),
+        ("dwThreadId", ctypes.c_uint),
+    ]
+
+
+class _FakeJobAccounting(ctypes.Structure):
+    _fields_ = [
+        ("TotalUserTime", ctypes.c_longlong),
+        ("TotalKernelTime", ctypes.c_longlong),
+        ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+        ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+        ("TotalPageFaultCount", ctypes.c_uint),
+        ("TotalProcesses", ctypes.c_uint),
+        ("ActiveProcesses", ctypes.c_uint),
+        ("TotalTerminatedProcesses", ctypes.c_uint),
+    ]
+
+
+class _LaunchKernel32:
+    JOB = 0x7001
+    PROCESS = 0x7002
+    THREAD = 0x7003
+
+    def __init__(
+        self,
+        *,
+        create_ok: bool = True,
+        assign_ok: bool = True,
+        resume_result: int = 1,
+        terminate_job_ok: bool = True,
+        query_ok: bool = True,
+        job_info_ok: bool = True,
+        assign_raises: bool = False,
+    ) -> None:
+        self.create_ok = create_ok
+        self.assign_ok = assign_ok
+        self.resume_result = resume_result
+        self.terminate_job_ok = terminate_job_ok
+        self.query_ok = query_ok
+        self.job_info_ok = job_info_ok
+        self.assign_raises = assign_raises
+        self.active = 0
+        self.process_exited = False
+        self.close_calls: list[int] = []
+        self.terminate_process_calls: list[int] = []
+        self.terminate_job_calls: list[int] = []
+        self.wait_calls: list[tuple[int, int]] = []
+        self.inherit_handles: int | None = None
+        self.creation_flags: int | None = None
+        self.job_attributes: object | None = None
+        self.job_limit_flags: int | None = None
+
+    def CreateJobObjectW(self, attributes: object, _name: object) -> int:
+        self.job_attributes = attributes
+        return self.JOB
+
+    def SetInformationJobObject(self, _job: int, _class: int, info_ptr: object, size: int) -> int:
+        buffer_type = ctypes.c_ubyte * size
+        raw = ctypes.cast(info_ptr, ctypes.POINTER(buffer_type)).contents
+        self.job_limit_flags = int.from_bytes(bytes(raw[16:20]), "little")
+        return int(self.job_info_ok)
+
+    def CreateProcessW(
+        self,
+        _application: object,
+        _command: object,
+        _process_attributes: object,
+        _thread_attributes: object,
+        inherit_handles: int,
+        creation_flags: int,
+        _environment: object,
+        _directory: object,
+        _startup: object,
+        process_info_ptr: object,
+    ) -> int:
+        self.inherit_handles = inherit_handles
+        self.creation_flags = creation_flags
+        if not self.create_ok:
+            return 0
+        process_info = ctypes.cast(
+            process_info_ptr, ctypes.POINTER(_FakeProcessInformation)
+        ).contents
+        process_info.hProcess = self.PROCESS
+        process_info.hThread = self.THREAD
+        process_info.dwProcessId = 123
+        process_info.dwThreadId = 456
+        return 1
+
+    def AssignProcessToJobObject(self, _job: int, _process: int) -> int:
+        if self.assign_raises:
+            raise OSError("assignment result unavailable")
+        if self.assign_ok:
+            self.active = 1
+            return 1
+        return 0
+
+    def ResumeThread(self, _thread: int) -> int:
+        return self.resume_result
+
+    def TerminateProcess(self, process: int, _exit_code: int) -> int:
+        self.terminate_process_calls.append(process)
+        self.process_exited = True
+        return 1
+
+    def TerminateJobObject(self, job: int, _exit_code: int) -> int:
+        self.terminate_job_calls.append(job)
+        if self.terminate_job_ok:
+            self.active = 0
+            self.process_exited = True
+            return 1
+        return 0
+
+    def QueryInformationJobObject(
+        self, _job: int, _class: int, info_ptr: object, _size: int, _returned: object
+    ) -> int:
+        if not self.query_ok:
+            return 0
+        accounting = ctypes.cast(info_ptr, ctypes.POINTER(_FakeJobAccounting)).contents
+        accounting.ActiveProcesses = self.active
+        return 1
+
+    def WaitForSingleObject(self, handle: int, timeout_ms: int) -> int:
+        self.wait_calls.append((handle, timeout_ms))
+        return 0 if self.process_exited else 0x00000102
+
+    def CloseHandle(self, handle: int) -> int:
+        self.close_calls.append(handle)
+        if handle == self.JOB and self.active:
+            self.active = 0  # simulate JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            self.process_exited = True
+        return 1
+
+
+def _launch_provider(kernel: _LaunchKernel32):  # type: ignore[no-untyped-def]
+    provider = object.__new__(wd.WindowsProcessProvider)
+    provider._kernel32 = kernel  # type: ignore[attr-defined]
+    provider._ctypes = ctypes  # type: ignore[attr-defined]
+    provider._job = 0  # type: ignore[attr-defined]
+    return provider
+
+
+def test_job_configuration_is_private_kill_on_close_and_no_breakaway() -> None:
+    kernel = _LaunchKernel32()
+    provider = _launch_provider(kernel)
+    handle = provider.launch(["python", "synthetic.py"])
+    assert kernel.job_attributes is None  # non-inheritable CreateJobObject handle
+    assert kernel.job_limit_flags == wd.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    assert not kernel.job_limit_flags & wd.JOB_OBJECT_LIMIT_BREAKAWAY_OK
+    assert not kernel.job_limit_flags & wd.JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+    assert kernel.inherit_handles == 0
+    assert kernel.creation_flags == 0x00000004
+    assert kernel.close_calls == [kernel.THREAD]
+    handle.close()
+    provider.release_containment()
+    assert kernel.close_calls == [kernel.THREAD, kernel.PROCESS, kernel.JOB]
+
+
+def test_createprocess_failure_closes_job_and_is_confirmed() -> None:
+    kernel = _LaunchKernel32(create_ok=False)
+    provider = _launch_provider(kernel)
+    with pytest.raises(wd.ContainmentError) as caught:
+        provider.launch(["python", "synthetic.py"])
+    assert caught.value.cleanup_confirmed is True
+    assert kernel.close_calls == [kernel.JOB]
+    assert kernel.terminate_process_calls == []
+
+
+def test_job_configuration_failure_closes_job_before_process_creation() -> None:
+    kernel = _LaunchKernel32(job_info_ok=False)
+    provider = _launch_provider(kernel)
+    with pytest.raises(wd.ContainmentError) as caught:
+        provider.launch(["python", "synthetic.py"])
+    assert caught.value.cleanup_confirmed is True
+    assert kernel.close_calls == [kernel.JOB]
+    assert kernel.inherit_handles is None
+
+
+def test_assignment_failure_terminates_and_waits_for_suspended_root() -> None:
+    kernel = _LaunchKernel32(assign_ok=False)
+    provider = _launch_provider(kernel)
+    with pytest.raises(wd.ContainmentError) as caught:
+        provider.launch(["python", "synthetic.py"])
+    assert caught.value.cleanup_confirmed is True
+    assert kernel.terminate_process_calls == [kernel.PROCESS]
+    assert kernel.wait_calls == [(kernel.PROCESS, int(wd.CONFIRM_TIMEOUT_SECONDS * 1000))]
+    assert kernel.close_calls == [kernel.THREAD, kernel.PROCESS, kernel.JOB]
+    assert provider._job == 0
+
+
+def test_assignment_exception_terminates_and_waits_for_suspended_root() -> None:
+    kernel = _LaunchKernel32(assign_raises=True)
+    provider = _launch_provider(kernel)
+    with pytest.raises(wd.ContainmentError) as caught:
+        provider.launch(["python", "synthetic.py"])
+    assert caught.value.cleanup_confirmed is True
+    assert kernel.terminate_process_calls == [kernel.PROCESS]
+    assert kernel.wait_calls and kernel.wait_calls[0][0] == kernel.PROCESS
+    assert kernel.close_calls == [kernel.THREAD, kernel.PROCESS, kernel.JOB]
+
+
+@pytest.mark.parametrize("resume_result", [0, 0xFFFFFFFF, 2])
+def test_bad_resume_result_terminates_job_confirms_and_closes_handles(
+    resume_result: int,
+) -> None:
+    kernel = _LaunchKernel32(resume_result=resume_result)
+    provider = _launch_provider(kernel)
+    with pytest.raises(wd.ContainmentError) as caught:
+        provider.launch(["python", "synthetic.py"])
+    assert caught.value.cleanup_confirmed is True
+    assert kernel.terminate_job_calls == [kernel.JOB]
+    assert kernel.wait_calls and kernel.wait_calls[0][0] == kernel.PROCESS
+    assert kernel.close_calls == [kernel.THREAD, kernel.PROCESS, kernel.JOB]
+    assert provider._job == 0
+
+
+def test_failed_job_cleanup_is_not_reported_confirmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wd, "CONFIRM_TIMEOUT_SECONDS", 0.02)
+    kernel = _LaunchKernel32(
+        resume_result=0xFFFFFFFF,
+        terminate_job_ok=False,
+        query_ok=False,
+    )
+    provider = _launch_provider(kernel)
+    with pytest.raises(wd.ContainmentError) as caught:
+        provider.launch(["python", "synthetic.py"])
+    assert caught.value.cleanup_confirmed is False
+    # Closing the Job triggers the native backstop; it is not promoted
+    # to confirmation when the explicit accounting/wait did not confirm.
+    assert kernel.active == 0
+    assert kernel.close_calls == [kernel.THREAD, kernel.PROCESS, kernel.JOB]

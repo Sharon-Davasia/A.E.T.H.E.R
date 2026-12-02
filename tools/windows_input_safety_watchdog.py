@@ -13,45 +13,50 @@ Containment model (W4): on Windows the runtime root is created
 SUSPENDED, assigned to a supervisor-owned Job Object, and only
 then resumed. Processes created by a job member belong to the job
 unless they break away; breakaway is not permitted by this job's
-limits, so descendants - including children created after launch
-and children a polling sweep has not yet discovered - are
-contained from creation. If the assignment fails (for example an
-incompatible pre-existing job arrangement), launch fails closed:
-the suspended root is terminated and the runtime never runs.
+limits, so descendants - including late-created children - are
+contained from creation. If assignment or resumption fails,
+launch fails closed: termination is requested on the newly created
+process or its dedicated job, confirmation is bounded, and local
+process/thread/job handles are closed. An unconfirmed failure is
+reported unresolved and nonzero; no launch failure is called clean.
 Nested jobs are supported on Windows 8+; no Electron/Chromium
 sandbox or security setting is changed. Electron compatibility is
 therefore not assumed either way - an assignment the platform
 refuses aborts the run before anything executes.
 
-Containment is the backstop, not the confirmation mechanism. The
-supervisor also polls the process tree, attaches children only
-when the identity read through the child's own retained handle
-exactly matches the snapshot identity (closing the parent-PID
-attachment race), and terminates through retained handles:
-identity is re-read through the SAME handle immediately before
-termination (PID reuse cannot redirect it), and `TerminateProcess`
-- which is asynchronous - is confirmed with a bounded
-`WaitForSingleObject` on that same handle. Termination is never
-reported as cleanup merely because it was requested. At fire time
-the job is also terminated as the containment backstop, and
-cleanup is confirmed only when every retained handle confirms
-exit, no unknown tree member remains, and the job reports no
-active processes. Any failure or unknown yields a nonzero exit
-code. The deadline starts BEFORE the runtime is launched, and an
-internal supervisor error after launch triggers emergency
-retained-handle recovery and an unresolved report - a running
-runtime is never silently abandoned.
+The Job Object is the authoritative Stage A process boundary.
+Its private handle is non-inheritable, the launch does not inherit
+handles, breakaway is not permitted, and
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` kills members if the
+supervisor exits unexpectedly. Normal completion and successful
+disarm both require a confirmed zero active-process count from
+Job Object accounting plus confirmation through the retained root
+handle; a root that exits while a child remains cannot complete
+supervision. Unknown/failed accounting is never treated as zero.
+
+At deadline or premature disarm, the supervisor calls
+`TerminateJobObject` immediately and uses one bounded recovery
+budget to confirm zero active members; `WaitForSingleObject` on
+the retained root handle is supplemental evidence within that
+same budget. It does not terminate children individually or infer
+Job membership from parent PIDs. Kill-on-close is a final
+recovery backstop only, not confirmation. The deadline starts
+BEFORE the runtime is launched. Launch creates the root suspended,
+assigns it, validates `ResumeThread`, and fails closed with
+bounded cleanup confirmation if any step fails. No Electron
+sandbox or Windows security setting is changed.
 
 The manifest ``verify`` mode remains a non-effectful targeting
 check for already-registered process identities; it terminates
-nothing. Manifest ``run`` mode uses the same retained-handle
-termination path, but the Stage A procedure uses ``supervise``.
+nothing. Manifest ``run`` retains its separate legacy targeting
+path; Stage A uses only Job Object-backed ``supervise`` mode.
 
 Deadlines are finite, positive, and bounded by
 MAX_DEADLINE_SECONDS. Pre-existing disarm or ready (arming)
 markers are rejected before anything launches: a stale marker is
-an unsafe, reused destination. Disarming during a run is creating
-the disarm file from any shell the operator can still use. The
+an unsafe, reused destination. Create the disarm marker only after
+normal runtime shutdown; an active or unaccountable Job Object is
+terminated and the disarm is rejected with a nonzero result. The
 supervisor never opens any AETHER storage or database and makes
 no Windows security changes.
 """
@@ -72,6 +77,9 @@ MAX_DEADLINE_SECONDS = 14_400.0  # never longer than the 4h authorization ceilin
 MIN_POLL_SECONDS = 0.05
 CONFIRM_TIMEOUT_SECONDS = 5.0
 ERROR_NO_MORE_FILES = 18
+JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800
+JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK = 0x00001000
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 
 
 class EnumerationError(RuntimeError):
@@ -79,7 +87,17 @@ class EnumerationError(RuntimeError):
 
 
 class ContainmentError(RuntimeError):
-    """Job Object containment could not be established pre-launch."""
+    """Job Object containment could not be established pre-launch.
+
+    ``cleanup_confirmed`` is explicit on launch failures: False/None
+    means the just-created synthetic process could not be confirmed
+    gone, even though cleanup was attempted and all local handles
+    were closed. Kill-on-close is a backstop, never proof.
+    """
+
+    def __init__(self, message: str, *, cleanup_confirmed: bool | None = None) -> None:
+        super().__init__(message)
+        self.cleanup_confirmed = cleanup_confirmed
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +214,55 @@ def enumeration_step(ok: bool, last_error: int) -> str:
     return "error"
 
 
+def _query_job_active_processes(provider: object) -> int | None:
+    """Read authoritative Job Object accounting; missing, failed,
+    malformed, or negative counts are unknown, never zero."""
+    probe = getattr(provider, "containment_active", None)
+    if not callable(probe):
+        return None
+    try:
+        result = probe()
+    except Exception:  # noqa: BLE001 - an accounting failure is unknown
+        return None
+    if isinstance(result, bool) or not isinstance(result, int) or result < 0:
+        return None
+    return result
+
+
+def _wait_for_job_and_root(
+    provider: object,
+    root: ProcessHandle,
+    timeout_seconds: float,
+) -> tuple[int | None, bool | None]:
+    """Use one bounded budget to confirm an empty Job Object and the
+    retained root handle. Job accounting is authoritative; the root
+    wait is supplemental and uses only the remaining budget."""
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    active: int | None = None
+    root_confirmed: bool | None = None
+    while True:
+        active = _query_job_active_processes(provider)
+        if active == 0:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                root_confirmed = root.wait_confirmed(remaining)
+            except Exception:  # noqa: BLE001 - an invalid wait is unknown
+                root_confirmed = None
+            # Re-read the kernel-owned boundary after the retained
+            # handle wait; never infer an empty job from the root alone.
+            active = _query_job_active_processes(provider)
+            return active, root_confirmed
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            try:
+                root_confirmed = root.wait_confirmed(0.0)
+            except Exception:  # noqa: BLE001 - an invalid wait is unknown
+                root_confirmed = None
+            active = _query_job_active_processes(provider)
+            return active, root_confirmed
+        time.sleep(min(MIN_POLL_SECONDS, remaining))
+
+
 def load_manifest(path: Path) -> list[ManifestEntry]:
     """Load and strictly validate a watchdog manifest."""
     try:
@@ -273,6 +340,8 @@ class Supervisor:
     poll_seconds: float = 0.5
     _tracked: dict[int, _Tracked] = field(default_factory=dict)
     _unknown_pids: set[int] = field(default_factory=set)
+    _supervised_root: ProcessHandle | None = None
+    _close_errors: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.deadline_seconds = validate_deadline(self.deadline_seconds)
@@ -339,28 +408,35 @@ class Supervisor:
         return None if unknown else True
 
     def _containment_active(self) -> int | None:
-        probe = getattr(self.provider, "containment_active", None)
-        if probe is None:
-            return 0  # provider has no containment layer to account for
-        result = probe()
-        return int(result) if isinstance(result, int) else None
+        """Query Job Object accounting; missing is unknown, never zero."""
+        return _query_job_active_processes(self.provider)
+
+    def _supervise_api_available(self) -> bool:
+        """Stage A must fail closed unless the provider implements a
+        dedicated, queryable, terminable, close-owned Job Object."""
+        return all(
+            callable(getattr(self.provider, name, None))
+            for name in (
+                "containment_active",
+                "terminate_containment",
+                "release_containment",
+            )
+        )
 
     # -- termination --------------------------------------------------
 
     def fire(self, *, discover: bool = True) -> dict[str, object]:
-        """Terminate the tracked tree, confirmed through handles.
+        """Manifest-mode per-entry recovery; supervise dispatches
+        to the Job Object path below.
 
-        Identity is re-read through the SAME retained handle
-        immediately before termination; a mismatch or inaccessible
-        identity refuses termination for that process. Because
-        termination is asynchronous, each terminated process must
-        then confirm exit through a bounded wait on that handle,
-        and the Job Object containment (when present) is terminated
-        as backstop and must report zero active processes. Anything
-        not confirmed gone - failed terminate, unconfirmed wait,
-        refused identity, unknown member, active containment -
-        makes the outcome unconfirmed.
+        Identity is re-read through the same retained handle before
+        termination, and every requested per-process termination
+        requires a bounded wait. This legacy manifest path is not
+        used for Stage A supervise mode, which never kills individual
+        processes based on inferred parent-PID membership.
         """
+        if self._supervised_root is not None:
+            return self._fire_supervised_job()
         if discover:
             self.discover_children()  # final sweep for late children
         terminated: list[int] = []
@@ -421,26 +497,92 @@ class Supervisor:
             "containment_terminated": containment_terminated,
         }
 
-    def _emergency_recovery(self) -> dict[str, object]:
-        """Best-effort retained-handle recovery after an internal
-        error: a running synthetic runtime is never silently
-        abandoned without an unresolved report."""
-        try:
-            report = self.fire(discover=False)
-        except Exception:  # noqa: BLE001 - report unresolved, never hide it
-            return {"terminated": [], "unconfirmed": sorted(self._tracked)}
+    def _fire_supervised_job(self) -> dict[str, object]:
+        """Recover supervise mode at the Job Object boundary only.
+
+        No process is opened, attached, or terminated by inferred
+        parent PID here. TerminateJobObject is requested first; one
+        shared confirmation budget covers authoritative active-count
+        queries and a supplemental wait on the retained root handle.
+        """
+        root = self._supervised_root
+        terminator = getattr(self.provider, "terminate_containment", None)
+        termination_requested = False
+        if callable(terminator):
+            try:
+                termination_requested = bool(terminator())
+            except Exception:  # noqa: BLE001 - confirmation below decides truth
+                termination_requested = False
+        if root is None:
+            active = _query_job_active_processes(self.provider)
+            root_confirmed = None
+        else:
+            active, root_confirmed = _wait_for_job_and_root(
+                self.provider, root, CONFIRM_TIMEOUT_SECONDS
+            )
+        cleanup_confirmed = active == 0 and root_confirmed is True
+        unconfirmed: list[str] = []
+        if active != 0:
+            unconfirmed.append("job_active_processes")
+        if root_confirmed is not True:
+            unconfirmed.append("root_process")
         return {
-            "terminated": report.get("terminated", []),
-            "unconfirmed": report.get("unconfirmed", sorted(self._tracked)),
+            "outcome": "fired_confirmed" if cleanup_confirmed else "fired_unconfirmed",
+            "termination_boundary": "job_object",
+            "termination_requested": termination_requested,
+            # True means TerminateJobObject accepted the request,
+            # not that cleanup was confirmed.
+            "containment_terminated": termination_requested,
+            "active_processes": active,
+            "root_exit_confirmed": root_confirmed is True,
+            "cleanup_confirmed": cleanup_confirmed,
+            "unconfirmed": unconfirmed,
         }
 
+    def _emergency_recovery(self) -> dict[str, object]:
+        """Attempt bounded Job Object recovery after a supervise-mode
+        error; preserve explicit unknown outcomes."""
+        try:
+            if self._supervised_root is not None:
+                return self._fire_supervised_job()
+            return self.fire(discover=False)
+        except Exception:  # noqa: BLE001 - report unresolved, never hide it
+            return {
+                "outcome": "fired_unconfirmed",
+                "termination_boundary": "job_object",
+                "cleanup_confirmed": False,
+                "unconfirmed": ["recovery_exception"],
+            }
+
     def close(self) -> None:
-        for tracked in self._tracked.values():
-            tracked.handle.close()
+        """Close every retained process handle, then the Job Object.
+
+        The Windows Job Object is configured kill-on-close. Closing
+        it is a last-resort containment backstop, not evidence that
+        its members exited; reports are finalized before this runs.
+        """
+        handles: dict[int, ProcessHandle] = {
+            id(tracked.handle): tracked.handle for tracked in self._tracked.values()
+        }
+        if self._supervised_root is not None:
+            handles[id(self._supervised_root)] = self._supervised_root
+        self._close_errors.clear()
+        for handle in handles.values():
+            try:
+                handle.close()
+            except Exception as exc:  # noqa: BLE001 - continue closing the rest
+                self._close_errors.append(type(exc).__name__)
         self._tracked.clear()
+        self._unknown_pids.clear()
+        self._supervised_root = None
         release = getattr(self.provider, "release_containment", None)
-        if release is not None:
-            release()  # closing the job handle never kills members
+        if callable(release):
+            try:
+                released = release()
+                if released is False:
+                    self._close_errors.append("JobHandleCloseFailed")
+            except Exception as exc:  # noqa: BLE001 - preserve report and OS backstop
+                self._close_errors.append(type(exc).__name__)
 
     # -- main loop ----------------------------------------------------
 
@@ -450,6 +592,13 @@ class Supervisor:
             disarm_file=self.disarm_file,
             ready_file=self.ready_file,
         )
+        if not self._supervise_api_available():
+            return {
+                "outcome": "launch_failed",
+                "error": "job_object_boundary_unavailable",
+                "cleanup_confirmed": True,
+                "unconfirmed": [],
+            }
         # The deadline starts BEFORE the runtime is launched (and
         # before arming completes), so launch time is bounded too.
         started = time.monotonic()
@@ -460,40 +609,74 @@ class Supervisor:
             if self.ready_file is not None:
                 self.ready_file.write_text("armed\n", encoding="utf-8")
             root = self.provider.launch(list(argv))
+            self._supervised_root = root
             launched = True
             if not self._track(root):
-                # The root handle pins the process we just created,
-                # but its identity is unverifiable: terminate through
-                # that handle and report unconfirmed.
-                root.terminate()
-                root.wait_confirmed(CONFIRM_TIMEOUT_SECONDS)
+                recovery = self._fire_supervised_job()
                 return {
+                    **recovery,
                     "outcome": "launch_identity_unknown",
-                    "terminated": [],
-                    "unconfirmed": [root.pid],
+                    "error": "root_process_identity_unavailable",
                 }
             while True:
+                active = _query_job_active_processes(self.provider)
+                root_exited = root.has_exited()
                 if self.disarm_file.exists():
-                    return {"outcome": "disarmed", "terminated": []}
-                self.discover_children()
-                if self._tree_exited() is True:
-                    return {"outcome": "completed", "terminated": []}
+                    if active == 0 and root_exited is True:
+                        return {
+                            "outcome": "disarmed",
+                            "termination_boundary": "job_object",
+                            "active_processes": 0,
+                            "root_exit_confirmed": True,
+                            "cleanup_confirmed": True,
+                            "termination_requested": False,
+                            "unconfirmed": [],
+                        }
+                    recovery = self._fire_supervised_job()
+                    outcome = (
+                        "disarm_rejected_active"
+                        if active is not None and active > 0
+                        else "disarm_rejected_unconfirmed"
+                    )
+                    return {
+                        **recovery,
+                        "outcome": outcome,
+                        "disarm_rejected": True,
+                        "disarm_observed_active_processes": active,
+                    }
+                # A tracked root handle alone is not sufficient:
+                # kernel Job Object accounting must prove zero active
+                # members, including descendants never enumerated.
+                if active == 0 and root_exited is True:
+                    return {
+                        "outcome": "completed",
+                        "termination_boundary": "job_object",
+                        "active_processes": 0,
+                        "root_exit_confirmed": True,
+                        "cleanup_confirmed": True,
+                        "termination_requested": False,
+                        "unconfirmed": [],
+                    }
                 if time.monotonic() - started >= self.deadline_seconds:
-                    return self.fire()
+                    return self._fire_supervised_job()
                 time.sleep(self.poll_seconds)
         except Exception as exc:  # noqa: BLE001 - recovery must not be silent
             if not launched:
+                cleanup_confirmed = getattr(exc, "cleanup_confirmed", None)
+                unconfirmed = [] if cleanup_confirmed is True else ["launch_cleanup"]
                 return {
                     "outcome": "launch_failed",
                     "error": type(exc).__name__,
-                    "terminated": [],
-                    "unconfirmed": [],
+                    "cleanup_confirmed": cleanup_confirmed,
+                    "unconfirmed": unconfirmed,
                 }
             recovery = self._emergency_recovery()
+            recovery_outcome = recovery.get("outcome")
             return {
-                "outcome": "supervisor_error",
-                "error": type(exc).__name__,
                 **recovery,
+                "outcome": "supervisor_error",
+                "recovery_outcome": recovery_outcome,
+                "error": type(exc).__name__,
             }
         finally:
             self.close()
@@ -680,8 +863,9 @@ class _WindowsHandle:  # pragma: no cover - exercised only on Windows
 
 
 class WindowsProcessProvider:  # pragma: no cover - exercised only on Windows
-    """Real provider: Job Object containment, retained Win32 handles
-    created suspended/assigned/resumed, and Toolhelp tree walks."""
+    """Real provider: private Job Object containment and retained
+    handles. Toolhelp enumeration is retained for manifest modes;
+    supervise mode uses kernel Job Object membership/accounting."""
 
     def __init__(self) -> None:
         if sys.platform != "win32":
@@ -808,23 +992,33 @@ class WindowsProcessProvider:  # pragma: no cover - exercised only on Windows
                 ("PeakJobMemoryUsed", ctypes.c_size_t),
             ]
 
+        # Null security attributes create a non-inheritable handle.
         job = kernel32.CreateJobObjectW(None, None)
         if handle_is_invalid(int(job or 0)):
-            raise ContainmentError("CreateJobObjectW failed")
-        # LimitFlags = 0: no kill-on-close (disarm must not kill the
-        # runtime) and no breakaway permission, so children created
-        # by members stay in the job unless the platform itself
-        # refuses the arrangement - which fails the launch closed.
+            raise ContainmentError("CreateJobObjectW failed", cleanup_confirmed=True)
+        # Close the private Job Object if its supervisor exits
+        # unexpectedly. Neither breakaway flag is set, so members
+        # cannot opt out. Normal disarm is permitted only after the
+        # authoritative active count reaches zero.
         info = _ExtendedLimit()
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         JobObjectExtendedLimitInformation = 9
-        if not kernel32.SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            ctypes_mod.byref(info),
-            ctypes_mod.sizeof(info),
-        ):
-            kernel32.CloseHandle(job)
-            raise ContainmentError("SetInformationJobObject failed")
+        try:
+            configured = bool(
+                kernel32.SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    ctypes_mod.byref(info),
+                    ctypes_mod.sizeof(info),
+                )
+            )
+        except Exception:  # noqa: BLE001 - an unconfigured job is unsafe
+            configured = False
+        if not configured:
+            self._close_native_handle(int(job))
+            raise ContainmentError(
+                "SetInformationJobObject failed", cleanup_confirmed=True
+            )
         return int(job)
 
     def containment_active(self) -> int | None:
@@ -861,19 +1055,64 @@ class WindowsProcessProvider:  # pragma: no cover - exercised only on Windows
             return False
         return bool(self._kernel32.TerminateJobObject(self._job, 1))
 
-    def release_containment(self) -> None:
-        # No kill-on-close limit is set, so closing the job handle
-        # ends supervision without terminating any member.
-        if self._job:
-            self._kernel32.CloseHandle(self._job)
-            self._job = 0
+    def _close_native_handle(self, handle: int) -> bool:
+        try:
+            return bool(self._kernel32.CloseHandle(handle))
+        except Exception:  # noqa: BLE001 - callers still attempt other handles
+            return False
+
+    def release_containment(self) -> bool:
+        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE is the unexpected-
+        # supervisor-exit backstop. Callers confirm zero members
+        # before successful disarm; closing alone is never evidence.
+        if not self._job:
+            return True
+        if not self._close_native_handle(self._job):
+            return False
+        self._job = 0
+        return True
+
+    def _terminate_process_and_confirm(self, process_handle: int) -> tuple[bool, bool]:
+        """Fallback for a suspended process not assigned to its job."""
+        try:
+            termination_requested = bool(
+                self._kernel32.TerminateProcess(process_handle, 1)
+            )
+        except Exception:  # noqa: BLE001 - still perform the bounded wait
+            termination_requested = False
+        process = _WindowsHandle(self._kernel32, self._ctypes, 0, process_handle)
+        try:
+            confirmed = process.wait_confirmed(CONFIRM_TIMEOUT_SECONDS) is True
+        except Exception:  # noqa: BLE001 - unknown is not cleanup
+            confirmed = False
+        return termination_requested, confirmed
+
+    def _terminate_job_and_confirm(
+        self, job: int, process_handle: int
+    ) -> tuple[bool, bool]:
+        """Kill-on-close is fallback; explicit bounded accounting and
+        retained-root wait must confirm launch-failure cleanup."""
+        self._job = job
+        try:
+            termination_requested = bool(self._kernel32.TerminateJobObject(job, 1))
+        except Exception:  # noqa: BLE001 - continue to independent confirmation
+            termination_requested = False
+        root = _WindowsHandle(self._kernel32, self._ctypes, 0, process_handle)
+        active, root_confirmed = _wait_for_job_and_root(
+            self, root, CONFIRM_TIMEOUT_SECONDS
+        )
+        return termination_requested, active == 0 and root_confirmed is True
 
     # -- process operations -------------------------------------------
 
     def launch(self, argv: list[str]) -> ProcessHandle:
-        """Create the root SUSPENDED, assign it to the job, then
-        resume it. Any containment failure terminates the suspended
-        root and raises before the runtime executes."""
+        """Create suspended, assign, and validate resumption.
+
+        Every failed launch path terminates and boundedly confirms
+        the process (directly if assignment failed, through the job
+        otherwise), then closes all local handles. The job handle is
+        retained only after successful resume.
+        """
         import subprocess
 
         ctypes_mod = self._ctypes
@@ -913,40 +1152,122 @@ class WindowsProcessProvider:  # pragma: no cover - exercised only on Windows
         startup = _StartupInfo()
         startup.cb = ctypes_mod.sizeof(startup)
         process_info = _ProcessInformation()
+        process_handle = 0
+        thread_handle = 0
+        assigned = False
+        retain_job = False
         CREATE_SUSPENDED = 0x00000004
         command_line = ctypes_mod.create_unicode_buffer(subprocess.list2cmdline(argv))
-        created = kernel32.CreateProcessW(
-            None,
-            command_line,
-            None,
-            None,
-            0,
-            CREATE_SUSPENDED,
-            None,
-            None,
-            ctypes_mod.byref(startup),
-            ctypes_mod.byref(process_info),
-        )
-        if not created:
-            kernel32.CloseHandle(job)
-            raise ContainmentError("CreateProcessW failed")
-        if not kernel32.AssignProcessToJobObject(job, process_info.hProcess):
-            # Fail closed BEFORE the runtime executes: the still-
-            # suspended root is terminated and never resumed.
-            kernel32.TerminateProcess(process_info.hProcess, 1)
-            kernel32.CloseHandle(process_info.hThread)
-            kernel32.CloseHandle(process_info.hProcess)
-            kernel32.CloseHandle(job)
-            raise ContainmentError("AssignProcessToJobObject failed")
-        self._job = job
-        kernel32.ResumeThread(process_info.hThread)
-        kernel32.CloseHandle(process_info.hThread)
-        return _WindowsHandle(
-            kernel32,
-            ctypes_mod,
-            int(process_info.dwProcessId),
-            int(process_info.hProcess),
-        )
+        try:
+            try:
+                created = kernel32.CreateProcessW(
+                    None,
+                    command_line,
+                    None,
+                    None,
+                    0,  # bInheritHandles: Job Object and process handles are private
+                    CREATE_SUSPENDED,
+                    None,
+                    None,
+                    ctypes_mod.byref(startup),
+                    ctypes_mod.byref(process_info),
+                )
+            except Exception as exc:
+                process_handle = int(process_info.hProcess or 0)
+                thread_handle = int(process_info.hThread or 0)
+                cleanup_confirmed = (
+                    self._terminate_process_and_confirm(process_handle)[1]
+                    if process_handle
+                    else False
+                )
+                raise ContainmentError(
+                    "CreateProcessW raised before returning",
+                    cleanup_confirmed=cleanup_confirmed,
+                ) from exc
+            process_handle = int(process_info.hProcess or 0)
+            thread_handle = int(process_info.hThread or 0)
+            if not created:
+                cleanup_confirmed = (
+                    self._terminate_process_and_confirm(process_handle)[1]
+                    if process_handle
+                    else True
+                )
+                raise ContainmentError(
+                    "CreateProcessW failed", cleanup_confirmed=cleanup_confirmed
+                )
+            if not process_handle or not thread_handle:
+                cleanup_confirmed = (
+                    self._terminate_process_and_confirm(process_handle)[1]
+                    if process_handle
+                    else False
+                )
+                raise ContainmentError(
+                    "CreateProcessW returned incomplete handles",
+                    cleanup_confirmed=cleanup_confirmed,
+                )
+            try:
+                process_assigned = bool(
+                    kernel32.AssignProcessToJobObject(job, process_handle)
+                )
+            except Exception:  # noqa: BLE001 - assignment outcome is unknown
+                process_assigned = False
+            if not process_assigned:
+                # The new root is still suspended but is not a job
+                # member, so terminate and wait through its own handle.
+                cleanup_confirmed = self._terminate_process_and_confirm(process_handle)[
+                    1
+                ]
+                raise ContainmentError(
+                    "AssignProcessToJobObject failed",
+                    cleanup_confirmed=cleanup_confirmed,
+                )
+            assigned = True
+            self._job = job
+            try:
+                previous_suspend_count = int(kernel32.ResumeThread(thread_handle))
+            except Exception:  # noqa: BLE001 - treat API exception as failure
+                previous_suspend_count = 0xFFFFFFFF
+            # CREATE_SUSPENDED establishes a primary-thread count of 1.
+            # Accept only the expected successful decrement. Any other
+            # result is fail-closed by terminating the contained job.
+            if previous_suspend_count != 1:
+                cleanup_confirmed = self._terminate_job_and_confirm(
+                    job, process_handle
+                )[1]
+                raise ContainmentError(
+                    "ResumeThread failed or returned an unexpected count",
+                    cleanup_confirmed=cleanup_confirmed,
+                )
+            if not self._close_native_handle(thread_handle):
+                cleanup_confirmed = self._terminate_job_and_confirm(
+                    job, process_handle
+                )[1]
+                raise ContainmentError(
+                    "primary thread handle close failed",
+                    cleanup_confirmed=cleanup_confirmed,
+                )
+            thread_handle = 0
+            result = _WindowsHandle(
+                kernel32,
+                ctypes_mod,
+                int(process_info.dwProcessId),
+                process_handle,
+            )
+            process_handle = 0  # ownership transferred to the retained wrapper
+            retain_job = True
+            return result
+        finally:
+            if thread_handle:
+                self._close_native_handle(thread_handle)
+            if process_handle:
+                self._close_native_handle(process_handle)
+            if not retain_job:
+                if assigned and self._job == job:
+                    # Closing invokes KILL_ON_JOB_CLOSE after the
+                    # explicit termination/confirmation attempt.
+                    self.release_containment()
+                else:
+                    self._close_native_handle(job)
 
     def open(self, pid: int) -> ProcessHandle | None:
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000

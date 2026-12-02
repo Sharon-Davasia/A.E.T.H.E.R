@@ -62,70 +62,66 @@ python tools/windows_input_safety_watchdog.py supervise ^
   --ready-file <run>.armed -- <controlled runtime command>
 ```
 
-Semantics, all executable and regression-tested against fakes:
+Semantics, regression-tested against deterministic fakes:
 
-1. The CLI is parsed with proper subcommands and an explicit `--`
-   separator: supervisor options are never swallowed into the
-   runtime command, and runtime options after `--` are never
-   parsed as supervisor options. Invalid commands, option-token
-   executables, pre-existing disarm markers, and reused arming
-   (ready) marker destinations are rejected before anything
-   launches (exit code 2 from the CLI).
+1. The CLI uses proper subcommands and an explicit `--` split.
+   Supervisor options cannot be swallowed into the runtime command;
+   runtime options after `--` cannot be parsed as supervisor options.
+   Invalid commands, option-token executables, pre-existing disarm
+   markers, and reused arming-marker destinations are rejected
+   before launch.
 2. The deadline starts BEFORE launch. The supervisor writes
-   `<run>.armed`, then creates the runtime root SUSPENDED,
-   assigns it to a supervisor-owned Job Object, and only then
-   resumes it. If containment cannot be established, the launch
-   fails closed - the suspended root is terminated and the
-   runtime never executes. Nested jobs (Windows 8+) mean an
-   Electron/Chromium tree that maintains its own jobs is not
-   forced to change any sandbox/security setting; a platform
-   refusal to assign aborts the run instead of being assumed
-   compatible.
-3. Job membership - not polling - is the containment guarantee:
-   children created by members (including late children a polling
-   sweep has not yet discovered) belong to the job, and breakaway
-   is not permitted by the job's limits. The job is terminated as
-   backstop at fire time. (No kill-on-close limit is set, so
-   disarming never kills the runtime.)
-4. For identity and confirmation, the supervisor retains each
-   process handle. It polls the tree (pointer-width Toolhelp
-   enumeration; enumeration failure is an error, never an empty
-   snapshot) and attaches a child only when the identity read
-   through the child's own retained handle exactly matches the
-   snapshot identity - closing the parent-PID attachment race,
-   so a newly opened unrelated process is never terminated.
-5. Disarm by creating `<run>.disarm` (any shell) while input is
-   healthy: the supervisor exits 0 without terminating anything.
-   A pre-existing disarm file is rejected at arm time.
-6. At the deadline (finite, positive, at most 14400 s), identity
-   is re-read through the SAME retained handle immediately before
-   `TerminateProcess` on that handle, children before parents.
-   Because termination is asynchronous, each process must then
-   confirm exit through a bounded `WaitForSingleObject` on that
-   handle; cleanup is confirmed only when every handle confirms
-   exit, no unknown member remains, and the job reports zero
-   active processes. Unknown/inaccessible state, a refused
-   identity, a failed or unconfirmed termination, or an internal
-   supervisor error (which triggers emergency retained-handle
-   recovery, never silent abandonment) yields `fired_unconfirmed`
-   / an unresolved report and a nonzero exit code. Nothing is
-   ever terminated by process name or path alone.
+   `<run>.armed`, creates the runtime root SUSPENDED, assigns it to
+   a private Job Object, validates `ResumeThread`, and only then
+   permits execution. Assignment/resumption failure requests
+   termination of the new process or its job, uses bounded
+   confirmation, and closes local handles. Unconfirmed cleanup is
+   reported unresolved/nonzero; launch fails closed. Electron
+   sandbox and Windows security settings are not changed.
+3. The private Job Object is the supervise-mode containment and
+   termination boundary. `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` is
+   set; neither breakaway flag is set; the job handle is created
+   non-inheritable and `CreateProcessW` has handle inheritance
+   disabled. The kernel assigns descendants to the job, including
+   late children. Normal `completed` and successful `disarmed`
+   outcomes require both a retained-root exit confirmation and
+   authoritative Job Object accounting of exactly zero active
+   processes. A root exiting while a child lives cannot complete
+   supervision; missing, failed, or unknown accounting is never
+   treated as zero.
+4. At the finite deadline (positive, at most 14400 s), or after a
+   premature disarm request, `TerminateJobObject` is called at the
+   job boundary immediately. One bounded confirmation budget covers
+   Job Object active-count polling and a supplemental
+   `WaitForSingleObject` on the retained root handle. Supervise
+   mode does not individually terminate processes or infer job
+   membership from parent PIDs; Toolhelp is not a containment
+   substitute. A premature disarm while members remain active is
+   rejected and returns nonzero even if the resulting recovery is
+   confirmed.
+5. Closing the kill-on-close Job Object is the final recovery
+   backstop if the supervisor exits unexpectedly. It is not proof
+   of completed cleanup: reports remain unresolved/nonzero unless
+   explicit Job Object accounting and the retained root handle
+   confirm termination. Normal Stage A shutdown is required before
+   creating `<run>.disarm`.
 
 ## Benign recovery preflight (inspect before any owner execution)
 
 `tools/windows_recovery_preflight.py` is a standalone Windows
-preflight using only harmless Python sleeper processes (with
-`tools/windows_recovery_preflight_target.py`). It never launches
-AETHER, installs input hooks, creates authorization artifacts, or
-opens any AETHER database. It demonstrates, live: correct CLI
-handling of the documented invocation; the arming marker existing
-before process creation; deadline-triggered recovery with no
-operator input; late-created child handling; termination confirmed
-(not merely requested); preservation of an unrelated control
-sleeper; and a truthful nonzero result when cleanup cannot be
-confirmed (fake provider, in-process). It exits 0 only if every
-check passes. Run `python tools/windows_recovery_preflight.py`
-on Windows (`--selftest` runs the CLI/fake checks anywhere).
+preflight using only bounded Python sleeper processes (with
+`tools/windows_recovery_preflight_target.py`) and the actual
+`supervise ... -- <runtime command>` CLI. It never launches AETHER,
+installs input hooks, creates authorization artifacts, or opens an
+AETHER database. Live checks cover arming before root creation,
+deadline recovery of a late-created child, root exit while a child
+remains live, rejection of premature disarm, kill-on-close after
+forcibly exiting the supervisor, and preservation of an unrelated
+control sleeper. The cross-platform fake selftest checks that
+unconfirmed cleanup remains truthful and nonzero. Run
+`python tools/windows_recovery_preflight.py` on Windows; use
+`--selftest` for CLI and fake-provider checks anywhere. Exit 0
+requires every applicable check to pass.
 
 ## Stage A procedure (bounded, stop-at-first-anomaly)
 
@@ -152,11 +148,18 @@ on Windows (`--selftest` runs the CLI/fake checks anywhere).
    `capability_not_authorized` from the backend.
 6. **Opt-out:** pause/disable observation; confirm the panel shows
    sensors off and input stays normal for 60 seconds.
-7. **Shutdown and cleanup:** close AETHER normally, then disarm
-   the supervisor by creating `<run>.disarm`; its exit code must
-   be 0. Cleanup is shown as confirmed only when no hook or
-   consumer thread is alive and cleanup is not unresolved -
-   otherwise it reads unresolved/unknown, never confirmed.
+7. **Shutdown and cleanup:** close AETHER normally and wait for
+   the controlled runtime tree to exit before creating
+   `<run>.disarm`. The supervisor independently requires both the
+   retained root handle to confirm exit and Job Object accounting
+   to report zero active members before returning 0. A disarm
+   marker while any member remains active is rejected, the job is
+   terminated, and the supervisor returns nonzero even if recovery
+   is confirmed. Kill-on-close is only the unexpected-exit
+   backstop, never cleanup evidence. AETHER monitoring cleanup is
+   shown as confirmed only when no hook or consumer thread is alive
+   and cleanup is not unresolved - otherwise it reads
+   unresolved/unknown, never confirmed.
 
 Any input anomaly at any step: stop immediately (watchdog deadline
 is the backstop), preserve the evidence directory, report, and do
@@ -185,9 +188,11 @@ confirmation through the same trusted diagnostic summary).
 
 ## Scope honesty
 
-Arena Linux/fake tests prove the profile's enforcement logic, the
-watchdog's targeting logic, and the diagnostic parsing - not
-native input transparency. The precise mechanism of the b89ce6d
-mouse freeze remains unconfirmed. No owner's archived campaign
-database is opened by any part of this procedure.
+Arena Linux/fake tests exercise the profile enforcement, watchdog
+CLI and recovery contracts, and diagnostic parsing; they do not
+verify native Win32 Job Object behavior or native input
+transparency. The benign Windows preflight is required native
+verification before any owner-side execution. The precise mechanism
+of the b89ce6d mouse freeze remains unconfirmed. No owner's archived
+campaign database is opened by any part of this procedure.
 
