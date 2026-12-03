@@ -1,40 +1,144 @@
-"""Benign native preflight for the Stage A Job Object supervisor.
+"""Benign, handshake-driven Windows preflight for the Stage A supervisor.
 
-Standalone Windows preflight, to be reviewed before any owner-side
-execution. It launches only harmless Python sleepers, through the
-same documented ``supervise ... -- <runtime command>`` CLI path.
-It never launches AETHER, installs input hooks, creates authorization
-artifacts, or opens an AETHER database.
-
-Live checks:
-  * arming marker exists before the root's first instruction;
-  * deadline recovery confirms root and a late-created child;
-  * a root that exits cannot hide its still-live contained child;
-  * a disarm marker while members are active is rejected/nonzero;
-  * forcibly exiting the supervisor invokes kill-on-job-close;
-  * an unrelated control sleeper survives all recovery checks.
-The selftest also verifies a fake-provider unconfirmed cleanup
-remains truthful and nonzero.
+The live checks use only bounded Python sleepers and the documented
+``supervise ... -- <runtime command>`` CLI. PID records are atomically
+published; the synthetic root/child wait for retained-handle
+acknowledgements before proceeding. This script never launches AETHER,
+installs hooks, creates authorization artifacts, or opens an AETHER DB.
 
 Run on Windows: ``python tools/windows_recovery_preflight.py``
-Selftest only: ``python tools/windows_recovery_preflight.py --selftest``
-All synthetic process sleeps are bounded; exit 0 requires every
-applicable check to pass.
+Cross-platform selftest: ``python tools/windows_recovery_preflight.py --selftest``
 """
 
 from __future__ import annotations
 
 import json
+import math
+import ntpath
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Protocol
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import windows_input_safety_watchdog as wd
+import windows_recovery_preflight_target as target
+
+READINESS_POLL_SECONDS = 0.02
+READINESS_TIMEOUT_SECONDS = 12.0
+MAX_LIVE_WAIT_SECONDS = 60.0
+DIAGNOSTIC_LIMIT = 2400
+
+
+def _normalize_windows_path(value: str) -> str:
+    return ntpath.normcase(ntpath.normpath(value)).casefold()
+
+
+def _select_direct_interpreter(
+    *,
+    executable: str,
+    base_executable: str | None,
+    prefix: str,
+    base_prefix: str,
+    platform_name: str,
+) -> str:
+    """Select a direct Python executable, bypassing Windows venv redirectors."""
+    if not isinstance(executable, str) or not executable.strip():
+        raise ValueError("Python executable path is unavailable")
+    if platform_name != "win32":
+        return executable
+    if not ntpath.isabs(executable):
+        raise ValueError("Windows Python executable path must be absolute")
+    if _normalize_windows_path(prefix) == _normalize_windows_path(base_prefix):
+        return executable
+    if not isinstance(base_executable, str) or not base_executable.strip():
+        raise ValueError(
+            "Windows virtual-environment redirector detected without a base interpreter"
+        )
+    if not ntpath.isabs(base_executable):
+        raise ValueError("Windows base Python executable path must be absolute")
+    normalized_executable = _normalize_windows_path(executable)
+    normalized_base = _normalize_windows_path(base_executable)
+    normalized_prefix = _normalize_windows_path(prefix).rstrip("\\")
+    if (
+        normalized_base == normalized_executable
+        or normalized_base == normalized_prefix
+        or normalized_base.startswith(normalized_prefix + "\\")
+    ):
+        raise ValueError(
+            "Windows base interpreter resolves to the virtual-environment redirector"
+        )
+    return base_executable
+
+
+def _direct_supervisor_interpreter() -> str:
+    base_value = getattr(sys, "_base_executable", None)
+    base_executable = base_value if isinstance(base_value, str) else None
+    selected = _select_direct_interpreter(
+        executable=sys.executable,
+        base_executable=base_executable,
+        prefix=sys.prefix,
+        base_prefix=sys.base_prefix,
+        platform_name=sys.platform,
+    )
+    if sys.platform == "win32" and not Path(selected).is_file():
+        raise ValueError("selected direct Windows Python interpreter is not a file")
+    return selected
+
+
+@dataclass(frozen=True, slots=True)
+class PidRecord:
+    pid: int
+    role: str
+    parent_pid: int
+    image_path: str
+    creation_token: str
+    ready_seen: bool
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedProcess:
+    record: PidRecord
+    info: wd.ProcessInfo
+    handle: wd.ProcessHandle
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedSupervisor:
+    pid: int
+    info: wd.ProcessInfo
+    handle: wd.ProcessHandle
+
+
+class _RetainedIdentity(Protocol):
+    @property
+    def info(self) -> wd.ProcessInfo: ...
+
+    @property
+    def handle(self) -> wd.ProcessHandle: ...
+
+
+@dataclass(frozen=True, slots=True)
+class CliExecution:
+    returncode: int | None
+    report: dict[str, Any] | None
+    stdout: str
+    stderr: str
+    timed_out: bool
+
+
+@dataclass(slots=True)
+class CliRun:
+    label: str
+    process: subprocess.Popen[str]
+    paths: dict[str, Path]
+    interpreter_path: str = ""
+    supervisor_identity_verified: bool = False
+    execution: CliExecution | None = None
 
 
 class _FakeHandle:
@@ -92,7 +196,7 @@ class _FakeProvider:
         ]
 
     def containment_active(self) -> int | None:
-        return None  # deliberately unconfirmable
+        return None
 
     def terminate_containment(self) -> bool:
         self.termination_requested = True
@@ -102,14 +206,229 @@ class _FakeProvider:
         self.release_calls += 1
 
 
-def _check(name: str, ok: bool, failures: list[str]) -> None:
+def _check(
+    name: str,
+    ok: bool,
+    failures: list[str],
+    details: str | None = None,
+) -> None:
     print(f"{'PASS' if ok else 'FAIL'}  {name}")
     if not ok:
         failures.append(name)
+        if details:
+            print(f"      {details[:DIAGNOSTIC_LIMIT]}")
+
+
+def _normalize_image_path(value: str) -> str:
+    return value.replace("/", "\\").rstrip("\\").casefold()
+
+
+def _read_pid_record(path: Path) -> tuple[PidRecord | None, str | None]:
+    """Read only complete, schema-valid records; a partial file is pending."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, "PID record not published yet"
+    except (OSError, UnicodeError, ValueError) as exc:
+        return None, f"PID record incomplete/unreadable: {type(exc).__name__}"
+    if not isinstance(raw, dict):
+        return None, "PID record is not an object"
+    pid = raw.get("pid")
+    role = raw.get("role")
+    parent_pid = raw.get("parent_pid")
+    image_path = raw.get("image_path")
+    creation_token = raw.get("creation_token")
+    ready_seen = raw.get("ready_seen")
+    if (
+        not isinstance(pid, int)
+        or isinstance(pid, bool)
+        or pid <= 0
+        or pid > 0xFFFFFFFF
+        or not isinstance(role, str)
+        or role not in {"root", "child"}
+        or not isinstance(parent_pid, int)
+        or isinstance(parent_pid, bool)
+        or parent_pid <= 0
+        or parent_pid > 0xFFFFFFFF
+        or pid == parent_pid
+        or not isinstance(image_path, str)
+        or not image_path
+        or not isinstance(creation_token, str)
+        or not creation_token
+        or ready_seen is not True
+    ):
+        return None, "PID record has missing or invalid identity fields"
+    return (
+        PidRecord(
+            pid=pid,
+            role=role,
+            parent_pid=parent_pid,
+            image_path=image_path,
+            creation_token=creation_token,
+            ready_seen=True,
+        ),
+        None,
+    )
+
+
+def _wait_for_pid_record(
+    path: Path,
+    timeout_seconds: float,
+    producer: subprocess.Popen[str] | None = None,
+) -> tuple[PidRecord | None, str | None]:
+    """Wait boundedly for a complete atomic PID record, never just a marker."""
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        return None, "readiness timeout must be finite and positive"
+    deadline = time.monotonic() + timeout_seconds
+    last_error: str | None = None
+    while True:
+        record, last_error = _read_pid_record(path)
+        if record is not None:
+            return record, None
+        if producer is not None and producer.poll() is not None:
+            return None, f"producer exited before valid PID publication: {last_error}"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, f"bounded PID readiness timeout: {last_error}"
+        time.sleep(min(READINESS_POLL_SECONDS, remaining))
+
+
+def _verify_process_record(
+    provider: wd.ProcessProvider,
+    record: PidRecord,
+    *,
+    role: str,
+    parent_pid: int,
+    expected_image_path: str,
+) -> tuple[VerifiedProcess | None, str | None]:
+    """Bind a complete record to the exact live instance through one handle."""
+    if record.role != role:
+        return None, f"expected role {role}, got {record.role}"
+    if record.parent_pid != parent_pid:
+        return None, f"expected direct parent PID {parent_pid}, got {record.parent_pid}"
+    if record.pid == parent_pid:
+        return None, "recorded process PID cannot equal its direct parent PID"
+    if not record.ready_seen:
+        return None, "target did not observe the arming marker"
+    if _normalize_image_path(record.image_path) != _normalize_image_path(
+        expected_image_path
+    ):
+        return None, "recorded executable does not match the expected Python image"
+    expected = wd.ProcessInfo(
+        pid=record.pid,
+        image_path=record.image_path,
+        creation_token=record.creation_token,
+    )
+    try:
+        handle = provider.open(record.pid)
+    except Exception as exc:  # noqa: BLE001 - missing evidence is a failure
+        return None, f"OpenProcess raised {type(exc).__name__}"
+    if handle is None:
+        return None, "OpenProcess did not yield a retained handle"
+    try:
+        info = handle.describe()
+        if (
+            info is None
+            or not wd.identity_matches(expected, info)
+            or handle.pid != record.pid
+        ):
+            handle.close()
+            return None, "retained handle does not match the published process instance"
+        if handle.has_exited() is not False:
+            handle.close()
+            return None, "process is exited or its live state is unknown"
+        current = handle.describe()
+        if not wd.identity_matches(info, current):
+            handle.close()
+            return None, "process instance changed during identity verification"
+        if handle.has_exited() is not False:
+            handle.close()
+            return None, "process exited during identity verification"
+    except Exception as exc:  # noqa: BLE001 - close and retain truthful failure
+        handle.close()
+        return None, f"retained-handle verification raised {type(exc).__name__}"
+    assert info is not None
+    return VerifiedProcess(record=record, info=info, handle=handle), None
+
+
+def _verified_process_alive(process: _RetainedIdentity | None) -> bool:
+    if process is None:
+        return False
+    try:
+        return (
+            process.handle.pid == process.info.pid
+            and process.handle.has_exited() is False
+            and wd.identity_matches(process.info, process.handle.describe())
+        )
+    except Exception:  # noqa: BLE001 - unverifiable is not alive evidence
+        return False
+
+
+def _crash_prerequisites(
+    root: VerifiedProcess | None,
+    child: VerifiedProcess | None,
+    supervisor_pid: int,
+) -> tuple[bool, str | None]:
+    """Only authorize a deliberate supervisor kill with both verified instances."""
+    if root is None:
+        return False, "root identity/retained handle was not acquired"
+    if child is None:
+        return False, "child identity/retained handle was not acquired"
+    if root.record.role != "root" or child.record.role != "child":
+        return False, "retained process roles do not match the intended root and child"
+    if root.record.pid == child.record.pid:
+        return False, "root and child records identify the same process"
+    if root.record.parent_pid != supervisor_pid:
+        return False, "recorded root is not the direct supervisor child"
+    if child.record.parent_pid != root.record.pid:
+        return False, "recorded child is not the direct root child"
+    if not _verified_process_alive(root):
+        return (
+            False,
+            "root identity is not stable and alive through its retained handle",
+        )
+    if not _verified_process_alive(child):
+        return (
+            False,
+            "child identity is not stable and alive through its retained handle",
+        )
+    return True, None
+
+
+def _write_marker(path: Path) -> None:
+    target.atomic_write_json(path, {"ready": True})
+
+
+def _arming_marker_is_valid(path: Path) -> bool:
+    try:
+        return path.read_text(encoding="utf-8").strip() == "armed"
+    except (OSError, UnicodeError):
+        return False
+
+
+def _wait_for_marker(
+    path: Path,
+    timeout_seconds: float,
+    producer: subprocess.Popen[str] | None = None,
+) -> tuple[bool, str | None]:
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        return False, "marker timeout must be finite and positive"
+    deadline = time.monotonic() + timeout_seconds
+    while not _arming_marker_is_valid(path):
+        if producer is not None and producer.poll() is not None:
+            return (
+                False,
+                f"producer exited before marker publication (code {producer.returncode})",
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, "bounded marker readiness timeout"
+        time.sleep(min(READINESS_POLL_SECONDS, remaining))
+    return True, None
 
 
 def selftest_checks(failures: list[str]) -> None:
-    """CLI split and truthful unknown-cleanup checks on any platform."""
+    """CLI parsing and truthful unknown-cleanup checks on any platform."""
     with TemporaryDirectory(prefix="aether-cli-selftest-") as temporary:
         request = wd.parse_cli(
             [
@@ -137,7 +456,7 @@ def selftest_checks(failures: list[str]) -> None:
         provider = _FakeProvider()
         provider.unknown.add(10)
         supervisor = wd.Supervisor(
-            provider=provider,  # type: ignore[arg-type]
+            provider=provider,
             deadline_seconds=0.01,
             disarm_file=Path(temporary) / "selftest.disarm",
             poll_seconds=0.05,
@@ -173,18 +492,25 @@ def _start_cli(
     mode: str,
     deadline_seconds: float,
     run_name: str,
-) -> tuple[subprocess.Popen[str], dict[str, Path]]:
-    """Run the documented CLI shape, using only the harmless target."""
+    root_lifetime: float = 20.0,
+    child_lifetime: float = 20.0,
+    handshake_timeout: float = 15.0,
+    interpreter_path: str | None = None,
+) -> CliRun:
+    """Launch the CLI with a direct interpreter, never a Windows venv redirector."""
+    selected_interpreter = interpreter_path or _direct_supervisor_interpreter()
     directory.mkdir(parents=True, exist_ok=True)
     paths = {
         "armed": directory / f"{run_name}.armed",
         "disarm": directory / f"{run_name}.disarm",
-        "root_pid": directory / f"{run_name}.root-pid",
-        "root_exited": directory / f"{run_name}.root-exited",
-        "child_pid": directory / f"{run_name}.child-pid",
+        "root_pid": directory / f"{run_name}.root-pid.json",
+        "root_handle_ack": directory / f"{run_name}.root-handle-ack",
+        "root_exit_permit": directory / f"{run_name}.root-exit-permit",
+        "child_pid": directory / f"{run_name}.child-pid.json",
+        "child_handle_ack": directory / f"{run_name}.child-handle-ack",
     }
     argv = [
-        sys.executable,
+        selected_interpreter,
         str(_watchdog_path()),
         "supervise",
         "--deadline-seconds",
@@ -194,62 +520,163 @@ def _start_cli(
         "--ready-file",
         str(paths["armed"]),
         "--",
-        sys.executable,
+        selected_interpreter,
         str(_target_path()),
         "--mode",
         mode,
-        "--root-pid-file",
+        "--python-executable",
+        selected_interpreter,
+        "--pid-record",
         str(paths["root_pid"]),
-        "--root-exited-file",
-        str(paths["root_exited"]),
-        "--child-pid-file",
-        str(paths["child_pid"]),
         "--ready-marker",
         str(paths["armed"]),
-        "--child-delay",
-        "0.4",
-        "--root-sleep",
-        "20",
-        "--child-sleep",
-        "20",
+        "--handle-ack",
+        str(paths["root_handle_ack"]),
+        "--child-pid-record",
+        str(paths["child_pid"]),
+        "--child-handle-ack",
+        str(paths["child_handle_ack"]),
+        "--root-exit-permit",
+        str(paths["root_exit_permit"]),
+        "--root-lifetime",
+        str(root_lifetime),
+        "--child-lifetime",
+        str(child_lifetime),
+        "--handshake-timeout",
+        str(handshake_timeout),
     ]
     process = subprocess.Popen(
         argv,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        close_fds=True,
     )
-    return process, paths
+    return CliRun(
+        label=run_name,
+        process=process,
+        paths=paths,
+        interpreter_path=selected_interpreter,
+    )
 
 
-def _wait_for_file(
-    path: Path, timeout_seconds: float, process: subprocess.Popen[str] | None = None
-) -> bool:
-    deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
-        if path.is_file():
-            return True
-        if process is not None and process.poll() is not None:
-            return False
-        time.sleep(0.02)
-    return path.is_file()
-
-
-def _pid_from_file(path: Path) -> tuple[int, bool] | None:
+def _verify_supervisor_identity(
+    run: CliRun, provider: wd.ProcessProvider
+) -> tuple[VerifiedSupervisor | None, str | None]:
+    """Retain the actual supervisor PID and reject a venv redirector image."""
+    if run.process.pid <= 0 or not run.interpreter_path:
+        return None, "supervisor PID or selected direct interpreter is unavailable"
     try:
-        raw = path.read_text(encoding="utf-8").strip()
-        pid_text, ready_text = raw.split(",", maxsplit=1)
-        return int(pid_text), ready_text == "1"
-    except (OSError, ValueError):
-        return None
-
-
-def _child_pid(path: Path) -> int | None:
+        handle = provider.open(run.process.pid)
+    except Exception as exc:  # noqa: BLE001 - inaccessible means unverified
+        return None, f"supervisor OpenProcess raised {type(exc).__name__}"
+    if handle is None:
+        return None, "supervisor OpenProcess did not yield a retained handle"
     try:
-        pid = int(path.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
+        info = handle.describe()
+        if info is None or info.pid != run.process.pid or not info.creation_token:
+            handle.close()
+            return None, "supervisor handle lacks a matching process-instance identity"
+        if _normalize_image_path(info.image_path) != _normalize_image_path(
+            run.interpreter_path
+        ):
+            handle.close()
+            return None, (
+                "Popen PID image is not the selected direct interpreter "
+                "(possible virtual-environment redirector)"
+            )
+        if handle.has_exited() is not False:
+            handle.close()
+            return None, "supervisor is exited or its live state is unknown"
+        current = handle.describe()
+        if not wd.identity_matches(info, current):
+            handle.close()
+            return None, "supervisor process instance changed during verification"
+        if handle.has_exited() is not False or run.process.poll() is not None:
+            handle.close()
+            return None, "supervisor exited during identity verification"
+    except Exception as exc:  # noqa: BLE001 - close and preserve truthful failure
+        handle.close()
+        return (
+            None,
+            f"supervisor retained-handle verification raised {type(exc).__name__}",
+        )
+    assert info is not None
+    return VerifiedSupervisor(pid=run.process.pid, info=info, handle=handle), None
+
+
+def _await_armed(
+    run: CliRun,
+    failures: list[str],
+    provider: wd.ProcessProvider,
+    retained: list[_RetainedIdentity],
+) -> VerifiedSupervisor | None:
+    ok, reason = _wait_for_marker(
+        run.paths["armed"], READINESS_TIMEOUT_SECONDS, run.process
+    )
+    _check(f"{run.label}: supervisor arming marker published", ok, failures, reason)
+    if not ok:
         return None
-    return pid if pid > 0 else None
+    supervisor, reason = _verify_supervisor_identity(run, provider)
+    _check(
+        f"{run.label}: actual supervisor is the selected direct interpreter",
+        supervisor is not None,
+        failures,
+        reason,
+    )
+    if supervisor is None:
+        return None
+    run.supervisor_identity_verified = True
+    retained.append(supervisor)
+    return supervisor
+
+
+def _acquire_verified_process(
+    run: CliRun,
+    *,
+    role: str,
+    record_path: Path,
+    expected_parent_pid: int,
+    provider: wd.ProcessProvider,
+    failures: list[str],
+) -> VerifiedProcess | None:
+    record, reason = _wait_for_pid_record(
+        record_path, READINESS_TIMEOUT_SECONDS, run.process
+    )
+    _check(
+        f"{run.label}: complete {role} PID record published",
+        record is not None,
+        failures,
+        reason,
+    )
+    if record is None:
+        return None
+    verified, reason = _verify_process_record(
+        provider,
+        record,
+        role=role,
+        parent_pid=expected_parent_pid,
+        expected_image_path=run.interpreter_path,
+    )
+    _check(
+        f"{run.label}: {role} instance identity and live handle verified",
+        verified is not None,
+        failures,
+        reason,
+    )
+    return verified
+
+
+def _acknowledge(path: Path) -> None:
+    _write_marker(path)
+
+
+def _as_text(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
 
 
 def _read_cli_report(stdout: str) -> dict[str, Any] | None:
@@ -263,307 +690,619 @@ def _read_cli_report(stdout: str) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-def _finish_cli(
-    process: subprocess.Popen[str], timeout_seconds: float
-) -> tuple[int | None, dict[str, Any] | None, str, str]:
+def _finish_cli(run: CliRun, timeout_seconds: float) -> CliExecution:
+    timed_out = False
     try:
-        stdout, stderr = process.communicate(timeout=timeout_seconds)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        stdout, stderr = process.communicate(timeout=5)
-        return process.returncode, _read_cli_report(stdout), stdout, stderr
-    return process.returncode, _read_cli_report(stdout), stdout, stderr
-
-
-def _open_handle(
-    provider: wd.WindowsProcessProvider,
-    pid: int | None,
-    failures: list[str],
-    name: str,
-) -> Any | None:
-    if pid is None:
-        _check(f"{name}: PID file valid", False, failures)
-        return None
-    handle = provider.open(pid)
-    _check(
-        f"{name}: retained process handle opened while alive",
-        handle is not None,
-        failures,
+        stdout, stderr = run.process.communicate(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired as first_timeout:
+        timed_out = True
+        stdout = _as_text(first_timeout.stdout)
+        stderr = _as_text(first_timeout.stderr)
+        if run.supervisor_identity_verified:
+            try:
+                run.process.kill()
+            except OSError:
+                pass
+        try:
+            final_stdout, final_stderr = run.process.communicate(timeout=5)
+            stdout = _as_text(final_stdout) or stdout
+            stderr = _as_text(final_stderr) or stderr
+        except subprocess.TimeoutExpired as final_timeout:
+            stdout = _as_text(final_timeout.stdout) or stdout
+            stderr = _as_text(final_timeout.stderr) or stderr
+    result = CliExecution(
+        returncode=run.process.returncode,
+        report=_read_cli_report(_as_text(stdout)),
+        stdout=_as_text(stdout),
+        stderr=_as_text(stderr),
+        timed_out=timed_out,
     )
-    return handle
+    run.execution = result
+    return result
 
 
-def _close_handles(handles: list[Any]) -> None:
-    for handle in handles:
-        if handle is not None:
-            handle.close()
+def _execution_diagnostic(execution: CliExecution) -> str:
+    report = (
+        json.dumps(execution.report, sort_keys=True)
+        if execution.report is not None
+        else "<no JSON report>"
+    )
+    stdout = execution.stdout[-900:]
+    stderr = execution.stderr[-1400:]
+    return (
+        f"exit_code={execution.returncode} timed_out={execution.timed_out}; "
+        f"report={report}; stderr_tail={stderr!r}; stdout_tail={stdout!r}"
+    )[:DIAGNOSTIC_LIMIT]
 
 
 def _assert_cli_cleanup(
-    process: subprocess.Popen[str],
+    run: CliRun,
     *,
     expected_outcome: str,
     expected_code: int,
     timeout_seconds: float,
     failures: list[str],
+) -> CliExecution:
+    execution = _finish_cli(run, timeout_seconds)
+    details = _execution_diagnostic(execution)
+    _check(
+        f"{run.label}: documented CLI exit code {expected_code}",
+        execution.returncode == expected_code and not execution.timed_out,
+        failures,
+        details,
+    )
+    _check(
+        f"{run.label}: report outcome {expected_outcome}",
+        execution.report is not None
+        and execution.report.get("outcome") == expected_outcome,
+        failures,
+        details,
+    )
+    return execution
+
+
+def _check_retained_exit(
     label: str,
-) -> dict[str, Any] | None:
-    code, report, _stdout, _stderr = _finish_cli(process, timeout_seconds)
+    process: _RetainedIdentity | None,
+    *,
+    expected_exited: bool,
+    failures: list[str],
+) -> bool:
+    ok = False
+    detail = "no verified retained handle"
+    if process is not None:
+        try:
+            before = process.handle.describe()
+            identity_before = (
+                process.handle.pid == process.info.pid
+                and wd.identity_matches(process.info, before)
+            )
+            observed = (
+                process.handle.wait_confirmed(5.0)
+                if expected_exited
+                else process.handle.has_exited()
+            )
+            after = process.handle.describe()
+            identity_after = wd.identity_matches(process.info, after)
+            state_after = process.handle.has_exited()
+            ok = (
+                identity_before
+                and identity_after
+                and observed is expected_exited
+                and state_after is expected_exited
+            )
+            detail = (
+                f"identity_before={identity_before} identity_after={identity_after} "
+                f"wait={observed!r} state_after={state_after!r} "
+                f"expected_exited={expected_exited}"
+            )
+        except Exception as exc:  # noqa: BLE001 - unknown remains failure
+            detail = f"retained-handle check raised {type(exc).__name__}"
+    _check(label, ok, failures, detail)
+    return ok
+
+
+def _check_process_alive(
+    process: _RetainedIdentity | None, label: str, failures: list[str]
+) -> bool:
+    alive = _verified_process_alive(process)
     _check(
-        f"{label}: documented CLI exit code {expected_code}",
-        code == expected_code,
+        label,
+        alive,
+        failures,
+        None if alive else "child identity/state not confirmed alive",
+    )
+    return alive
+
+
+def _run_deadline_scenario(
+    failures: list[str],
+    workdir: Path,
+    provider: wd.ProcessProvider,
+    control: subprocess.Popen[str],
+    retained: list[_RetainedIdentity],
+) -> list[CliRun]:
+    run = _start_cli(
+        workdir / "deadline-tree",
+        mode="tree",
+        deadline_seconds=10,
+        run_name="deadline",
+        root_lifetime=30,
+        child_lifetime=30,
+    )
+    runs = [run]
+    supervisor = _await_armed(run, failures, provider, retained)
+    if supervisor is None:
+        return runs
+    root = _acquire_verified_process(
+        run,
+        role="root",
+        record_path=run.paths["root_pid"],
+        expected_parent_pid=run.process.pid,
+        provider=provider,
+        failures=failures,
+    )
+    if root is not None:
+        retained.append(root)
+    if root is None:
+        return runs
+    _check(
+        "deadline: arming marker observed by root before its PID publication",
+        run.paths["armed"].is_file() and root.record.ready_seen,
         failures,
     )
+    _acknowledge(run.paths["root_handle_ack"])
+    child = _acquire_verified_process(
+        run,
+        role="child",
+        record_path=run.paths["child_pid"],
+        expected_parent_pid=root.record.pid,
+        provider=provider,
+        failures=failures,
+    )
+    if child is not None:
+        retained.append(child)
+    if child is None:
+        return runs
+    _acknowledge(run.paths["child_handle_ack"])
+    _check_process_alive(
+        child, "deadline: child alive after retained-handle acknowledgement", failures
+    )
+    execution = _assert_cli_cleanup(
+        run,
+        expected_outcome="fired_confirmed",
+        expected_code=0,
+        timeout_seconds=22,
+        failures=failures,
+    )
+    _check_retained_exit(
+        "deadline: root exit confirmed through retained handle",
+        root,
+        expected_exited=True,
+        failures=failures,
+    )
+    _check_retained_exit(
+        "deadline: late child exit confirmed through retained handle",
+        child,
+        expected_exited=True,
+        failures=failures,
+    )
+    report = execution.report
     _check(
-        f"{label}: report outcome {expected_outcome}",
-        report is not None and report.get("outcome") == expected_outcome,
+        "deadline: zero Job Object members reported",
+        report is not None
+        and report.get("active_processes") == 0
+        and report.get("cleanup_confirmed") is True,
+        failures,
+        _execution_diagnostic(execution),
+    )
+    _check(
+        "control sleeper preserved after deadline recovery",
+        control.poll() is None,
         failures,
     )
-    return report
+    return runs
+
+
+def _run_root_exits_scenario(
+    failures: list[str],
+    workdir: Path,
+    provider: wd.ProcessProvider,
+    control: subprocess.Popen[str],
+    retained: list[_RetainedIdentity],
+) -> list[CliRun]:
+    run = _start_cli(
+        workdir / "root-exits",
+        mode="root-exits",
+        deadline_seconds=10,
+        run_name="root-exits",
+        root_lifetime=30,
+        child_lifetime=30,
+    )
+    runs = [run]
+    supervisor = _await_armed(run, failures, provider, retained)
+    if supervisor is None:
+        return runs
+    root = _acquire_verified_process(
+        run,
+        role="root",
+        record_path=run.paths["root_pid"],
+        expected_parent_pid=run.process.pid,
+        provider=provider,
+        failures=failures,
+    )
+    if root is not None:
+        retained.append(root)
+    if root is None:
+        return runs
+    _acknowledge(run.paths["root_handle_ack"])
+    child = _acquire_verified_process(
+        run,
+        role="child",
+        record_path=run.paths["child_pid"],
+        expected_parent_pid=root.record.pid,
+        provider=provider,
+        failures=failures,
+    )
+    if child is not None:
+        retained.append(child)
+    if child is None:
+        return runs
+    _acknowledge(run.paths["child_handle_ack"])
+    prerequisites, reason = _crash_prerequisites(root, child, run.process.pid)
+    _check(
+        "root-exits: root and child identities are retained and alive",
+        prerequisites,
+        failures,
+        reason,
+    )
+    if not prerequisites:
+        return runs
+
+    # The synthetic root remains blocked until both live process
+    # identities are retained and the child is confirmed alive.
+    if not _check_process_alive(
+        root, "root-exits: root alive before root exit permit", failures
+    ):
+        return runs
+    if not _check_process_alive(
+        child, "root-exits: child alive before root exit permit", failures
+    ):
+        return runs
+    _acknowledge(run.paths["root_exit_permit"])
+    _check_retained_exit(
+        "root-exits: actual root exit confirmed through retained handle",
+        root,
+        expected_exited=True,
+        failures=failures,
+    )
+    _check_process_alive(
+        child, "root-exits: contained child remains alive after root exit", failures
+    )
+    _check(
+        "root-exits: supervisor remains active while child lives",
+        run.process.poll() is None,
+        failures,
+    )
+
+    execution = _assert_cli_cleanup(
+        run,
+        expected_outcome="fired_confirmed",
+        expected_code=0,
+        timeout_seconds=22,
+        failures=failures,
+    )
+    _check_retained_exit(
+        "root-exits: child exit confirmed through retained handle",
+        child,
+        expected_exited=True,
+        failures=failures,
+    )
+    _check(
+        "root-exits: zero Job Object members reported",
+        execution.report is not None
+        and execution.report.get("active_processes") == 0
+        and execution.report.get("cleanup_confirmed") is True,
+        failures,
+        _execution_diagnostic(execution),
+    )
+    _check(
+        "control sleeper preserved after root-exits recovery",
+        control.poll() is None,
+        failures,
+    )
+    return runs
+
+
+def _run_premature_disarm_scenario(
+    failures: list[str],
+    workdir: Path,
+    provider: wd.ProcessProvider,
+    control: subprocess.Popen[str],
+    retained: list[_RetainedIdentity],
+) -> list[CliRun]:
+    run = _start_cli(
+        workdir / "premature-disarm",
+        mode="root-exits",
+        deadline_seconds=20,
+        run_name="premature",
+        root_lifetime=30,
+        child_lifetime=30,
+    )
+    runs = [run]
+    supervisor = _await_armed(run, failures, provider, retained)
+    if supervisor is None:
+        return runs
+    root = _acquire_verified_process(
+        run,
+        role="root",
+        record_path=run.paths["root_pid"],
+        expected_parent_pid=run.process.pid,
+        provider=provider,
+        failures=failures,
+    )
+    if root is not None:
+        retained.append(root)
+    if root is None:
+        return runs
+    _acknowledge(run.paths["root_handle_ack"])
+    child = _acquire_verified_process(
+        run,
+        role="child",
+        record_path=run.paths["child_pid"],
+        expected_parent_pid=root.record.pid,
+        provider=provider,
+        failures=failures,
+    )
+    if child is not None:
+        retained.append(child)
+    if child is None:
+        return runs
+    _acknowledge(run.paths["child_handle_ack"])
+    if not _check_process_alive(
+        root, "premature disarm: root alive before root exit", failures
+    ):
+        return runs
+    if not _check_process_alive(
+        child, "premature disarm: child alive before root exit", failures
+    ):
+        return runs
+    _acknowledge(run.paths["root_exit_permit"])
+    if not _check_retained_exit(
+        "premature disarm: root exit confirmed through retained handle",
+        root,
+        expected_exited=True,
+        failures=failures,
+    ):
+        return runs
+    if not _check_process_alive(
+        child, "premature disarm: child remains alive", failures
+    ):
+        return runs
+    _write_marker(run.paths["disarm"])
+    execution = _assert_cli_cleanup(
+        run,
+        expected_outcome="disarm_rejected_active",
+        expected_code=3,
+        timeout_seconds=10,
+        failures=failures,
+    )
+    _check(
+        "premature disarm: cleanup confirmed through job and retained root",
+        execution.report is not None
+        and execution.report.get("cleanup_confirmed") is True,
+        failures,
+        _execution_diagnostic(execution),
+    )
+    _check_retained_exit(
+        "premature disarm: child exit confirmed through retained handle",
+        child,
+        expected_exited=True,
+        failures=failures,
+    )
+    _check(
+        "control sleeper preserved after disarm rejection",
+        control.poll() is None,
+        failures,
+    )
+    return runs
+
+
+def _run_kill_on_close_scenario(
+    failures: list[str],
+    workdir: Path,
+    provider: wd.ProcessProvider,
+    control: subprocess.Popen[str],
+    retained: list[_RetainedIdentity],
+) -> list[CliRun]:
+    run = _start_cli(
+        workdir / "supervisor-crash",
+        mode="tree",
+        deadline_seconds=45,
+        run_name="crash",
+        root_lifetime=60,
+        child_lifetime=60,
+    )
+    runs = [run]
+    supervisor = _await_armed(run, failures, provider, retained)
+    if supervisor is None:
+        return runs
+    root = _acquire_verified_process(
+        run,
+        role="root",
+        record_path=run.paths["root_pid"],
+        expected_parent_pid=run.process.pid,
+        provider=provider,
+        failures=failures,
+    )
+    if root is not None:
+        retained.append(root)
+    if root is None:
+        _check(
+            "crash test gated: root identity required before supervisor termination",
+            False,
+            failures,
+        )
+        return runs
+    _acknowledge(run.paths["root_handle_ack"])
+    child = _acquire_verified_process(
+        run,
+        role="child",
+        record_path=run.paths["child_pid"],
+        expected_parent_pid=root.record.pid,
+        provider=provider,
+        failures=failures,
+    )
+    if child is not None:
+        retained.append(child)
+    if child is None:
+        _check(
+            "crash test gated: child identity required before supervisor termination",
+            False,
+            failures,
+        )
+        return runs
+    _acknowledge(run.paths["child_handle_ack"])
+    ready, reason = _crash_prerequisites(root, child, run.process.pid)
+    _check(
+        "crash test prerequisites: both exact instances alive and retained",
+        ready,
+        failures,
+        reason,
+    )
+    if not ready:
+        # Do not deliberately kill the supervisor without both verified
+        # live handles. The bounded synthetic lifetimes let this case
+        # finish naturally; final cleanup retains a timed fallback.
+        return runs
+
+    supervisor_alive = _check_process_alive(
+        supervisor,
+        "crash test: actual supervisor is alive through its retained handle",
+        failures,
+    )
+    root_alive = _check_process_alive(
+        root,
+        "crash test: root alive immediately before supervisor termination",
+        failures,
+    )
+    child_alive = _check_process_alive(
+        child,
+        "crash test: child alive immediately before supervisor termination",
+        failures,
+    )
+    if not supervisor_alive or not root_alive or not child_alive:
+        return runs
+    supervisor_process_active = run.process.poll() is None
+    _check(
+        "crash test: direct supervisor process is active immediately before termination",
+        supervisor_process_active,
+        failures,
+    )
+    if not supervisor_process_active:
+        return runs
+    run.process.kill()  # only the verified preflight supervisor process
+    crash_execution = _finish_cli(run, timeout_seconds=10)
+    _check(
+        "crash test: supervisor terminated with a nonzero exit status",
+        run.process.poll() is not None
+        and not crash_execution.timed_out
+        and crash_execution.returncode not in {None, 0},
+        failures,
+        _execution_diagnostic(crash_execution),
+    )
+    _check_retained_exit(
+        "kill-on-close: supervisor exit confirmed through its retained handle",
+        supervisor,
+        expected_exited=True,
+        failures=failures,
+    )
+    _check_retained_exit(
+        "kill-on-close: root exit confirmed through retained handle",
+        root,
+        expected_exited=True,
+        failures=failures,
+    )
+    _check_retained_exit(
+        "kill-on-close: child exit confirmed through retained handle",
+        child,
+        expected_exited=True,
+        failures=failures,
+    )
+    _check(
+        "control sleeper preserved after kill-on-close",
+        control.poll() is None,
+        failures,
+    )
+    return runs
+
+
+def _emit_run_diagnostics(runs: list[CliRun], failures: list[str]) -> None:
+    if not failures:
+        return
+    for run in runs:
+        if run.execution is not None:
+            print(f"DIAGNOSTIC {run.label}: {_execution_diagnostic(run.execution)}")
 
 
 def live_checks(failures: list[str], workdir: Path) -> None:
-    """Run bounded native checks against a private Job Object."""
+    """Run bounded native checks against the private Job Object."""
+    try:
+        direct_interpreter = _direct_supervisor_interpreter()
+    except ValueError as exc:
+        _check(
+            "direct Windows Python interpreter is available",
+            False,
+            failures,
+            str(exc),
+        )
+        return
     provider = wd.WindowsProcessProvider()
     control = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(120)"],
+        [direct_interpreter, "-c", "import time; time.sleep(120)"],
         close_fds=True,
+        text=True,
     )
-    retained: list[Any] = []
-    processes: list[subprocess.Popen[str]] = []
+    runs: list[CliRun] = []
+    retained: list[_RetainedIdentity] = []
     try:
-        # Deadline recovery of a live root and a late-created child.
-        deadline_run, deadline_paths = _start_cli(
-            workdir / "deadline-tree",
-            mode="tree",
-            deadline_seconds=3,
-            run_name="deadline",
+        deadline_runs = _run_deadline_scenario(
+            failures, workdir, provider, control, retained
         )
-        processes.append(deadline_run)
-        ready_before_root = _wait_for_file(deadline_paths["root_pid"], 5, deadline_run)
-        _check(
-            "arming marker created before root process",
-            deadline_paths["armed"].is_file(),
-            failures,
+        runs.extend(deadline_runs)
+        root_exit_runs = _run_root_exits_scenario(
+            failures, workdir, provider, control, retained
         )
-        root_identity = _pid_from_file(deadline_paths["root_pid"])
-        _check(
-            "root observed the ready marker before its first action",
-            ready_before_root and root_identity is not None and root_identity[1],
-            failures,
+        runs.extend(root_exit_runs)
+        disarm_runs = _run_premature_disarm_scenario(
+            failures, workdir, provider, control, retained
         )
-        root_handle = _open_handle(
-            provider,
-            root_identity[0] if root_identity else None,
-            failures,
-            "deadline root",
+        runs.extend(disarm_runs)
+        crash_runs = _run_kill_on_close_scenario(
+            failures, workdir, provider, control, retained
         )
-        if root_handle is not None:
-            retained.append(root_handle)
-        child_created = _wait_for_file(deadline_paths["child_pid"], 5, deadline_run)
-        _check("late-created descendant was created", child_created, failures)
-        child_handle = _open_handle(
-            provider,
-            _child_pid(deadline_paths["child_pid"]) if child_created else None,
-            failures,
-            "deadline child",
-        )
-        if child_handle is not None:
-            retained.append(child_handle)
-        report = _assert_cli_cleanup(
-            deadline_run,
-            expected_outcome="fired_confirmed",
-            expected_code=0,
-            timeout_seconds=12,
-            failures=failures,
-            label="deadline recovery",
-        )
-        for label, handle in (("root", root_handle), ("late child", child_handle)):
-            _check(
-                f"deadline recovery: {label} exit confirmed by retained handle",
-                handle is not None and handle.wait_confirmed(5.0) is True,
-                failures,
-            )
-        _check(
-            "deadline recovery: zero Job Object members reported",
-            report is not None
-            and report.get("active_processes") == 0
-            and report.get("cleanup_confirmed") is True,
-            failures,
-        )
-        _check(
-            "control sleeper preserved after deadline recovery",
-            control.poll() is None,
-            failures,
-        )
-
-        # The root exits after spawning; its Job Object child must keep
-        # the supervisor alive until the deadline fires.
-        root_exit_run, root_exit_paths = _start_cli(
-            workdir / "root-exits",
-            mode="root-exits",
-            deadline_seconds=3,
-            run_name="root-exits",
-        )
-        processes.append(root_exit_run)
-        _check(
-            "root-exits scenario armed before process creation",
-            _wait_for_file(root_exit_paths["armed"], 5, root_exit_run),
-            failures,
-        )
-        root_exit_info = _pid_from_file(root_exit_paths["root_pid"])
-        child_ready = _wait_for_file(root_exit_paths["child_pid"], 5, root_exit_run)
-        root_returned = _wait_for_file(root_exit_paths["root_exited"], 5, root_exit_run)
-        root_exit_child = _open_handle(
-            provider,
-            _child_pid(root_exit_paths["child_pid"]) if child_ready else None,
-            failures,
-            "root-exits child",
-        )
-        if root_exit_child is not None:
-            retained.append(root_exit_child)
-        time.sleep(0.15)
-        _check(
-            "root exited while contained child remains alive",
-            root_returned
-            and root_exit_info is not None
-            and root_exit_info[1]
-            and root_exit_child is not None
-            and root_exit_child.has_exited() is False,
-            failures,
-        )
-        _check(
-            "live child prevents premature successful completion",
-            root_exit_run.poll() is None,
-            failures,
-        )
-        root_exit_report = _assert_cli_cleanup(
-            root_exit_run,
-            expected_outcome="fired_confirmed",
-            expected_code=0,
-            timeout_seconds=12,
-            failures=failures,
-            label="root-exits recovery",
-        )
-        _check(
-            "root-exits child confirmed gone by retained handle",
-            root_exit_child is not None and root_exit_child.wait_confirmed(5.0) is True,
-            failures,
-        )
-        _check(
-            "root-exits recovery reports zero active job members",
-            root_exit_report is not None
-            and root_exit_report.get("active_processes") == 0
-            and root_exit_report.get("cleanup_confirmed") is True,
-            failures,
-        )
-        _check(
-            "control sleeper preserved after root-exits recovery",
-            control.poll() is None,
-            failures,
-        )
-
-        # An operator may not use a disarm marker to abandon active
-        # synthetic members. The run is rejected and recovered nonzero.
-        disarm_run, disarm_paths = _start_cli(
-            workdir / "premature-disarm",
-            mode="root-exits",
-            deadline_seconds=8,
-            run_name="premature",
-        )
-        processes.append(disarm_run)
-        _wait_for_file(disarm_paths["armed"], 5, disarm_run)
-        _wait_for_file(disarm_paths["child_pid"], 5, disarm_run)
-        disarm_child = _open_handle(
-            provider,
-            _child_pid(disarm_paths["child_pid"]),
-            failures,
-            "premature-disarm child",
-        )
-        if disarm_child is not None:
-            retained.append(disarm_child)
-        _wait_for_file(disarm_paths["root_exited"], 5, disarm_run)
-        disarm_paths["disarm"].write_text("premature\n", encoding="utf-8")
-        disarm_report = _assert_cli_cleanup(
-            disarm_run,
-            expected_outcome="disarm_rejected_active",
-            expected_code=3,
-            timeout_seconds=8,
-            failures=failures,
-            label="premature disarm",
-        )
-        _check(
-            "premature disarm cleanup confirmed through job and retained root",
-            disarm_report is not None
-            and disarm_report.get("cleanup_confirmed") is True,
-            failures,
-        )
-        _check(
-            "premature-disarm child confirmed gone by retained handle",
-            disarm_child is not None and disarm_child.wait_confirmed(5.0) is True,
-            failures,
-        )
-        _check(
-            "control sleeper preserved after disarm rejection",
-            control.poll() is None,
-            failures,
-        )
-
-        # Kill the supervisor without allowing its normal recovery path.
-        # Closing its non-inherited kill-on-close Job handle must still
-        # terminate the synthetic root and child.
-        crash_run, crash_paths = _start_cli(
-            workdir / "supervisor-crash",
-            mode="tree",
-            deadline_seconds=60,
-            run_name="crash",
-        )
-        processes.append(crash_run)
-        _wait_for_file(crash_paths["armed"], 5, crash_run)
-        crash_root_info = _pid_from_file(crash_paths["root_pid"])
-        crash_child_ready = _wait_for_file(crash_paths["child_pid"], 5, crash_run)
-        crash_root = _open_handle(
-            provider,
-            crash_root_info[0] if crash_root_info else None,
-            failures,
-            "crash root",
-        )
-        crash_child = _open_handle(
-            provider,
-            _child_pid(crash_paths["child_pid"]) if crash_child_ready else None,
-            failures,
-            "crash child",
-        )
-        if crash_root is not None:
-            retained.append(crash_root)
-        if crash_child is not None:
-            retained.append(crash_child)
-        crash_run.kill()
-        crash_run.communicate(timeout=5)
-        _check(
-            "supervisor process exited for kill-on-close check",
-            crash_run.poll() is not None,
-            failures,
-        )
-        _check(
-            "kill-on-close confirms crash root exit",
-            crash_root is not None and crash_root.wait_confirmed(5.0) is True,
-            failures,
-        )
-        _check(
-            "kill-on-close confirms crash child exit",
-            crash_child is not None and crash_child.wait_confirmed(5.0) is True,
-            failures,
-        )
-        _check("unrelated control sleeper preserved", control.poll() is None, failures)
+        runs.extend(crash_runs)
     finally:
-        for process in processes:
-            if process.poll() is None:
-                process.kill()
-                process.communicate(timeout=5)
-        _close_handles(retained)
-        control.terminate()  # preflight's own unrelated control process
-        control.wait(timeout=10)
+        # Readiness failures are still bounded: allow the finite target
+        # lifetime/deadline to finish naturally before using a final
+        # emergency cleanup kill. Capture output either way.
+        for run in runs:
+            if run.execution is None:
+                run.execution = _finish_cli(run, MAX_LIVE_WAIT_SECONDS)
+                if run.execution.timed_out or run.process.poll() is None:
+                    failures.append(
+                        f"{run.label}: synthetic supervisor exceeded bounded cleanup wait"
+                    )
+        for process in retained:
+            process.handle.close()
+        if control.poll() is None:
+            control.terminate()
+        try:
+            control.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            control.kill()
+            control.wait(timeout=5)
+    _emit_run_diagnostics(runs, failures)
 
 
 def main() -> int:

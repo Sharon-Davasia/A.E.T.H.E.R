@@ -113,12 +113,30 @@ preflight using only bounded Python sleeper processes (with
 `tools/windows_recovery_preflight_target.py`) and the actual
 `supervise ... -- <runtime command>` CLI. It never launches AETHER,
 installs input hooks, creates authorization artifacts, or opens an
-AETHER database. Live checks cover arming before root creation,
-deadline recovery of a late-created child, root exit while a child
-remains live, rejection of premature disarm, kill-on-close after
-forcibly exiting the supervisor, and preservation of an unrelated
-control sleeper. The cross-platform fake selftest checks that
-unconfirmed cleanup remains truthful and nonzero. Run
+AETHER database. After the supervisor's arming marker appears, the
+preflight waits boundedly for atomic, complete JSON PID records; each
+record includes the process creation token, executable, role, and
+direct parent PID. On Windows, a virtual environment is launched
+with `sys._base_executable`, not its `Scripts/python.exe` redirector;
+if the base interpreter is unavailable or still resolves inside the
+venv, the preflight fails closed. It retains the `Popen` PID handle
+and verifies that its image is the selected interpreter before
+proceeding, then verifies each root/child handle against the full
+published identity before acknowledging readiness. The root and
+child are started with that same direct interpreter. In the
+root-exits case, the target cannot exit until both root and child
+handles are acquired and a separate exit permit is sent. The
+kill-on-close case terminates only the preflight's own supervisor,
+and only after both exact target instances are confirmed alive
+through retained handles. Missing, partial, inaccessible, exited,
+or mismatched evidence fails closed. Failures retain the actual
+supervisor exit code, parsed JSON report, stdout tail, and relevant
+stderr tail. Live checks cover arming before root creation, deadline
+recovery of a late-created child, root exit while a child remains
+live, rejection of premature disarm, kill-on-close after forcibly
+exiting the supervisor, and preservation of an unrelated control
+sleeper. The cross-platform regression tests and fake selftest check
+bounded readiness and truthful nonzero cleanup outcomes. Run
 `python tools/windows_recovery_preflight.py` on Windows; use
 `--selftest` for CLI and fake-provider checks anywhere. Exit 0
 requires every applicable check to pass.
