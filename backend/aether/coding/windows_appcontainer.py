@@ -487,8 +487,8 @@ class _WindowsApi:
             wintypes.LPVOID,
         ]
         a.SetNamedSecurityInfoW.restype = wintypes.DWORD
-        a.LocalFree.argtypes = [wintypes.HANDLE]
-        a.LocalFree.restype = wintypes.HANDLE
+        k.LocalFree.argtypes = [wintypes.HANDLE]
+        k.LocalFree.restype = wintypes.HANDLE
         k.GetCurrentProcess.restype = wintypes.HANDLE
         k.CreatePipe.argtypes = [
             ctypes.POINTER(wintypes.HANDLE),
@@ -642,7 +642,7 @@ class _WindowsApi:
                     if group.Sid and self.advapi.EqualSid(group.Sid, admins):
                         raise NativeCandidateError("administrator_membership_denied")
             finally:
-                if self.advapi.LocalFree(admins):
+                if self.kernel.LocalFree(admins):
                     raise NativeCandidateError("free_administrators_sid_failed", _last_error())
         finally:
             self.close(token)
@@ -671,7 +671,7 @@ class _WindowsApi:
         try:
             return str(text.value)
         finally:
-            if self.advapi.LocalFree(text):
+            if self.kernel.LocalFree(text):
                 raise NativeCandidateError("free_appcontainer_sid_text_failed", _last_error())
 
     def _free_profile_sid(self, sid: object) -> None:
@@ -718,7 +718,7 @@ class _WindowsApi:
                 )
                 return sid_copy, sid_text
             except BaseException:
-                self.advapi.LocalFree(sid_text)
+                self.kernel.LocalFree(sid_text)
                 raise
         finally:
             self.kernel.CloseHandle(token)
@@ -763,11 +763,11 @@ class _WindowsApi:
                 if error != 0:
                     raise NativeCandidateError("secure_scratch_root_failed", int(error))
             finally:
-                self.advapi.LocalFree(acl)
+                self.kernel.LocalFree(acl)
         finally:
-            self.advapi.LocalFree(user_sid)
-            self.advapi.LocalFree(user_text)
-            self.advapi.LocalFree(system_sid)
+            self.kernel.LocalFree(user_sid)
+            self.kernel.LocalFree(user_text)
+            self.kernel.LocalFree(system_sid)
 
     def apply_acl(self, path: Path, sid: object, permissions: int, *, recursive: bool) -> None:
         _reject_reparse(path)
@@ -829,11 +829,11 @@ class _WindowsApi:
                 if error != 0:
                     raise NativeCandidateError("apply_explicit_acl_failed", int(error))
             finally:
-                self.advapi.LocalFree(acl)
+                self.kernel.LocalFree(acl)
         finally:
-            self.advapi.LocalFree(user_sid)
-            self.advapi.LocalFree(user_text)
-            self.advapi.LocalFree(system_sid)
+            self.kernel.LocalFree(user_sid)
+            self.kernel.LocalFree(user_text)
+            self.kernel.LocalFree(system_sid)
 
     def _create_attribute_list(
         self, sid: object, inherit_handles: tuple[object, ...], job: object
@@ -1457,18 +1457,29 @@ class DedicatedHarnessEvidence:
         )
 
     def begin(self, *, started_at: datetime, **event: object) -> None:
-        if self.unresolved():
-            raise NativeCandidateError("prior_native_cleanup_unresolved")
-        self._append(
-            stage="started",
-            outcome="RUNNING",
-            recorded_at=started_at,
-            profile_sid=None,
-            output_sha256=None,
-            cleanup_verified=False,
-            detail="planned_native_resources_recorded",
-            **event,
-        )
+        # The unresolved check and owner reservation are one cross-process
+        # SQLite write transaction. A competing harness can neither pass the
+        # stale check nor write a second started row before this reservation is
+        # visible. The started row remains the reservation until a terminal
+        # cleanup-verified event is appended.
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            if self.unresolved():
+                raise NativeCandidateError("prior_native_cleanup_unresolved")
+            self._append(
+                stage="started",
+                outcome="RUNNING",
+                recorded_at=started_at,
+                profile_sid=None,
+                output_sha256=None,
+                cleanup_verified=False,
+                detail="planned_native_resources_recorded",
+                **event,
+            )
+            self._connection.execute("COMMIT")
+        except BaseException:
+            self._connection.execute("ROLLBACK")
+            raise
 
     def record_profile_identity(
         self, *, profile_sid: str, recorded_at: datetime, **event: object
@@ -1684,13 +1695,23 @@ class AppContainerSyntheticHarness:
             }:
                 native_cleanup_verified = False
         finally:
+            cleanup_error: str | None = None
             try:
                 if scratch_owned:
                     _safe_remove_tree(scratch)
                 cleanup_verified = native_cleanup_verified and not _path_exists_lstat(scratch)
-            except OSError:
+            except Exception as cleanup_exc:
+                # Path-security exceptions are evidence too: do not skip the
+                # terminal append and lose the pre-recorded recovery identities.
                 cleanup_verified = False
+                cleanup_error = (
+                    cleanup_exc.reason
+                    if isinstance(cleanup_exc, NativeCandidateError)
+                    else "cleanup_path_security_or_io_error"
+                )
             finished = datetime.now(UTC)
+            if cleanup_error is not None:
+                reason = cleanup_error
             digest = (
                 hashlib.sha256(stdout + b"\0" + stderr).hexdigest() if stdout or stderr else None
             )

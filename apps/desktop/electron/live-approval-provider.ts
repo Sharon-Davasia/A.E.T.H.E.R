@@ -50,6 +50,7 @@ import {
   type SignedGestureWire,
 } from '../shared/live';
 import { parseExactPreview } from '../shared/review';
+import type { PerFileExecutionReceipt } from '../shared/live';
 import type { ExactPreview } from '../shared/review';
 import {
   previewIdForDigest,
@@ -60,9 +61,10 @@ import type { GestureBindingInput, SignedGesturePayload } from './gesture';
 export interface LiveApprovalBackend {
   status(): { state: string; message: string };
   liveGetPlannedPreview(taskId: string): Promise<unknown>;
-  liveBeginGesture(taskId: string): Promise<unknown>;
+  liveBeginGesture(taskId: string, stepId?: string): Promise<unknown>;
   liveSubmitGesture(payload: SignedGestureWire): Promise<unknown>;
-  liveExecuteEdit(taskId: string): Promise<unknown>;
+  liveExecuteEdit(taskId: string, stepId?: string): Promise<unknown>;
+  liveCancelApprovals(taskId: string): Promise<unknown>;
   signGesture(nonce: string, binding: GestureBindingInput, userIntent: string): SignedGesturePayload;
 }
 
@@ -119,13 +121,18 @@ export interface LiveApprovalProviderOptions {
 function parseAffectedPaths(fetched: unknown, preview: ExactPreview): string[] | null {
   if (typeof fetched !== 'object' || fetched === null) return null;
   const raw = (fetched as { affectedPaths?: unknown }).affectedPaths;
-  if (!Array.isArray(raw)) return null;
+  if (!Array.isArray(raw) || raw.length !== preview.resources.length) return null;
   const byId = new Map<string, string>();
   for (const entry of raw) {
     if (typeof entry !== 'object' || entry === null) return null;
     const { resourceId, canonicalPath } = entry as { resourceId?: unknown; canonicalPath?: unknown };
     if (typeof resourceId !== 'string' || typeof canonicalPath !== 'string') return null;
-    if (!canonicalPath.includes('/') && !canonicalPath.includes('\\')) return null;
+    if (
+      !canonicalPath.startsWith('/')
+      && !/^[A-Za-z]:\\/.test(canonicalPath)
+      && !canonicalPath.startsWith('\\\\')
+    ) return null;
+    if (byId.has(resourceId)) return null;
     byId.set(resourceId, canonicalPath);
   }
   const paths: string[] = [];
@@ -135,6 +142,40 @@ function parseAffectedPaths(fetched: unknown, preview: ExactPreview): string[] |
     paths.push(path);
   }
   return paths;
+}
+
+interface ApprovalStep {
+  readonly stepId: string;
+  readonly resourceId: string;
+  readonly dependencies: readonly string[];
+}
+
+function parseApprovalSteps(fetched: unknown, preview: ExactPreview): ApprovalStep[] | null {
+  if (!fetched || typeof fetched !== 'object') return null;
+  const raw = (fetched as { approvalSteps?: unknown }).approvalSteps;
+  if (!Array.isArray(raw) || raw.length !== preview.resources.length || raw.length < 1 || raw.length > 64) return null;
+  const resourceIds = new Set(preview.resources.map((resource) => resource.resourceId));
+  if (resourceIds.size !== preview.resources.length) return null;
+  const seen = new Set<string>();
+  const seenResources = new Set<string>();
+  const steps: ApprovalStep[] = [];
+  for (const value of raw) {
+    if (!value || typeof value !== 'object') return null;
+    const item = value as Record<string, unknown>;
+    if (
+      Object.keys(item).sort().join(',') !== 'dependencies,resourceId,stepId'
+      || typeof item.stepId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(item.stepId)
+      || typeof item.resourceId !== 'string' || !resourceIds.has(item.resourceId)
+      || !Array.isArray(item.dependencies)
+      || item.dependencies.some((dependency) => typeof dependency !== 'string' || !seen.has(dependency))
+      || seen.has(item.stepId)
+      || seenResources.has(item.resourceId)
+    ) return null;
+    seen.add(item.stepId);
+    seenResources.add(item.resourceId);
+    steps.push({ stepId: item.stepId, resourceId: item.resourceId, dependencies: item.dependencies as string[] });
+  }
+  return steps;
 }
 
 interface ApprovalProgress {
@@ -189,30 +230,25 @@ export function createLiveApprovalProvider(options: LiveApprovalProviderOptions)
       resolveApprovalContext()!.sessionMarker !== context.sessionMarker;
     try {
       const { taskId, preview } = context;
-      // 1–2. Server-computed challenge; never derived from renderer input.
-      let challenge;
-      try {
-        challenge = parseGestureChallenge(await backend.liveBeginGesture(taskId));
-      } catch {
-        return unavailable('live_unavailable', progress);
-      }
-      if (challenge.status === 'unavailable') return unavailable(challenge.reason, progress);
-      const binding: GestureBindingWire = challenge.binding;
-      if (binding.taskId !== taskId) return unavailable('binding_mismatch', progress);
-
       // 3. The binding must commit to the verified authoritative preview,
       //    which must be exactly the preview the main-owned workflow
       //    planned and displayed (FI-01: shown == signed).
       let authoritative: ExactPreview;
       let affectedPaths: string[] | null;
+      let fetchedForSteps: unknown = null;
       try {
         const fetched = await backend.liveGetPlannedPreview(taskId);
+        fetchedForSteps = fetched;
         authoritative = parseExactPreview(
           (fetched as { preview?: unknown } | null)?.preview ?? fetched,
         );
         affectedPaths = parseAffectedPaths(fetched, authoritative);
       } catch {
         return unavailable('live_unavailable', progress);
+      }
+      const executionState = (fetchedForSteps as { executionState?: unknown } | null)?.executionState;
+      if (executionState !== 'PREVIEW_READY' && executionState !== 'AWAITING_APPROVAL') {
+        return unavailable('coding_reconciliation_required', progress);
       }
       if (!verifyExactPreviewDigest(authoritative)) return unavailable('digest_mismatch', progress);
       if (previewIdForDigest(authoritative.previewDigest) !== authoritative.previewId) {
@@ -222,10 +258,6 @@ export function createLiveApprovalProvider(options: LiveApprovalProviderOptions)
         authoritative.taskId !== taskId
         || authoritative.previewId !== preview.previewId
         || authoritative.previewDigest !== preview.previewDigest
-        || authoritative.previewId !== binding.previewId
-        || authoritative.previewDigest !== binding.previewDigest
-        || authoritative.planRevision !== binding.planRevision
-        || authoritative.planHash.toLowerCase() !== binding.planHash.toLowerCase()
       ) {
         return unavailable('binding_mismatch', progress);
       }
@@ -233,6 +265,171 @@ export function createLiveApprovalProvider(options: LiveApprovalProviderOptions)
       if (!affectedPaths || affectedPaths.length === 0) {
         return unavailable('preview_path_unavailable', progress);
       }
+
+      const approvalSteps = parseApprovalSteps(fetchedForSteps, authoritative);
+      if (authoritative.resources.length > 1 && !approvalSteps) {
+        return unavailable('approval_steps_invalid', progress);
+      }
+      const operationSteps = approvalSteps ?? [];
+      if (operationSteps.length > 1) {
+        const pending: { step: ApprovalStep; binding: GestureBindingWire; nonce: string }[] = [];
+        for (let index = 0; index < operationSteps.length; index += 1) {
+          const step = operationSteps[index]!;
+          const resource = authoritative.resources.find((item) => item.resourceId === step.resourceId);
+          const diff = authoritative.fullDiff.find((item) => item.resourceId === step.resourceId);
+          const path = affectedPaths?.[authoritative.resources.findIndex((item) => item.resourceId === step.resourceId)];
+          if (!resource || !diff || !path) return unavailable('preview_incomplete', progress);
+          let challenge;
+          try {
+            challenge = parseGestureChallenge(await backend.liveBeginGesture(taskId, step.stepId));
+          } catch {
+            return unavailable('live_unavailable', progress);
+          }
+          if (challenge.status === 'unavailable') return unavailable(challenge.reason, progress);
+          const binding = challenge.binding;
+          if (
+            binding.taskId !== taskId || binding.stepId !== step.stepId
+            || binding.previewId !== authoritative.previewId
+            || binding.previewDigest !== authoritative.previewDigest
+            || binding.planRevision !== authoritative.planRevision
+            || binding.planHash.toLowerCase() !== authoritative.planHash.toLowerCase()
+          ) return unavailable('binding_mismatch', progress);
+          const scopedPreview: ExactPreview = {
+            ...authoritative,
+            resources: [resource],
+            fullDiff: [diff],
+            proposedEffect: resource.displayName,
+            actionIntent: `Review operation ${index + 1} of ${operationSteps.length}: ${resource.displayName}`,
+          };
+          let renderedPreview: string;
+          try { renderedPreview = renderFullPreview(scopedPreview); }
+          catch { return unavailable('preview_render_failed', progress); }
+          if (!renderedPreview.trim()) return unavailable('preview_incomplete', progress);
+          if (staleWithGeneration()) {
+            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+            return unavailable('approval_invalidated', progress);
+          }
+          progress.stage = 'confirmation';
+          let outcome: ConfirmationOutcome;
+          try {
+            outcome = await confirm({
+              taskId, planRevision: binding.planRevision, planHash: binding.planHash,
+              previewDigest: binding.previewDigest, actionIntent: scopedPreview.actionIntent,
+              proposedEffect: resource.displayName, renderedPreview, preview: scopedPreview,
+              affectedPaths: [path], approvalToken: `${context.sessionMarker}:${String(attemptId)}:${step.stepId}`,
+            });
+          } catch { return unavailable('confirmation_unavailable', progress); }
+          if (staleWithGeneration()) {
+            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+            return unavailable('approval_invalidated', progress);
+          }
+          if (!outcome.displayedCompletely) return unavailable('preview_not_displayable_completely', progress);
+          if (!outcome.affirmed) {
+            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+            return { status: 'declined' };
+          }
+          if (!outcome.reviewAcknowledged) return unavailable('review_acknowledgement_required', progress);
+          pending.push({ step, binding, nonce: challenge.nonce });
+        }
+
+        const signedPending: { step: ApprovalStep; binding: GestureBindingWire; wire: SignedGestureWire }[] = [];
+        try {
+          for (const item of pending) {
+            const signed: SignedGesturePayload = backend.signGesture(item.nonce, item.binding, 'APPROVE');
+            signedPending.push({
+              step: item.step,
+              binding: item.binding,
+              wire: { nonce: signed.nonce, binding: item.binding, assertedAt: signed.asserted_at, userIntent: signed.user_intent, signature: signed.signature },
+            });
+          }
+          progress.gestureSigned = signedPending.length > 0;
+        } catch {
+          await backend.liveCancelApprovals(taskId).catch(() => undefined);
+          return unavailable('signing_unavailable', progress);
+        }
+
+        const authorizedSteps: ApprovalStep[] = [];
+        for (const item of signedPending) {
+          progress.stage = 'submission';
+          progress.gestureSubmitted = true;
+          let authorized;
+          try { authorized = parseGestureAuthorized(await backend.liveSubmitGesture(item.wire)); }
+          catch {
+            progress.outcomeUncertain = true;
+            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+            return unavailable('submission_outcome_uncertain', progress);
+          }
+          if (authorized.status === 'unavailable') {
+            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+            return unavailable(authorized.reason, progress);
+          }
+          progress.grantAuthorized = true;
+          if (authorized.scopeDigest.toLowerCase() !== item.binding.scopeDigest.toLowerCase()) {
+            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+            return unavailable('binding_mismatch', progress);
+          }
+          authorizedSteps.push(item.step);
+        }
+
+        const receipts: PerFileExecutionReceipt[] = [];
+        for (const step of authorizedSteps) {
+          if (staleWithGeneration()) {
+            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+            return receipts.length
+              ? { status: 'executed', outcome: 'PARTIALLY_COMPLETED', receiptId: receipts.at(-1)?.receiptId ?? null, receipts }
+              : unavailable('approval_invalidated', progress);
+          }
+          progress.stage = 'execution';
+          let executed;
+          try { executed = parseEditExecuted(await backend.liveExecuteEdit(taskId, step.stepId)); }
+          catch {
+            progress.outcomeUncertain = true;
+            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+            return {
+              ...unavailable('execution_outcome_uncertain', progress),
+              ...(receipts.length ? { receipts: [...receipts] } : {}),
+            };
+          }
+          if (executed.status === 'unavailable') {
+            progress.outcomeUncertain = true;
+            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+            return {
+              ...unavailable(executed.reason, progress),
+              ...(receipts.length ? { receipts: [...receipts] } : {}),
+            };
+          }
+          if (executed.receipts) {
+            for (const receipt of executed.receipts) {
+              if (!receipts.some((item) => item.receiptId === receipt.receiptId)) receipts.push(receipt);
+            }
+          } else if (executed.receiptId) {
+            receipts.push({ stepId: step.stepId, resourceId: step.resourceId, receiptId: executed.receiptId, preSha256: executed.preSha256, postSha256: executed.postSha256, status: executed.outcome });
+          }
+          if (executed.outcome !== 'SUCCEEDED') {
+            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+            return {
+              status: 'executed', outcome: executed.outcome,
+              receiptId: receipts.at(-1)?.receiptId ?? null, receipts,
+            };
+          }
+        }
+        return {
+          status: 'executed', outcome: 'SUCCEEDED', receiptId: receipts.at(-1)?.receiptId ?? null, receipts,
+        };
+      }
+
+      // Single-step plans retain the existing one-operation flow.
+      let challenge;
+      try { challenge = parseGestureChallenge(await backend.liveBeginGesture(taskId)); }
+      catch { return unavailable('live_unavailable', progress); }
+      if (challenge.status === 'unavailable') return unavailable(challenge.reason, progress);
+      const binding: GestureBindingWire = challenge.binding;
+      if (
+        binding.taskId !== taskId || binding.previewId !== authoritative.previewId
+        || binding.previewDigest !== authoritative.previewDigest
+        || binding.planRevision !== authoritative.planRevision
+        || binding.planHash.toLowerCase() !== authoritative.planHash.toLowerCase()
+      ) return unavailable('binding_mismatch', progress);
 
       // 4. Native confirmation over the COMPLETE rendered preview.
       let renderedPreview: string;

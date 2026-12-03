@@ -27,6 +27,8 @@ export interface GestureBindingInput {
   previewId: string;
   previewDigest: string;
   scopeDigest: string;
+  /** Present only when approving one step of an immutable multi-step plan. */
+  stepId?: string;
 }
 
 export interface SignedGesturePayload {
@@ -49,7 +51,10 @@ const UUID_SHAPE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}
 const NONCE_SHAPE = /^[0-9a-f]{64}$/;
 
 function assertBinding(binding: GestureBindingInput): void {
-  if (!UUID_SHAPE.test(binding.taskId) || !UUID_SHAPE.test(binding.previewId)) {
+  if (
+    !UUID_SHAPE.test(binding.taskId) || !UUID_SHAPE.test(binding.previewId)
+    || (binding.stepId !== undefined && !UUID_SHAPE.test(binding.stepId))
+  ) {
     throw new Error('gesture binding identity is malformed');
   }
   if (!Number.isSafeInteger(binding.planRevision) || binding.planRevision < 1) {
@@ -82,6 +87,7 @@ export function canonicalBindingJson(binding: GestureBindingInput): string {
     preview_id: binding.previewId,
     scope_digest: binding.scopeDigest,
     task_id: binding.taskId,
+    ...(binding.stepId ? { step_id: binding.stepId } : {}),
   };
   return JSON.stringify(canonical);
 }
@@ -127,6 +133,7 @@ export function signAuthorizingGesture(
       preview_id: binding.previewId,
       preview_digest: binding.previewDigest,
       scope_digest: binding.scopeDigest,
+      ...(binding.stepId ? { step_id: binding.stepId } : {}),
     },
     asserted_at: pythonIsoformatUtc(assertedAt),
     user_intent: userIntent,

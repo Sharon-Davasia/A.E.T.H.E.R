@@ -1,6 +1,6 @@
 import React from 'react';
 import type { ExactPreview } from '../shared/review';
-import type { LiveReceiptState, WorkflowStep } from '../shared/live';
+import type { LiveReceiptState, PerFileExecutionReceipt, WorkflowStep } from '../shared/live';
 
 /**
  * FI-02 user-operable workflow surface.
@@ -24,6 +24,7 @@ export function LiveWorkflowSurface(props: {
   view: WorkflowView;
   busy: boolean;
   receipt: LiveReceiptState | null;
+  codingReceipts: readonly PerFileExecutionReceipt[];
   onSelectProject: () => void;
   onOpenFile: (relativePath: string) => void;
   onSearch: (query: string) => void;
@@ -179,6 +180,23 @@ export function LiveWorkflowSurface(props: {
       )}
       {props.receipt?.status === 'unavailable' && (
         <p role="status">Receipt unavailable ({props.receipt.message}).</p>
+      )}
+      {props.codingReceipts.length > 0 && (
+        <section aria-label="Per-file coding receipts">
+          <h3>Per-file outcomes</h3>
+          <ul>
+            {props.codingReceipts.map((item) => (
+              <li key={item.receiptId}>
+                {item.resourceId} · {item.status} · receipt {item.receiptId}{' '}
+                {item.status === 'SUCCEEDED' && (
+                  <button type="button" disabled={props.busy} onClick={() => props.onPrepareUndo(item.receiptId)}>
+                    Prepare separate Undo…
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
       {view.message && <p role="status">{view.message}</p>}
     </section>

@@ -23,6 +23,7 @@ export interface GestureBindingWire {
   previewId: string;
   previewDigest: string;
   scopeDigest: string;
+  stepId?: string;
 }
 
 export type GestureChallenge =
@@ -33,6 +34,15 @@ export type GestureAuthorized =
   | { status: 'ready'; approvalId: string; scopeDigest: string }
   | { status: 'unavailable'; reason: string };
 
+export interface PerFileExecutionReceipt {
+  stepId: string;
+  resourceId: string;
+  receiptId: string;
+  preSha256: string | null;
+  postSha256: string | null;
+  status: string;
+}
+
 export type EditExecuted =
   | {
       status: 'ready';
@@ -42,12 +52,13 @@ export type EditExecuted =
       preSha256: string | null;
       postSha256: string | null;
       snapshotId: string | null;
+      receipts?: PerFileExecutionReceipt[];
     }
   | { status: 'unavailable'; reason: string };
 
 /** What the renderer may see after a live approval attempt. */
 export type LiveApprovalState =
-  | { status: 'executed'; outcome: string; receiptId: string | null }
+  | { status: 'executed'; outcome: string; receiptId: string | null; receipts?: PerFileExecutionReceipt[] }
   | { status: 'declined' }
   | {
       status: 'unavailable';
@@ -62,6 +73,8 @@ export type LiveApprovalState =
       grantAuthorized: boolean;
       /** The attempt may have had an effect that cannot be ruled out. */
       outcomeUncertain: boolean;
+      /** Verified earlier file outcomes, retained if a later operation becomes uncertain. */
+      receipts?: PerFileExecutionReceipt[];
     };
 
 /**
@@ -74,13 +87,17 @@ export type LiveApprovalState =
  */
 export function describeLiveApprovalOutcome(state: LiveApprovalState): string {
   if (state.status === 'executed') {
-    return `Live action executed (${state.outcome})${state.receiptId ? ` · receipt ${state.receiptId}` : ''}.`;
+    const receiptText = state.receipts?.length ? ` · ${state.receipts.length} per-file receipt(s): ${state.receipts.map((item) => `${item.resourceId}=${item.receiptId}`).join(', ')}` : state.receiptId ? ` · receipt ${state.receiptId}` : '';
+    return `Live action ${state.outcome === 'PARTIALLY_COMPLETED' ? 'partially completed' : 'executed'} (${state.outcome})${receiptText}.`;
   }
   if (state.status === 'declined') {
     return 'Approval declined or cancelled in the trusted confirmation. Nothing was signed, submitted or executed.';
   }
   if (state.outcomeUncertain) {
-    return `Live approval interrupted (${state.reason}) after a gesture was signed. Its outcome is uncertain: do not assume nothing happened — check the task and receipt state before retrying.`;
+    const verified = state.receipts?.length
+      ? ` ${state.receipts.length} earlier per-file outcome(s) have verified receipts and are preserved below.`
+      : '';
+    return `Live approval interrupted (${state.reason}) after a gesture was signed. Its outcome is uncertain: do not assume nothing happened — check the task and receipt state before retrying.${verified}`;
   }
   if (state.grantAuthorized) {
     return `Live approval unavailable (${state.reason}). A gesture was signed, submitted and authorized, but execution did not complete. Check the task and receipt state before retrying.`;
@@ -131,8 +148,14 @@ function errorReason(item: Record<string, unknown>): string | undefined {
 
 function parseBinding(value: unknown): GestureBindingWire {
   const item = record(value);
-  keys(item, ['taskId', 'planRevision', 'planHash', 'previewId', 'previewDigest', 'scopeDigest']);
-  const { taskId, planRevision, planHash, previewId, previewDigest, scopeDigest } = item;
+  const bindingKeys = ['taskId', 'planRevision', 'planHash', 'previewId', 'previewDigest', 'scopeDigest'];
+  const actual = Object.keys(item).sort();
+  const base = [...bindingKeys].sort();
+  const withStep = [...base, 'stepId'].sort();
+  if (![base, withStep].some((wanted) => wanted.length === actual.length && wanted.every((key, index) => key === actual[index]))) {
+    throw new Error('gesture binding fields are malformed');
+  }
+  const { taskId, planRevision, planHash, previewId, previewDigest, scopeDigest, stepId } = item;
   if (
     typeof taskId !== 'string' || !UUID.test(taskId)
     || typeof previewId !== 'string' || !UUID.test(previewId)
@@ -140,6 +163,7 @@ function parseBinding(value: unknown): GestureBindingWire {
     || typeof planHash !== 'string' || !SHA256.test(planHash)
     || typeof previewDigest !== 'string' || !SHA256.test(previewDigest)
     || typeof scopeDigest !== 'string' || !SHA256.test(scopeDigest)
+    || (stepId !== undefined && (typeof stepId !== 'string' || !UUID.test(stepId)))
   ) {
     throw new Error('gesture binding is malformed');
   }
@@ -150,6 +174,7 @@ function parseBinding(value: unknown): GestureBindingWire {
     previewId,
     previewDigest,
     scopeDigest,
+    ...(typeof stepId === 'string' ? { stepId } : {}),
   };
 }
 
@@ -198,8 +223,14 @@ export function parseEditExecuted(value: unknown): EditExecuted {
   }
   // Authoritative execution shape (live_bridge._execution_result):
   // the outcome plus the verified pre/post hashes and snapshot id.
-  keys(item, ['taskId', 'status', 'reasonCode', 'receiptId', 'preSha256', 'postSha256', 'snapshotId']);
-  const { taskId, status, reasonCode, receiptId, preSha256, postSha256, snapshotId } = item;
+  const baseKeys = ['taskId', 'status', 'reasonCode', 'receiptId', 'preSha256', 'postSha256', 'snapshotId'];
+  const actual = Object.keys(item).sort();
+  const base = [...baseKeys].sort();
+  const withReceipts = [...base, 'receipts'].sort();
+  if (![base, withReceipts].some((wanted) => wanted.length === actual.length && wanted.every((key, index) => key === actual[index]))) {
+    throw new Error('edit execution fields are malformed');
+  }
+  const { taskId, status, reasonCode, receiptId, preSha256, postSha256, snapshotId, receipts: rawReceipts } = item;
   if (typeof taskId !== 'string' || !UUID.test(taskId)) {
     throw new Error('edit execution identity is malformed');
   }
@@ -220,6 +251,23 @@ export function parseEditExecuted(value: unknown): EditExecuted {
       throw new Error('edit execution digest is malformed');
     }
   }
+  let receipts: PerFileExecutionReceipt[] | undefined;
+  if (rawReceipts !== undefined) {
+    if (!Array.isArray(rawReceipts) || rawReceipts.length > 64) throw new Error('edit receipts are malformed');
+    receipts = rawReceipts.map((value) => {
+      const receipt = record(value);
+      keys(receipt, ['stepId', 'resourceId', 'receiptId', 'preSha256', 'postSha256', 'status']);
+      if (
+        typeof receipt.stepId !== 'string' || !UUID.test(receipt.stepId)
+        || typeof receipt.resourceId !== 'string' || receipt.resourceId.length > 256
+        || typeof receipt.receiptId !== 'string' || !UUID.test(receipt.receiptId)
+        || typeof receipt.status !== 'string' || !/^[A-Z_]{1,32}$/.test(receipt.status)
+        || (receipt.preSha256 !== null && (typeof receipt.preSha256 !== 'string' || !SHA256.test(receipt.preSha256)))
+        || (receipt.postSha256 !== null && (typeof receipt.postSha256 !== 'string' || !SHA256.test(receipt.postSha256)))
+      ) throw new Error('edit receipt entry is malformed');
+      return receipt as unknown as PerFileExecutionReceipt;
+    });
+  }
   return {
     status: 'ready',
     outcome: status,
@@ -228,6 +276,7 @@ export function parseEditExecuted(value: unknown): EditExecuted {
     preSha256: preSha256 as string | null,
     postSha256: postSha256 as string | null,
     snapshotId: snapshotId as string | null,
+    ...(receipts ? { receipts } : {}),
   };
 }
 

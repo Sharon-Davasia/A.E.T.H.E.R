@@ -67,17 +67,21 @@ class GestureBinding:
     preview_id: UUID
     preview_digest: str
     scope_digest: str
+    step_id: UUID | None = None
 
     def canonical(self) -> str:
+        payload = {
+            "task_id": str(self.task_id),
+            "plan_revision": self.plan_revision,
+            "plan_hash": self.plan_hash.casefold(),
+            "preview_id": str(self.preview_id),
+            "preview_digest": self.preview_digest,
+            "scope_digest": self.scope_digest,
+        }
+        if self.step_id is not None:
+            payload["step_id"] = str(self.step_id)
         return json.dumps(
-            {
-                "task_id": str(self.task_id),
-                "plan_revision": self.plan_revision,
-                "plan_hash": self.plan_hash.casefold(),
-                "preview_id": str(self.preview_id),
-                "preview_digest": self.preview_digest,
-                "scope_digest": self.scope_digest,
-            },
+            payload,
             sort_keys=True,
             separators=(",", ":"),
         )

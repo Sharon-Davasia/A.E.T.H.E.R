@@ -253,6 +253,7 @@ def build_coding_plan(
     bindings = ordered
     approval = approval_id or uuid4()
     step_ids: list[UUID] = []
+    approval_ids: list[UUID] = []
     steps: list[PlanStep] = []
     dependencies_by_index: dict[int, tuple[UUID, ...]] = {}
     step_id_by_resource: dict[str, UUID] = {}
@@ -263,6 +264,15 @@ def build_coding_plan(
         )
         step_ids.append(step_id)
         step_id_by_resource[patch.resource_id] = step_id
+        operation_approval = (
+            approval
+            if len(bindings) == 1
+            else uuid5(
+                _PLAN_NAMESPACE,
+                f"{proposal.task_id}:{proposal.plan_revision}:{patch.resource_id}:approval",
+            )
+        )
+        approval_ids.append(operation_approval)
     for index, (patch, _binding) in enumerate(bindings):
         declared = next(
             (item for item in proposal.dependencies if item.resource_id == patch.resource_id), None
@@ -281,6 +291,7 @@ def build_coding_plan(
         dependencies_by_index[index] = tuple(dict.fromkeys(resolved_steps))
     for index, (patch, binding) in enumerate(bindings):
         step_id = step_ids[index]
+        operation_approval = approval_ids[index]
         resolved_resource = registry.resource_by_id(patch.resource_id)
         resource = TaskPlanResource(
             resource_id=resolved_resource.ref.resource_id,
@@ -290,7 +301,7 @@ def build_coding_plan(
         arguments: dict[str, object] = {
             "resource_id": patch.resource_id,
             "step_id": str(step_id),
-            "approval_id": str(approval),
+            "approval_id": str(operation_approval),
             "expected_sha256": patch.pre_sha256,
         }
         expected_effect: dict[str, object] = {
@@ -372,7 +383,7 @@ def build_coding_plan(
         plan_hash=plan_hash,
         narrative=narrative,
         proposal_id=proposal.proposal_id,
-        approval_id=approval,
+        approval_id=approval_ids[0],
         step_ids=tuple(step_ids),
     )
 

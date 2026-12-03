@@ -40,7 +40,7 @@ from uuid import UUID, uuid4
 
 from aether.core.composition import CompositionUnavailable, TrustedComposition
 from aether.core.edits.executor import EditDenied, EditOutcome, EditRequest
-from aether.core.edits.receipts import ReceiptError
+from aether.core.edits.receipts import ActionReceiptRecord, ReceiptError
 from aether.core.fs.session import CapabilityOutcome
 from aether.core.grants.errors import GrantDeniedError, GrantIssuanceDenied
 from aether.core.persistence import (
@@ -112,7 +112,7 @@ class LiveBridge:
         self._composition = composition
         # Exact proposed bytes, held process-locally like preview narratives:
         # losing them on restart forces a safe re-plan, never a guess.
-        self._proposed: dict[tuple[str, int], bytes] = {}
+        self._proposed: dict[tuple[str, int], bytes | dict[str, bytes]] = {}
 
     def attach_coding_post_image(
         self, *, task_id: UUID, session_id: str, proposed_content: bytes
@@ -206,9 +206,10 @@ class LiveBridge:
         if len(verified) == 1:
             self._proposed[key] = next(iter(verified.values()))
         else:
-            # Validate every file for exact review, then discard the bytes:
-            # only the existing one-resource executor retains a payload.
-            self._proposed.pop(key, None)
+            # Keep the exact, independently verified images in process memory
+            # for ordered one-resource broker calls. Restart loses them and
+            # therefore refuses replay; the durable plan and receipts remain.
+            self._proposed[key] = verified
 
     # ------------------------------------------------------------------
     # Project registration (user-authorized; path chosen in main's dialog)
@@ -449,18 +450,20 @@ class LiveBridge:
     # ------------------------------------------------------------------
     def begin_gesture(self, payload: object) -> dict[str, object]:
         def run() -> dict[str, object]:
-            if not isinstance(payload, dict) or set(payload) != {"taskId"}:
+            if not isinstance(payload, dict) or set(payload) not in (
+                {"taskId"},
+                {"taskId", "stepId"},
+            ):
                 raise _Refused("invalid_request")
             task_id = _uuid_field(payload["taskId"])
             store = self._composition.store
             task = store.get_task(task_id)
             plan = store.get_plan(task_id, int(task.plan_revision))
-            if (
-                any("extension_session_id" in step.expected_state for step in plan.steps)
-                and len(plan.steps) != 1
-            ):
-                raise _Refused("coding_multi_resource_execution_unavailable")
-            binding = self._composition.gesture_binding(task_id)
+            requested_step = payload.get("stepId")
+            step_id = _uuid_field(requested_step) if requested_step is not None else None
+            if len(plan.steps) > 1 and step_id is None:
+                raise _Refused("coding_step_required")
+            binding = self._composition.gesture_binding(task_id, step_id)
             state = PersistentTaskState(task.state)
             if state is PersistentTaskState.PREVIEW_READY:
                 store.transition_task(task_id, PersistentTaskState.AWAITING_APPROVAL)
@@ -519,14 +522,75 @@ class LiveBridge:
         except Exception:
             return {"status": "unavailable", "reason": "coding_proposal_invalidation_failed"}
 
+    def cancel_coding_approvals(self, payload: object) -> dict[str, object]:
+        """Cancel an unexecuted multi-file approval round or settle partial work."""
+
+        def run() -> dict[str, object]:
+            if not isinstance(payload, dict) or set(payload) != {"taskId"}:
+                raise _Refused("invalid_request")
+            task_id = _uuid_field(payload["taskId"])
+            task = self._composition.store.get_task(task_id)
+            plan = self._composition.store.get_plan(task_id, int(task.plan_revision))
+            if len(plan.steps) < 2 or any(
+                "extension_session_id" not in step.expected_state for step in plan.steps
+            ):
+                raise _Refused("not_a_multi_file_coding_plan")
+            self._revoke_unconsumed_plan_grants(plan)
+            state = PersistentTaskState(task.state)
+            if state in {PersistentTaskState.PREVIEW_READY, PersistentTaskState.AWAITING_APPROVAL}:
+                self._composition.store.transition_task(task_id, PersistentTaskState.CANCELLED)
+                return {"taskId": str(task_id), "status": "CANCELLED", "receipts": []}
+            if state is PersistentTaskState.POSTCHECK:
+                prior = self._successful_operation_receipts(task_id)
+                if prior:
+                    receipt = prior[-1]
+                    if receipt.approval_id is None:
+                        raise _Refused("partial_receipt_scope_missing")
+                    self._composition.store.advance_execution_state(
+                        task_id,
+                        PersistentTaskState.PARTIALLY_COMPLETED,
+                        evidence=ExecutionEvidence(
+                            approval_id=UUID(receipt.approval_id), receipt_id=receipt.receipt_id
+                        ),
+                    )
+                    return self._partial_result(task_id, prior)
+            if state in {
+                PersistentTaskState.COMPLETED,
+                PersistentTaskState.PARTIALLY_COMPLETED,
+                PersistentTaskState.UNVERIFIED,
+                PersistentTaskState.CANCELLED,
+                PersistentTaskState.FAILED,
+            }:
+                return {
+                    "taskId": str(task_id),
+                    "status": state.value,
+                    "receipts": [
+                        {
+                            "receiptId": str(item.receipt_id),
+                            "stepId": item.step_id,
+                            "resourceId": item.resource_id,
+                            "status": item.status,
+                        }
+                        for item in self._successful_operation_receipts(task_id)
+                    ],
+                }
+            raise _Refused("coding_operation_state_requires_reconciliation")
+
+        return self._guarded(run)
+
     # ------------------------------------------------------------------
     # Approved-edit execution + receipt + undo
     # ------------------------------------------------------------------
     def execute_edit(self, payload: object) -> dict[str, object]:
         def run() -> dict[str, object]:
-            if not isinstance(payload, dict) or set(payload) != {"taskId"}:
+            if not isinstance(payload, dict) or set(payload) not in (
+                {"taskId"},
+                {"taskId", "stepId"},
+            ):
                 raise _Refused("invalid_request")
             task_id = _uuid_field(payload["taskId"])
+            requested_step = payload.get("stepId")
+            step_id = _uuid_field(requested_step) if requested_step is not None else None
             composition = self._composition
             if composition.executor is None:
                 raise _Refused("schema_activation_pending")
@@ -541,25 +605,41 @@ class LiveBridge:
             store = composition.store
             task = store.get_task(task_id)
             plan = store.get_plan(task_id, int(task.plan_revision))
-            if (
-                any("extension_session_id" in item.expected_state for item in plan.steps)
-                and len(plan.steps) != 1
-            ):
-                raise _Refused("coding_multi_resource_execution_unavailable")
             if not plan.steps:
                 raise _Refused("plan_empty")
-            step = plan.steps[0]
-            if step.capability_id not in _EDIT_CAPABILITIES:
+            if len(plan.steps) > 1 and step_id is None:
+                raise _Refused("coding_step_required")
+            step = (
+                next((item for item in plan.steps if item.step_id == step_id), None)
+                if step_id is not None
+                else plan.steps[0]
+            )
+            if step is None or step.capability_id not in _EDIT_CAPABILITIES:
                 raise _Refused("not_an_edit_plan")
+            if len(step.resources) != 1:
+                raise _Refused("single_resource_operation_required")
             approval_id = UUID(str(step.arguments["approval_id"]))
             evidence = ExecutionEvidence(approval_id=approval_id)
-            # Build the request before any state transition: a missing
-            # process-local proposal (e.g. after a restart) refuses cleanly
-            # without touching execution states.
-            proposed = self._proposed.get((str(task_id), int(task.plan_revision)))
-            receipt_id: UUID | None = None
-            snapshot_id: UUID | None = None
+            # Dependencies must have independent durable success receipts;
+            # request order or renderer claims cannot satisfy the DAG.
+            if step.dependencies:
+                if composition.receipts is None:
+                    raise _Refused("schema_activation_pending")
+                succeeded_steps = {
+                    UUID(item.step_id)
+                    for item in composition.receipts.for_task(str(task_id))
+                    if item.status == "SUCCEEDED" and item.verified_at is not None
+                }
+                if not set(step.dependencies) <= succeeded_steps:
+                    raise _Refused("coding_dependency_not_satisfied")
+            # Build the request before state transition: process restart loses
+            # proposal bytes and must refuse rather than reconstruct/replay.
+            proposed_entry = self._proposed.get((str(task_id), int(task.plan_revision)))
             if step.capability_id == "fs.apply_approved_edit":
+                if isinstance(proposed_entry, dict):
+                    proposed = proposed_entry.get(step.resources[0].resource_id)
+                else:
+                    proposed = proposed_entry
                 if proposed is None:
                     raise _Refused("proposed_content_unavailable")
                 request = self._edit_request(task, plan, step, proposed_content=proposed)
@@ -604,53 +684,131 @@ class LiveBridge:
                         receipt_id=receipt_id,
                         checkpoint=checkpoint,
                     )
-            except EditDenied:
-                self._settle_denied(task_id, evidence, progress)
-                raise
+            except EditDenied as exc:
+                partial = self._settle_denied(task_id, evidence, progress, plan=plan)
+                if partial is not None:
+                    return partial
+                raise exc
             except (Exception, KeyboardInterrupt):
-                self._settle_interrupted(task_id, evidence, progress)
+                partial = self._settle_interrupted(task_id, evidence, progress, plan=plan)
+                if partial is not None:
+                    return partial
                 return {"status": "unavailable", "reason": "execution_interrupted"}
-            return self._execution_result(task_id, approval_id, outcome, progress)
+            return self._execution_result(
+                task_id, approval_id, outcome, progress, plan=plan, step=step
+            )
 
         return self._guarded(run)
 
+    def _successful_operation_receipts(self, task_id: UUID) -> tuple[ActionReceiptRecord, ...]:
+        receipts = self._composition.receipts
+        if receipts is None:
+            return ()
+        return tuple(
+            item
+            for item in receipts.for_task(str(task_id))
+            if item.status == "SUCCEEDED" and item.verified_at is not None
+        )
+
+    def _partial_result(
+        self, task_id: UUID, receipts: tuple[ActionReceiptRecord, ...]
+    ) -> dict[str, object]:
+        ordered = sorted(receipts, key=lambda item: (item.created_at, item.receipt_id.hex))
+        return {
+            "taskId": str(task_id),
+            "status": "PARTIALLY_COMPLETED",
+            "reasonCode": "coding_operation_failed_after_prior_success",
+            "receiptId": str(ordered[-1].receipt_id) if ordered else None,
+            "preSha256": None,
+            "postSha256": None,
+            "snapshotId": None,
+            "receipts": [
+                {
+                    "stepId": item.step_id,
+                    "resourceId": item.resource_id,
+                    "receiptId": str(item.receipt_id),
+                    "preSha256": item.pre_sha256,
+                    "postSha256": item.post_sha256,
+                    "status": item.status,
+                }
+                for item in ordered
+            ],
+        }
+
     def _settle_denied(
-        self, task_id: UUID, evidence: ExecutionEvidence, progress: dict[str, bool]
-    ) -> None:
-        """Record a truthful terminal state for an executor denial (FI-04).
-
-        Pre-consumption denials mutate nothing: PRECHECK -> FAILED. A denial
-        after the durable spend but before verification also proves no
-        verified effect; the spent use routes through RECOVERING so the
-        consumption is reconciled, never silently dropped.
-        """
-
+        self,
+        task_id: UUID,
+        evidence: ExecutionEvidence,
+        progress: dict[str, bool],
+        *,
+        plan: TaskPlan,
+    ) -> dict[str, object] | None:
+        """Settle a proved denial, preserving earlier per-file successes."""
         store = self._composition.store
-        if not progress["consumed"]:
-            store.advance_execution_state(task_id, PersistentTaskState.FAILED, evidence=evidence)
-        elif not progress["verified"]:
+        prior = self._successful_operation_receipts(task_id)
+        if len(plan.steps) > 1 and prior:
+            receipt = prior[-1]
+            store.advance_execution_state(
+                task_id,
+                PersistentTaskState.PARTIALLY_COMPLETED,
+                evidence=ExecutionEvidence(
+                    approval_id=UUID(receipt.approval_id), receipt_id=receipt.receipt_id
+                ),
+            )
+            self._revoke_unconsumed_plan_grants(plan)
+            return self._partial_result(task_id, prior)
+        if progress["consumed"]:
             store.advance_execution_state(
                 task_id, PersistentTaskState.RECOVERING, evidence=evidence
             )
             store.advance_execution_state(task_id, PersistentTaskState.FAILED, evidence=evidence)
+            return None
+        store.advance_execution_state(task_id, PersistentTaskState.FAILED, evidence=evidence)
+        return None
 
     def _settle_interrupted(
-        self, task_id: UUID, evidence: ExecutionEvidence, progress: dict[str, bool]
-    ) -> None:
-        """Record an interruption truthfully; never retry it here (FI-04)."""
-
+        self,
+        task_id: UUID,
+        evidence: ExecutionEvidence,
+        progress: dict[str, bool],
+        *,
+        plan: TaskPlan,
+    ) -> dict[str, object] | None:
+        """Interruption is uncertain after spend; never replay automatically."""
         store = self._composition.store
-        uncertain = ExecutionEvidence(
-            approval_id=evidence.approval_id, mutation_may_have_happened=True
-        )
         if progress["consumed"]:
-            # The spend is durable and the mutation may have happened:
-            # UNVERIFIED is the only honest state.
             store.advance_execution_state(
-                task_id, PersistentTaskState.UNVERIFIED, evidence=uncertain
+                task_id,
+                PersistentTaskState.UNVERIFIED,
+                evidence=ExecutionEvidence(
+                    approval_id=evidence.approval_id, mutation_may_have_happened=True
+                ),
             )
-        else:
-            store.advance_execution_state(task_id, PersistentTaskState.CANCELLED, evidence=evidence)
+            return None
+        prior = self._successful_operation_receipts(task_id)
+        if len(plan.steps) > 1 and prior:
+            receipt = prior[-1]
+            store.advance_execution_state(
+                task_id,
+                PersistentTaskState.PARTIALLY_COMPLETED,
+                evidence=ExecutionEvidence(
+                    approval_id=UUID(receipt.approval_id), receipt_id=receipt.receipt_id
+                ),
+            )
+            self._revoke_unconsumed_plan_grants(plan)
+            return self._partial_result(task_id, prior)
+        store.advance_execution_state(task_id, PersistentTaskState.CANCELLED, evidence=evidence)
+        return None
+
+    def _revoke_unconsumed_plan_grants(self, plan: TaskPlan) -> None:
+        ledger = self._composition.ledger
+        if ledger is None:
+            return
+        for step in plan.steps:
+            raw = step.arguments.get("approval_id")
+            if isinstance(raw, str):
+                with contextlib.suppress(Exception):
+                    ledger.revoke(UUID(raw), reason_code="MULTI_OPERATION_STOPPED")
 
     def get_planned_preview(self, payload: object) -> dict[str, object]:
         """Recompute the authoritative exact preview for the current plan.
@@ -667,6 +825,7 @@ class LiveBridge:
             task = store.get_task(task_id)
             if task.plan_hash is None:
                 raise _Refused("planned_preview_unavailable")
+            plan = store.get_plan(task_id, int(task.plan_revision))
             preview = self._composition.previews.preview_for(
                 task_id, plan_revision=int(task.plan_revision), plan_hash=str(task.plan_hash)
             )
@@ -690,8 +849,33 @@ class LiveBridge:
             return {
                 "taskId": str(task_id),
                 "planRevision": int(task.plan_revision),
+                "executionState": str(task.state),
+                "executionReceipts": [
+                    {
+                        "stepId": item.step_id,
+                        "resourceId": item.resource_id,
+                        "receiptId": str(item.receipt_id),
+                        "status": item.status,
+                        "preSha256": item.pre_sha256,
+                        "postSha256": item.post_sha256,
+                    }
+                    for item in (
+                        self._composition.receipts.for_task(str(task_id))
+                        if self._composition.receipts is not None
+                        else ()
+                    )[:64]
+                ],
                 "preview": electron_preview_payload(preview),
                 "affectedPaths": affected_paths,
+                "approvalSteps": [
+                    {
+                        "stepId": str(step.step_id),
+                        "resourceId": step.resources[0].resource_id,
+                        "dependencies": [str(item) for item in step.dependencies],
+                    }
+                    for step in plan.steps
+                    if len(step.resources) == 1
+                ],
             }
 
         return self._guarded(run)
@@ -877,14 +1061,18 @@ class LiveBridge:
         }:
             raise _Refused("invalid_gesture")
         binding_raw = payload["binding"]
-        if not isinstance(binding_raw, dict) or set(binding_raw) != {
+        binding_keys = {
             "taskId",
             "planRevision",
             "planHash",
             "previewId",
             "previewDigest",
             "scopeDigest",
-        }:
+        }
+        if not isinstance(binding_raw, dict) or set(binding_raw) not in (
+            binding_keys,
+            binding_keys | {"stepId"},
+        ):
             raise _Refused("invalid_gesture")
         try:
             asserted_at = datetime.fromisoformat(str(payload["assertedAt"]))
@@ -901,6 +1089,11 @@ class LiveBridge:
                 preview_id=_uuid_field(binding_raw["previewId"], "invalid_gesture"),
                 preview_digest=str(binding_raw["previewDigest"]),
                 scope_digest=str(binding_raw["scopeDigest"]),
+                step_id=(
+                    _uuid_field(binding_raw["stepId"], "invalid_gesture")
+                    if "stepId" in binding_raw
+                    else None
+                ),
             ),
             asserted_at=asserted_at,
             user_intent=str(payload["userIntent"]),
@@ -916,6 +1109,7 @@ class LiveBridge:
             "previewId": str(binding.preview_id),
             "previewDigest": binding.preview_digest,
             "scopeDigest": binding.scope_digest,
+            **({"stepId": str(binding.step_id)} if binding.step_id is not None else {}),
         }
 
     def _edit_request(
@@ -939,28 +1133,35 @@ class LiveBridge:
         approval_id: UUID,
         outcome: EditOutcome,
         progress: dict[str, bool],
+        *,
+        plan: TaskPlan,
+        step: PlanStep,
     ) -> dict[str, object]:
-        """Record the terminal state for a returned outcome (FI-04).
-
-        PRECHECK/EXECUTING/POSTCHECK were already recorded at the real
-        checkpoints while the executor ran; this records only the terminal
-        transition the outcome proves. A SUCCEEDED outcome whose verified
-        checkpoint never fired is not promoted — the task stays EXECUTING
-        for reconciliation rather than being marked complete.
-        """
-
+        """Persist one per-resource result and a truthful task terminal state."""
         store = self._composition.store
         evidence = ExecutionEvidence(approval_id=approval_id)
         if outcome.status == "SUCCEEDED":
             if not progress["verified"]:
                 return {"status": "unavailable", "reason": "execution_checkpoint_missing"}
             receipt_id = outcome.receipt.receipt_id if outcome.receipt else None
-            store.advance_execution_state(
-                task_id,
-                PersistentTaskState.COMPLETED,
-                evidence=ExecutionEvidence(approval_id=approval_id, receipt_id=receipt_id),
-            )
-        elif outcome.status in ("UNVERIFIED", "PARTIAL"):
+            succeeded_ids = {item.step_id for item in self._successful_operation_receipts(task_id)}
+            plan_complete = all(str(item.step_id) in succeeded_ids for item in plan.steps)
+            if len(plan.steps) == 1 or plan_complete:
+                store.advance_execution_state(
+                    task_id,
+                    PersistentTaskState.COMPLETED,
+                    evidence=ExecutionEvidence(approval_id=approval_id, receipt_id=receipt_id),
+                )
+            return {
+                "taskId": str(task_id),
+                "status": "SUCCEEDED",
+                "reasonCode": None,
+                "receiptId": str(receipt_id) if receipt_id else None,
+                "preSha256": outcome.pre_sha256,
+                "postSha256": outcome.post_sha256,
+                "snapshotId": outcome.snapshot_id,
+            }
+        if outcome.status in ("UNVERIFIED", "PARTIAL"):
             store.advance_execution_state(
                 task_id,
                 PersistentTaskState.UNVERIFIED,
@@ -969,8 +1170,24 @@ class LiveBridge:
                 ),
             )
         elif outcome.status == "FAILED":
-            # The executor proved the replacement did not happen; route the
-            # spent use through RECOVERING like a post-consumption denial.
+            prior = tuple(
+                item
+                for item in self._successful_operation_receipts(task_id)
+                if item.step_id != str(step.step_id)
+            )
+            if len(plan.steps) > 1 and prior:
+                receipt = prior[-1]
+                if receipt.approval_id is None:
+                    raise _Refused("partial_receipt_scope_missing")
+                store.advance_execution_state(
+                    task_id,
+                    PersistentTaskState.PARTIALLY_COMPLETED,
+                    evidence=ExecutionEvidence(
+                        approval_id=UUID(receipt.approval_id), receipt_id=receipt.receipt_id
+                    ),
+                )
+                self._revoke_unconsumed_plan_grants(plan)
+                return self._partial_result(task_id, prior)
             if progress["consumed"] and not progress["verified"]:
                 store.advance_execution_state(
                     task_id, PersistentTaskState.RECOVERING, evidence=evidence

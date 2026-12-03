@@ -61,7 +61,7 @@ from aether.core.grants.consumption import ConsumptionLedger, GrantAuthoritySour
 from aether.core.grants.issuance import GrantIssuer
 from aether.core.grants.ledger import GrantLedger
 from aether.core.grants.models import GrantIssuanceOutcome
-from aether.core.persistence.models import TaskPlan
+from aether.core.persistence.models import PlanStep, TaskPlan
 from aether.core.persistence.sqlite_store import SQLiteTaskStore
 from aether.core.planning.authorizing_gesture import (
     GestureBinding,
@@ -144,7 +144,7 @@ class _RegistryResourceResolver:
         self._registry = registry
 
     def path_for(self, resource_id: str) -> Path:
-        return self._registry.resource_by_id(resource_id).canonical_path
+        return cast(Path, self._registry.resource_by_id(resource_id).canonical_path)
 
 
 class TrustedComposition:
@@ -505,23 +505,35 @@ class TrustedComposition:
     # ------------------------------------------------------------------
     # Authorizing gesture: server-computed binding + verified issuance
     # ------------------------------------------------------------------
-    def gesture_binding(self, task_id: UUID) -> GestureBinding:
-        """Recompute the exact gesture binding from persisted state.
+    def gesture_binding(self, task_id: UUID, step_id: UUID | None = None) -> GestureBinding:
+        """Bind one exact broker operation to a signed user gesture.
 
-        Never derived from client input: the current plan, the authoritative
-        preview and the scope digest recomputed from the plan's operations.
+        Multi-step coding plans require a caller-selected persisted step. The
+        resulting grant contains exactly that one operation/resource; the
+        renderer cannot supply scope fields or widen the broker request.
         """
         store = self.store
         task = store.get_task(task_id)
         plan = store.get_plan(task_id, int(task.plan_revision))
-        if len(plan.steps) != 1 or plan.steps[0].capability_id not in _EDIT_CAPABILITIES:
-            raise CompositionUnavailable(
-                "not_an_edit_plan", "the task's current plan is not an editable action"
-            )
+        if not plan.steps or any(
+            step.capability_id not in _EDIT_CAPABILITIES for step in plan.steps
+        ):
+            raise CompositionUnavailable("not_an_edit_plan", "the current plan is not editable")
+        selected: PlanStep | None
+        if step_id is None:
+            if len(plan.steps) != 1:
+                raise CompositionUnavailable("coding_step_required", "choose one plan operation")
+            selected = plan.steps[0]
+        else:
+            selected = next((step for step in plan.steps if step.step_id == step_id), None)
+            if selected is None:
+                raise CompositionUnavailable(
+                    "plan_step_unavailable", "the operation is not in this plan"
+                )
         preview = self.previews.preview_for(
             task_id, plan_revision=int(task.plan_revision), plan_hash=str(task.plan_hash)
         )
-        operations, approval_id = self._operations_for(plan)
+        operations, approval_id = self._operations_for(plan, step_ids=(selected.step_id,))
         scope_digest = exact_approval_scope_digest(self._grant_shape(plan, operations, approval_id))
         return GestureBinding(
             task_id=task_id,
@@ -530,6 +542,7 @@ class TrustedComposition:
             preview_id=preview.preview_id,
             preview_digest=preview.preview_digest,
             scope_digest=scope_digest,
+            step_id=selected.step_id if len(plan.steps) > 1 else None,
         )
 
     def issue_from_gesture(self, gesture: SignedGesture) -> GrantIssuanceOutcome:
@@ -541,7 +554,7 @@ class TrustedComposition:
         anything. On the production-configured ledger the issuer still
         refuses with ``GRANT_ISSUANCE_DISABLED`` (Decision F).
         """
-        expected = self.gesture_binding(gesture.binding.task_id)
+        expected = self.gesture_binding(gesture.binding.task_id, gesture.binding.step_id)
         if gesture.binding != expected:
             raise CompositionUnavailable(
                 "gesture_binding_mismatch",
@@ -553,7 +566,19 @@ class TrustedComposition:
                 "grant issuance requires the schema version 2 ledger",
             )
         plan = self.store.get_plan(gesture.binding.task_id, gesture.binding.plan_revision)
-        operations, approval_id = self._operations_for(plan)
+        selected_step_id = gesture.binding.step_id
+        if selected_step_id is None:
+            if len(plan.steps) != 1:
+                raise CompositionUnavailable(
+                    "coding_step_required", "one operation must be approved at a time"
+                )
+            selected_step_id = plan.steps[0].step_id
+        selected = next((step for step in plan.steps if step.step_id == selected_step_id), None)
+        if selected is None:
+            raise CompositionUnavailable(
+                "plan_step_unavailable", "the operation is not in this plan"
+            )
+        operations, approval_id = self._operations_for(plan, step_ids=(selected_step_id,))
         self.note_gesture(gesture)
         now = self.clock()
         attestation = AuthorizationAttestation(
@@ -575,17 +600,26 @@ class TrustedComposition:
             plan_revision=gesture.binding.plan_revision,
             plan_hash=gesture.binding.plan_hash,
             operations=operations,
-            max_tier=max(step.risk_tier for step in plan.steps),
+            max_tier=selected.risk_tier,
             issued_at=now,
             expires_at=now + _GRANT_WINDOW,
             uses_remaining=1,
             approval_id=approval_id,
         )
 
-    def _operations_for(self, plan: TaskPlan) -> tuple[tuple[ApprovedOperation, ...], UUID]:
-        operations = []
-        approval_id: UUID | None = None
-        for step in plan.steps:
+    def _operations_for(
+        self, plan: TaskPlan, *, step_ids: tuple[UUID, ...] | None = None
+    ) -> tuple[tuple[ApprovedOperation, ...], UUID]:
+        selected = tuple(
+            step for step in plan.steps if step_ids is None or step.step_id in step_ids
+        )
+        if not selected or (step_ids is not None and len(selected) != len(step_ids)):
+            raise CompositionUnavailable(
+                "plan_step_unavailable", "the selected operation is unavailable"
+            )
+        operations: list[ApprovedOperation] = []
+        approval_ids: set[UUID] = set()
+        for step in selected:
             arguments_sha256, effect_sha256 = operation_hashes(step)
             operations.append(
                 ApprovedOperation(
@@ -605,14 +639,18 @@ class TrustedComposition:
                 )
             )
             raw_approval = step.arguments.get("approval_id")
-            if isinstance(raw_approval, str):
-                approval_id = UUID(raw_approval)
-        if approval_id is None:
+            if not isinstance(raw_approval, str):
+                raise CompositionUnavailable(
+                    "plan_has_no_approval_identity",
+                    "the persisted operation names no approval identity",
+                )
+            approval_ids.add(UUID(raw_approval))
+        if len(approval_ids) != 1:
             raise CompositionUnavailable(
-                "plan_has_no_approval_identity",
-                "the persisted plan names no approval identity to bind a grant to",
+                "operation_approval_scope_ambiguous",
+                "each grant must map to exactly one approval identity",
             )
-        return tuple(operations), approval_id
+        return tuple(operations), next(iter(approval_ids))
 
     def _grant_shape(
         self, plan: TaskPlan, operations: tuple[ApprovedOperation, ...], approval_id: UUID
@@ -624,7 +662,7 @@ class TrustedComposition:
             plan_revision=plan.revision,
             plan_hash=plan.plan_hash,
             operations=operations,
-            max_tier=max(step.risk_tier for step in plan.steps),
+            max_tier=max(operation.risk_tier for operation in operations),
             issued_at=now,
             expires_at=now + _GRANT_WINDOW,
             uses_remaining=1,

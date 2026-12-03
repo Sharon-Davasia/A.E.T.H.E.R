@@ -122,6 +122,7 @@ _LIVE_KINDS = {
     "gesture.begin": ("begin_gesture", "gesture.challenge"),
     "gesture.submit": ("submit_gesture", "gesture.authorized"),
     "edit.execute": ("execute_edit", "edit.executed"),
+    "coding.approval.cancel": ("cancel_coding_approvals", "coding.approval.cancelled"),
     "edit.receipt": ("get_receipt", "edit.receipt"),
 }
 
@@ -643,15 +644,21 @@ class _CodingTransportHost:
 
     def verify_execution_editor(self, payload: object) -> dict[str, object]:
         """Perform authenticated metadata-only live readback for coding plans."""
-        if not isinstance(payload, dict) or set(payload) != {"taskId"}:
+        if not isinstance(payload, dict) or set(payload) not in ({"taskId"}, {"taskId", "stepId"}):
             return {"status": "unavailable", "reason": "invalid_request"}
         try:
             task_id = UUID(str(payload["taskId"]))
             task = self._composition.store.get_task(task_id)
             plan = self._composition.store.get_plan(task_id, int(task.plan_revision))
-            if len(plan.steps) != 1:
-                return {"status": "unavailable", "reason": "coding_single_resource_required"}
-            step = plan.steps[0]
+            raw_step_id = payload.get("stepId")
+            if len(plan.steps) > 1 and not isinstance(raw_step_id, str):
+                return {"status": "unavailable", "reason": "coding_step_required"}
+            step = next(
+                (item for item in plan.steps if str(item.step_id) == raw_step_id),
+                plan.steps[0] if raw_step_id is None and len(plan.steps) == 1 else None,
+            )
+            if step is None:
+                return {"status": "unavailable", "reason": "coding_step_unavailable"}
             state = step.expected_state
             if "extension_session_id" not in state:
                 return {"status": "not_coding"}

@@ -411,12 +411,15 @@ export class BackendClient {
    * recomputes the binding from persisted state; the returned payload is
    * strictly parsed by the trusted live-approval provider before use.
    */
-  async liveBeginGesture(taskId: string): Promise<unknown> {
+  async liveBeginGesture(taskId: string, stepId?: string): Promise<unknown> {
     if (typeof taskId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(taskId)) {
       throw backendError('malformed live task identity');
     }
+    if (stepId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(stepId)) {
+      throw backendError('malformed live step identity');
+    }
     const session = this.reviewSession();
-    return this.request(session, 'gesture.begin', { taskId }, ['gesture.challenge', 'live.error']);
+    return this.request(session, 'gesture.begin', { taskId, ...(stepId ? { stepId } : {}) }, ['gesture.challenge', 'live.error']);
   }
 
   /**
@@ -433,6 +436,7 @@ export class BackendClient {
       || !UUID.test(binding.taskId) || !UUID.test(binding.previewId)
       || !Number.isSafeInteger(binding.planRevision) || binding.planRevision < 1
       || !SHA256.test(binding.planHash) || !SHA256.test(binding.previewDigest) || !SHA256.test(binding.scopeDigest)
+      || (binding.stepId !== undefined && !UUID.test(binding.stepId))
       || typeof payload.assertedAt !== 'string' || payload.assertedAt.length > 40
       || payload.userIntent !== 'APPROVE'
       || typeof payload.signature !== 'string' || !SHA256.test(payload.signature)
@@ -710,13 +714,25 @@ export class BackendClient {
     return this.request(session, 'phase3.pause_task', { taskId }, ['phase3.task', 'phase3.error']);
   }
 
-  /** Execute the approved edit for one task whose grant was just issued. */
-  async liveExecuteEdit(taskId: string): Promise<unknown> {
+  /** Cancel/revoke a multi-file approval round before or after partial work. */
+  async liveCancelApprovals(taskId: string): Promise<unknown> {
     if (typeof taskId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(taskId)) {
       throw backendError('malformed live task identity');
     }
     const session = this.reviewSession();
-    return this.request(session, 'edit.execute', { taskId }, ['edit.executed', 'live.error']);
+    return this.request(session, 'coding.approval.cancel', { taskId }, ['coding.approval.cancelled', 'live.error']);
+  }
+
+  /** Execute the approved edit for one task whose grant was just issued. */
+  async liveExecuteEdit(taskId: string, stepId?: string): Promise<unknown> {
+    if (typeof taskId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(taskId)) {
+      throw backendError('malformed live task identity');
+    }
+    if (stepId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(stepId)) {
+      throw backendError('malformed live step identity');
+    }
+    const session = this.reviewSession();
+    return this.request(session, 'edit.execute', { taskId, ...(stepId ? { stepId } : {}) }, ['edit.executed', 'live.error']);
   }
 
   stop(): Promise<void> {

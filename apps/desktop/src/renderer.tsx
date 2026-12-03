@@ -10,6 +10,7 @@ import { describeLiveApprovalOutcome } from '../shared/live';
 import type {
   LiveApprovalState,
   LiveReceiptState,
+  PerFileExecutionReceipt,
   OpenOutcome,
   RegisteredProject,
   SearchOutcome,
@@ -90,6 +91,7 @@ function App(): React.JSX.Element {
     searchMatches: null, openMessage: null,
   });
   const [receipt, setReceipt] = React.useState<LiveReceiptState | null>(null);
+  const [codingReceipts, setCodingReceipts] = React.useState<PerFileExecutionReceipt[]>([]);
   const [phase3State, setPhase3State] = React.useState<Phase3State | null>(null);
   const [phase3Snapshot, setPhase3Snapshot] = React.useState<Phase3Snapshot | null>(null);
   const [phase3Outcome, setPhase3Outcome] = React.useState<Phase3Outcome | null>(null);
@@ -376,6 +378,7 @@ function App(): React.JSX.Element {
       // blanket "nothing was signed" when a gesture was in fact signed
       // and submitted (e.g. refused at production issuance).
       setLiveResult(describeLiveApprovalOutcome(outcome));
+      setCodingReceipts(outcome.status === 'declined' ? [] : outcome.receipts ?? []);
     } catch {
       setLiveResult('Live approval outcome unknown: the attempt was interrupted before a result was reported. Do not assume nothing was signed — check the task and receipt state before retrying.');
     } finally {
@@ -512,6 +515,7 @@ function App(): React.JSX.Element {
       view={workflow}
       busy={liveBusy}
       receipt={receipt}
+      codingReceipts={codingReceipts}
       onSelectProject={() => void selectProject()}
       onOpenFile={(path) => void openFile(path)}
       onSearch={(query) => void searchProject(query)}

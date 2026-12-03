@@ -237,14 +237,18 @@ _EXECUTION_TRANSITIONS: dict[PersistentTaskState, dict[PersistentTaskState, str]
         PersistentTaskState.CANCELLED: "grant",
         PersistentTaskState.FAILED: "grant",
         PersistentTaskState.RECOVERING: "grant",
+        PersistentTaskState.PARTIALLY_COMPLETED: "receipt",
     },
     PersistentTaskState.EXECUTING: {
         PersistentTaskState.POSTCHECK: "consumption",
+        PersistentTaskState.PARTIALLY_COMPLETED: "receipt",
         PersistentTaskState.RECOVERING: "consumption",
         PersistentTaskState.UNVERIFIED: "consumption",
     },
     PersistentTaskState.POSTCHECK: {
         PersistentTaskState.COMPLETED: "receipt",
+        PersistentTaskState.PARTIALLY_COMPLETED: "receipt",
+        PersistentTaskState.PRECHECK: "grant",
         PersistentTaskState.UNVERIFIED: "consumption",
         PersistentTaskState.RECOVERING: "consumption",
     },

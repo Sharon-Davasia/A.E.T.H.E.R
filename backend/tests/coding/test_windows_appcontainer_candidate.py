@@ -456,6 +456,79 @@ def test_job_cpu_limit_uses_process_time_flag_separate_from_wall_clock() -> None
     assert limits.BasicLimitInformation.ActiveProcessLimit == 8
 
 
+def test_cleanup_path_security_error_preserves_terminal_uncertain_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    evidence = FakeEvidence()
+    api = FakeNativeApi(
+        (
+            0,
+            b"AETHER_APPContainer_SYNTHETIC_OK\\n",
+            b"AETHER_APPContainer_SYNTHETIC_DIAGNOSTIC\\n",
+            False,
+            False,
+        )
+    )
+    candidate = _candidate(tmp_path, api, evidence)
+
+    def deny_cleanup(_path: Path) -> None:
+        raise NativeCandidateError("cleanup_reparse_point_detected")
+
+    monkeypatch.setattr(candidate_module, "_safe_remove_tree", deny_cleanup)
+    result = candidate.run()
+
+    assert result.outcome == "CLEANUP_UNCERTAIN"
+    assert not result.cleanup_verified
+    assert evidence.events[-1][0] == "terminal"
+    assert evidence.events[-1][1]["outcome"] == "CLEANUP_UNCERTAIN"
+    assert evidence.events[-1][1]["detail"] == "cleanup_reparse_point_detected"
+    assert evidence.is_unresolved
+
+
+def test_candidate_evidence_started_event_is_atomic_single_owner_reservation(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+
+    from aether.coding.windows_appcontainer import DedicatedHarnessEvidence
+
+    database = tmp_path / "candidate" / "evidence.sqlite3"
+    database.parent.mkdir()
+    first = DedicatedHarnessEvidence(database)
+    second = DedicatedHarnessEvidence(database)
+    event = {
+        "run_id": "a" * 32,
+        "candidate_id": "candidate",
+        "python_sha256": "b" * 64,
+        "runtime_root": tmp_path / "runtime",
+        "runtime_manifest_sha256": "c" * 64,
+        "profile_name": "profile-a",
+        "job_name": "job-a",
+        "scratch_path": tmp_path / "scratch-a",
+    }
+    first.begin(started_at=datetime.now(UTC), **event)
+    with pytest.raises(NativeCandidateError, match="prior_native_cleanup_unresolved"):
+        second.begin(
+            started_at=datetime.now(UTC),
+            **{**event, "run_id": "d" * 32, "profile_name": "profile-b", "job_name": "job-b"},
+        )
+    first.finish(
+        finished_at=datetime.now(UTC),
+        outcome="CLEANUP_UNCERTAIN",
+        output_sha256=None,
+        cleanup_verified=False,
+        detail="synthetic uncertain cleanup",
+        **event,
+    )
+    with pytest.raises(NativeCandidateError, match="prior_native_cleanup_unresolved"):
+        second.begin(
+            started_at=datetime.now(UTC),
+            **{**event, "run_id": "e" * 32, "profile_name": "profile-c", "job_name": "job-c"},
+        )
+    first.close()
+    second.close()
+
+
 def test_native_manifest_launch_remains_unavailable_until_candidate_pin_is_reviewed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
