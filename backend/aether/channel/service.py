@@ -567,12 +567,12 @@ class _CodingTransportHost:
         observation_id: str,
         observation_revision: int,
         observation_digest: str,
-    ) -> tuple[dict[str, object], bytes] | dict[str, object]:
+    ) -> tuple[dict[str, object], dict[str, bytes]] | dict[str, object]:
         loop = self._loop
         if loop is None or self._startup_error is not None or not loop.is_running():
             return {"status": "unavailable", "reason": "coding_transport_unavailable"}
 
-        async def propose() -> tuple[dict[str, object], bytes]:
+        async def propose() -> tuple[dict[str, object], dict[str, bytes]]:
             if self._transport is None:
                 raise CodingAssistantError("coding_session_unavailable", "pair the companion first")
             session = self._transport.session(session_id)
@@ -619,7 +619,7 @@ class _CodingTransportHost:
                 raise CodingAssistantError(
                     "coding_context_stale", "the editor observation changed before publication"
                 )
-            post_image = assistant.take_post_image(task_id)
+            post_images = assistant.take_post_images(task_id)
             return (
                 {
                     "status": "ready",
@@ -627,7 +627,7 @@ class _CodingTransportHost:
                     "explanation": explanation,
                     "modelId": model_id,
                 },
-                post_image,
+                post_images,
             )
 
         future = asyncio.run_coroutine_threadsafe(propose(), loop)
@@ -1039,12 +1039,12 @@ def main(env_override: dict[str, str] | None = None) -> int:
                         observation_digest=observation_digest,
                     )
                     if isinstance(proposed, tuple):
-                        proposal_payload, post_image = proposed
+                        proposal_payload, post_images = proposed
                         try:
-                            live_bridge.attach_coding_post_image(
+                            live_bridge.attach_coding_post_images(
                                 task_id=UUID(str(proposal_payload["taskId"])),
                                 session_id=session_id,
-                                proposed_content=post_image,
+                                proposed_content_by_resource=post_images,
                             )
                             response_payload = proposal_payload
                         except Exception:

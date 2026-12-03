@@ -122,7 +122,14 @@ class SnapshotManifest:
         for name, content in sorted(files.items()):
             relative = _validate_snapshot_path(name)
             folded = unicodedata.normalize("NFC", relative).casefold()
-            if relative in seen_paths or folded in seen_windows_paths:
+            folded_parts = folded.split("/")
+            prefixes = ["/".join(folded_parts[:index]) for index in range(1, len(folded_parts))]
+            if (
+                relative in seen_paths
+                or folded in seen_windows_paths
+                or any(prefix in seen_windows_paths for prefix in prefixes)
+                or any(existing.startswith(folded + "/") for existing in seen_windows_paths)
+            ):
                 raise RunnerError("snapshot_path_collision")
             seen_paths.add(relative)
             seen_windows_paths.add(folded)
@@ -290,6 +297,8 @@ class IsolationProvider(Protocol):
 
 
 class ReceiptStore(Protocol):
+    def has_run(self, run_id: UUID) -> bool: ...
+
     def append_run(self, receipt: RunReceipt) -> None: ...
 
     def append_cleanup(self, receipt: CleanupReceipt) -> None: ...
@@ -380,6 +389,14 @@ class SQLiteRunnerReceiptStore:
         connection.execute("PRAGMA secure_delete=ON")
         connection.execute("PRAGMA journal_mode=WAL")
         return connection
+
+    def has_run(self, run_id: UUID) -> bool:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM coding_run_lifecycle WHERE run_id = ? LIMIT 1",
+                (str(run_id),),
+            ).fetchone()
+        return row is not None
 
     def append_run(self, receipt: RunReceipt) -> None:
         with self._lock, self._connect() as connection:
@@ -476,6 +493,8 @@ class RunnerCoordinator:
         self._activation_evidence = activation_evidence
         self._activation_verifier = activation_verifier
         self._pending_tasks: set[asyncio.Task[Any]] = set()
+        self._activation_lock = threading.Lock()
+        self._consumed_activation_keys: set[str] = set()
 
     def reconcile_abandoned(self) -> tuple[tuple[UUID, RunState], ...]:
         """Mark unfinished prior runs uncertain; never assume cleanup on restart."""
@@ -495,7 +514,33 @@ class RunnerCoordinator:
         machine = RunStateMachine()
         now = datetime.now(UTC)
         provider = self._provider
+        if self._receipts.has_run(request.run_id):
+            raise RunnerError("runner_request_replayed")
+        try:
+            unresolved = self._receipts.unresolved_runs()
+        except Exception:
+            unresolved = ((request.run_id, RunState.CLEANUP_UNCERTAIN),)
         self._record_state(request.run_id, machine.state)
+        if unresolved:
+            self._move(machine, request.run_id, RunState.UNAVAILABLE)
+            receipt = self._receipt(
+                request,
+                RunState.UNAVAILABLE,
+                None,
+                b"",
+                b"",
+                0,
+                "cleanup_reconciliation_required",
+                now,
+            )
+            self._receipts.append_run(receipt)
+            self._move(machine, request.run_id, RunState.COMPLETE)
+            self._receipts.append_cleanup(
+                CleanupReceipt(
+                    request.run_id, None, True, "no_provider_resources_created", datetime.now(UTC)
+                )
+            )
+            return receipt
         try:
             authorized = provider is not None and self._activation_authorizes(
                 provider, request, now
@@ -626,10 +671,23 @@ class RunnerCoordinator:
             )
         ):
             return False
+        activation_key = hashlib.sha256(
+            evidence.signature + evidence.run_id.bytes + evidence.candidate_id.encode("utf-8")
+        ).hexdigest()
+        with self._activation_lock:
+            if activation_key in self._consumed_activation_keys:
+                return False
         try:
-            return verifier.verify(evidence) is True
+            verified = verifier.verify(evidence) is True
         except Exception:
             return False
+        if not verified:
+            return False
+        with self._activation_lock:
+            if activation_key in self._consumed_activation_keys:
+                return False
+            self._consumed_activation_keys.add(activation_key)
+        return True
 
     def _track_pending(self, task: asyncio.Task[Any]) -> None:
         self._pending_tasks.add(task)

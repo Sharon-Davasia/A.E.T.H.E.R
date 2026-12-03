@@ -31,6 +31,9 @@ class Receipts:
         self.cleanups: list[object] = []
         self.lifecycle: list[tuple[object, RunState]] = []
 
+    def has_run(self, run_id) -> bool:
+        return any(getattr(receipt, "run_id", None) == run_id for receipt in self.runs)
+
     def append_run(self, receipt) -> None:
         self.runs.append(receipt)
 
@@ -129,6 +132,8 @@ def test_snapshot_manifest_is_exact_bounded_and_rejects_traversal() -> None:
             SnapshotManifest.build({unsafe: b"no"})
     with pytest.raises(RunnerError, match="snapshot_path_collision"):
         SnapshotManifest.build({"src/Alpha.py": b"a", "src/alpha.py": b"b"})
+    with pytest.raises(RunnerError, match="snapshot_path_collision"):
+        SnapshotManifest.build({"pkg": b"file", "pkg/module.py": b"child"})
     with pytest.raises(RunnerError, match="snapshot_unicode_normalization_ambiguous"):
         SnapshotManifest.build({"src/cafe\u0301.py": b"nfd"})
 
@@ -288,8 +293,12 @@ def test_runner_receipt_store_is_append_only_and_durable(tmp_path: Path) -> None
         profile=ExecutionProfile.NODE_TESTS,
         snapshot=SnapshotManifest.build({"test.js": b"process.exit(0)\n"}),
     )
+    assert store.has_run(request.run_id) is False
     result = asyncio.run(RunnerCoordinator(provider=None, receipts=store).run(request))
     assert result.state is RunState.UNAVAILABLE
+    assert store.has_run(request.run_id) is True
+    with pytest.raises(RunnerError, match="runner_request_replayed"):
+        asyncio.run(RunnerCoordinator(provider=None, receipts=store).run(request))
     with sqlite3.connect(path) as connection:
         row = connection.execute(
             "SELECT state, reason_code, snapshot_digest FROM coding_run_receipts WHERE run_id = ?",

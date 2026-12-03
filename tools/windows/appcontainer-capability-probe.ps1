@@ -17,27 +17,48 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 
 $exports = [ordered]@{}
+$systemDirectory = [Environment]::SystemDirectory
+if ([string]::IsNullOrWhiteSpace($systemDirectory) -or
+    -not [IO.Path]::IsPathRooted($systemDirectory)) {
+    throw 'Windows system directory could not be established; probe stopped.'
+}
 $checks = @(
     @{ Dll = 'userenv.dll'; Name = 'CreateAppContainerProfile' },
-    @{ Dll = 'userenv.dll'; Name = 'DeriveAppContainerSidFromAppContainerName' },
     @{ Dll = 'userenv.dll'; Name = 'DeleteAppContainerProfile' },
-    @{ Dll = 'userenv.dll'; Name = 'GetAppContainerFolderPath' },
-    @{ Dll = 'kernelbase.dll'; Name = 'InitializeProcThreadAttributeList' },
-    @{ Dll = 'kernelbase.dll'; Name = 'UpdateProcThreadAttribute' },
-    @{ Dll = 'kernelbase.dll'; Name = 'CreateProcessW' },
-    @{ Dll = 'kernelbase.dll'; Name = 'CreateJobObjectW' },
-    @{ Dll = 'kernelbase.dll'; Name = 'SetInformationJobObject' },
-    @{ Dll = 'kernelbase.dll'; Name = 'AssignProcessToJobObject' },
+    @{ Dll = 'advapi32.dll'; Name = 'OpenProcessToken' },
+    @{ Dll = 'advapi32.dll'; Name = 'GetTokenInformation' },
+    @{ Dll = 'advapi32.dll'; Name = 'ConvertStringSidToSidW' },
+    @{ Dll = 'advapi32.dll'; Name = 'ConvertSidToStringSidW' },
     @{ Dll = 'advapi32.dll'; Name = 'SetEntriesInAclW' },
     @{ Dll = 'advapi32.dll'; Name = 'SetNamedSecurityInfoW' },
-    @{ Dll = 'advapi32.dll'; Name = 'CreateRestrictedToken' },
-    @{ Dll = 'advapi32.dll'; Name = 'GetTokenInformation' }
+    @{ Dll = 'advapi32.dll'; Name = 'LocalFree' },
+    @{ Dll = 'kernel32.dll'; Name = 'GetCurrentProcess' },
+    @{ Dll = 'kernel32.dll'; Name = 'GetSystemDirectoryW' },
+    @{ Dll = 'kernel32.dll'; Name = 'CreatePipe' },
+    @{ Dll = 'kernel32.dll'; Name = 'SetHandleInformation' },
+    @{ Dll = 'kernel32.dll'; Name = 'InitializeProcThreadAttributeList' },
+    @{ Dll = 'kernel32.dll'; Name = 'UpdateProcThreadAttribute' },
+    @{ Dll = 'kernel32.dll'; Name = 'DeleteProcThreadAttributeList' },
+    @{ Dll = 'kernel32.dll'; Name = 'CreateProcessW' },
+    @{ Dll = 'kernel32.dll'; Name = 'CreateJobObjectW' },
+    @{ Dll = 'kernel32.dll'; Name = 'SetInformationJobObject' },
+    @{ Dll = 'kernel32.dll'; Name = 'QueryInformationJobObject' },
+    @{ Dll = 'kernel32.dll'; Name = 'AssignProcessToJobObject' },
+    @{ Dll = 'kernel32.dll'; Name = 'ResumeThread' },
+    @{ Dll = 'kernel32.dll'; Name = 'WaitForSingleObject' },
+    @{ Dll = 'kernel32.dll'; Name = 'TerminateJobObject' },
+    @{ Dll = 'kernel32.dll'; Name = 'TerminateProcess' },
+    @{ Dll = 'kernel32.dll'; Name = 'GetExitCodeProcess' },
+    @{ Dll = 'kernel32.dll'; Name = 'ReadFile' },
+    @{ Dll = 'kernel32.dll'; Name = 'CloseHandle' },
+    @{ Dll = 'kernel32.dll'; Name = 'GetLastError' }
 )
 
 foreach ($check in $checks) {
+    $dllPath = Join-Path $systemDirectory $check.Dll
     $handle = [IntPtr]::Zero
     $proc = [IntPtr]::Zero
-    $loaded = [Runtime.InteropServices.NativeLibrary]::TryLoad($check.Dll, [ref]$handle)
+    $loaded = [Runtime.InteropServices.NativeLibrary]::TryLoad($dllPath, [ref]$handle)
     $found = $false
     if ($loaded) {
         try {

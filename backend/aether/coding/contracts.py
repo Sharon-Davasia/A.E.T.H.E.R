@@ -219,6 +219,28 @@ class CodingPatchProposal(BaseModel):
         return tuple(item.resource_id for item in self.files)
 
 
+class ConsentedSourceContext(BaseModel):
+    """One backend-issued opaque, per-resource source-consent reference.
+
+    Instances are minted by the trusted CodingBridge only after its caller has
+    completed a separate explicit source-disclosure step. They are not accepted
+    in extension-originated WorkspaceContextInbound payloads.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    resource_ref: str = Field(pattern=r"^[a-f0-9]{32}$")
+    resource_id: str = Field(pattern=_RESOURCE_ID)
+    uri: str = Field(min_length=1, max_length=1_000)
+    source_text: str = Field(max_length=49_152)
+    buffer_sha256: str = Field(pattern=_HEX_SHA256)
+    disk_sha256: str = Field(pattern=_HEX_SHA256)
+    document_version: int | None = Field(default=None, ge=0)
+    encoding: SupportedEncoding = SupportedEncoding.UTF_8
+    line_ending: LineEnding = LineEnding.LF
+    observed_at: datetime
+
+
 class EditorSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -388,6 +410,7 @@ __all__ = [
     "CapabilityRegistry",
     "CodingContextArguments",
     "CodingPatchProposal",
+    "ConsentedSourceContext",
     "DiagnosticEvidence",
     "EditorSelection",
     "FilePatch",

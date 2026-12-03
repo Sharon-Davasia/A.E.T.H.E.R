@@ -54,7 +54,7 @@ from aether.core.planning.authorizing_gesture import (
     GestureRejected,
     SignedGesture,
 )
-from aether.core.planning.edit_binding import ApprovedEdit
+from aether.core.planning.edit_binding import ApprovedEdit, EditBindingError
 from aether.core.planning.planner import PlanGoal, PlanIntent, PlannerError
 from aether.core.resources.bounded_read import BoundedReadError, read_bounded_bytes
 from aether.core.resources.path_safety import PathSafetyError
@@ -147,9 +147,68 @@ class LiveBridge:
             )
             current = read_bounded_bytes(resolved, max_bytes=_MAX_TARGET_BYTES)
             binding.verify_proposed(proposed_content=proposed_content, current_pre_image=current)
-        except (ResourceRegistryError, BoundedReadError, ValueError) as exc:
+        except (EditBindingError, ResourceRegistryError, BoundedReadError, ValueError) as exc:
             raise _Refused(getattr(exc, "reason_code", "coding_post_image_binding_failed")) from exc
         self._proposed[(str(task_id), plan.revision)] = bytes(proposed_content)
+
+    def attach_coding_post_images(
+        self,
+        *,
+        task_id: UUID,
+        session_id: str,
+        proposed_content_by_resource: dict[str, bytes],
+    ) -> None:
+        """Bind every generated image to its exact step for complete review.
+
+        This is a preview handoff only. Multi-resource approval and execution
+        remain refused by the existing single-resource live executor.
+        """
+        task = self._composition.store.get_task(task_id)
+        if PersistentTaskState(task.state) is not PersistentTaskState.PREVIEW_READY:
+            raise _Refused("coding_plan_not_preview_ready")
+        plan = self._composition.store.get_plan(task_id, int(task.plan_revision))
+        if not plan.steps:
+            raise _Refused("coding_plan_empty")
+        if any(
+            step.capability_id != "fs.apply_approved_edit" or len(step.resources) != 1
+            for step in plan.steps
+        ):
+            raise _Refused("coding_plan_not_editable")
+        expected_ids = {step.resources[0].resource_id for step in plan.steps}
+        if set(proposed_content_by_resource) != expected_ids:
+            raise _Refused("coding_post_image_resource_scope_mismatch")
+        verified: dict[str, bytes] = {}
+        for step in plan.steps:
+            if step.expected_state.get("extension_session_id") != session_id:
+                raise _Refused("coding_session_binding_mismatch")
+            if step.expected_state.get("workspace_id") != task.project_id:
+                raise _Refused("coding_workspace_binding_mismatch")
+            resource_id = step.resources[0].resource_id
+            proposed_content = proposed_content_by_resource[resource_id]
+            try:
+                binding = ApprovedEdit.from_step_arguments(
+                    resource_id=resource_id, values=step.expected_effect
+                )
+                registered = self._composition.registry.resource_by_id(resource_id)
+                resolved = self._composition.registry.resolve(
+                    registered.root_id, registered.relative_path
+                )
+                current = read_bounded_bytes(resolved, max_bytes=_MAX_TARGET_BYTES)
+                binding.verify_proposed(
+                    proposed_content=proposed_content, current_pre_image=current
+                )
+            except (EditBindingError, ResourceRegistryError, BoundedReadError, ValueError) as exc:
+                raise _Refused(
+                    getattr(exc, "reason_code", "coding_post_image_binding_failed")
+                ) from exc
+            verified[resource_id] = bytes(proposed_content)
+        key = (str(task_id), plan.revision)
+        if len(verified) == 1:
+            self._proposed[key] = next(iter(verified.values()))
+        else:
+            # Validate every file for exact review, then discard the bytes:
+            # only the existing one-resource executor retains a payload.
+            self._proposed.pop(key, None)
 
     # ------------------------------------------------------------------
     # Project registration (user-authorized; path chosen in main's dialog)
@@ -393,9 +452,16 @@ class LiveBridge:
             if not isinstance(payload, dict) or set(payload) != {"taskId"}:
                 raise _Refused("invalid_request")
             task_id = _uuid_field(payload["taskId"])
-            binding = self._composition.gesture_binding(task_id)
             store = self._composition.store
-            state = PersistentTaskState(store.get_task(task_id).state)
+            task = store.get_task(task_id)
+            plan = store.get_plan(task_id, int(task.plan_revision))
+            if (
+                any("extension_session_id" in step.expected_state for step in plan.steps)
+                and len(plan.steps) != 1
+            ):
+                raise _Refused("coding_multi_resource_execution_unavailable")
+            binding = self._composition.gesture_binding(task_id)
+            state = PersistentTaskState(task.state)
             if state is PersistentTaskState.PREVIEW_READY:
                 store.transition_task(task_id, PersistentTaskState.AWAITING_APPROVAL)
             elif state is not PersistentTaskState.AWAITING_APPROVAL:
@@ -424,15 +490,20 @@ class LiveBridge:
             task_id = _uuid_field(payload["taskId"])
             task = self._composition.store.get_task(task_id)
             plan = self._composition.store.get_plan(task_id, int(task.plan_revision))
-            if len(plan.steps) != 1 or "extension_session_id" not in plan.steps[0].expected_state:
+            if not plan.steps or any(
+                "extension_session_id" not in step.expected_state for step in plan.steps
+            ):
                 raise _Refused("not_a_coding_plan")
-            step = plan.steps[0]
-            approval_id = UUID(str(step.arguments["approval_id"]))
             if self._composition.ledger is not None:
                 # The approval may not have reached issuance yet. The task is
                 # still invalidated below and cannot be replayed.
-                with contextlib.suppress(Exception):
-                    self._composition.ledger.revoke(approval_id, reason_code="SCOPE_INVALIDATED")
+                for step in plan.steps:
+                    approval_text = step.arguments.get("approval_id")
+                    if isinstance(approval_text, str):
+                        with contextlib.suppress(Exception):
+                            self._composition.ledger.revoke(
+                                UUID(approval_text), reason_code="SCOPE_INVALIDATED"
+                            )
             self._proposed.pop((str(task_id), plan.revision), None)
             state = PersistentTaskState(task.state)
             if state in {
@@ -470,6 +541,13 @@ class LiveBridge:
             store = composition.store
             task = store.get_task(task_id)
             plan = store.get_plan(task_id, int(task.plan_revision))
+            if (
+                any("extension_session_id" in item.expected_state for item in plan.steps)
+                and len(plan.steps) != 1
+            ):
+                raise _Refused("coding_multi_resource_execution_unavailable")
+            if not plan.steps:
+                raise _Refused("plan_empty")
             step = plan.steps[0]
             if step.capability_id not in _EDIT_CAPABILITIES:
                 raise _Refused("not_an_edit_plan")
@@ -712,13 +790,27 @@ class LiveBridge:
         try:
             original_task_id = UUID(record.task_id)
             original_task = composition.store.get_task(original_task_id)
-            original_plan = composition.store.get_plan(
-                original_task_id, int(original_task.plan_revision)
-            )
+            historical_matches = []
+            for revision in range(1, int(original_task.plan_revision) + 1):
+                historical_plan = composition.store.get_plan(original_task_id, revision)
+                for historical_step in historical_plan.steps:
+                    if str(historical_step.step_id) == record.step_id:
+                        historical_matches.append((historical_plan, historical_step))
+            if len(historical_matches) != 1:
+                raise _Refused("undo_original_step_ambiguous")
+            original_plan, original_step = historical_matches[0]
+        except _Refused:
+            raise
         except Exception as exc:
             raise _Refused("undo_original_plan_unavailable") from exc
+        if (
+            original_step.capability_id != "fs.apply_approved_edit"
+            or original_step.arguments.get("approval_id") != record.approval_id
+            or len(original_step.resources) != 1
+            or original_step.resources[0].resource_id != record.resource_id
+        ):
+            raise _Refused("undo_original_receipt_binding_mismatch")
         if original_plan.steps:
-            original_step = original_plan.steps[0]
             expected = original_step.expected_state
             if "extension_session_id" in expected:
                 required = {

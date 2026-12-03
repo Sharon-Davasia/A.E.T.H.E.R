@@ -16,10 +16,17 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from aether.coding.contracts import WorkspaceContextEvidence, WorkspaceUnavailable
+from aether.coding.contracts import (
+    ConsentedSourceContext,
+    LineEnding,
+    SupportedEncoding,
+    WorkspaceContextEvidence,
+    WorkspaceUnavailable,
+)
 from aether.coding.transport import DocumentState, ExtensionSession, TransportError
 from aether.coding.workspace import EvidenceError, _uri_path, validate_workspace_evidence
-from aether.core.resources.registry import ResourceRegistry
+from aether.core.resources.bounded_read import BoundedReadError, read_bounded_bytes
+from aether.core.resources.registry import ResourceRegistry, ResourceRegistryError
 
 _CONTEXT_CONSENT_TTL = timedelta(minutes=2)
 
@@ -62,6 +69,7 @@ class CodingBridge:
         self._observations: dict[str, ContextObservation] = {}
         self._observation_revisions: dict[str, int] = {}
         self._scopes: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {}
+        self._source_grants: dict[str, dict[str, tuple[ConsentedSourceContext, datetime]]] = {}
 
     def evict_expired_evidence(self, *, now: datetime | None = None) -> int:
         """Scrub expired source-bearing evidence and return the number evicted."""
@@ -74,6 +82,12 @@ class CodingBridge:
         for session_id in expired:
             self._evidence.pop(session_id, None)
             self._evidence_expires_at.pop(session_id, None)
+        for session_id, grants in tuple(self._source_grants.items()):
+            valid = {ref: grant for ref, grant in grants.items() if current < grant[1]}
+            if valid:
+                self._source_grants[session_id] = valid
+            else:
+                self._source_grants.pop(session_id, None)
         return len(expired)
 
     def handle(
@@ -413,6 +427,146 @@ class CodingBridge:
         self._pending_collections.pop(session_id, None)
         self._observations.pop(session_id, None)
         self._scopes.pop(session_id, None)
+        self._source_grants.pop(session_id, None)
+
+    def issue_source_contexts(
+        self, session: ExtensionSession, resource_ids: tuple[str, ...]
+    ) -> tuple[ConsentedSourceContext, ...]:
+        """Mint opaque per-resource source grants after the trusted UI consent.
+
+        The desktop host must call this only after presenting each selected
+        registered resource and recording affirmative source disclosure. This
+        bridge re-derives every ID under the paired workspace; a URI/path from
+        the renderer is never accepted here.
+        """
+        self.evict_expired_evidence()
+        if not session.connected or not session.workspace_id:
+            raise TransportError("context_unavailable", "the paired workspace is unavailable")
+        if (
+            not resource_ids
+            or len(resource_ids) > 16
+            or len(set(resource_ids)) != len(resource_ids)
+        ):
+            raise TransportError(
+                "source_resource_scope_invalid", "select one to sixteen distinct files"
+            )
+        scope = self._scopes.get(session.session_id)
+        if scope is None or scope[0] != session.workspace_id:
+            raise TransportError(
+                "workspace_scope_unavailable", "the session has no registered workspace"
+            )
+        allowed_roots = {path for _alias, path in scope[1]}
+        now = datetime.now(UTC)
+        expires = now + _CONTEXT_CONSENT_TTL
+        grants: dict[str, tuple[ConsentedSourceContext, datetime]] = {}
+        contexts: list[ConsentedSourceContext] = []
+        for resource_id in resource_ids:
+            try:
+                registered = self.registry.resource_by_id(resource_id)
+                root = self.registry.root_by_id(registered.root_id)
+                if str(root.canonical_root) not in allowed_roots:
+                    raise TransportError(
+                        "source_resource_outside_workspace", "a source is outside the paired root"
+                    )
+                authorized = self.registry.authorize_ref(registered.ref, "fs.read_file")
+                document = session.document(resource_id)
+                if document is not None and document.dirty:
+                    raise TransportError(
+                        "dirty_source_resource", "save or close dirty files before source consent"
+                    )
+                raw = read_bounded_bytes(authorized)
+            except (ResourceRegistryError, BoundedReadError) as exc:
+                raise TransportError(
+                    getattr(exc, "reason_code", "source_resource_unavailable"),
+                    "a selected source file could not be safely read",
+                ) from exc
+            if len(raw) > 49_152:
+                raise TransportError(
+                    "source_resource_too_large", "a selected source exceeds the context bound"
+                )
+            encoding = "utf-8-bom" if raw.startswith(b"\xef\xbb\xbf") else "utf-8"
+            try:
+                text = raw.decode("utf-8-sig" if encoding == "utf-8-bom" else "utf-8")
+            except UnicodeDecodeError as exc:
+                raise TransportError(
+                    "source_encoding_unsupported", "a selected source is not supported UTF-8"
+                ) from exc
+            if "\x00" in text:
+                raise TransportError(
+                    "binary_source_denied", "binary files cannot enter coding context"
+                )
+            disk_hash = hashlib.sha256(raw).hexdigest()
+            buffer_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            uri = registered.canonical_path.as_uri()
+            if document is not None and (
+                document.disk_sha256 != disk_hash
+                or document.buffer_sha256 != buffer_hash
+                or document.uri != uri
+            ):
+                raise TransportError(
+                    "source_observation_stale", "an open source changed after consent"
+                )
+            crlf_count = raw.count(b"\r\n")
+            lf_count = raw.count(b"\n") - crlf_count
+            if crlf_count and lf_count:
+                raise TransportError(
+                    "mixed_line_endings_unsupported",
+                    "mixed newline files cannot be safely proposed",
+                )
+            line_ending = "crlf" if crlf_count else "lf"
+            ref = uuid4().hex
+            context = ConsentedSourceContext(
+                resource_ref=ref,
+                resource_id=registered.ref.resource_id,
+                uri=uri,
+                source_text=text,
+                buffer_sha256=buffer_hash,
+                disk_sha256=disk_hash,
+                document_version=document.version if document is not None else None,
+                encoding=SupportedEncoding(encoding),
+                line_ending=LineEnding(line_ending),
+                observed_at=now,
+            )
+            grants[ref] = (context, expires)
+            contexts.append(context)
+        self._source_grants[session.session_id] = grants
+        return tuple(contexts)
+
+    def consume_source_contexts(
+        self, session: ExtensionSession, resource_refs: tuple[str, ...]
+    ) -> tuple[ConsentedSourceContext, ...]:
+        """Consume all requested backend-issued source refs exactly once."""
+        self.evict_expired_evidence()
+        grants = self._source_grants.get(session.session_id, {})
+        scope = self._scopes.get(session.session_id)
+        if (
+            not session.connected
+            or not session.workspace_id
+            or scope is None
+            or scope[0] != session.workspace_id
+        ):
+            raise TransportError(
+                "workspace_scope_unavailable", "the source grant session is no longer scoped"
+            )
+        if (
+            not resource_refs
+            or len(resource_refs) > 16
+            or len(set(resource_refs)) != len(resource_refs)
+        ):
+            raise TransportError("source_resource_scope_invalid", "source refs are malformed")
+        selected: list[ConsentedSourceContext] = []
+        for ref in resource_refs:
+            entry = grants.get(ref)
+            if entry is None or datetime.now(UTC) >= entry[1]:
+                raise TransportError(
+                    "source_resource_consent_missing", "a source consent expired or was not issued"
+                )
+            selected.append(entry[0])
+        for ref in resource_refs:
+            grants.pop(ref, None)
+        if not grants:
+            self._source_grants.pop(session.session_id, None)
+        return tuple(selected)
 
     def server_context_request(
         self,

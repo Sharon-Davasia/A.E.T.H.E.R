@@ -179,3 +179,107 @@ def test_model_output_contract_is_bounded_and_cannot_choose_authority() -> None:
                 "changes": [{**one_file, "resource_id": "file:forged"}],
             }
         )
+
+
+@pytest.mark.asyncio
+async def test_multifile_proposal_requires_and_binds_each_opaque_source_ref(tmp_path: Path) -> None:
+    from aether.coding.contracts import ConsentedSourceContext, LineEnding, SupportedEncoding
+
+    root = tmp_path / "project"
+    root.mkdir()
+    active_path = root / "main.py"
+    helper_path = root / "helper.py"
+    active_before, helper_before = b"from helper import value\n", b"value = 41\n"
+    active_after, helper_after = b"from helper import value\nprint(value)\n", b"value = 42\n"
+    active_path.write_bytes(active_before)
+    helper_path.write_bytes(helper_before)
+    registry = ResourceRegistry(volume_inspector=FixedVolume(), windows_semantics=False)
+    registered_root = registry.register_root(
+        "assistant-multi",
+        root,
+        allowed_capabilities=frozenset({"fs.read_file", "fs.apply_approved_edit"}),
+    )
+    helper = registry.resolve(registered_root.root_id, "helper.py")
+    helper_hash = hashlib.sha256(helper_before).hexdigest()
+    helper_ref = "b" * 32
+    helper_context = ConsentedSourceContext(
+        resource_ref=helper_ref,
+        resource_id=helper.ref.resource_id,
+        uri=helper_path.as_uri(),
+        source_text=helper_before.decode(),
+        buffer_sha256=helper_hash,
+        disk_sha256=helper_hash,
+        document_version=3,
+        encoding=SupportedEncoding.UTF_8,
+        line_ending=LineEnding.LF,
+        observed_at=datetime.now(UTC),
+    )
+
+    class DependencyGateway(FakeLocalGateway):
+        async def generate_structured(self, messages, *, schema, max_tokens):
+            self.last_messages = messages
+            self.last_schema = schema
+            context = json.loads(messages[1]["content"])
+            refs = {
+                item["source_text"]: item["resource_ref"]
+                for item in context["source_resources_untrusted"]
+            }
+            self.response = json.dumps(
+                {
+                    "explanation": "Update the helper before its dependent caller.",
+                    "changes": [
+                        {
+                            "resource_ref": refs[active_before.decode()],
+                            "post_image_base64": base64.b64encode(active_after).decode(),
+                        },
+                        {
+                            "resource_ref": helper_ref,
+                            "post_image_base64": base64.b64encode(helper_after).decode(),
+                        },
+                    ],
+                    "dependencies": [
+                        {
+                            "resource_ref": refs[active_before.decode()],
+                            "depends_on_refs": [helper_ref],
+                        }
+                    ],
+                }
+            )
+            return self.response
+
+    gateway = DependencyGateway("unused")
+    evidence = {
+        "session_id": "c" * 32,
+        "user_invoked": True,
+        "source_consent": True,
+        "workspace_folders": (root.as_uri(),),
+        "active_editor_uri": active_path.as_uri(),
+        "document_version": 4,
+        "dirty": False,
+        "line_ending": "lf",
+        "encoding": "utf-8",
+        "source_text": active_before.decode(),
+        "buffer_sha256": hashlib.sha256(active_before).hexdigest(),
+        "disk_sha256": hashlib.sha256(active_before).hexdigest(),
+        "observed_at": datetime.now(UTC).isoformat(),
+    }
+    with SQLiteTaskStore(tmp_path / "multi.sqlite3") as store:
+        service = CodingAssistantService(
+            gateway, store=store, registry=registry, narratives=StoredNarrativeSource()
+        )
+        task_id, preview, _, _ = await service.propose(
+            goal="Update both coordinated files",
+            session_id="c" * 32,
+            evidence_raw=evidence,
+            include_source=True,
+            additional_sources=(helper_context,),
+        )
+        plan = store.get_plan(task_id)
+        active_resource = registry.resolve(registered_root.root_id, "main.py")
+        assert [step.arguments["resource_id"] for step in plan.steps] == [
+            helper.ref.resource_id,
+            active_resource.ref.resource_id,
+        ]
+        assert len(preview.full_diff) == 2
+        assert helper_path.read_bytes() == helper_before
+        assert active_path.read_bytes() == active_before

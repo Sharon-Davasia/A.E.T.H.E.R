@@ -445,3 +445,35 @@ def test_server_originated_context_request_requires_live_scoped_grant(tmp_path: 
     assert request["includeSource"] is True
     with pytest.raises(TransportError, match="trusted_consent_required"):
         bridge.server_context_request(active, consent_token="a" * 32, **scope)
+
+
+def test_per_resource_source_consent_is_opaque_bounded_and_one_use(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    source = root / "helper.py"
+    raw = b"value = 1\r\n"
+    source.write_bytes(raw)
+    registry = make_registry(root)
+    bridge = CodingBridge(registry)
+    active = session(datetime.now(UTC))
+    bridge.handle(
+        active,
+        "coding.editor.notify",
+        evidence_payload(active.session_id, root, source, source_text=None),
+    )
+    resource = next(
+        item for item in registry.known_resources() if item.canonical_path == source.resolve()
+    )
+
+    issued = bridge.issue_source_contexts(active, (resource.ref.resource_id,))
+
+    assert len(issued) == 1
+    grant = issued[0]
+    assert re.fullmatch(r"[a-f0-9]{32}", grant.resource_ref)
+    assert grant.source_text == "value = 1\r\n"
+    assert grant.disk_sha256 == hashlib.sha256(raw).hexdigest()
+    assert grant.line_ending.value == "crlf"
+    consumed = bridge.consume_source_contexts(active, (grant.resource_ref,))
+    assert consumed == (grant,)
+    with pytest.raises(TransportError, match="source_resource_consent_missing"):
+        bridge.consume_source_contexts(active, (grant.resource_ref,))

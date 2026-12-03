@@ -199,10 +199,10 @@ async def test_synthetic_coding_goal_exact_preview_approval_receipt_and_separate
         )
         assert model_id == "synthetic-fake-local-model"
         assert explanation.startswith("Update")
-        live.attach_coding_post_image(
+        live.attach_coding_post_images(
             task_id=task_id,
             session_id=session.session_id,
-            proposed_content=assistant.take_post_image(task_id),
+            proposed_content_by_resource=assistant.take_post_images(task_id),
         )
         preview = live.get_planned_preview({"taskId": str(task_id)})
         assert preview["preview"]["planHash"] == composition.store.get_task(task_id).plan_hash

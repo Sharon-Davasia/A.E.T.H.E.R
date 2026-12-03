@@ -87,6 +87,45 @@ def test_plan_binds_exact_diff_resource_identity_and_editor_observation(tmp_path
     assert target.read_bytes() == before  # planning and display are non-effectful
 
 
+def test_two_file_fixture_plan_topologically_orders_each_resource_step(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    (root / "src").mkdir(parents=True)
+    (root / "tests").mkdir()
+    source = root / "src" / "rate.py"
+    test_file = root / "tests" / "test_rate.py"
+    source_before = b"def rate():\\n    return 1\\n"
+    source_after = b"def rate():\\n    return 2\\n"
+    test_before = b"from src.rate import rate\\n\\ndef test_rate():\\n    assert rate() == 1\\n"
+    test_after = b"from src.rate import rate\\n\\ndef test_rate():\\n    assert rate() == 2\\n"
+    source.write_bytes(source_before)
+    test_file.write_bytes(test_before)
+    registry = registry_for(
+        root, frozenset({"fs.read_file", "fs.apply_approved_edit", "fs.undo_edit"})
+    )
+    root_id = registry.root_by_alias("fixture").root_id
+    source_ref = registry.resolve(root_id, "src/rate.py").ref.resource_id
+    test_ref = registry.resolve(root_id, "tests/test_rate.py").ref.resource_id
+    proposal = CodingPatchProposal(
+        proposal_id=uuid4(),
+        task_id=uuid4(),
+        plan_revision=1,
+        session_id="d" * 32,
+        workspace_id="workspace:fixture",
+        # Intentionally reverse dependency order; planner must order source first.
+        files=(
+            make_patch(test_ref, test_before, test_after),
+            make_patch(source_ref, source_before, source_after),
+        ),
+        dependencies=({"resource_id": test_ref, "depends_on_resource_ids": (source_ref,)},),
+        created_at=datetime.now(UTC),
+    )
+    planned = build_coding_plan(proposal=proposal, registry=registry)
+    assert [step.resources[0].resource_id for step in planned.plan.steps] == [source_ref, test_ref]
+    assert all(len(step.resources) == 1 for step in planned.plan.steps)
+    assert len(planned.narrative.full_diff) == 2
+    assert source.read_bytes() == source_before and test_file.read_bytes() == test_before
+
+
 def test_dirty_buffer_preconditions_and_hash_substitution_fail_closed(tmp_path: Path) -> None:
     root = tmp_path / "workspace"
     root.mkdir()

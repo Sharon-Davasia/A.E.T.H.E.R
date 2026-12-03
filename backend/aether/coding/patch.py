@@ -230,6 +230,27 @@ def build_coding_plan(
         physical_resources.add(physical)
         canonical_resources.add(resolved.ref.resource_id)
         bindings.append((patch, validate_file_patch(patch, registry=registry)))
+    dependency_map = {
+        item.resource_id: item.depends_on_resource_ids for item in proposal.dependencies
+    }
+    pending = list(bindings)
+    ordered: list[tuple[FilePatch, ApprovedEdit]] = []
+    completed_resources: set[str] = set()
+    while pending:
+        ready_index = next(
+            (
+                index
+                for index, (candidate, _binding) in enumerate(pending)
+                if set(dependency_map.get(candidate.resource_id, ())) <= completed_resources
+            ),
+            None,
+        )
+        if ready_index is None:
+            raise PatchError("dependency_cycle", "the file dependency graph is cyclic")
+        ready = pending.pop(ready_index)
+        ordered.append(ready)
+        completed_resources.add(ready[0].resource_id)
+    bindings = ordered
     approval = approval_id or uuid4()
     step_ids: list[UUID] = []
     steps: list[PlanStep] = []
