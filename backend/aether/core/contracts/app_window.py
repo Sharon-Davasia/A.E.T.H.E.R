@@ -54,6 +54,28 @@ class LaunchMethod(StrEnum):
     NONE = "none"
 
 
+MAX_AUMID_CHARS = 512
+
+
+def parse_aumid(value: object) -> tuple[str, str] | None:
+    """The single strict AUMID grammar used by discovery, launch and identity.
+
+    Accepted shape: ``PackageFamily!AppId`` with exactly one ``!``, two
+    non-empty parts, no whitespace anywhere (so padded values are NOT
+    silently trimmed into a different identity), no path separators, no
+    NUL, and a bounded length. Anything else is ``None`` (no identity),
+    never a normalized guess. Case is preserved; identity keys casefold.
+    """
+    if not isinstance(value, str) or not value or len(value) > MAX_AUMID_CHARS:
+        return None
+    if "\x00" in value or any(char.isspace() or char in "\\/" for char in value):
+        return None
+    family, separator, application = value.partition("!")
+    if not separator or not family or not application or "!" in application:
+        return None
+    return family, application
+
+
 def application_identity_key(
     launch_method: LaunchMethod, identity: object
 ) -> tuple[str, str] | None:
@@ -72,14 +94,7 @@ def application_identity_key(
     if len(identity) > 1024 or "\x00" in identity:
         return None
     if launch_method is LaunchMethod.APPS_FOLDER_ACTIVATION:
-        family, separator, application = identity.partition("!")
-        if (
-            not separator
-            or not family
-            or not application
-            or "!" in application
-            or any(char.isspace() or char in "\\/" for char in identity)
-        ):
+        if parse_aumid(identity) is None:
             return None
         return (launch_method.value, identity.casefold())
     if launch_method is LaunchMethod.APPROVED_EXECUTABLE:

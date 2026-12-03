@@ -124,8 +124,10 @@ class TrustedLaunchCoordinator:
         session_id: str,
         activation_scope: str,
         clock: Callable[[], datetime],
+        capability_gate: Callable[[str], bool] | None = None,
     ) -> None:
         self._store = store
+        self._capability_gate = capability_gate
         self._capabilities = capabilities
         self._registry = registry
         self._authority = authority
@@ -141,6 +143,16 @@ class TrustedLaunchCoordinator:
         # This is an in-process coordinator lock only; it does not
         # make any Windows operation atomic.
         self._execution_lock = threading.RLock()
+
+    def _require_prerequisites(self, capability_id: str) -> None:
+        """Authoritative effectful-prerequisite gate (composition-supplied).
+
+        Denies before any durable confirmation, commitment or adapter call
+        when the capability's safety prerequisites are unavailable.
+        """
+        gate = self._capability_gate
+        if gate is not None and not gate(capability_id):
+            raise LaunchDenied("effectful_prerequisites_unavailable")
 
     # -- authoritative loading -------------------------------------------
 
@@ -172,6 +184,7 @@ class TrustedLaunchCoordinator:
     def issue_confirmation(self, task_id: UUID, step_id: UUID) -> NavigationConfirmation:
         """Mint + durably record a confirmation bound to the current plan."""
         _task, plan, step, arguments_dump, resource = self._load_step(task_id, step_id)
+        self._require_prerequisites(step.capability_id)
         record = self._registry.get(resource.resource_id)
         evidence = self._authority.fresh_evidence(record)
         if app_version_token(evidence) != resource.expected_version:
@@ -237,6 +250,7 @@ class TrustedLaunchCoordinator:
         self, task_id: UUID, step_id: UUID, *, confirmation_id: str, authorization_id: str
     ) -> LaunchOutcome:
         _task, plan, step, arguments_dump, resource = self._load_step(task_id, step_id)
+        self._require_prerequisites(step.capability_id)
         app_id = resource.resource_id
         now = self._clock()
         if not self._enablement.is_active(capability_id=step.capability_id, app_id=app_id, now=now):

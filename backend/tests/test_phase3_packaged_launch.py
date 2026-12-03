@@ -426,6 +426,9 @@ def test_observation_packaged_attribution_rules() -> None:
         def enumerate_windows(self):  # type: ignore[no-untyped-def]
             return [(11, 501)]
 
+        def get_window_process_id(self, hwnd):  # type: ignore[no-untyped-def]
+            return 501 if hwnd == 11 else 0
+
         def get_process_image_path(self, pid):  # type: ignore[no-untyped-def]
             return HOST_IMAGE
 

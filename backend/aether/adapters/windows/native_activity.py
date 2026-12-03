@@ -86,6 +86,10 @@ class FakeActivitySource:
     stop_calls: int = 0
     monitoring: bool = False
 
+    def supports_effectful_operations(self) -> bool:
+        """Test seam: deterministic signals satisfy the effectful prerequisite."""
+        return True
+
     def emit(self, signal: ActivitySignal) -> None:
         self._signals.append(signal)
         if self.emit_to is not None:
@@ -619,6 +623,17 @@ class NativeActivitySource:
                 raise NativeActivityDisabled(
                     f"activity monitoring failed to start ({type(failure[0]).__name__})"
                 )
+
+    def supports_effectful_operations(self) -> bool:
+        """Effectful-capability prerequisite (input-safety coverage).
+
+        Only the explicit ``for_testing`` seam reports True. Production
+        low-level hook coverage cannot be independently verified, so a
+        production source never satisfies the prerequisite and every
+        native effectful capability stays disabled at the composition
+        boundary (fail closed).
+        """
+        return self._test_only
 
     def healthy(self) -> bool:
         """Check test-seam liveness and acknowledgement state only.

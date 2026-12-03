@@ -33,7 +33,10 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from aether.core.apps.acceptance_startup import ControlledAcceptanceAuthorization
+from aether.core.apps.acceptance_startup import (
+    EFFECTFUL_CAPABILITIES,
+    ControlledAcceptanceAuthorization,
+)
 from aether.core.apps.dialogs import DialogDetector, DialogGuard
 from aether.core.apps.enablement import OwnerEnablementConfig, Phase3Enablement
 from aether.core.apps.focus import ActivitySignal, FocusCoordinator
@@ -719,52 +722,106 @@ class Phase3Composition:
                         classification=ContextClassification.UNKNOWN,
                     )
 
+                def _capture_generations(
+                    observer_generation: int | None,
+                ) -> tuple[int, int, int]:
+                    """Snapshot the three independent freshness namespaces.
+
+                    Captured BEFORE any slow native identity or integrity
+                    query: the observer's collection generation, the
+                    privacy generation and WorldState's observation
+                    generation. Nothing captured here is ever re-read to
+                    "refresh" an older result.
+                    """
+                    observer = observer_service
+                    if observer_generation is None:
+                        observer_generation = observer.generation if observer is not None else 0
+                    return (observer_generation, privacy.generation, world_state.generation)
+
+                def _generations_current(captured: tuple[int, int, int]) -> bool:
+                    """True only if nothing changed since ``captured``.
+
+                    Any privacy revocation, pause, policy change, observer
+                    reconciliation/invalidation or collection lifecycle end
+                    during attribution makes the result obsolete.
+                    """
+                    observer = observer_service
+                    current_observer = observer.generation if observer is not None else captured[0]
+                    current = (current_observer, privacy.generation, world_state.generation)
+                    return current == captured and _collection_permitted()
+
+                def _bind_attributed(original: WindowEvent, attributed: WindowEvent) -> WindowEvent:
+                    """Accept attribution only for the SAME window/process instance.
+
+                    An attribution whose HWND, PID or process creation time
+                    differs from the collected event is stale or replaced; it
+                    degrades to fail-closed unknown identity. The original
+                    collection stamp is always preserved, never refreshed.
+                    """
+                    same_instance = (
+                        attributed.hwnd == original.hwnd
+                        and attributed.pid == original.pid
+                        and attributed.process_creation_time == original.process_creation_time
+                    )
+                    if same_instance:
+                        return attributed
+                    return _event_replace(
+                        original,
+                        app_identity=None,
+                        identity_method=None,
+                        classification=ContextClassification.UNKNOWN,
+                    )
+
                 def _handle_observer_event(event):  # type: ignore[no-untyped-def]
                     """Boundary translation for incremental events.
 
-                    ObserverService owns its local collection
-                    generation and drops queued events that are stale
-                    in that namespace before invoking this handler.
-                    WorldState owns the independent privacy
-                    generation; the composition boundary therefore
-                    presents the already-fresh event under
-                    WorldState's current generation. Paused/policy
-                    checks inside WorldState remain authoritative.
+                    Freshness (B): the observer and privacy generations are
+                    captured from the event's own collection stamp and the
+                    current namespaces BEFORE attribution. If anything
+                    changed while attribution ran, the result is rejected
+                    outright - it is never re-stamped into the current
+                    generation. Otherwise it is published under the captured
+                    WorldState generation, which insertion re-validates
+                    under its own lock.
                     """
-                    event = _attribute_native_event(event)
-                    world_state.handle_event(event, now=now_fn(), generation=world_state.generation)
+                    captured = _capture_generations(event.generation)
+                    attributed = _bind_attributed(event, _attribute_native_event(event))
+                    if not _generations_current(captured):
+                        return  # obsolete: dropped, never restamped
+                    world_state.handle_event(attributed, now=now_fn(), generation=captured[2])
                     if (
                         isinstance(providers.event_source, NativeWindowsEventSource)
-                        and event.kind is WindowEventKind.FOREGROUND_CHANGED
-                        and event.pid > 0
-                        and bool(event.process_creation_time)
-                        and event.elevated is False
+                        and attributed.kind is WindowEventKind.FOREGROUND_CHANGED
+                        and attributed.pid > 0
+                        and bool(attributed.process_creation_time)
+                        and attributed.elevated is False
                     ):
                         # Explorer is intentionally not a launch-authorized
                         # app record. The native event must still carry a
                         # verified process instance/non-elevated result; the
                         # Explorer provider independently confirms this exact
                         # HWND belongs to a Shell window before returning a path.
-                        _capture_foreground(event.hwnd)
+                        _capture_foreground(attributed.hwnd)
 
                 def _apply_observer_snapshot(events):  # type: ignore[no-untyped-def]
                     """Explicit initial/reconciled snapshot wiring.
 
-                    ObserverService invokes this synchronously only
-                    for a complete reconciliation in its current
-                    local generation, so the enumerated snapshot is
-                    fresh in the observer namespace. It is re-stamped
-                    at this composition boundary into WorldState's
-                    independent privacy generation; WorldState still
-                    rejects publication while paused or when its
-                    policy/generation changes mid-apply, and stale
-                    queued events never take this path.
+                    Generations are captured before the whole snapshot is
+                    attributed and checked again afterwards; a change at any
+                    point rejects the entire snapshot (returns False so the
+                    observer keeps its reconciliation uncertain). Events are
+                    stamped with the captured WorldState generation only.
                     """
-                    generation = world_state.generation
+                    captured = _capture_generations(None)
                     translated = [
-                        _event_replace(_attribute_native_event(event), generation=generation)
+                        _event_replace(
+                            _bind_attributed(event, _attribute_native_event(event)),
+                            generation=captured[2],
+                        )
                         for event in events
                     ]
+                    if not _generations_current(captured):
+                        return False
                     return world_state.apply_snapshot(translated, now=now_fn())
 
                 observer_service = ObserverService(
@@ -788,6 +845,15 @@ class Phase3Composition:
                 ),
                 now=now_fn(),
             )
+            # Authoritative effectful-prerequisite state. Empty (fail closed)
+            # until the activity source is constructed and proves it can
+            # satisfy verifiable input coverage. Production never can, so the
+            # native effectful capabilities are unavailable in production.
+            effectful_state: dict[str, frozenset[str]] = {"enabled": frozenset()}
+
+            def _effectful_gate(capability_id: str) -> bool:
+                return capability_id in effectful_state["enabled"]
+
             confirmer = TrustedNavigationConfirmer()
             launch_authority = LaunchAuthority(
                 verifier=providers.integrity_verifier,
@@ -844,6 +910,7 @@ class Phase3Composition:
                 session_id=authorization.session_id,
                 activation_scope=authorization.campaign_id,
                 clock=now_fn,
+                capability_gate=_effectful_gate,
             )
             activation_service = WindowActivationService(
                 store=store,
@@ -857,6 +924,7 @@ class Phase3Composition:
                 session_id=authorization.session_id,
                 activation_scope=authorization.campaign_id,
                 clock=now_fn,
+                capability_gate=_effectful_gate,
             )
 
             def _native_modal_evidence(window_id: str):  # type: ignore[no-untyped-def]
@@ -1019,6 +1087,20 @@ class Phase3Composition:
                         snapshots.on_takeover(binding.window_id)
 
             activity = providers.activity_factory(_route_activity_early)
+            # Effectful prerequisite check at the trusted boundary: a
+            # controlled profile that requests launch/activation/fixture
+            # interaction cannot start on a source that cannot verify input
+            # coverage. Observation-only profiles request none of these and
+            # are unaffected.
+            requested_effectful = frozenset(
+                authorization.capability_allowlist & EFFECTFUL_CAPABILITIES
+            )
+            supports_effectful = bool(
+                getattr(activity, "supports_effectful_operations", lambda: False)()
+            )
+            if requested_effectful and not supports_effectful:
+                raise CompositionUnavailable("effectful_prerequisites_unavailable")
+            effectful_state["enabled"] = requested_effectful if supports_effectful else frozenset()
 
             # N3-C: authoritative HWND -> window-resource identity,
             # resolved only through the app/window authority's known
@@ -1074,6 +1156,7 @@ class Phase3Composition:
                 takeover_monitor_release=_takeover_monitor_release,
                 privacy_check=lambda: privacy.collection_enabled,
                 live_process_verifier=lambda window_id: _live_fixture_process_verified(window_id),
+                capability_gate=_effectful_gate,
             )
             planner = Planner(
                 capabilities=capabilities,
@@ -1217,6 +1300,7 @@ class Phase3Composition:
             )
             surface.session_id = authorization.session_id
             surface.activation_scope = authorization.campaign_id
+            surface.effectful_capabilities = effectful_state["enabled"]
             surface.privacy_authority = privacy
             surface.collection_permitted = _collection_permitted
             surface.project_registry = project_registry
@@ -1510,6 +1594,9 @@ class Phase3Composition:
                 except Exception:
                     return "dialog_state_unknown"
 
+            # Simulated platform: FakeActivitySource supplies deterministic
+            # signals, so these capabilities are enabled for tests only.
+            simulated_effectful = frozenset({"app.launch", "window.activate", "uia.invoke_fixture"})
             executor = UiOperationExecutor(
                 store=store,
                 snapshots=snapshots,
@@ -1525,6 +1612,7 @@ class Phase3Composition:
                 approved_fixture_identity_token=fixture_identity_token,
                 dialog_present=_dialog_present,
                 worker=worker,
+                capability_gate=lambda capability_id: capability_id in simulated_effectful,
             )
             planner = planner or Planner(
                 capabilities=capabilities,
@@ -1595,6 +1683,7 @@ class Phase3Composition:
                 return current is None or not current._revoked
 
             surface.execution_available = _sim_execution_available
+            surface.effectful_capabilities = simulated_effectful
             surface.clock = now_fn
             composition = cls(
                 mode=Phase3Mode.SIMULATED,

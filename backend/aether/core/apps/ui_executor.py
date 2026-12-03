@@ -111,7 +111,14 @@ class UiOperationExecutor:
     # fixture window (window_id -> bool), rechecked before dispatch
     # when wired: path equality alone never authorizes the fixture.
     live_process_verifier: Callable[[str], bool] | None = None
+    # Authoritative effectful-prerequisite gate (composition-supplied).
+    capability_gate: Callable[[str], bool] | None = None
     _lock: threading.RLock = field(default_factory=threading.RLock)
+
+    def _require_prerequisites(self, capability_id: str) -> None:
+        gate = self.capability_gate
+        if gate is not None and not gate(capability_id):
+            raise UiDenied("effectful_prerequisites_unavailable")
 
     def _now(self) -> datetime:
         return self.clock() if self.clock else datetime.now(UTC)
@@ -134,6 +141,7 @@ class UiOperationExecutor:
         from aether.core.apps.ui_binding import issue_binding as _issue
 
         _task, plan, step, arguments = self._load_step(task_id, step_id)
+        self._require_prerequisites(step.capability_id)
         window_id = str(arguments["resource_id"])
         snapshot_id = str(arguments["snapshot_id"])
         element_ref = str(arguments["element_ref"])
@@ -253,6 +261,7 @@ class UiOperationExecutor:
             if not self._takeover_available():
                 raise UiDenied("takeover_monitoring_unavailable") from None
             raise
+        self._require_prerequisites(step.capability_id)
         window_id = str(arguments["resource_id"])
         self.focus.begin_operation_tracking(window_id)
         # Unknown/unavailable takeover evidence denies effectful ops

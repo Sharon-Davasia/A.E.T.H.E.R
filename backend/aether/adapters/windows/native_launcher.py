@@ -225,12 +225,10 @@ class PackageQueryApi(Protocol):
 
 
 def _aumid_parts(aumid: object) -> tuple[str, str] | None:
-    if not isinstance(aumid, str) or "\x00" in aumid:
-        return None
-    family, separator, application = aumid.partition("!")
-    if not separator or not family or not application or "!" in application:
-        return None
-    return family, application
+    """Split an AUMID with the shared strict grammar (no local variant)."""
+    from aether.core.contracts.app_window import parse_aumid
+
+    return parse_aumid(aumid)
 
 
 def _parse_package_version(value: object) -> str | None:

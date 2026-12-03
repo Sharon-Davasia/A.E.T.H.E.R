@@ -61,6 +61,13 @@ class WindowActivationService:
     activation_scope: str
     clock: Callable[[], datetime] | None = None
     _lock: threading.RLock = field(default_factory=threading.RLock)
+    # Authoritative effectful-prerequisite gate (composition-supplied).
+    capability_gate: Callable[[str], bool] | None = None
+
+    def _require_prerequisites(self, capability_id: str) -> None:
+        gate = self.capability_gate
+        if gate is not None and not gate(capability_id):
+            raise ActivationDenied("effectful_prerequisites_unavailable")
 
     def _now(self) -> datetime:
         return self.clock() if self.clock else datetime.now(UTC)
@@ -78,6 +85,7 @@ class WindowActivationService:
 
     def issue_confirmation(self, task_id: UUID, step_id: UUID) -> str:
         _task, plan, step = self._load_step(task_id, step_id)
+        self._require_prerequisites(step.capability_id)
         window_id = str(step.arguments["resource_id"])
         binding = self.authority.resolve_window(window_id)
         if binding.app_resource_id is None:
@@ -123,6 +131,7 @@ class WindowActivationService:
         self, task_id: UUID, step_id: UUID, *, confirmation_id: str
     ) -> ActivationOutcome:
         _task, _plan, step = self._load_step(task_id, step_id)
+        self._require_prerequisites(step.capability_id)
         window_id = str(step.arguments["resource_id"])
         binding = self.authority.resolve_window(window_id)
         app_id = binding.app_resource_id or ""

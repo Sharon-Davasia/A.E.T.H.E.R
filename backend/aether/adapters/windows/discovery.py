@@ -307,20 +307,16 @@ def _failure_detail(stage: str, exc: BaseException) -> str:
 def _aumid_or_none(parsing_name: object) -> str | None:
     """Canonical activation identity from an AppsFolder parsing name.
 
-    Only AUMID-shaped values (``PackageFamily!AppId``, no path
-    separators, no whitespace padding games) become identities;
-    anything else - including filesystem paths some shell items
-    report for parsing - stays identity-less, never invented.
+    Uses the single strict AUMID grammar shared with identity keys and
+    launch (``parse_aumid``). Padded, whitespace-bearing, path-like or
+    over-long values are REFUSED (no identity) rather than trimmed or
+    truncated into a different identity - never invented or normalized.
     """
-    if not isinstance(parsing_name, str):
+    from aether.core.contracts.app_window import parse_aumid
+
+    if not isinstance(parsing_name, str) or parse_aumid(parsing_name) is None:
         return None
-    value = parsing_name.strip()
-    family, separator, application = value.partition("!")
-    if not separator or not family or not application or "!" in application:
-        return None
-    if any(char in value for char in ("\\", "/", " ", "\t", "\x00")):
-        return None
-    return _bound(value)
+    return parsing_name
 
 
 def _start_menu_roots(environ: os._Environ[str], known_folder: object) -> list[str]:

@@ -55,6 +55,11 @@ class Phase3Surface:
         default_factory=lambda: {"optedIn": False, "mode": "off", "paused": False}
     )
     native_reason: str = "phase3_native_disabled"
+    # Effectful capabilities whose safety prerequisites (verified
+    # low-level input coverage) are satisfied by the trusted composition.
+    # Empty by default: fail closed. Production composition never adds
+    # app.launch / window.activate / uia.invoke_fixture here.
+    effectful_capabilities: frozenset[str] = frozenset()
     # G01/G06: trusted-composition wiring (all optional; absent =
     # the corresponding workflow is truthfully unavailable).
     privacy_authority: ObservationPrivacyAuthority | None = None
@@ -186,6 +191,14 @@ class Phase3Bridge:
         except Exception:
             return False  # an unreadable allowlist authorizes nothing
 
+    def _effectful_allowed(self, capability: str) -> bool:
+        """Effectful gate at the backend boundary: the capability must be
+        BOTH in the owner profile AND have its safety prerequisites met by
+        the trusted composition. Read-only capabilities never use this."""
+        return capability in self.surface.effectful_capabilities and self._capability_allowed(
+            capability
+        )
+
     def _authorization_profile(self) -> str:
         provider = self.surface.authorization_profile
         if provider is None:
@@ -211,8 +224,10 @@ class Phase3Bridge:
         expiry, disabled reason and the privacy snapshot. Pure state
         reads - no detection, no Explorer, no filesystem."""
         surface = self.surface
-        execution_available = surface.executor is not None and (
-            surface.execution_available() if surface.execution_available is not None else True
+        execution_available = (
+            surface.executor is not None
+            and bool(surface.effectful_capabilities)
+            and (surface.execution_available() if surface.execution_available is not None else True)
         )
         expires_at = (
             surface.authorization_expires_at()
@@ -229,7 +244,7 @@ class Phase3Bridge:
         # false even though metadata observation may be available,
         # so the label can never imply effectful work is enabled.
         effectful_available = execution_available and any(
-            self._capability_allowed(capability)
+            self._effectful_allowed(capability)
             for capability in ("app.launch", "window.activate", "uia.invoke_fixture")
         )
         return {
@@ -306,10 +321,10 @@ class Phase3Bridge:
                 "capabilities": {
                     "app.launch": permitted
                     and surface.launch_coordinator is not None
-                    and self._capability_allowed("app.launch"),
+                    and self._effectful_allowed("app.launch"),
                     "window.activate": permitted
                     and surface.activation_service is not None
-                    and self._capability_allowed("window.activate"),
+                    and self._effectful_allowed("window.activate"),
                     "uia.inspect_snapshot": permitted
                     and surface.snapshots is not None
                     and self._capability_allowed("uia.inspect_snapshot"),
@@ -318,7 +333,7 @@ class Phase3Bridge:
                     and self._capability_allowed("uia.inspect_element"),
                     "uia.invoke_fixture": permitted
                     and surface.executor is not None
-                    and self._capability_allowed("uia.invoke_fixture"),
+                    and self._effectful_allowed("uia.invoke_fixture"),
                 },
             }
 
@@ -693,6 +708,8 @@ class Phase3Bridge:
             surface = self.surface
             if surface.executor is None or surface.store is None:
                 return self._unavailable()
+            if not self._effectful_allowed("uia.invoke_fixture"):
+                return self._unavailable("effectful_prerequisites_unavailable")
             if not isinstance(payload, dict) or set(payload) != {
                 "taskId",
                 "nonce",
@@ -831,6 +848,9 @@ class Phase3Bridge:
                 # Authoritative profile refusal BEFORE any task is
                 # created or approval requested (A6).
                 return self._unavailable("capability_not_authorized")
+            if not self._effectful_allowed("app.launch"):
+                # Prerequisites unavailable: no task, no approval request.
+                return self._unavailable("effectful_prerequisites_unavailable")
             if self.surface.launch_coordinator is None:
                 return self._unavailable()
             if not isinstance(payload, dict) or not set(payload) <= {"appId", "postcondition"}:
@@ -881,6 +901,8 @@ class Phase3Bridge:
         def run() -> dict[str, object]:
             if not self._capability_allowed("window.activate"):
                 return self._unavailable("capability_not_authorized")
+            if not self._effectful_allowed("window.activate"):
+                return self._unavailable("effectful_prerequisites_unavailable")
             if self.surface.activation_service is None:
                 return self._unavailable()
             if not isinstance(payload, dict) or set(payload) != {"windowId"}:
@@ -925,6 +947,8 @@ class Phase3Bridge:
         def run() -> dict[str, object]:
             if not self._capability_allowed("uia.invoke_fixture"):
                 return self._unavailable("capability_not_authorized")
+            if not self._effectful_allowed("uia.invoke_fixture"):
+                return self._unavailable("effectful_prerequisites_unavailable")
             if self.surface.snapshots is None or self.surface.executor is None:
                 return self._unavailable()
             if not isinstance(payload, dict) or not set(payload) <= {"windowId", "elementRef"}:
@@ -1039,6 +1063,9 @@ class Phase3Bridge:
             effect = str(payload["effect"])
             if effect not in ("app.launch", "window.activate"):
                 raise _Phase3Refused("capability_not_approved_for_interaction")
+            if not self._effectful_allowed(effect):
+                # No trusted-gesture nonce is issued for an unavailable effect.
+                return self._unavailable("effectful_prerequisites_unavailable")
             binding, parts = self._gesture_binding(task_id, effect)
             if self.surface.nonces is None:
                 raise _Phase3Refused("phase3_surface_incomplete")
@@ -1079,6 +1106,12 @@ class Phase3Bridge:
             if not isinstance(payload, dict) or "effect" not in payload:
                 raise _Phase3Refused("invalid_request")
             effect = str(payload["effect"])
+            if effect not in ("app.launch", "window.activate"):
+                raise _Phase3Refused("capability_not_approved_for_interaction")
+            if not self._effectful_allowed(effect):
+                # Refused before gesture verification: nothing is consumed
+                # and no adapter, activation or confirmation is reached.
+                return self._unavailable("effectful_prerequisites_unavailable")
             gesture_payload = {k: v for k, v in payload.items() if k != "effect"}
             verified = self._verify_gesture(gesture_payload, effect)
             task_id = verified["task_id"]

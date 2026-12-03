@@ -858,6 +858,17 @@ class NativeObservationProvider:
         )
         if attribution is None:
             return unknown
+        # Freshness after the (slow) verification: the HWND must still
+        # belong to this exact process instance. An HWND recycled to
+        # another process, or a PID whose creation time changed while
+        # attribution ran, is never this window's identity.
+        try:
+            if int(self._api.get_window_process_id(event.hwnd)) != event.pid:
+                return unknown
+            if self._api.get_process_creation_time(event.pid) != event.process_creation_time:
+                return unknown
+        except Exception:
+            return unknown
         return replace(
             unknown,
             app_identity=attribution.identity,

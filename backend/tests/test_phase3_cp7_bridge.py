@@ -36,6 +36,10 @@ def _bridge(tmp_path: Path) -> tuple[Phase3Bridge, _World, TrustedGestureAuthori
         nonces=nonces,
         recovery=RecoveryService(store=world.store),
     )
+    # Fake-platform wiring: deterministic activity signals satisfy the
+    # effectful prerequisite for this test surface only. A surface that
+    # does not declare it is fail-closed (see test_phase3_capability_boundary).
+    surface.effectful_capabilities = frozenset({"uia.invoke_fixture"})
     return Phase3Bridge(surface), world, authority
 
 
