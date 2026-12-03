@@ -33,6 +33,7 @@ export interface WorkflowState {
   taskId: string | null;
   preview: ExactPreview | null;
   executed: EditExecuted | null;
+  proposalOnly: boolean;
 }
 
 /**
@@ -82,6 +83,7 @@ export class LiveWorkflow {
   private taskId: string | null = null;
   private preview: ExactPreview | null = null;
   private executed: EditExecuted | null = null;
+  private proposalOnly = false;
 
   public constructor(private readonly backend: LiveWorkflowBackend) {}
 
@@ -93,6 +95,7 @@ export class LiveWorkflow {
       taskId: this.taskId,
       preview: this.preview,
       executed: this.executed,
+      proposalOnly: this.proposalOnly,
     };
   }
 
@@ -104,9 +107,25 @@ export class LiveWorkflow {
     return this.preview;
   }
 
+  public isProposalOnly(): boolean {
+    return this.proposalOnly;
+  }
+
   public clearPlan(): void {
     this.taskId = null;
     this.preview = null;
+    this.proposalOnly = false;
+  }
+
+  /** Adopt only a backend-persisted coding plan plus its verified preview. */
+  public adoptPlan(taskId: string, preview: ExactPreview): void {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(taskId)) {
+      throw new Error('coding task identity is malformed');
+    }
+    this.taskId = taskId;
+    this.preview = preview;
+    this.executed = null;
+    this.proposalOnly = true;
   }
 
   public async registerProject(path: string, alias = 'project'): Promise<RegisteredProject> {

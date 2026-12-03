@@ -7,8 +7,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from aether.coding.assistant import CodingAssistantError, CodingAssistantService
+from aether.coding.assistant import (
+    CodingAssistantError,
+    CodingAssistantService,
+    CodingModelDecision,
+)
 from aether.core.persistence import PersistentTaskState, SQLiteTaskStore
 from aether.core.planning.preview_authority import StoredNarrativeSource
 from aether.core.resources.path_safety import VolumeInfo, VolumeKind
@@ -25,6 +30,7 @@ class FakeLocalGateway:
     def __init__(self, response: str) -> None:
         self.response = response
         self.last_messages: list[dict[str, str]] = []
+        self.last_schema: dict[str, object] = {}
 
     async def health(self) -> GatewayHealth:
         return GatewayHealth(True, "fixture-local-model", "ready")
@@ -32,6 +38,7 @@ class FakeLocalGateway:
     async def generate_structured(self, messages, *, schema, max_tokens):
         assert max_tokens == 2048
         self.last_messages = messages
+        self.last_schema = schema
         return self.response
 
     async def generate_text(self, messages, *, max_tokens):
@@ -59,21 +66,15 @@ async def test_local_model_proposal_persists_preview_only(tmp_path: Path) -> Non
     after = b"def answer():\n    return 42\n"
     target.write_bytes(before)
     registry = ResourceRegistry(volume_inspector=FixedVolume(), windows_semantics=False)
-    registered_root = registry.register_root(
+    registry.register_root(
         "assistant-fixture",
         root,
         allowed_capabilities=frozenset({"fs.read_file", "fs.apply_approved_edit"}),
     )
-    resource_id = registry.resolve(registered_root.root_id, "main.py").ref.resource_id
     response = json.dumps(
         {
             "explanation": "The function returns the old constant; change it to 42.",
-            "changes": [
-                {
-                    "resource_id": resource_id,
-                    "post_image_base64": base64.b64encode(after).decode("ascii"),
-                }
-            ],
+            "changes": [{"post_image_base64": base64.b64encode(after).decode("ascii")}],
             "abstain_reason": None,
         }
     )
@@ -114,7 +115,13 @@ async def test_local_model_proposal_persists_preview_only(tmp_path: Path) -> Non
         assert explanation.startswith("The function")
         assert model_id == "fixture-local-model"
         assert target.read_bytes() == before
-        assert gateway.last_messages[1]["content"].find("source_text_untrusted") > -1
+        assert "source_text_untrusted" in gateway.last_messages[1]["content"]
+        assert "source_file_resource_id" not in gateway.last_messages[1]["content"]
+        schema_text = json.dumps(gateway.last_schema).lower()
+        assert not any(
+            f'"{field}"' in schema_text
+            for field in ("path", "resource_id", "command", "permission")
+        )
 
 
 @pytest.mark.asyncio
@@ -155,3 +162,20 @@ async def test_model_path_refuses_dirty_or_missing_source_consent(tmp_path: Path
             await service.propose(
                 goal="fix", session_id="b" * 32, evidence_raw=base, include_source=True
             )
+
+
+def test_model_output_contract_is_bounded_and_cannot_choose_authority() -> None:
+    one_file = {"post_image_base64": base64.b64encode(b"x\n").decode("ascii")}
+    decision = CodingModelDecision.model_validate(
+        {"explanation": "bounded", "changes": [one_file] * 16}
+    )
+    assert len(decision.changes) == 16
+    with pytest.raises(ValidationError):
+        CodingModelDecision.model_validate({"explanation": "too many", "changes": [one_file] * 17})
+    with pytest.raises(ValidationError):
+        CodingModelDecision.model_validate(
+            {
+                "explanation": "model-selected resource",
+                "changes": [{**one_file, "resource_id": "file:forged"}],
+            }
+        )

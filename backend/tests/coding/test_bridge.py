@@ -56,6 +56,20 @@ def evidence_payload(
     return {"event": "workspace_context", "evidence": raw}
 
 
+def authorize_current(
+    bridge: CodingBridge, active: ExtensionSession, *, include_source: bool = True
+) -> dict[str, object]:
+    item = bridge.context_sessions((active,))[0]
+    return bridge.authorize_context(
+        active,
+        observation_id=str(item["observationId"]),
+        observation_revision=int(item["observationRevision"]),
+        observation_digest=str(item["observationDigest"]),
+        include_source=include_source,
+        include_diagnostics=include_source,
+    )
+
+
 def test_bridge_accepts_only_authenticated_user_invoked_context(tmp_path: Path) -> None:
     root = tmp_path / "root"
     root.mkdir()
@@ -66,7 +80,7 @@ def test_bridge_accepts_only_authenticated_user_invoked_context(tmp_path: Path) 
     metadata = evidence_payload(active.session_id, root, source, source_text=None)
     bridge.handle(active, "coding.editor.notify", metadata)
     workspace_id = active.workspace_id
-    bridge.authorize_context(active, include_source=True)
+    authorize_current(bridge, active)
     params = evidence_payload(active.session_id, root, source, source_text="value = 1\n")
     evidence_raw = params["evidence"]
     assert isinstance(evidence_raw, dict)
@@ -137,7 +151,7 @@ def test_trusted_context_grant_is_one_use_bound_to_session_workspace_and_editor(
         "coding.editor.notify",
         evidence_payload(active.session_id, root, source, source_text=None),
     )
-    bridge.authorize_context(active, include_source=True)
+    authorize_current(bridge, active)
 
     stale = evidence_payload(active.session_id, root, source, source_text="value = 1\n")
     evidence = stale["evidence"]
@@ -166,7 +180,13 @@ def test_expired_trusted_context_grant_is_refused_and_disconnect_evicts_cache(
         evidence_payload(active.session_id, root, source, source_text=None),
     )
     bridge.authorize_context(
-        active, include_source=True, now=datetime.now(UTC) - timedelta(minutes=3)
+        active,
+        observation_id=str(bridge.context_sessions((active,))[0]["observationId"]),
+        observation_revision=int(bridge.context_sessions((active,))[0]["observationRevision"]),
+        observation_digest=str(bridge.context_sessions((active,))[0]["observationDigest"]),
+        include_source=True,
+        include_diagnostics=True,
+        now=datetime.now(UTC) - timedelta(minutes=3),
     )
     with pytest.raises(TransportError, match="trusted_consent_required"):
         bridge.handle(
@@ -181,7 +201,9 @@ def test_expired_trusted_context_grant_is_refused_and_disconnect_evicts_cache(
     assert active.session_id not in bridge._metadata
 
 
-def test_unavailable_context_clears_evidence_without_allowing_workspace_rescope(tmp_path: Path) -> None:
+def test_unavailable_context_clears_evidence_without_allowing_workspace_rescope(
+    tmp_path: Path,
+) -> None:
     first = tmp_path / "first"
     second = tmp_path / "second"
     first.mkdir()
@@ -194,14 +216,88 @@ def test_unavailable_context_clears_evidence_without_allowing_workspace_rescope(
     registry.register_root("second", second, allowed_capabilities=frozenset({"fs.read_file"}))
     bridge = CodingBridge(registry)
     active = session(datetime.now(UTC))
-    bridge.handle(active, "coding.editor.notify", evidence_payload(active.session_id, first, source1, source_text=None))
+    bridge.handle(
+        active,
+        "coding.editor.notify",
+        evidence_payload(active.session_id, first, source1, source_text=None),
+    )
     original_workspace = active.workspace_id
 
-    bridge.handle(active, "coding.editor.unavailable", {"status": "unavailable", "reason": "no_active_editor"})
+    bridge.handle(
+        active, "coding.editor.unavailable", {"status": "unavailable", "reason": "no_active_editor"}
+    )
     assert active.workspace_id == original_workspace
     assert active.session_id not in bridge._metadata
     assert active.session_id not in bridge._evidence
 
     with pytest.raises(TransportError, match="workspace_changed_repair_required"):
-        bridge.handle(active, "coding.editor.notify", evidence_payload(active.session_id, second, source2, source_text=None))
+        bridge.handle(
+            active,
+            "coding.editor.notify",
+            evidence_payload(active.session_id, second, source2, source_text=None),
+        )
     assert not active.connected
+
+
+def test_trusted_dialog_authorization_refuses_changed_observation(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    source = root / "main.py"
+    source.write_text("value = 1\n", encoding="utf-8")
+    bridge = CodingBridge(make_registry(root))
+    active = session(datetime.now(UTC))
+    bridge.handle(
+        active,
+        "coding.editor.notify",
+        evidence_payload(active.session_id, root, source, source_text=None),
+    )
+    displayed = bridge.context_sessions((active,))[0]
+
+    changed = evidence_payload(active.session_id, root, source, source_text=None)
+    evidence = changed["evidence"]
+    assert isinstance(evidence, dict)
+    evidence["document_version"] = 2
+    bridge.handle(active, "coding.editor.notify", changed)
+
+    with pytest.raises(TransportError, match="observation_changed"):
+        bridge.authorize_context(
+            active,
+            observation_id=str(displayed["observationId"]),
+            observation_revision=int(displayed["observationRevision"]),
+            observation_digest=str(displayed["observationDigest"]),
+            include_source=True,
+            include_diagnostics=True,
+        )
+
+
+def test_server_originated_context_request_requires_live_scoped_grant(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    source = root / "main.py"
+    source.write_text("value = 1\n", encoding="utf-8")
+    bridge = CodingBridge(make_registry(root))
+    active = session(datetime.now(UTC))
+    bridge.handle(
+        active,
+        "coding.editor.notify",
+        evidence_payload(active.session_id, root, source, source_text=None),
+    )
+    observation = bridge.context_sessions((active,))[0]
+    scope = {
+        "observation_id": str(observation["observationId"]),
+        "observation_revision": int(observation["observationRevision"]),
+        "observation_digest": str(observation["observationDigest"]),
+        "include_source": True,
+        "include_diagnostics": True,
+    }
+    with pytest.raises(TransportError, match="trusted_consent_required"):
+        bridge.server_context_request(active, consent_token="a" * 32, **scope)
+
+    grant = bridge.authorize_context(active, **scope)
+    request = bridge.server_context_request(
+        active, consent_token=str(grant["consentToken"]), **scope
+    )
+    assert request["observationId"] == observation["observationId"]
+    assert request["includeSource"] is True
+    with pytest.raises(TransportError, match="trusted_consent_required"):
+        bridge.server_context_request(active, consent_token="a" * 32, **scope)

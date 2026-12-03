@@ -23,6 +23,8 @@ const desktopApi = Object.freeze({
     ipcRenderer.invoke('desktop:vscode-pairing'),
   authorizeVSCodeContext: (): Promise<{ status: 'authorized' | 'cancelled' | 'unavailable'; reason?: string }> =>
     ipcRenderer.invoke('desktop:vscode-context-authorize'),
+  proposeCodingGoal: (goal: string): Promise<{ status: 'ready'; taskId: string; explanation: string; modelId: string } | { status: 'cancelled' | 'unavailable'; reason?: string }> =>
+    ipcRenderer.invoke('desktop:coding-propose', goal),
   getApprovalReview: (): Promise<ReviewPreviewState> => ipcRenderer.invoke('desktop:review-preview'),
   recordReviewOutcome: (request: ReviewOutcomeRequest): Promise<ReviewAcknowledgement> =>
     ipcRenderer.invoke('desktop:record-review-outcome', request),

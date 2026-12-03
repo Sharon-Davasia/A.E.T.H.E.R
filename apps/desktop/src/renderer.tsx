@@ -32,6 +32,7 @@ declare global {
       demoPing: () => Promise<string>;
       pairVSCodeExtension: () => Promise<{ status: 'ready' | 'cancelled' | 'unavailable'; reason?: string; expiresSeconds?: number }>;
       authorizeVSCodeContext: () => Promise<{ status: 'authorized' | 'cancelled' | 'unavailable'; reason?: string }>;
+      proposeCodingGoal: (goal: string) => Promise<{ status: 'ready'; taskId: string; explanation: string; modelId: string } | { status: 'cancelled' | 'unavailable'; reason?: string }>;
       getApprovalReview: () => Promise<ReviewPreviewState>;
       recordReviewOutcome: (request: ReturnType<typeof reviewRequestFor>) => Promise<ReviewAcknowledgement>;
       approveLiveAction: () => Promise<LiveApprovalState>;
@@ -67,6 +68,7 @@ declare global {
         file: { resourceId: string } | null;
         contents: { text: string } | null;
         preview: ExactPreview | null;
+        proposalOnly: boolean;
       }>;
     };
   }
@@ -84,7 +86,7 @@ function App(): React.JSX.Element {
   const [liveResult, setLiveResult] = React.useState<string>();
   const [codingPairingStatus, setCodingPairingStatus] = React.useState<string>();
   const [workflow, setWorkflow] = React.useState<WorkflowView>({
-    projectAlias: null, fileName: null, fileText: null, preview: null, message: null,
+    projectAlias: null, fileName: null, fileText: null, preview: null, proposalOnly: false, message: null,
     searchMatches: null, openMessage: null,
   });
   const [receipt, setReceipt] = React.useState<LiveReceiptState | null>(null);
@@ -390,6 +392,7 @@ function App(): React.JSX.Element {
         fileName: state.file?.resourceId ?? null,
         fileText: state.contents?.text ?? null,
         preview: state.preview,
+        proposalOnly: state.proposalOnly,
         message: message ?? null,
       }));
     } catch {
@@ -412,6 +415,19 @@ function App(): React.JSX.Element {
     try {
       const opened = await window.aetherDesktop.openProjectFile(relativePath);
       await refreshWorkflow(stepMessage(opened, 'File opened.'));
+    } finally { setLiveBusy(false); }
+  }
+
+  async function proposeCodingGoal(goal: string): Promise<void> {
+    setLiveBusy(true);
+    try {
+      const proposal = await window.aetherDesktop.proposeCodingGoal(goal);
+      if (proposal.status === 'ready') {
+        await refreshWorkflow(`Local proposal from ${proposal.modelId}: ${proposal.explanation}`);
+      } else {
+        setWorkflow((current) => ({ ...current, message: proposal.status === 'cancelled'
+          ? 'Coding proposal cancelled.' : `Coding proposal unavailable (${proposal.reason ?? 'unknown'}).` }));
+      }
     } finally { setLiveBusy(false); }
   }
 
@@ -500,6 +516,7 @@ function App(): React.JSX.Element {
       onOpenFile={(path) => void openFile(path)}
       onSearch={(query) => void searchProject(query)}
       onOpenFolder={() => void openFolder()}
+      onProposeCodingGoal={(goal) => void proposeCodingGoal(goal)}
       onPrepareEdit={(find, replace) => void prepareEdit(find, replace)}
       onApprove={() => void approveLive()}
       onShowReceipt={(id) => void showReceipt(id)}

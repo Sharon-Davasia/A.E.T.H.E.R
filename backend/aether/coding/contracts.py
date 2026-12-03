@@ -266,6 +266,7 @@ class WorkspaceContextEvidence(BaseModel):
     session_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     user_invoked: bool = False
     source_consent: bool = False
+    include_diagnostics: bool = False
     workspace_id: str = Field(min_length=1, max_length=128)
     workspace_folders: tuple[str, ...] = Field(default=(), max_length=16)
     active_editor_uri: str | None = Field(default=None, max_length=1_000)
@@ -296,6 +297,7 @@ class WorkspaceContextInbound(BaseModel):
     session_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     user_invoked: bool = False
     source_consent: bool = False
+    include_diagnostics: bool = False
     workspace_folders: tuple[str, ...] = Field(default=(), max_length=16)
     active_editor_uri: str | None = Field(default=None, max_length=1_000)
     active_resource_id: str | None = Field(default=None, pattern=_RESOURCE_ID)

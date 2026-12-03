@@ -23,9 +23,9 @@ const observation = {
 };
 
 test('extension wire payload is strict and omits client workspace authority', async () => {
-  const generated = makeWorkspaceContextWire(observation, 'd'.repeat(32), true);
+  const generated = makeWorkspaceContextWire(observation, 'd'.repeat(32), true, true);
   const expected = JSON.parse(await readFile(join(__dirname, '../../test/fixtures/context-wire.json'), 'utf8'));
   assert.deepEqual(generated, expected);
   assert.equal(Object.hasOwn(generated, 'workspace_id'), false);
-  assert.throws(() => makeWorkspaceContextWire({ ...observation, workspace_id: 'forged' } as never, 'd'.repeat(32), true), /workspace_context_schema_invalid/);
+  assert.throws(() => makeWorkspaceContextWire({ ...observation, workspace_id: 'forged' } as never, 'd'.repeat(32), true, true), /workspace_context_schema_invalid/);
 });

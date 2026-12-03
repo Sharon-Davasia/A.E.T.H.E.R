@@ -10,7 +10,7 @@ import { createApprovalWindowConfirmer } from './approval-window';
 import { workflowFailureReason } from './workflow';
 import { ProjectContextHandoff, establishProjectContextArm } from './project-context-handoff';
 import { LiveWorkflow } from './workflow';
-import { parseEditReceipt } from '../shared/live';
+import { parseEditReceipt, parsePlannedPreview } from '../shared/live';
 import { parseReviewOutcomeRequest } from '../shared/review';
 import { clearIfMatching, schedulePairingClipboardClear } from './pairing-clipboard';
 
@@ -58,6 +58,10 @@ const approvalConfirmer = createApprovalWindowConfirmer({
 const liveApprovalProvider = createLiveApprovalProvider({
   backend,
   resolveApprovalContext: () => {
+    // Coding proposals are review-only until the native acceptance and
+    // mutation gates are approved. Never let adoption into this workflow
+    // turn a proposal preview into an executable live task.
+    if (workflow.isProposalOnly()) return null;
     const taskId = workflow.plannedTaskId();
     const preview = workflow.plannedPreview();
     if (!taskId || !preview) return null;
@@ -311,7 +315,13 @@ function registerIpc(): void {
     if (value.status !== 'ready' || !Array.isArray(value.sessions) || value.sessions.length === 0 || value.sessions.length > 8) {
       return { status: 'unavailable', reason: 'no_scoped_companion_session' };
     }
-    const sessions = value.sessions.filter((item): item is { sessionId: string; workspaceId: string; roots: Array<{ alias: string; path: string }>; activeEditorUri: string | null } => {
+    type ContextSession = {
+      sessionId: string; workspaceId: string; roots: Array<{ alias: string; path: string }>;
+      activeEditorUri: string; resourceId: string; documentVersion: number;
+      bufferSha256: string; diskSha256: string; observationId: string;
+      observationRevision: number; observationDigest: string;
+    };
+    const sessions = value.sessions.filter((item): item is ContextSession => {
       if (!item || typeof item !== 'object') return false;
       const candidate = item as Record<string, unknown>;
       return typeof candidate.sessionId === 'string' && /^[a-f0-9]{32}$/.test(candidate.sessionId) &&
@@ -319,7 +329,13 @@ function registerIpc(): void {
         Array.isArray(candidate.roots) && candidate.roots.length > 0 && candidate.roots.length <= 16 &&
         candidate.roots.every((root) => !!root && typeof root === 'object' &&
           typeof (root as Record<string, unknown>).alias === 'string' && typeof (root as Record<string, unknown>).path === 'string') &&
-        (candidate.activeEditorUri === null || typeof candidate.activeEditorUri === 'string');
+        typeof candidate.activeEditorUri === 'string' && typeof candidate.resourceId === 'string' &&
+        Number.isSafeInteger(candidate.documentVersion) &&
+        typeof candidate.bufferSha256 === 'string' && /^[a-f0-9]{64}$/.test(candidate.bufferSha256) &&
+        typeof candidate.diskSha256 === 'string' && /^[a-f0-9]{64}$/.test(candidate.diskSha256) &&
+        typeof candidate.observationId === 'string' && /^[a-f0-9]{32}$/.test(candidate.observationId) &&
+        Number.isSafeInteger(candidate.observationRevision) &&
+        typeof candidate.observationDigest === 'string' && /^[a-f0-9]{64}$/.test(candidate.observationDigest);
     });
     if (sessions.length === 0) return { status: 'unavailable', reason: 'no_scoped_companion_session' };
     let selected = 0;
@@ -335,18 +351,111 @@ function registerIpc(): void {
     }
     const target = sessions[selected];
     if (!target) return { status: 'unavailable', reason: 'session_selection_invalid' };
-    const scopeDetail = `Workspace: ${target.roots.map((root) => `${root.alias}: ${root.path}`).join('\n')}\nActive editor: ${target.activeEditorUri ?? 'none'}\nThis grant is one-use, bound to this authenticated session/workspace, expires in two minutes and cannot approve an edit or run a test.`;
+    const scopeDetail = [
+      `Workspace: ${target.roots.map((root) => `${root.alias}: ${root.path}`).join(', ')}`,
+      `Resource: ${target.resourceId}`,
+      `Active editor: ${target.activeEditorUri}`,
+      `Document version: ${target.documentVersion}`,
+      `Buffer SHA-256: ${target.bufferSha256}`,
+      `Disk SHA-256: ${target.diskSha256}`,
+      `Observation ${target.observationRevision}: ${target.observationId}`,
+      `Observation digest: ${target.observationDigest}`,
+      'This one-use grant expires in two minutes and cannot approve an edit or run a test.',
+    ].join('\n');
     const consent = await dialog.showMessageBox(mainWindow, {
       type: 'warning', title: 'Authorize one VS Code inspection', message: 'Choose the exact evidence scope for this paired workspace.', detail: scopeDetail,
-      buttons: ['Metadata only', 'Source and diagnostics for local review', 'Cancel'], defaultId: 2, cancelId: 2, noLink: true,
+      buttons: ['Metadata only', 'Diagnostics only (no source text)', 'Source and diagnostics', 'Cancel'], defaultId: 3, cancelId: 3, noLink: true,
     });
-    if (consent.response === 2) return { status: 'cancelled' };
-    const includeSource = consent.response === 1;
-    const authorized = await backend.codingAuthorizeContext(target.sessionId, includeSource);
+    if (consent.response === 3) return { status: 'cancelled' };
+    const scope = {
+      sessionId: target.sessionId,
+      observationId: target.observationId,
+      observationRevision: target.observationRevision,
+      observationDigest: target.observationDigest,
+      includeSource: consent.response === 2,
+      includeDiagnostics: consent.response === 1 || consent.response === 2,
+    };
+    const authorized = await backend.codingAuthorizeContext(scope);
     if (!authorized || typeof authorized !== 'object' || (authorized as { status?: unknown }).status !== 'authorized') {
       return { status: 'unavailable', reason: 'trusted_context_grant_failed' };
     }
     return { status: 'authorized' };
+  });
+  ipcMain.handle('desktop:coding-propose', async (event, rawGoal: unknown) => {
+    validateInvokeFor(event, 'desktop:coding-propose');
+    if (typeof rawGoal !== 'string' || !rawGoal.trim() || rawGoal.length > 2_000) {
+      return { status: 'unavailable', reason: 'goal_invalid' };
+    }
+    if (!mainWindow || mainWindow.isDestroyed()) return { status: 'unavailable', reason: 'trusted_window_unavailable' };
+    const listed = await backend.codingContextSessions();
+    if (!listed || typeof listed !== 'object' || (listed as { status?: unknown }).status !== 'ready' ||
+        !Array.isArray((listed as { sessions?: unknown }).sessions)) {
+      return { status: 'unavailable', reason: 'no_authorized_workspace_context' };
+    }
+    const rawSessions = (listed as { sessions: unknown[] }).sessions;
+    const sessions = rawSessions.filter((item): item is {
+      sessionId: string; workspaceId: string; roots: Array<{ alias: string; path: string }>;
+      activeEditorUri: string; resourceId: string; documentVersion: number;
+      bufferSha256: string; diskSha256: string; observationId: string;
+      observationRevision: number; observationDigest: string;
+    } => {
+      if (!item || typeof item !== 'object') return false;
+      const x = item as Record<string, unknown>;
+      return typeof x.sessionId === 'string' && /^[a-f0-9]{32}$/.test(x.sessionId) &&
+        typeof x.workspaceId === 'string' && x.workspaceId.startsWith('workspace:') &&
+        Array.isArray(x.roots) && x.roots.length > 0 && x.roots.length <= 16 &&
+        x.roots.every((root) => !!root && typeof root === 'object' &&
+          typeof (root as Record<string, unknown>).alias === 'string' && typeof (root as Record<string, unknown>).path === 'string') &&
+        typeof x.activeEditorUri === 'string' && typeof x.resourceId === 'string' &&
+        Number.isSafeInteger(x.documentVersion) && typeof x.bufferSha256 === 'string' && /^[a-f0-9]{64}$/.test(x.bufferSha256) &&
+        typeof x.diskSha256 === 'string' && /^[a-f0-9]{64}$/.test(x.diskSha256) &&
+        typeof x.observationId === 'string' && /^[a-f0-9]{32}$/.test(x.observationId) &&
+        Number.isSafeInteger(x.observationRevision) && typeof x.observationDigest === 'string' && /^[a-f0-9]{64}$/.test(x.observationDigest);
+    });
+    if (!sessions.length || sessions.length > 8) return { status: 'unavailable', reason: 'no_authorized_workspace_context' };
+    let selected = 0;
+    if (sessions.length > 1) {
+      const labels = sessions.map((x) => `${x.roots.map((r) => `${r.alias}: ${r.path}`).join(', ')} · ${x.activeEditorUri}`);
+      labels.push('Cancel');
+      const choice = await dialog.showMessageBox(mainWindow, {
+        type: 'question', title: 'Select coding workspace', message: 'Choose the exact paired editor observation for this local coding request.',
+        detail: labels.slice(0, -1).join('\n'), buttons: labels, defaultId: labels.length - 1, cancelId: labels.length - 1, noLink: true,
+      });
+      if (choice.response === labels.length - 1) return { status: 'cancelled' };
+      selected = choice.response;
+    }
+    const target = sessions[selected];
+    if (!target) return { status: 'unavailable', reason: 'workspace_selection_invalid' };
+    const confirmed = await dialog.showMessageBox(mainWindow, {
+      type: 'warning', title: 'Prepare local coding proposal', message: 'Use this already-consented editor evidence for a local model proposal?',
+      detail: [`Goal: ${rawGoal.trim()}`, `Workspace: ${target.roots.map((r) => `${r.alias}: ${r.path}`).join(', ')}`,
+        `Resource: ${target.resourceId}`, `Editor: ${target.activeEditorUri}`, `Version: ${target.documentVersion}`,
+        `Buffer SHA-256: ${target.bufferSha256}`, `Disk SHA-256: ${target.diskSha256}`,
+        `Observation ${target.observationRevision}: ${target.observationId}`, `Digest: ${target.observationDigest}`,
+        'Source stays local. No cloud/RSI fallback. This confirms proposal generation only, not the edit.'].join('\n'),
+      buttons: ['Cancel', 'Prepare proposal'], defaultId: 0, cancelId: 0, noLink: true,
+    });
+    if (confirmed.response !== 1) return { status: 'cancelled' };
+    try {
+      const rawProposal = await backend.codingPropose({
+        goal: rawGoal.trim(), sessionId: target.sessionId, observationId: target.observationId,
+        observationRevision: target.observationRevision, observationDigest: target.observationDigest,
+      });
+      if (!rawProposal || typeof rawProposal !== 'object') return { status: 'unavailable', reason: 'coding_proposal_invalid' };
+      const proposal = rawProposal as { status?: unknown; reason?: unknown; taskId?: unknown; explanation?: unknown; modelId?: unknown };
+      if (proposal.status !== 'ready' || typeof proposal.taskId !== 'string' || !UUID.test(proposal.taskId)) {
+        return { status: 'unavailable', reason: typeof proposal.reason === 'string' ? proposal.reason : 'coding_proposal_failed' };
+      }
+      const planned = parsePlannedPreview(await backend.liveGetPlannedPreview(proposal.taskId));
+      if (planned.status !== 'ready') return { status: 'unavailable', reason: planned.reason };
+      workflow.adoptPlan(proposal.taskId, planned.value);
+      return { status: 'ready', taskId: proposal.taskId,
+        explanation: typeof proposal.explanation === 'string' ? proposal.explanation : 'Local proposal prepared.',
+        modelId: typeof proposal.modelId === 'string' ? proposal.modelId : 'unidentified-local-model' };
+    } catch {
+      workflow.clearPlan();
+      return { status: 'unavailable', reason: 'coding_proposal_failed' };
+    }
   });
   ipcMain.handle('desktop:review-preview', async (event) => {
     validateInvokeFor(event, 'desktop:review-preview');

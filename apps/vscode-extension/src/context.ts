@@ -11,11 +11,11 @@ const MAX_DIAGNOSTICS = 64;
 const MAX_DISK_BYTES = 4 * 1024 * 1024;
 
 type Severity = 'error' | 'warning' | 'information' | 'hint';
-export type ContextEvidenceObservation = Omit<WorkspaceContextWire, 'session_id' | 'user_invoked' | 'source_consent'>;
+export type ContextEvidenceObservation = Omit<WorkspaceContextWire, 'session_id' | 'user_invoked' | 'source_consent' | 'include_diagnostics'>;
 export type ContextUnavailable = { status: 'unavailable'; reason: 'no_active_editor' | 'unsupported_document' | 'unsafe_path' };
 export type ContextCollection = { status: 'ready'; evidence: ContextEvidenceObservation } | ContextUnavailable;
 
-export async function collectContext(includeSource: boolean): Promise<ContextCollection> {
+export async function collectContext(includeSource: boolean, includeDiagnostics = false): Promise<ContextCollection> {
   if (!vscode.workspace.isTrusted) throw new Error('Workspace Trust is required before AETHER can inspect project context.');
   const folders = [...(vscode.workspace.workspaceFolders ?? [])];
   if (folders.length === 0 || folders.length > 16) throw new Error('No supported workspace folder is open, or the multi-root count exceeds 16.');
@@ -55,7 +55,7 @@ export async function collectContext(includeSource: boolean): Promise<ContextCol
   const source = includeSource ? bounded(snapshot.text, MAX_SOURCE_BYTES) : undefined;
   const selectedRaw = editor.selection.isEmpty ? undefined : doc.getText(editor.selection);
   const selectionText = includeSource && selectedRaw !== undefined ? bounded(selectedRaw, MAX_SELECTION_BYTES) : undefined;
-  const diagnostics = includeSource ? vscode.languages.getDiagnostics(doc.uri).slice(0, MAX_DIAGNOSTICS).map(d => ({
+  const diagnostics = includeDiagnostics ? vscode.languages.getDiagnostics(doc.uri).slice(0, MAX_DIAGNOSTICS).map(d => ({
     severity: severity(d.severity), message: d.message.slice(0, 2_000), source: (d.source ?? '').slice(0, 64),
     line: d.range.start.line, code: typeof d.code === 'string' || typeof d.code === 'number' ? String(d.code).slice(0, 64) : undefined,
   })) : [];

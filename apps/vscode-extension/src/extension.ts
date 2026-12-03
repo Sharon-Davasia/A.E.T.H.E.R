@@ -24,8 +24,21 @@ export function activate(context: vscode.ExtensionContext): void {
   client = new RpcClient({
     async handle(method, params) {
       if (method === 'coding.editor.context') {
-        if (params.userInvoked !== true) throw new Error('Workspace context is available only in a user-invoked inspection flow.');
-        return collectContext(params.includeSource === true);
+        if (typeof params.consentToken !== 'string' || !/^[A-Za-z0-9_-]{32,128}$/.test(params.consentToken) ||
+            typeof params.observationId !== 'string' || !/^[a-f0-9]{32}$/.test(params.observationId) ||
+            !Number.isSafeInteger(params.observationRevision) || (params.observationRevision as number) < 1 ||
+            typeof params.observationDigest !== 'string' || !/^[a-f0-9]{64}$/.test(params.observationDigest) ||
+            typeof params.includeSource !== 'boolean' || typeof params.includeDiagnostics !== 'boolean') {
+          throw new Error('Server context collection requires a scoped trusted-consent capability.');
+        }
+        const collected = await collectContext(params.includeSource, params.includeDiagnostics);
+        if (collected.status !== 'ready') return collected;
+        const sessionId = client.sessionId;
+        if (!sessionId) throw new Error('The companion session expired before context submission.');
+        return {
+          consentToken: params.consentToken,
+          evidence: makeWorkspaceContextWire(collected.evidence, sessionId, params.includeSource, params.includeDiagnostics),
+        };
       }
       if (method === 'coding.editor.preview') {
         const before = params.before;
@@ -110,11 +123,13 @@ async function inspectContext(): Promise<void> {
   if (!client.connected) { void vscode.window.showWarningMessage('Connect the AETHER companion first.'); return; }
   if (!vscode.workspace.isTrusted) { void vscode.window.showErrorMessage('The current workspace is not trusted.'); return; }
   const choice = await vscode.window.showQuickPick([
-    { label: 'Metadata and diagnostics only', description: 'No source text is sent' },
-    { label: 'Include the active document', description: 'Explicitly send up to 48 KiB of source; selection is capped at 8 KiB' },
+    { label: 'Metadata only', description: 'No source text or diagnostics' },
+    { label: 'Diagnostics only', description: 'Bounded diagnostics; no source text' },
+    { label: 'Source and diagnostics', description: 'Up to 48 KiB source and bounded diagnostics' },
   ], { title: 'Choose what AETHER may inspect', placeHolder: 'Nothing is collected until you choose an option' });
   if (!choice) return;
-  const includeSource = choice.label.startsWith('Include');
+  const includeDiagnostics = choice.label !== 'Metadata only';
+  const includeSource = choice.label === 'Source and diagnostics';
   if (includeSource) {
     const consent = await vscode.window.showWarningMessage(
       'Send bounded active-document text and the current selection to the local AETHER process? Protected paths are refused. Nothing is sent to a cloud service.',
@@ -123,7 +138,7 @@ async function inspectContext(): Promise<void> {
     if (consent !== 'Send active document') return;
   }
   try {
-    const collected = await collectContext(includeSource);
+    const collected = await collectContext(includeSource, includeDiagnostics);
     if (collected.status === 'unavailable') {
       await client.request('coding.editor.unavailable', collected, 5_000);
       void vscode.window.showInformationMessage(`AETHER context unavailable: ${collected.reason.replaceAll('_', ' ')}.`);
@@ -131,7 +146,7 @@ async function inspectContext(): Promise<void> {
     }
     const sessionId = client.sessionId;
     if (!sessionId) throw new Error('The companion session expired before context submission.');
-    const evidence = makeWorkspaceContextWire(collected.evidence, sessionId, includeSource);
+    const evidence = makeWorkspaceContextWire(collected.evidence, sessionId, includeSource, includeDiagnostics);
     await client.request('coding.editor.notify', { event: 'workspace_context', evidence }, 20_000);
     output.appendLine(`Context observation sent; source=${includeSource ? 'explicitly included' : 'omitted'}.`);
     void vscode.window.showInformationMessage('AETHER received the requested context observation. Source text was not included unless explicitly selected.');

@@ -47,6 +47,7 @@ every acknowledgement carries ``NON_AUTHORIZING_AUDIT_RECORD`` semantics.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import platform
 import re
@@ -57,6 +58,7 @@ import time
 from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from aether.channel import protocol
 from aether.channel.app_storage import (
@@ -69,10 +71,12 @@ from aether.channel.app_storage import (
 from aether.channel.live_bridge import LiveBridge
 from aether.channel.protocol import canonical
 from aether.channel.review_bridge import ReviewBridge
+from aether.coding.assistant import CodingAssistantError, CodingAssistantService
 from aether.coding.bridge import CodingBridge
 from aether.coding.transport import CodingTransport
 from aether.core.composition import ActivationScope, CompositionUnavailable, TrustedComposition
 from aether.core.persistence.sqlite_store import SQLiteTaskStore
+from aether.model_gateway.base import ModelGateway
 
 _PING_KIND = "demo.ping"
 _GET_PREVIEW_KIND = "review.get_preview"
@@ -375,10 +379,20 @@ def _simulated_phase3_bridge(env: dict[str, str], gesture_key: bytes):  # type: 
 
 
 class _CodingTransportHost:
-    """Lazily start the extension listener only after trusted user request."""
+    """Lazily start coding transport and scoped local proposal services."""
 
-    def __init__(self, bridge: CodingBridge) -> None:
+    def __init__(
+        self,
+        bridge: CodingBridge,
+        composition: TrustedComposition,
+        *,
+        model_gateway: ModelGateway | None = None,
+    ) -> None:
+        from aether.channel.coding_runtime import CodingModelRuntime
+
         self._bridge = bridge
+        self._composition = composition
+        self._model_runtime = CodingModelRuntime(model_gateway)
         self._thread = threading.Thread(
             target=self._thread_main, name="aether-vscode-transport", daemon=True
         )
@@ -466,26 +480,126 @@ class _CodingTransportHost:
         except Exception:
             return {"status": "unavailable", "sessions": []}
 
-    def authorize_context(self, session_id: str, include_source: bool) -> dict[str, object]:
+    def authorize_context(
+        self,
+        session_id: str,
+        observation_id: str,
+        observation_revision: int,
+        observation_digest: str,
+        include_source: bool,
+        include_diagnostics: bool,
+    ) -> dict[str, object]:
         loop = self._loop
         if loop is None or not loop.is_running():
             return {"status": "unavailable", "reason": "coding_transport_unavailable"}
 
-        async def authorize() -> dict[str, object]:
+        async def authorize_and_collect() -> dict[str, object]:
             if self._transport is None:
                 return {"status": "unavailable", "reason": "coding_transport_unavailable"}
             session = self._transport.session(session_id)
-            return self._bridge.authorize_context(session, include_source=include_source)
+            grant = self._bridge.authorize_context(
+                session,
+                observation_id=observation_id,
+                observation_revision=observation_revision,
+                observation_digest=observation_digest,
+                include_source=include_source,
+                include_diagnostics=include_diagnostics,
+            )
+            request = self._bridge.server_context_request(
+                session,
+                consent_token=str(grant["consentToken"]),
+                observation_id=observation_id,
+                observation_revision=observation_revision,
+                observation_digest=observation_digest,
+                include_source=include_source,
+                include_diagnostics=include_diagnostics,
+            )
+            response = await self._transport.call(
+                session_id, "coding.editor.context", request, timeout=20.0
+            )
+            self._bridge.accept_server_context(
+                session, response, consent_token=str(grant["consentToken"])
+            )
+            current = self._bridge.context_sessions((session,))
+            fresh = current[0] if current else {}
+            return {
+                "status": "authorized",
+                "observationId": fresh.get("observationId"),
+                "observationRevision": fresh.get("observationRevision"),
+                "observationDigest": fresh.get("observationDigest"),
+                "includeSource": include_source,
+                "includeDiagnostics": include_diagnostics,
+            }
 
-        future = asyncio.run_coroutine_threadsafe(authorize(), loop)
+        future = asyncio.run_coroutine_threadsafe(authorize_and_collect(), loop)
         try:
-            return future.result(timeout=5)
+            return future.result(timeout=25)
         except Exception:
-            return {"status": "unavailable", "reason": "context_scope_unavailable"}
+            return {"status": "unavailable", "reason": "context_collection_refused"}
+
+    def propose_coding_goal(
+        self,
+        *,
+        goal: str,
+        session_id: str,
+        observation_id: str,
+        observation_revision: int,
+        observation_digest: str,
+    ) -> tuple[dict[str, object], bytes] | dict[str, object]:
+        loop = self._loop
+        if loop is None or self._startup_error is not None or not loop.is_running():
+            return {"status": "unavailable", "reason": "coding_transport_unavailable"}
+
+        async def propose() -> tuple[dict[str, object], bytes]:
+            if self._transport is None:
+                raise CodingAssistantError("coding_session_unavailable", "pair the companion first")
+            session = self._transport.session(session_id)
+            evidence = self._bridge.context_for_proposal(
+                session,
+                observation_id=observation_id,
+                observation_revision=observation_revision,
+                observation_digest=observation_digest,
+            )
+            gateway = await self._model_runtime.gateway()
+            assistant = CodingAssistantService(
+                gateway,
+                store=self._composition.store,
+                registry=self._composition.registry,
+                narratives=self._composition.narratives,
+                clock=self._composition.clock,
+            )
+            task_id, _preview, explanation, model_id = await assistant.propose(
+                goal=goal,
+                session_id=session_id,
+                evidence_raw=evidence,
+                include_source=True,
+            )
+            post_image = assistant.take_post_image(task_id)
+            return (
+                {
+                    "status": "ready",
+                    "taskId": str(task_id),
+                    "explanation": explanation,
+                    "modelId": model_id,
+                },
+                post_image,
+            )
+
+        future = asyncio.run_coroutine_threadsafe(propose(), loop)
+        try:
+            return future.result(timeout=180)
+        except CodingAssistantError as exc:
+            return {"status": "unavailable", "reason": exc.reason_code}
+        except Exception:
+            return {"status": "unavailable", "reason": "coding_proposal_failed"}
 
     def close(self) -> None:
         loop = self._loop
         if loop is not None and loop.is_running():
+            with contextlib.suppress(Exception):
+                asyncio.run_coroutine_threadsafe(self._model_runtime.close(), loop).result(
+                    timeout=10
+                )
             loop.call_soon_threadsafe(loop.stop)
         self._thread.join(timeout=5)
 
@@ -580,7 +694,7 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 activation_scope=activation_scope,
             )
             live_bridge = LiveBridge(composition)
-            coding_host = _CodingTransportHost(CodingBridge(composition.registry))
+            coding_host = _CodingTransportHost(CodingBridge(composition.registry), composition)
         except CompositionUnavailable:
             # Fail closed for the trusted-execution tier only; the audit-only
             # review surface is independent and keeps working.
@@ -704,20 +818,106 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     else {"status": "unavailable", "sessions": []}
                 )
             elif kind == "coding.context.authorize":
-                session_id, include_source = payload.get("sessionId"), payload.get("includeSource")
+                session_id = payload.get("sessionId")
+                observation_id = payload.get("observationId")
+                observation_revision = payload.get("observationRevision")
+                observation_digest = payload.get("observationDigest")
+                include_source = payload.get("includeSource")
+                include_diagnostics = payload.get("includeDiagnostics")
                 if (
-                    set(payload) != {"sessionId", "includeSource"}
+                    set(payload)
+                    != {
+                        "sessionId",
+                        "observationId",
+                        "observationRevision",
+                        "observationDigest",
+                        "includeSource",
+                        "includeDiagnostics",
+                    }
                     or not isinstance(session_id, str)
                     or not re.fullmatch(r"[a-f0-9]{32}", session_id)
+                    or not isinstance(observation_id, str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", observation_id)
+                    or type(observation_revision) is not int
+                    or observation_revision < 1
+                    or not isinstance(observation_digest, str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", observation_digest)
                     or type(include_source) is not bool
+                    or type(include_diagnostics) is not bool
                 ):
                     raise ValueError("context authorization request is invalid")
                 response_kind = "coding.context.authorized"
                 response_payload = (
-                    coding_host.authorize_context(session_id, include_source)
+                    coding_host.authorize_context(
+                        session_id,
+                        observation_id,
+                        observation_revision,
+                        observation_digest,
+                        include_source,
+                        include_diagnostics,
+                    )
                     if coding_host
                     else {"status": "unavailable", "reason": "composition_unavailable"}
                 )
+            elif kind == "coding.goal.propose":
+                goal = payload.get("goal")
+                session_id = payload.get("sessionId")
+                observation_id = payload.get("observationId")
+                observation_revision = payload.get("observationRevision")
+                observation_digest = payload.get("observationDigest")
+                if (
+                    set(payload)
+                    != {
+                        "goal",
+                        "sessionId",
+                        "observationId",
+                        "observationRevision",
+                        "observationDigest",
+                    }
+                    or not isinstance(goal, str)
+                    or not goal.strip()
+                    or len(goal) > 2_000
+                    or not isinstance(session_id, str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", session_id)
+                    or not isinstance(observation_id, str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", observation_id)
+                    or type(observation_revision) is not int
+                    or observation_revision < 1
+                    or not isinstance(observation_digest, str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", observation_digest)
+                ):
+                    raise ValueError("coding proposal request is invalid")
+                if coding_host is None or live_bridge is None:
+                    response_kind = "coding.proposal"
+                    response_payload = {
+                        "status": "unavailable",
+                        "reason": "composition_unavailable",
+                    }
+                else:
+                    proposed = coding_host.propose_coding_goal(
+                        goal=goal,
+                        session_id=session_id,
+                        observation_id=observation_id,
+                        observation_revision=observation_revision,
+                        observation_digest=observation_digest,
+                    )
+                    if isinstance(proposed, tuple):
+                        proposal_payload, post_image = proposed
+                        try:
+                            live_bridge.attach_coding_post_image(
+                                task_id=UUID(str(proposal_payload["taskId"])),
+                                session_id=session_id,
+                                proposed_content=post_image,
+                            )
+                            response_payload = proposal_payload
+                        except Exception:
+                            response_payload = {
+                                "status": "unavailable",
+                                "reason": "coding_plan_binding_failed",
+                            }
+                    else:
+                        response_payload = proposed
+                    response_kind = "coding.proposal"
             else:
                 raise ValueError("unsupported channel message")
 

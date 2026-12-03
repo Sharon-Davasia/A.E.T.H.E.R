@@ -101,7 +101,7 @@ def test_dirty_buffer_preconditions_and_hash_substitution_fail_closed(tmp_path: 
         )
     stale = make_patch(resource.ref.resource_id, before, b"x = 2\n")
     target.write_bytes(b"x = 9\n")
-    with pytest.raises(PatchError, match="pre_image_hash_mismatch"):
+    with pytest.raises(PatchError, match=r"pre_image_hash_mismatch|resource_version_changed"):
         validate_file_patch(stale, registry=registry)
 
 

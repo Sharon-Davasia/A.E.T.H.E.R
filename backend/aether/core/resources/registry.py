@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import threading
-from functools import wraps
-from typing import Any, Callable
 import os
 import stat
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path, PureWindowsPath
+from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from aether.core.contracts.resource import DataClass, Provenance, ResourceKind, ResourceRef
@@ -27,10 +28,12 @@ from aether.core.resources.path_safety import (
 
 def _synchronized(method: Callable[..., Any]) -> Callable[..., Any]:
     """Serialize registry state transitions across the backend and coding loop."""
+
     @wraps(method)
     def wrapped(self: ResourceRegistry, *args: Any, **kwargs: Any) -> Any:
         with self._lock:
             return method(self, *args, **kwargs)
+
     return wrapped
 
 

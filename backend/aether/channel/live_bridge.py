@@ -53,6 +53,7 @@ from aether.core.planning.authorizing_gesture import (
     GestureRejected,
     SignedGesture,
 )
+from aether.core.planning.edit_binding import ApprovedEdit
 from aether.core.planning.planner import PlanGoal, PlanIntent, PlannerError
 from aether.core.resources.bounded_read import BoundedReadError, read_bounded_bytes
 from aether.core.resources.path_safety import PathSafetyError
@@ -111,6 +112,43 @@ class LiveBridge:
         # Exact proposed bytes, held process-locally like preview narratives:
         # losing them on restart forces a safe re-plan, never a guess.
         self._proposed: dict[tuple[str, int], bytes] = {}
+
+    def attach_coding_post_image(
+        self, *, task_id: UUID, session_id: str, proposed_content: bytes
+    ) -> None:
+        """Bind process-local model bytes to one persisted, exact coding plan.
+
+        The assistant never provides an executor or permission. This handoff
+        verifies the persisted step, session/workspace context and approved
+        post-image digest before the existing LiveBridge can execute it.
+        """
+        task = self._composition.store.get_task(task_id)
+        if PersistentTaskState(task.state) is not PersistentTaskState.PREVIEW_READY:
+            raise _Refused("coding_plan_not_preview_ready")
+        plan = self._composition.store.get_plan(task_id, int(task.plan_revision))
+        if len(plan.steps) != 1:
+            raise _Refused("coding_vertical_slice_single_file_only")
+        step = plan.steps[0]
+        if step.capability_id != "fs.apply_approved_edit" or len(step.resources) != 1:
+            raise _Refused("coding_plan_not_editable")
+        if step.expected_state.get("extension_session_id") != session_id:
+            raise _Refused("coding_session_binding_mismatch")
+        if step.expected_state.get("workspace_id") != task.project_id:
+            raise _Refused("coding_workspace_binding_mismatch")
+        resource_id = step.resources[0].resource_id
+        try:
+            binding = ApprovedEdit.from_step_arguments(
+                resource_id=resource_id, values=step.expected_effect
+            )
+            registered = self._composition.registry.resource_by_id(resource_id)
+            resolved = self._composition.registry.resolve(
+                registered.root_id, registered.relative_path
+            )
+            current = read_bounded_bytes(resolved, max_bytes=_MAX_TARGET_BYTES)
+            binding.verify_proposed(proposed_content=proposed_content, current_pre_image=current)
+        except (ResourceRegistryError, BoundedReadError, ValueError) as exc:
+            raise _Refused(getattr(exc, "reason_code", "coding_post_image_binding_failed")) from exc
+        self._proposed[(str(task_id), plan.revision)] = bytes(proposed_content)
 
     # ------------------------------------------------------------------
     # Project registration (user-authorized; path chosen in main's dialog)

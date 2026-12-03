@@ -2,6 +2,7 @@ export type WorkspaceContextWire = {
   session_id: string;
   user_invoked: true;
   source_consent: boolean;
+  include_diagnostics: boolean;
   workspace_folders: string[];
   active_editor_uri: string;
   document_version: number;
@@ -20,7 +21,7 @@ export type WorkspaceContextWire = {
 };
 
 const required = [
-  'session_id', 'user_invoked', 'source_consent', 'workspace_folders', 'active_editor_uri',
+  'session_id', 'user_invoked', 'source_consent', 'include_diagnostics', 'workspace_folders', 'active_editor_uri',
   'document_version', 'dirty', 'line_ending', 'encoding', 'buffer_sha256', 'disk_sha256',
   'source_truncated', 'selection_truncated', 'selection', 'diagnostics', 'observed_at',
 ] as const;
@@ -28,11 +29,12 @@ const optional = ['source_text', 'selected_text'] as const;
 
 /** Construct the exact extension-to-backend schema. workspace_id is deliberately absent. */
 export function makeWorkspaceContextWire(
-  observation: Omit<WorkspaceContextWire, 'session_id' | 'user_invoked' | 'source_consent'>,
+  observation: Omit<WorkspaceContextWire, 'session_id' | 'user_invoked' | 'source_consent' | 'include_diagnostics'>,
   sessionId: string,
   sourceConsent: boolean,
+  includeDiagnostics: boolean,
 ): WorkspaceContextWire {
-  const wire = { ...observation, session_id: sessionId, user_invoked: true as const, source_consent: sourceConsent };
+  const wire = { ...observation, session_id: sessionId, user_invoked: true as const, source_consent: sourceConsent, include_diagnostics: includeDiagnostics };
   const record = wire as unknown as Record<string, unknown>;
   const keys = Object.keys(record).sort();
   const allowed = [...required, ...optional].sort();

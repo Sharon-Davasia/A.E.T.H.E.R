@@ -427,9 +427,27 @@ export class BackendClient {
     return this.request(session, 'coding.context.sessions', {}, ['coding.context.sessions']);
   }
 
-  async codingAuthorizeContext(sessionId: string, includeSource: boolean): Promise<unknown> {
+  async codingAuthorizeContext(scope: {
+    sessionId: string;
+    observationId: string;
+    observationRevision: number;
+    observationDigest: string;
+    includeSource: boolean;
+    includeDiagnostics: boolean;
+  }): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.context.authorize', { sessionId, includeSource }, ['coding.context.authorized']);
+    return this.request(session, 'coding.context.authorize', scope, ['coding.context.authorized']);
+  }
+
+  async codingPropose(scope: {
+    goal: string;
+    sessionId: string;
+    observationId: string;
+    observationRevision: number;
+    observationDigest: string;
+  }): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.goal.propose', scope, ['coding.proposal']);
   }
 
   /** FI-02 workflow: register one user-authorized project directory. */

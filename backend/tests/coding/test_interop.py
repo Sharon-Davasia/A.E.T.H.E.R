@@ -64,7 +64,7 @@ def test_actual_typescript_extension_payload_is_consumed_by_backend(tmp_path: Pa
         "const fs=require('node:fs');"
         "const {makeWorkspaceContextWire}=require(process.argv[1]);"
         "const x=JSON.parse(fs.readFileSync(0,'utf8'));"
-        "process.stdout.write(JSON.stringify(makeWorkspaceContextWire(x,'f'.repeat(32),true)));"
+        "process.stdout.write(JSON.stringify(makeWorkspaceContextWire(x,'f'.repeat(32),true,true)));"
     )
     generated = subprocess.run(
         [node, "-e", script, str(CONTRACT_JS)],
