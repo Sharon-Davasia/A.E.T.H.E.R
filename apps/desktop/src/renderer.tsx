@@ -30,6 +30,7 @@ declare global {
     aetherDesktop: {
       getBackendStatus: () => Promise<{ state: string; message: string }>;
       demoPing: () => Promise<string>;
+      pairVSCodeExtension: () => Promise<{ status: 'ready' | 'cancelled' | 'unavailable'; reason?: string; expiresSeconds?: number }>;
       getApprovalReview: () => Promise<ReviewPreviewState>;
       recordReviewOutcome: (request: ReturnType<typeof reviewRequestFor>) => Promise<ReviewAcknowledgement>;
       approveLiveAction: () => Promise<LiveApprovalState>;
@@ -80,6 +81,7 @@ function App(): React.JSX.Element {
   const [reviewError, setReviewError] = React.useState<string>();
   const [liveBusy, setLiveBusy] = React.useState(false);
   const [liveResult, setLiveResult] = React.useState<string>();
+  const [codingPairingStatus, setCodingPairingStatus] = React.useState<string>();
   const [workflow, setWorkflow] = React.useState<WorkflowView>({
     projectAlias: null, fileName: null, fileText: null, preview: null, message: null,
     searchMatches: null, openMessage: null,
@@ -317,6 +319,21 @@ function App(): React.JSX.Element {
     finally { setBusy(false); }
   }
 
+  async function pairVSCode(): Promise<void> {
+    setLiveBusy(true);
+    setCodingPairingStatus(undefined);
+    try {
+      const result = await window.aetherDesktop.pairVSCodeExtension();
+      setCodingPairingStatus(result.status === 'ready'
+        ? 'A short-lived evidence-only pairing code was copied from a trusted native dialog. The extension is not yet connected.'
+        : result.status === 'cancelled'
+          ? 'VS Code pairing cancelled.'
+          : `VS Code pairing unavailable (${result.reason ?? 'unknown'}).`);
+    } catch {
+      setCodingPairingStatus('VS Code pairing failed. No extension session was authorized.');
+    } finally { setLiveBusy(false); }
+  }
+
   async function recordOutcome(outcome: ReviewOutcome, fullDiffAcknowledged: boolean): Promise<void> {
     if (reviewState.status !== 'ready') return;
     setReviewBusy(true);
@@ -454,6 +471,10 @@ function App(): React.JSX.Element {
       {liveBusy ? 'Awaiting trusted approval…' : 'Approve & execute exact action…'}
     </button>
     {liveResult && <p className="result" role="status">{liveResult}</p>}
+    <button type="button" className="ping-button" onClick={() => void pairVSCode()} disabled={liveBusy || !status.startsWith('ready')}>
+      Pair private VS Code companion…
+    </button>
+    {codingPairingStatus && <p className="result" role="status">{codingPairingStatus}</p>}
     <LiveWorkflowSurface
       view={workflow}
       busy={liveBusy}

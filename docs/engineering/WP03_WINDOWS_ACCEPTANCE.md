@@ -1,0 +1,27 @@
+# WP03 Windows acceptance procedure — NOT RUN
+
+**Status:** Procedure only. No Windows acceptance result is claimed. Run only against a named, reviewed candidate build and a fresh disposable Windows VM/standard-user account. Record candidate SHA-256, parent/base SHA, Windows edition/build, Python/Node/VS Code/Electron versions, extension VSIX hash, test evidence paths, operator and UTC timestamps. Never use a real user workspace or credentials.
+
+## Preconditions and safety
+
+1. Use an isolated Windows VM with network access disabled except required installation/build inputs. Create synthetic trusted workspace copies from `backend/tests/fixtures/coding`; verify fixture hashes from `manifest.json`.
+2. Confirm ordinary runtime does not expose coding mutation, editor apply, test-runner, native launch, UIA effect or low-level hook. Capture capability activation matrix before and after.
+3. Verify no source/diagnostics are sent before explicit inspect action and consent. Use canary strings that are not actual secrets.
+4. Record process tree, listener addresses, open handles/ports, clipboard contents, filesystem hashes, and extension logs (redacted; never capture pairing codes or session keys).
+
+## Acceptance sequence
+
+1. **Default-off composition:** Start standard desktop without coding request. Confirm no `127.0.0.1:47652` listener, no extension session, and no coding effect capability. Restart; state must remain disabled.
+2. **Explicit pairing:** Invoke pairing from focused trusted desktop only. Verify listener binds exclusively to IPv4 loopback. Decline copy and confirm clipboard unchanged. Repeat and explicitly copy; code expires after 5 minutes and clipboard is cleared only if it still equals that code. Reject malformed/expired/replayed codes. Confirm pairing survives neither backend restart nor explicit extension disconnect nor workspace-folder change.
+3. **Transport adversarial cases:** Exercise wrong MAC, wrong direction/session, replayed sequence/nonce/request id, stale timestamp, extra fields, oversized/truncated/noncanonical frames, unsupported RPCs, flood limits, wrong port and IPv6/LAN attempts. Each refusal must produce no evidence disclosure and no side effect. Confirm host closes on desktop shutdown.
+4. **Privacy/workspace scope:** With the registered synthetic root, metadata-only inspect must not include text. Text must be absent unless separately opted into. Confirm bounds/truncation markers, diagnostics limits, multi-root ambiguity refusal, Workspace Trust refusal, remote/virtual/untitled refusal, path traversal, junction/reparse escape, protected names, `.env`, Git internals, credentials/private keys and stale source/disk hashes all fail closed. Ensure source and diagnostics are never logged.
+5. **Git:** Until repository-scope registration and executable identity verification are wired, confirm repository inspection reports unavailable. If a separately approved candidate later enables it, test fixed argv, bounded output, identity/hash verification, timeout, dirty tree, hooks/config poisoning and no index/worktree mutation. Do not infer current support.
+6. **Proposal/preview:** Confirm generated proposal is persisted as an immutable plan with exact source digest and authoritative preview digest. Change file, editor version, line endings, root registration or dependency snapshot at every race point; the exact preview must become stale and no mutation may occur. Verify native diff rendering does not itself authorize.
+7. **Apply boundary:** Current implementation must refuse apply and leave buffer/disk byte-identical, including dirty buffer and CRLF cases. Do not test by enabling an unsupported production capability. Any future apply acceptance requires a separately reviewed candidate with trusted Electron approval, exact persisted-plan binding, mutation receipt, race checks, recovery evidence and proof the action consumes only the approved resource.
+8. **Test runner:** Current expected result is `UNAVAILABLE`; verify no child process, terminal/task, package install, network egress or test-success evidence is produced. Never interpret skipped, timeout, cancellation or unavailable as pass. A future runner requires enforceable Windows Job Object/AppContainer or equivalent profile, read-only inputs, bounded writable output, resource/time limits, no network, process-tree termination and adversarial escape tests.
+9. **Packaging:** Build private VSIX from locked dependencies. Inspect package contents for source maps, secrets, test fixtures and unwanted files. Install in the candidate VS Code engine; verify activation, commands, Workspace Trust behavior, disconnect and uninstall cleanup. Record `Get-FileHash -Algorithm SHA256` for VSIX and binaries.
+10. **Shutdown/recovery:** Kill the extension host, backend child and desktop at each handshake/request boundary. Verify no session resurrection, no replay after uncertainty, no automatic mutation retry, no stale grants and no misleading success receipt. If a mutation outcome is uncertain, require reconciliation from authoritative evidence; never replay it.
+
+## Required report and stop conditions
+
+For each step record PASS/FAIL/BLOCKED with logs and hashes. Stop on unexpected listener, source disclosure, unexpected child process, mutation, clipboard overwrite, lost user work, external network, session survival after invalidation, or unverified isolation. A failure is not waived by a passing unit test. The current Linux checks do not substitute for this procedure.

@@ -411,6 +411,12 @@ export class BackendClient {
     return this.request(session, 'task.planned_preview', { taskId }, ['task.planned', 'live.error']);
   }
 
+  /** User-invoked short-lived bootstrap for the private VS Code companion. */
+  async codingCreatePairing(): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.pairing.create', {}, ['coding.pairing']);
+  }
+
   /** FI-02 workflow: register one user-authorized project directory. */
   async liveRegisterProject(path: string, alias: string): Promise<unknown> {
     const session = this.reviewSession();

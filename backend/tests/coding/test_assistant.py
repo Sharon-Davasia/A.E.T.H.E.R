@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from aether.coding.assistant import CodingAssistantError, CodingAssistantService
+from aether.core.persistence import PersistentTaskState, SQLiteTaskStore
+from aether.core.planning.preview_authority import StoredNarrativeSource
+from aether.core.resources.path_safety import VolumeInfo, VolumeKind
+from aether.core.resources.registry import ResourceRegistry
+from aether.model_gateway.base import GatewayHealth
+
+
+class FixedVolume:
+    def inspect(self, path: Path) -> VolumeInfo:
+        return VolumeInfo("assistant-test-volume", VolumeKind.FIXED)
+
+
+class FakeLocalGateway:
+    def __init__(self, response: str) -> None:
+        self.response = response
+        self.last_messages: list[dict[str, str]] = []
+
+    async def health(self) -> GatewayHealth:
+        return GatewayHealth(True, "fixture-local-model", "ready")
+
+    async def generate_structured(self, messages, *, schema, max_tokens):
+        assert max_tokens == 2048
+        self.last_messages = messages
+        return self.response
+
+    async def generate_text(self, messages, *, max_tokens):
+        raise AssertionError("the coding helper must use structured local generation")
+
+    async def count_tokens(self, text):
+        return len(text.split())
+
+    async def load(self):
+        return None
+
+    async def unload(self):
+        return None
+
+    def capabilities(self):
+        return {"generate_structured": True}
+
+
+@pytest.mark.asyncio
+async def test_local_model_proposal_persists_preview_only(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    target = root / "main.py"
+    before = b"def answer():\n    return 41\n"
+    after = b"def answer():\n    return 42\n"
+    target.write_bytes(before)
+    registry = ResourceRegistry(volume_inspector=FixedVolume(), windows_semantics=False)
+    registered_root = registry.register_root(
+        "assistant-fixture",
+        root,
+        allowed_capabilities=frozenset({"fs.read_file", "fs.apply_approved_edit"}),
+    )
+    resource_id = registry.resolve(registered_root.root_id, "main.py").ref.resource_id
+    response = json.dumps(
+        {
+            "explanation": "The function returns the old constant; change it to 42.",
+            "changes": [
+                {
+                    "resource_id": resource_id,
+                    "post_image_base64": base64.b64encode(after).decode("ascii"),
+                }
+            ],
+            "abstain_reason": None,
+        }
+    )
+    gateway = FakeLocalGateway(response)
+    evidence = {
+        "session_id": "a" * 32,
+        "user_invoked": True,
+        "source_consent": True,
+        "workspace_id": "client-workspace-is-not-authority",
+        "workspace_folders": (root.as_uri(),),
+        "active_editor_uri": target.as_uri(),
+        "document_version": 9,
+        "dirty": False,
+        "line_ending": "lf",
+        "encoding": "utf-8",
+        "source_text": before.decode("utf-8"),
+        "buffer_sha256": hashlib.sha256(before).hexdigest(),
+        "disk_sha256": hashlib.sha256(before).hexdigest(),
+        "observed_at": datetime.now(UTC).isoformat(),
+    }
+    database = tmp_path / "tasks.sqlite3"
+    with SQLiteTaskStore(database) as store:
+        service = CodingAssistantService(
+            gateway, store=store, registry=registry, narratives=StoredNarrativeSource()
+        )
+        task_id, preview, explanation, model_id = await service.propose(
+            goal="Fix the answer return value",
+            session_id="a" * 32,
+            evidence_raw=evidence,
+            include_source=True,
+        )
+        assert store.get_task(task_id).state == PersistentTaskState.PREVIEW_READY
+        plan = store.get_plan(task_id)
+        assert (
+            plan.steps[0].arguments["resource_id"]
+            == registry.resource_by_id(plan.steps[0].resources[0].resource_id).ref.resource_id
+        )
+        assert preview.full_diff[0].unified_diff.find("return 42") > -1
+        assert explanation.startswith("The function")
+        assert model_id == "fixture-local-model"
+        assert target.read_bytes() == before
+        assert gateway.last_messages[1]["content"].find("source_text_untrusted") > -1
+
+
+@pytest.mark.asyncio
+async def test_model_path_refuses_dirty_or_missing_source_consent(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    target = root / "main.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+    registry = ResourceRegistry(volume_inspector=FixedVolume(), windows_semantics=False)
+    registry.register_root("fixture", root, allowed_capabilities=frozenset({"fs.read_file"}))
+    gateway = FakeLocalGateway("{}")
+    with SQLiteTaskStore(tmp_path / "tasks.sqlite3") as store:
+        service = CodingAssistantService(
+            gateway, store=store, registry=registry, narratives=StoredNarrativeSource()
+        )
+        base = {
+            "session_id": "b" * 32,
+            "user_invoked": True,
+            "source_consent": True,
+            "workspace_id": "w",
+            "workspace_folders": (root.as_uri(),),
+            "active_editor_uri": target.as_uri(),
+            "document_version": 2,
+            "dirty": True,
+            "line_ending": "lf",
+            "encoding": "utf-8",
+            "source_text": "value = 1\n",
+            "buffer_sha256": hashlib.sha256(b"value = 1\n").hexdigest(),
+            "disk_sha256": hashlib.sha256(b"value = 1\n").hexdigest(),
+            "observed_at": datetime.now(UTC).isoformat(),
+        }
+        with pytest.raises(CodingAssistantError, match="dirty_buffer_mutation_unsupported"):
+            await service.propose(
+                goal="fix", session_id="b" * 32, evidence_raw=base, include_source=True
+            )
+        base["dirty"] = False
+        base["source_consent"] = False
+        with pytest.raises(CodingAssistantError, match="source_consent_required"):
+            await service.propose(
+                goal="fix", session_id="b" * 32, evidence_raw=base, include_source=True
+            )

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, session, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, session, type IpcMainInvokeEvent } from 'electron';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { BackendClient, type BackendLaunchSpec } from './backend-client';
@@ -247,6 +247,33 @@ function registerIpc(): void {
   ipcMain.handle('desktop:demo-ping', async (event) => {
     validateInvokeFor(event, 'desktop:demo-ping');
     return backend.ping();
+  });
+  ipcMain.handle('desktop:vscode-pairing', async (event) => {
+    validateInvokeFor(event, 'desktop:vscode-pairing');
+    const raw = await backend.codingCreatePairing();
+    if (!raw || typeof raw !== 'object') return { status: 'unavailable', reason: 'invalid_backend_response' };
+    const result = raw as { status?: unknown; reason?: unknown; pairingCode?: unknown; expiresSeconds?: unknown };
+    if (result.status !== 'ready' || typeof result.pairingCode !== 'string' || !/^[a-f0-9]{32}$/.test(result.pairingCode)) {
+      return { status: 'unavailable', reason: typeof result.reason === 'string' ? result.reason : 'coding_companion_unavailable' };
+    }
+    const code = result.pairingCode;
+    const confirmation = await dialog.showMessageBox(mainWindow!, {
+      type: 'info',
+      title: 'Pair VS Code with AETHER',
+      message: 'One-time VS Code companion pairing code',
+      detail: `This code expires in five minutes and authorizes evidence exchange only. It does not approve edits or test execution.\n\n${code}\n\nCopy it, then enter it in the VS Code extension's AETHER: Connect Companion command.`,
+      buttons: ['Copy pairing code', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (confirmation.response !== 0) return { status: 'cancelled' };
+    clipboard.writeText(code);
+    const clearTimer = setTimeout(() => {
+      void clipboard.readText().then((current) => { if (current === code) clipboard.clear(); }).catch(() => undefined);
+    }, 5 * 60 * 1000);
+    clearTimer.unref();
+    return { status: 'ready', expiresSeconds: 300, clipboardClearedAfterExpiry: true };
   });
   ipcMain.handle('desktop:review-preview', async (event) => {
     validateInvokeFor(event, 'desktop:review-preview');

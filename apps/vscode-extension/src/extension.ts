@@ -1,0 +1,123 @@
+import * as vscode from 'vscode';
+import { randomBytes } from 'node:crypto';
+import { RpcClient } from './rpcClient';
+import { collectContext } from './context';
+
+let client: RpcClient;
+let status: vscode.StatusBarItem;
+let output: vscode.OutputChannel;
+
+export function activate(context: vscode.ExtensionContext): void {
+  client = new RpcClient({
+    async handle(method, params) {
+      if (method === 'coding.editor.context') {
+        if (params.userInvoked !== true) throw new Error('Workspace context is available only in a user-invoked inspection flow.');
+        return collectContext(params.includeSource === true);
+      }
+      if (method === 'coding.editor.preview') {
+        const before = params.before;
+        const after = params.after;
+        const title = params.title;
+        if (typeof before !== 'string' || typeof after !== 'string' || typeof title !== 'string' ||
+            before.length > 48_000 || after.length > 48_000 || title.length > 120) throw new Error('The native diff request is malformed or too large.');
+        const left = vscode.Uri.parse(`untitled:AETHER/${randomBytes(8).toString('hex')}/before`);
+        const right = vscode.Uri.parse(`untitled:AETHER/${randomBytes(8).toString('hex')}/after`);
+        await vscode.workspace.openTextDocument(left);
+        const beforeEdit = new vscode.WorkspaceEdit();
+        beforeEdit.insert(left, new vscode.Position(0, 0), before);
+        if (!await vscode.workspace.applyEdit(beforeEdit)) throw new Error('Could not prepare the read-only before-preview document.');
+        await vscode.workspace.openTextDocument(right);
+        const afterEdit = new vscode.WorkspaceEdit();
+        afterEdit.insert(right, new vscode.Position(0, 0), after);
+        if (!await vscode.workspace.applyEdit(afterEdit)) throw new Error('Could not prepare the read-only after-preview document.');
+        await vscode.commands.executeCommand('vscode.diff', left, right, `AETHER review — ${title.slice(0, 120)}`, { preview: true });
+        return { shown: true, applied: false };
+      }
+      if (method === 'coding.editor.apply') throw new Error('Approved editor mutation is unavailable: Phase 4 effectful capabilities are default-off pending native race acceptance.');
+      if (method === 'coding.test.run') throw new Error('Project test execution is unavailable: strong isolation is not implemented.');
+      if (method === 'coding.editor.open' || method === 'coding.editor.readback') throw new Error('This editor operation is not enabled in this extension build.');
+      throw new Error('Unknown AETHER RPC method.');
+    },
+  });
+  output = vscode.window.createOutputChannel('AETHER Private Companion');
+  status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 20);
+  status.command = 'aether.connect';
+  status.text = '$(plug) AETHER disconnected';
+  status.tooltip = 'Pair with the local AETHER desktop process';
+  status.show();
+
+  context.subscriptions.push(
+    output, status,
+    vscode.commands.registerCommand('aether.connect', connect),
+    vscode.commands.registerCommand('aether.disconnect', disconnect),
+    vscode.commands.registerCommand('aether.inspectContext', inspectContext),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => { void disconnect(); }),
+  );
+}
+
+async function connect(): Promise<void> {
+  if (client.connected) { void vscode.window.showInformationMessage('AETHER is already connected.'); return; }
+  if (!vscode.workspace.isTrusted) { void vscode.window.showErrorMessage('AETHER requires a trusted VS Code workspace.'); return; }
+  const code = await vscode.window.showInputBox({
+    title: 'Pair this VS Code window with AETHER',
+    prompt: 'Enter the short-lived pairing code displayed by the trusted AETHER desktop. This code is never saved.',
+    password: true, ignoreFocusOut: true, validateInput: v => /^[a-f0-9]{32}$/.test(v) ? null : 'Enter the 32-character code shown in AETHER.',
+  });
+  if (!code) return;
+  const confirm = await vscode.window.showWarningMessage(
+    'Pair this extension instance with the local AETHER process? Pairing authorizes evidence exchange only; it does not approve edits or test execution.',
+    { modal: true }, 'Pair',
+  );
+  if (confirm !== 'Pair') return;
+  try {
+    await client.connect(code);
+    status.text = '$(plug) AETHER connected';
+    status.command = 'aether.inspectContext';
+    output.appendLine('Connected to the fixed loopback AETHER endpoint. Session credentials remain in memory.');
+    void vscode.window.showInformationMessage('AETHER extension paired. Evidence and mutation remain separately gated.');
+  } catch (e) {
+    await client.disconnect();
+    status.text = '$(plug) AETHER disconnected';
+    void vscode.window.showErrorMessage(e instanceof Error ? e.message : 'AETHER pairing failed.');
+  }
+}
+
+async function disconnect(): Promise<void> {
+  if (client) await client.disconnect();
+  if (status) {
+    status.text = '$(plug) AETHER disconnected';
+    status.command = 'aether.connect';
+  }
+  if (output) output.appendLine('Disconnected; the session credential was cleared from memory.');
+}
+
+async function inspectContext(): Promise<void> {
+  if (!client.connected) { void vscode.window.showWarningMessage('Connect the AETHER companion first.'); return; }
+  if (!vscode.workspace.isTrusted) { void vscode.window.showErrorMessage('The current workspace is not trusted.'); return; }
+  const choice = await vscode.window.showQuickPick([
+    { label: 'Metadata and diagnostics only', description: 'No source text is sent' },
+    { label: 'Include the active document', description: 'Explicitly send up to 48 KiB of source; selection is capped at 8 KiB' },
+  ], { title: 'Choose what AETHER may inspect', placeHolder: 'Nothing is collected until you choose an option' });
+  if (!choice) return;
+  const includeSource = choice.label.startsWith('Include');
+  if (includeSource) {
+    const consent = await vscode.window.showWarningMessage(
+      'Send bounded active-document text and the current selection to the local AETHER process? Protected paths are refused. Nothing is sent to a cloud service.',
+      { modal: true }, 'Send active document',
+    );
+    if (consent !== 'Send active document') return;
+  }
+  try {
+    const evidence = await collectContext(includeSource);
+    evidence.session_id = client.sessionId;
+    evidence.user_invoked = true;
+    evidence.source_consent = includeSource;
+    await client.request('coding.editor.notify', { event: 'workspace_context', evidence }, 20_000);
+    output.appendLine(`Context observation sent; source=${includeSource ? 'explicitly included' : 'omitted'}.`);
+    void vscode.window.showInformationMessage('AETHER received the requested context observation. Source text was not included unless explicitly selected.');
+  } catch (e) {
+    void vscode.window.showErrorMessage(e instanceof Error ? e.message : 'Context inspection failed.');
+  }
+}
+
+export function deactivate(): void { void client?.disconnect(); }

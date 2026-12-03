@@ -1,0 +1,536 @@
+"""Workspace evidence validation and bounded read-only repository inspection.
+
+The extension supplies editor/workspace/diagnostics evidence; the backend
+validates it, applies privacy gates and refuses resources whose identity or
+authority cannot be established. Repository inspection is performed here, in
+the trusted backend, by a *fixed-argument* Git invocation with a verified
+executable identity, side-effect paths disabled and bounded output. It is not a
+sandbox: Git can still read repository content, and the output is untrusted
+data.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import IO
+from urllib.parse import unquote, urlparse
+from uuid import UUID
+
+from pydantic import ValidationError
+
+from aether.coding.contracts import WorkspaceContextEvidence
+from aether.core.resources.path_safety import (
+    PathSafetyError,
+    is_protected_path,
+    reject_reparse_components,
+)
+from aether.core.resources.registry import RegisteredRoot, ResourceRegistry, ResourceRegistryError
+
+GIT_BASENAMES = frozenset({"git", "git.exe"})
+_MAX_GIT_OUTPUT = 262_144
+_MAX_GIT_ENTRIES = 500
+_SECRET_NAME = re.compile(
+    r"(?:^|[._-])(?:env|key|secret|token|credential|password)(?:[._-]|$)", re.I
+)
+
+
+class EvidenceError(Exception):
+    """Evidence is unsupported, ambiguous or outside authority."""
+
+    def __init__(self, reason_code: str, message: str) -> None:
+        self.reason_code = reason_code
+        super().__init__(f"{reason_code}: {message}")
+
+
+def validate_workspace_evidence(
+    raw: object, *, registry: ResourceRegistry | None = None
+) -> WorkspaceContextEvidence:
+    """Validate evidence and resolve each root/editor under exact registered scope.
+
+    Without a registry, the caller must already have supplied a registered
+    active_resource_id; URI strings alone never grant authority. When a
+    registry is provided, every folder URI must exactly identify a distinct
+    registered root, and the active file must resolve inside exactly one root
+    named in this evidence. The resource id is re-derived by the registry.
+    """
+
+    try:
+        evidence = WorkspaceContextEvidence.model_validate(raw)
+    except ValidationError as exc:
+        raise EvidenceError("evidence_invalid", "the context evidence violates its schema") from exc
+    if evidence.data_class.value == "SECRET":
+        raise EvidenceError("secret_evidence_denied", "SECRET evidence is never accepted")
+    if not evidence.workspace_folders:
+        raise EvidenceError("workspace_unknown", "no workspace folder could be established")
+    folder_paths = [
+        _uri_path(folder, kind="workspace folder") for folder in evidence.workspace_folders
+    ]
+    if len({str(path) for path in folder_paths}) != len(folder_paths):
+        raise EvidenceError(
+            "ambiguous_workspace", "the workspace contains duplicate root identities"
+        )
+    roots: list[RegisteredRoot] = []
+    if registry is not None:
+        for path in folder_paths:
+            matching = [root for root in registry.known_roots() if root.canonical_root == path]
+            if len(matching) != 1:
+                raise EvidenceError(
+                    "workspace_root_unregistered_or_ambiguous",
+                    "each workspace folder must match exactly one registered root",
+                )
+            roots.append(matching[0])
+    if evidence.active_editor_uri is not None:
+        editor_path = _uri_path(evidence.active_editor_uri, kind="active editor")
+        if registry is None:
+            if evidence.active_resource_id is None:
+                raise EvidenceError(
+                    "ambiguous_editor_identity",
+                    "an active editor URI without a registry-issued resource identity is ambiguous",
+                )
+        else:
+            matches = [
+                root
+                for root in roots
+                if _is_within(editor_path, root.canonical_root)
+                and editor_path != root.canonical_root
+            ]
+            if len(matches) != 1:
+                raise EvidenceError(
+                    "ambiguous_editor_identity",
+                    "the editor must resolve inside exactly one explicitly registered workspace root",
+                )
+            root = matches[0]
+            relative = editor_path.relative_to(root.canonical_root).as_posix()
+            try:
+                resolved = registry.resolve(root.root_id, relative)
+                registry.authorize_ref(resolved.ref, "fs.read_file")
+            except ResourceRegistryError as exc:
+                raise EvidenceError(
+                    exc.reason_code, "the active editor is outside the registered read scope"
+                ) from exc
+            if (
+                evidence.active_resource_id is not None
+                and evidence.active_resource_id != resolved.ref.resource_id
+            ):
+                raise EvidenceError(
+                    "resource_identity_mismatch",
+                    "the extension resource identity differs from the registry-issued identity",
+                )
+            evidence = evidence.model_copy(
+                update={
+                    "active_resource_id": resolved.ref.resource_id,
+                    "workspace_id": _workspace_identity(roots),
+                }
+            )
+    elif evidence.active_resource_id is not None:
+        raise EvidenceError(
+            "active_resource_without_editor",
+            "a resource identity cannot appear without its editor URI",
+        )
+    elif registry is not None:
+        evidence = evidence.model_copy(update={"workspace_id": _workspace_identity(roots)})
+    if evidence.buffer_sha256 is not None and evidence.source_text is not None:
+        source_hash = hashlib.sha256(evidence.source_text.encode("utf-8")).hexdigest()
+        # A truncated excerpt is not the whole-document hash. Only compare when
+        # the extension supplied the complete buffer and marked it untruncated.
+        if not evidence.source_truncated and source_hash != evidence.buffer_sha256:
+            raise EvidenceError(
+                "buffer_hash_mismatch", "the supplied buffer differs from its claimed hash"
+            )
+    for item in evidence.git_status:
+        if is_protected_relative(item.path):
+            raise EvidenceError("protected_repository_path", "a Git path is protected")
+    return evidence
+
+
+def _workspace_identity(roots: list[RegisteredRoot]) -> str:
+    root_ids = sorted(str(root.root_id) for root in roots)
+    digest = hashlib.sha256("\n".join(root_ids).encode("ascii")).hexdigest()
+    return f"workspace:{digest[:32]}"
+
+
+def _uri_path(uri: str, *, kind: str) -> Path:
+    if not isinstance(uri, str) or len(uri) > 1_000:
+        raise EvidenceError("unsupported_uri", f"the {kind} URI is malformed")
+    parsed = urlparse(uri)
+    if parsed.scheme in {"untitled", "vscode-remote"}:
+        raise EvidenceError("unsupported_uri", f"the {kind} URI has no supported local identity")
+    if parsed.scheme != "file" or parsed.netloc not in {"", "localhost"}:
+        raise EvidenceError("unsupported_uri", f"the {kind} must be a local file URI")
+    raw_path = unquote(parsed.path)
+    if os.name == "nt" and re.match(r"^/[A-Za-z]:/", raw_path):
+        raw_path = raw_path[1:].replace("/", "\\")
+    path = Path(raw_path)
+    if not path.is_absolute():
+        raise EvidenceError("unsupported_uri", f"the {kind} URI is not absolute")
+    try:
+        reject_reparse_components(path)
+        path = path.resolve(strict=True)
+    except (OSError, PathSafetyError) as exc:
+        raise EvidenceError(
+            "resource_unavailable", f"the {kind} path cannot be resolved safely"
+        ) from exc
+    if is_protected_path(path):
+        raise EvidenceError("protected_resource", f"the {kind} path is protected")
+    return path
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def is_protected_relative(relative: str) -> bool:
+    """Reject protected or secret-bearing repository-relative paths."""
+
+    if not relative or len(relative) > 512 or "\x00" in relative:
+        return True
+    parts = re.split(r"[\\/]", relative)
+    if any(part in {"", ".", ".."} for part in parts):
+        return True
+    if any(part.casefold() in {".git", ".svn", ".hg", "node_modules", ".venv"} for part in parts):
+        return True
+    if any(_SECRET_NAME.search(part) for part in parts):
+        return True
+    if any(part.casefold().startswith(".env") for part in parts):
+        return True
+    return Path(relative).suffix.casefold() in {".pem", ".p12", ".pfx", ".key", ".kdbx"}
+
+
+@dataclass(frozen=True, slots=True)
+class GitResult:
+    """Bounded, structured Git evidence. Content is untrusted source data."""
+
+    executable_sha256: str
+    return_code: int
+    stdout: str
+    stderr: str
+    truncated: bool
+    duration_ms: int
+
+
+class RepositoryInspector:
+    """Fixed-argument Git inspection bound to one registered workspace root.
+
+    This deliberately avoids repository/user/system config, external diff and
+    textconv helpers, pagers, fsmonitor, optional index writes and hooks. It
+    hashes the Git executable and caps child output while reading it. It remains
+    read-only evidence, not a sandbox; repository content is untrusted.
+    """
+
+    def __init__(
+        self,
+        *,
+        registry: ResourceRegistry,
+        root_id: UUID,
+        executable: str | None = None,
+        executable_sha256: str | None = None,
+        timeout_seconds: float = 10.0,
+        max_output_bytes: int = _MAX_GIT_OUTPUT,
+        max_entries: int = _MAX_GIT_ENTRIES,
+    ) -> None:
+        if not 0.1 <= timeout_seconds <= 30:
+            raise ValueError("Git timeout is outside policy")
+        if not 1 <= max_output_bytes <= _MAX_GIT_OUTPUT or not 1 <= max_entries <= _MAX_GIT_ENTRIES:
+            raise ValueError("Git inspection output limits are outside policy")
+        self._registry = registry
+        self._root_id = root_id
+        self._executable = self._resolve_executable(executable)
+        self._expected_sha256 = executable_sha256
+        self._timeout = timeout_seconds
+        self._max_output = max_output_bytes
+        self._max_entries = max_entries
+
+    @staticmethod
+    def _resolve_executable(explicit: str | None) -> str:
+        if explicit is not None:
+            path = Path(explicit)
+            if not path.is_absolute() or path.name.casefold() not in GIT_BASENAMES:
+                raise EvidenceError("git_executable_unverified", "the Git path is not absolute")
+            if not path.is_file():
+                raise EvidenceError("git_executable_unverified", "the Git path is not a file")
+            return str(path.resolve())
+        found = shutil.which("git")
+        if found is None:
+            raise EvidenceError("git_unavailable", "no verified Git executable is available")
+        path = Path(found).resolve()
+        if path.name.casefold() not in GIT_BASENAMES:
+            raise EvidenceError(
+                "git_executable_unverified", "the resolved Git executable name is invalid"
+            )
+        return str(path)
+
+    def _repository(self) -> Path:
+        try:
+            root = self._registry.root_by_id(self._root_id)
+            if "coding.inspect.repository" not in root.allowed_capabilities:
+                raise EvidenceError(
+                    "capability_outside_root_scope",
+                    "Git inspection is not authorized for this workspace root",
+                )
+            resource = self._registry.resolve(root.root_id, "")
+            authorized = self._registry.authorize_ref(resource.ref, "coding.inspect.repository")
+        except ResourceRegistryError as exc:
+            raise EvidenceError(
+                exc.reason_code, "the Git root is not currently authorized"
+            ) from exc
+        if not authorized.canonical_path.is_dir():
+            raise EvidenceError(
+                "repository_unavailable", "the registered Git root is not a directory"
+            )
+        return authorized.canonical_path
+
+    def _verify_identity(self) -> str:
+        path = Path(self._executable)
+        if (
+            not path.is_absolute()
+            or path.name.casefold() not in GIT_BASENAMES
+            or not path.is_file()
+        ):
+            raise EvidenceError(
+                "git_executable_unverified", "the Git executable identity is invalid"
+            )
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if self._expected_sha256 is not None and digest != self._expected_sha256.casefold():
+            raise EvidenceError("git_executable_hash_mismatch", "the Git executable hash changed")
+        return digest
+
+    def status(self) -> GitResult:
+        repo = self._repository()
+        raw, _stderr, digest, code, duration = self._run_raw(
+            repo, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]
+        )
+        entries = raw.split(b"\0")
+        safe_lines: list[str] = []
+        index = 0
+        while index < len(entries) and entries[index]:
+            entry = entries[index]
+            index += 1
+            if len(entry) < 4:
+                raise EvidenceError(
+                    "git_status_malformed", "Git returned malformed status evidence"
+                )
+            status, filename = entry[:2].decode("ascii", errors="replace"), os.fsdecode(entry[3:])
+            source = ""
+            if "R" in status or "C" in status:
+                if index >= len(entries):
+                    raise EvidenceError(
+                        "git_status_malformed", "Git returned incomplete rename evidence"
+                    )
+                source = os.fsdecode(entries[index])
+                index += 1
+            if is_protected_relative(filename) or (source and is_protected_relative(source)):
+                continue
+            safe_lines.append(f"{status} {filename}")
+            if len(safe_lines) > self._max_entries:
+                raise EvidenceError("git_entry_limit", "the repository has too many status entries")
+        diagnostic = "" if code == 0 else "git_status_failed"
+        return GitResult(digest, code, "\n".join(safe_lines), diagnostic, False, duration)
+
+    def diff(self) -> GitResult:
+        repo = self._repository()
+        names, _name_error, digest, code, duration = self._run_raw(
+            repo,
+            ["diff", "HEAD", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--no-color"],
+        )
+        if code != 0:
+            return GitResult(digest, code, "", "git_diff_name_list_failed", False, duration)
+        paths: list[str] = []
+        for raw_name in names.split(b"\0"):
+            if not raw_name:
+                continue
+            try:
+                name = raw_name.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise EvidenceError(
+                    "git_path_encoding_unsupported", "a Git path is not supported UTF-8"
+                ) from exc
+            if is_protected_relative(name):
+                continue
+            paths.append(name)
+            if len(paths) > self._max_entries:
+                raise EvidenceError("git_entry_limit", "the repository has too many diff entries")
+        if not paths:
+            return GitResult(digest, 0, "", "", False, duration)
+        args = ["diff", "HEAD", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3", "--"]
+        args.extend(f":(literal){name}" for name in paths)
+        diff, _stderr, digest, code, duration = self._run_raw(repo, args)
+        return GitResult(
+            digest,
+            code,
+            diff.decode("utf-8", "replace"),
+            "" if code == 0 else "git_diff_failed",
+            False,
+            duration,
+        )
+
+    def _run_raw(
+        self, repository: Path, subcommand: list[str]
+    ) -> tuple[bytes, bytes, str, int, int]:
+        digest = self._verify_identity()
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_PAGER": "cat",
+            "PAGER": "cat",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_COUNT": "0",
+        }
+        command = [
+            self._executable,
+            "--no-pager",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "diff.external=",
+            "-c",
+            "diff.textconv=",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "core.editor=",
+            "-c",
+            "core.hooksPath=/dev/null" if sys.platform != "win32" else "core.hooksPath=NUL",
+            *subcommand,
+        ]
+        started = datetime.now(UTC)
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=str(repository),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                shell=False,
+                start_new_session=sys.platform != "win32",
+            )
+        except OSError as exc:
+            raise EvidenceError(
+                "git_unavailable", "the verified Git executable could not start"
+            ) from exc
+        stdout, stderr = _communicate_bounded(process, self._max_output, self._timeout)
+        duration = int((datetime.now(UTC) - started).total_seconds() * 1000)
+        return (
+            stdout,
+            stderr,
+            digest,
+            process.returncode if process.returncode is not None else -1,
+            duration,
+        )
+
+
+def _communicate_bounded(
+    process: subprocess.Popen[bytes], max_bytes: int, timeout: float
+) -> tuple[bytes, bytes]:
+    """Drain both pipes concurrently, stop on overflow/deadline, retain bounded bytes."""
+    import threading
+    import time
+
+    if process.stdout is None or process.stderr is None:
+        raise EvidenceError("git_pipe_unavailable", "Git output pipes could not be established")
+    chunks: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
+    overflow = threading.Event()
+
+    def drain(name: str, pipe: IO[bytes]) -> None:
+        while True:
+            piece = pipe.read(8192)
+            if not piece:
+                break
+            target = chunks[name]
+            remaining = max_bytes + 1 - len(target)
+            if remaining > 0:
+                target.extend(piece[:remaining])
+            if len(target) > max_bytes:
+                overflow.set()
+
+    readers = [
+        threading.Thread(target=drain, args=("stdout", process.stdout), daemon=True),
+        threading.Thread(target=drain, args=("stderr", process.stderr), daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    while process.poll() is None:
+        if overflow.is_set():
+            _terminate_tree(process)
+            break
+        if time.monotonic() >= deadline:
+            timed_out = True
+            _terminate_tree(process)
+            break
+        time.sleep(0.01)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=5)
+    for reader in readers:
+        reader.join(timeout=5)
+    if timed_out:
+        raise EvidenceError("git_timeout", "the Git inspection exceeded its deadline")
+    if overflow.is_set():
+        raise EvidenceError("git_output_too_large", "the Git output exceeded the bound")
+    if any(reader.is_alive() for reader in readers):
+        _terminate_tree(process)
+        raise EvidenceError("git_output_drain_timeout", "Git output pipes did not close safely")
+    return bytes(chunks["stdout"]), bytes(chunks["stderr"])
+
+
+def _terminate_tree(process: subprocess.Popen[bytes]) -> None:
+    """Terminate a process and its descendants (best effort, fixed commands)."""
+
+    if process.poll() is not None:
+        return
+    if sys.platform == "win32":
+        system_root = os.environ.get("SYSTEMROOT")
+        taskkill = Path(system_root) / "System32" / "taskkill.exe" if system_root else None
+        if taskkill is not None and taskkill.is_file():
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                subprocess.run(
+                    [str(taskkill), "/F", "/T", "/PID", str(process.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=5,
+                )
+        if process.poll() is None:
+            with contextlib.suppress(OSError):
+                process.kill()
+        return
+    try:
+        os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        process.wait(timeout=3)
+    except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
+        with contextlib.suppress(OSError):
+            process.kill()
+
+
+__all__ = [
+    "GIT_BASENAMES",
+    "EvidenceError",
+    "GitResult",
+    "RepositoryInspector",
+    "is_protected_relative",
+    "validate_workspace_evidence",
+]

@@ -201,3 +201,24 @@ merged; Stage 4 is a new branch from merged `main`.
   behavior is inferred from those results; the Windows acceptance items remain open. T3 remains
   unavailable until a dedicated authorization design and its prerequisites are separately approved.
   Details and the requirements→code→test matrix: `docs/engineering/PHASE2B_STAGE4_GRANTS.md`.
+
+# Phase 4 coding companion additions
+
+The existing Electron main/preload, backend child channel, resource registry, policy broker, persisted plan/preview, grant ledger, mutation executor and receipts remain the authority for existing workflows. The renderer and VS Code extension are presentation/evidence peers, not authorities.
+
+## VS Code transport
+
+The companion uses a fixed localhost WebSocket endpoint. The listener is started lazily only after an explicitly invoked trusted desktop operation; IPv4 loopback binding is mandatory, not a LAN bind. A five-minute one-time pairing code bootstraps an independent, memory-only session HMAC key. Every RPC is authenticated, correlated, sequence checked, nonce checked, timestamp bounded, size bounded and schema/method allowlisted. A new backend process starts without sessions; disconnect, expiry and workspace-root changes invalidate a session. The trusted desktop's gesture key and any grant authority are never delivered to the extension.
+
+This is application authentication, not Windows process isolation. A malicious process, extension or injected code running as the same Windows user may read the extension process or clipboard, capture a code/key, impersonate the extension or race local endpoints. Same-identity attacks require OS isolation and are not solved by localhost, HMAC or an obscure port.
+
+## Current scope and default state
+
+- The only implemented extension-originated business request is explicitly user-invoked, privacy-gated workspace context evidence against registered roots.
+- Protected file filtering, resource identity and source/disk hash checks fail closed; Git inspection is a backend fixed-argument capability requiring its own per-root scope and executable hash verification.
+- Backend local model proposal generation can build and persist a review-only exact plan in an isolated service. It is not yet wired into the end-user extension/desktop route.
+- No coding mutation executor is added to the ordinary broker. The pre-existing `fs.apply_approved_edit` capability remains subject to its existing default-off executor/gesture/grant conditions.
+- The extension refuses `coding.editor.apply` and `coding.test.run`; the backend runner returns `UNAVAILABLE` without starting a process. No project-code execution is classified as passing.
+- Native VS Code diff is never authorization. Dirty-buffer changes, save races, asynchronous WorkspaceEdit compare-and-swap semantics and cross-file transaction atomicity are unsupported.
+
+The new typed coding capability definitions do not activate Phase 3 native launch, UIA, global hooks, or generic app effects. ADR-014 and ADR-015 remain proposed.

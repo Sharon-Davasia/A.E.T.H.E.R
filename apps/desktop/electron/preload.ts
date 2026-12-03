@@ -19,6 +19,8 @@ import type { Phase3AppSearch, Phase3Lifecycle, Phase3Outcome, Phase3ProjectCont
 const desktopApi = Object.freeze({
   getBackendStatus: (): Promise<{ state: string; message: string }> => ipcRenderer.invoke('desktop:backend-status'),
   demoPing: (): Promise<string> => ipcRenderer.invoke('desktop:demo-ping'),
+  pairVSCodeExtension: (): Promise<{ status: 'ready' | 'cancelled' | 'unavailable'; reason?: string; expiresSeconds?: number }> =>
+    ipcRenderer.invoke('desktop:vscode-pairing'),
   getApprovalReview: (): Promise<ReviewPreviewState> => ipcRenderer.invoke('desktop:review-preview'),
   recordReviewOutcome: (request: ReviewOutcomeRequest): Promise<ReviewAcknowledgement> =>
     ipcRenderer.invoke('desktop:record-review-outcome', request),

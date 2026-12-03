@@ -46,11 +46,14 @@ every acknowledgement carries ``NON_AUTHORIZING_AUDIT_RECORD`` semantics.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import platform
 import secrets
 import sys
+import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +68,8 @@ from aether.channel.app_storage import (
 from aether.channel.live_bridge import LiveBridge
 from aether.channel.protocol import canonical
 from aether.channel.review_bridge import ReviewBridge
+from aether.coding.bridge import CodingBridge
+from aether.coding.transport import CodingTransport
 from aether.core.composition import ActivationScope, CompositionUnavailable, TrustedComposition
 from aether.core.persistence.sqlite_store import SQLiteTaskStore
 
@@ -368,6 +373,67 @@ def _simulated_phase3_bridge(env: dict[str, str], gesture_key: bytes):  # type: 
         return None
 
 
+class _CodingTransportHost:
+    """Lazily start the extension listener only after trusted user request."""
+
+    def __init__(self, bridge: CodingBridge) -> None:
+        self._bridge = bridge
+        self._thread = threading.Thread(
+            target=self._thread_main, name="aether-vscode-transport", daemon=True
+        )
+        self._ready = threading.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._transport: CodingTransport | None = None
+        self._startup_error: str | None = None
+        self._thread.start()
+        if not self._ready.wait(5):
+            self._startup_error = "coding_transport_start_timeout"
+
+    def _thread_main(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        self._ready.set()
+        loop.run_forever()
+        if self._transport is not None:
+            loop.run_until_complete(self._transport.stop())
+        loop.close()
+
+    def create_pairing_code(self) -> dict[str, object]:
+        loop = self._loop
+        if loop is None or self._startup_error is not None:
+            return {
+                "status": "unavailable",
+                "reason": self._startup_error or "coding_transport_unavailable",
+            }
+
+        async def create() -> dict[str, object]:
+            if self._transport is None:
+                transport = CodingTransport(self._bridge)
+                try:
+                    await transport.start()
+                except Exception:
+                    return {"status": "unavailable", "reason": "coding_transport_bind_failed"}
+                self._transport = transport
+            try:
+                code = self._transport.create_pairing_code()
+            except Exception:
+                return {"status": "unavailable", "reason": "pairing_capacity"}
+            return {"status": "ready", "pairingCode": code, "port": 47652, "expiresSeconds": 300}
+
+        future: Future[dict[str, object]] = asyncio.run_coroutine_threadsafe(create(), loop)
+        try:
+            return future.result(timeout=10)
+        except Exception:
+            return {"status": "unavailable", "reason": "coding_transport_start_failed"}
+
+    def close(self) -> None:
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(loop.stop)
+        self._thread.join(timeout=5)
+
+
 def main(env_override: dict[str, str] | None = None) -> int:
     # Bootstrap (private stdin pipe, written once by Electron main):
     # MAGIC | 16B session id | 32B channel HMAC key | 32B challenge |
@@ -419,6 +485,7 @@ def main(env_override: dict[str, str] | None = None) -> int:
         app_store = None if bridge is not None else open_application_store(env)
     composition = None
     live_bridge = None
+    coding_host: _CodingTransportHost | None = None
     # CP7: the Phase 3 surface is constructed disabled in ordinary
     # operation (no native providers are wired here); a reviewed
     # activation decision supplies a wired surface separately.
@@ -457,6 +524,7 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 activation_scope=activation_scope,
             )
             live_bridge = LiveBridge(composition)
+            coding_host = _CodingTransportHost(CodingBridge(composition.registry))
         except CompositionUnavailable:
             # Fail closed for the trusted-execution tier only; the audit-only
             # review surface is independent and keeps working.
@@ -546,6 +614,18 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     else:
                         response_kind = success_kind
                         response_payload = result
+            elif kind == "coding.pairing.create":
+                if payload != {}:
+                    raise ValueError("coding pairing request must be empty")
+                if coding_host is None:
+                    response_kind = "coding.pairing"
+                    response_payload = {
+                        "status": "unavailable",
+                        "reason": "composition_unavailable",
+                    }
+                else:
+                    response_kind = "coding.pairing"
+                    response_payload = coding_host.create_pairing_code()
             else:
                 raise ValueError("unsupported channel message")
 
@@ -575,6 +655,8 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 _emit_bounded(envelope)
             outbound_seq += 1
     finally:
+        if coding_host is not None:
+            coding_host.close()
         if phase3_composition is not None:
             phase3_composition.shutdown()
         if composition is not None:

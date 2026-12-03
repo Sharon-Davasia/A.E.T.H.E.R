@@ -1,1 +1,3 @@
 backend/aether/core/persistence/migrations/*.sql text eol=lf
+# Byte-exact synthetic fixtures intentionally exercise CRLF and EOF variants.
+backend/tests/fixtures/coding/line_endings/*.py -text -diff
