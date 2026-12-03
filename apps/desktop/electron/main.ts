@@ -12,12 +12,24 @@ import { ProjectContextHandoff, establishProjectContextArm } from './project-con
 import { LiveWorkflow } from './workflow';
 import { parseEditReceipt } from '../shared/live';
 import { parseReviewOutcomeRequest } from '../shared/review';
+import { clearIfMatching, schedulePairingClipboardClear } from './pairing-clipboard';
 
 const APP_ROOT = app.getAppPath();
 const RENDERER_FILE = resolve(join(APP_ROOT, 'dist', 'index.html'));
 const PRELOAD_FILE = resolve(join(APP_ROOT, 'dist-electron', 'electron', 'preload.js'));
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'";
 const backend = new BackendClient({ launchSpec: resolveBackendLaunchSpec });
+const pairingClipboardTimers = new Map<string, NodeJS.Timeout>();
+
+async function revokePairingCode(code: string): Promise<void> {
+  const timer = pairingClipboardTimers.get(code);
+  if (timer) clearTimeout(timer);
+  pairingClipboardTimers.delete(code);
+  // Clipboard APIs are synchronous. Never clear a newer, unrelated clipboard
+  // value when a code expires or the dialog is cancelled.
+  await clearIfMatching(clipboard, code);
+  try { await backend.codingCancelPairing(code); } catch { /* server-side expiry remains authoritative */ }
+}
 const reviewProvider = createChannelReviewProvider({ backend, resolveTaskId: configuredReviewTaskId });
 // FI-02: the production workflow is main-owned state — project, file,
 // task and exact preview are chosen here, never by the renderer.
@@ -252,28 +264,89 @@ function registerIpc(): void {
     validateInvokeFor(event, 'desktop:vscode-pairing');
     const raw = await backend.codingCreatePairing();
     if (!raw || typeof raw !== 'object') return { status: 'unavailable', reason: 'invalid_backend_response' };
-    const result = raw as { status?: unknown; reason?: unknown; pairingCode?: unknown; expiresSeconds?: unknown };
-    if (result.status !== 'ready' || typeof result.pairingCode !== 'string' || !/^[a-f0-9]{32}$/.test(result.pairingCode)) {
+    const result = raw as { status?: unknown; reason?: unknown; pairingCode?: unknown; expiresAt?: unknown };
+    if (result.status !== 'ready' || typeof result.pairingCode !== 'string' || !/^[a-f0-9]{32}$/.test(result.pairingCode) || typeof result.expiresAt !== 'string') {
       return { status: 'unavailable', reason: typeof result.reason === 'string' ? result.reason : 'coding_companion_unavailable' };
     }
     const code = result.pairingCode;
-    const confirmation = await dialog.showMessageBox(mainWindow!, {
+    const expiry = Date.parse(result.expiresAt);
+    if (!Number.isFinite(expiry) || expiry <= Date.now() || !mainWindow || mainWindow.isDestroyed()) {
+      await revokePairingCode(code);
+      return { status: 'unavailable', reason: 'pairing_expired_before_display' };
+    }
+    const confirmation = await dialog.showMessageBox(mainWindow, {
       type: 'info',
       title: 'Pair VS Code with AETHER',
       message: 'One-time VS Code companion pairing code',
-      detail: `This code expires in five minutes and authorizes evidence exchange only. It does not approve edits or test execution.\n\n${code}\n\nCopy it, then enter it in the VS Code extension's AETHER: Connect Companion command.`,
+      detail: `This code expires at ${new Date(expiry).toLocaleTimeString()} and authorizes evidence exchange only. It does not approve edits or test execution.\n\n${code}\n\nCopy it, then enter it in the VS Code extension's AETHER: Connect Companion command.`,
       buttons: ['Copy pairing code', 'Cancel'],
       defaultId: 1,
       cancelId: 1,
       noLink: true,
     });
-    if (confirmation.response !== 0) return { status: 'cancelled' };
+    if (confirmation.response !== 0 || !mainWindow || mainWindow.isDestroyed()) {
+      await revokePairingCode(code);
+      return { status: 'cancelled' };
+    }
+    const remainingMs = expiry - Date.now();
+    if (remainingMs <= 0) {
+      await revokePairingCode(code);
+      return { status: 'unavailable', reason: 'pairing_expired_before_copy' };
+    }
     clipboard.writeText(code);
-    const clearTimer = setTimeout(() => {
-      void clipboard.readText().then((current) => { if (current === code) clipboard.clear(); }).catch(() => undefined);
-    }, 5 * 60 * 1000);
-    clearTimer.unref();
-    return { status: 'ready', expiresSeconds: 300, clipboardClearedAfterExpiry: true };
+    const clearTimer = schedulePairingClipboardClear(clipboard, code, expiry, Date.now(), () => { pairingClipboardTimers.delete(code); });
+    if (!clearTimer) {
+      await revokePairingCode(code);
+      return { status: 'unavailable', reason: 'pairing_expired_before_copy' };
+    }
+    pairingClipboardTimers.set(code, clearTimer);
+    return { status: 'ready', expiresSeconds: Math.ceil(remainingMs / 1000), clipboardClearedAfterExpiry: true };
+  });
+  ipcMain.handle('desktop:vscode-context-authorize', async (event) => {
+    validateInvokeFor(event, 'desktop:vscode-context-authorize');
+    if (!mainWindow || mainWindow.isDestroyed()) return { status: 'unavailable', reason: 'trusted_window_unavailable' };
+    const raw = await backend.codingContextSessions();
+    if (!raw || typeof raw !== 'object') return { status: 'unavailable', reason: 'session_list_invalid' };
+    const value = raw as { status?: unknown; sessions?: unknown };
+    if (value.status !== 'ready' || !Array.isArray(value.sessions) || value.sessions.length === 0 || value.sessions.length > 8) {
+      return { status: 'unavailable', reason: 'no_scoped_companion_session' };
+    }
+    const sessions = value.sessions.filter((item): item is { sessionId: string; workspaceId: string; roots: Array<{ alias: string; path: string }>; activeEditorUri: string | null } => {
+      if (!item || typeof item !== 'object') return false;
+      const candidate = item as Record<string, unknown>;
+      return typeof candidate.sessionId === 'string' && /^[a-f0-9]{32}$/.test(candidate.sessionId) &&
+        typeof candidate.workspaceId === 'string' && candidate.workspaceId.startsWith('workspace:') &&
+        Array.isArray(candidate.roots) && candidate.roots.length > 0 && candidate.roots.length <= 16 &&
+        candidate.roots.every((root) => !!root && typeof root === 'object' &&
+          typeof (root as Record<string, unknown>).alias === 'string' && typeof (root as Record<string, unknown>).path === 'string') &&
+        (candidate.activeEditorUri === null || typeof candidate.activeEditorUri === 'string');
+    });
+    if (sessions.length === 0) return { status: 'unavailable', reason: 'no_scoped_companion_session' };
+    let selected = 0;
+    if (sessions.length > 1) {
+      const choices = sessions.map((candidate) => `${candidate.roots.map((root) => `${root.alias}: ${root.path}`).join(', ')} [${candidate.sessionId.slice(0, 8)}]`);
+      choices.push('Cancel');
+      const chosen = await dialog.showMessageBox(mainWindow, {
+        type: 'question', title: 'Choose VS Code workspace scope', message: 'Select the paired companion workspace for this one-use context authorization.',
+        detail: choices.slice(0, -1).join('\n'), buttons: choices, cancelId: choices.length - 1, defaultId: choices.length - 1, noLink: true,
+      });
+      if (chosen.response === choices.length - 1) return { status: 'cancelled' };
+      selected = chosen.response;
+    }
+    const target = sessions[selected];
+    if (!target) return { status: 'unavailable', reason: 'session_selection_invalid' };
+    const scopeDetail = `Workspace: ${target.roots.map((root) => `${root.alias}: ${root.path}`).join('\n')}\nActive editor: ${target.activeEditorUri ?? 'none'}\nThis grant is one-use, bound to this authenticated session/workspace, expires in two minutes and cannot approve an edit or run a test.`;
+    const consent = await dialog.showMessageBox(mainWindow, {
+      type: 'warning', title: 'Authorize one VS Code inspection', message: 'Choose the exact evidence scope for this paired workspace.', detail: scopeDetail,
+      buttons: ['Metadata only', 'Source and diagnostics for local review', 'Cancel'], defaultId: 2, cancelId: 2, noLink: true,
+    });
+    if (consent.response === 2) return { status: 'cancelled' };
+    const includeSource = consent.response === 1;
+    const authorized = await backend.codingAuthorizeContext(target.sessionId, includeSource);
+    if (!authorized || typeof authorized !== 'object' || (authorized as { status?: unknown }).status !== 'authorized') {
+      return { status: 'unavailable', reason: 'trusted_context_grant_failed' };
+    }
+    return { status: 'authorized' };
   });
   ipcMain.handle('desktop:review-preview', async (event) => {
     validateInvokeFor(event, 'desktop:review-preview');
@@ -629,6 +702,11 @@ function createWindow(): void {
 async function shutdown(): Promise<void> {
   liveApprovalProvider.invalidateOutstanding();
   approvalConfirmer.cancelOutstanding();
+  for (const [code, timer] of pairingClipboardTimers) {
+    clearTimeout(timer);
+    await clearIfMatching(clipboard, code);
+  }
+  pairingClipboardTimers.clear();
   await backend.stop();
   app.exit(0);
 }

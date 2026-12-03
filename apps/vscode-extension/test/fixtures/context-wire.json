@@ -1,0 +1,20 @@
+{
+  "workspace_folders": ["file:///tmp/wp03-fixture"],
+  "active_editor_uri": "file:///tmp/wp03-fixture/main.py",
+  "document_version": 7,
+  "dirty": false,
+  "line_ending": "crlf",
+  "encoding": "utf-8-bom",
+  "buffer_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "disk_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "source_text": "print(\"synthetic\")\n",
+  "source_truncated": false,
+  "selected_text": "synthetic",
+  "selection_truncated": false,
+  "selection": {"start_line": 0, "start_character": 0, "end_line": 0, "end_character": 9, "selected_text_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+  "diagnostics": [{"severity": "warning", "message": "fixture diagnostic", "source": "fixture", "line": 1, "code": "W001"}],
+  "observed_at": "2026-12-03T00:00:00Z",
+  "session_id": "dddddddddddddddddddddddddddddddd",
+  "user_invoked": true,
+  "source_consent": true
+}

@@ -160,14 +160,18 @@ def test_workspace_context_must_resolve_inside_exact_registered_root(tmp_path: P
         disk_sha256=hashlib.sha256(target.read_bytes()).hexdigest(),
         observed_at=datetime.now(UTC),
     )
-    validated = validate_workspace_evidence(evidence.model_dump(mode="json"), registry=registry)
+    validated = validate_workspace_evidence(
+        evidence.model_dump(mode="json", exclude={"workspace_id"}), registry=registry
+    )
     assert validated.active_resource_id is not None
     assert validated.workspace_id.startswith("workspace:")
     outside = tmp_path / "outside.py"
     outside.write_text("outside", encoding="utf-8")
     escaped = evidence.model_copy(update={"active_editor_uri": outside.as_uri()})
     with pytest.raises(EvidenceError, match="ambiguous_editor_identity"):
-        validate_workspace_evidence(escaped.model_dump(mode="json"), registry=registry)
+        validate_workspace_evidence(
+            escaped.model_dump(mode="json", exclude={"workspace_id"}), registry=registry
+        )
 
 
 def test_secret_repository_paths_are_filtered() -> None:

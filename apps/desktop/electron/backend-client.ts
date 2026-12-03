@@ -417,6 +417,21 @@ export class BackendClient {
     return this.request(session, 'coding.pairing.create', {}, ['coding.pairing']);
   }
 
+  async codingCancelPairing(pairingCode: string): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.pairing.cancel', { pairingCode }, ['coding.pairing.cancelled']);
+  }
+
+  async codingContextSessions(): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.context.sessions', {}, ['coding.context.sessions']);
+  }
+
+  async codingAuthorizeContext(sessionId: string, includeSource: boolean): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.context.authorize', { sessionId, includeSource }, ['coding.context.authorized']);
+  }
+
   /** FI-02 workflow: register one user-authorized project directory. */
   async liveRegisterProject(path: string, alias: string): Promise<unknown> {
     const session = this.reviewSession();

@@ -41,7 +41,6 @@ def evidence_payload(
         "session_id": session_id,
         "user_invoked": True,
         "source_consent": source_text is not None,
-        "workspace_id": "untrusted-client-value",
         "workspace_folders": (root.as_uri(),),
         "active_editor_uri": source.as_uri(),
         "document_version": 1,
@@ -64,15 +63,25 @@ def test_bridge_accepts_only_authenticated_user_invoked_context(tmp_path: Path) 
     source.write_text("value = 1\n", encoding="utf-8")
     bridge = CodingBridge(make_registry(root))
     active = session(datetime.now(UTC))
+    metadata = evidence_payload(active.session_id, root, source, source_text=None)
+    bridge.handle(active, "coding.editor.notify", metadata)
+    workspace_id = active.workspace_id
+    bridge.authorize_context(active, include_source=True)
     params = evidence_payload(active.session_id, root, source, source_text="value = 1\n")
+    evidence_raw = params["evidence"]
+    assert isinstance(evidence_raw, dict)
+    evidence_raw["user_invoked"] = False
+    evidence_raw["source_consent"] = False
     assert bridge.handle(active, "coding.editor.notify", params) == {
         "accepted": True,
-        "workspaceId": active.workspace_id,
+        "workspaceId": workspace_id,
     }
     context = bridge.context(active)
     assert context.active_resource_id is not None
     assert context.source_text == "value = 1\n"
-    assert context.workspace_id != "untrusted-client-value"
+    assert context.workspace_id.startswith("workspace:")
+    with pytest.raises(TransportError, match="trusted_consent_required"):
+        bridge.handle(active, "coding.editor.notify", params)
 
 
 def test_bridge_refuses_missing_consent_forged_session_and_unregistered_root(
@@ -89,7 +98,7 @@ def test_bridge_refuses_missing_consent_forged_session_and_unregistered_root(
     evidence = no_consent["evidence"]
     assert isinstance(evidence, dict)
     evidence["source_consent"] = False
-    with pytest.raises(TransportError, match="source_consent_required"):
+    with pytest.raises(TransportError, match="trusted_consent_required"):
         bridge.handle(active, "coding.editor.notify", no_consent)
 
     forged = evidence_payload("f" * 32, root, source, source_text=None)
@@ -112,3 +121,87 @@ def test_bridge_never_authorizes_editor_mutation_or_test_execution(tmp_path: Pat
         bridge.handle(active, "coding.editor.apply", {"planId": "forged"})
     with pytest.raises(TransportError, match="test_evidence_untrusted"):
         bridge.handle(active, "coding.test.result", {"status": "SUCCEEDED"})
+
+
+def test_trusted_context_grant_is_one_use_bound_to_session_workspace_and_editor(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    source = root / "main.py"
+    source.write_text("value = 1\n", encoding="utf-8")
+    bridge = CodingBridge(make_registry(root))
+    active = session(datetime.now(UTC))
+    bridge.handle(
+        active,
+        "coding.editor.notify",
+        evidence_payload(active.session_id, root, source, source_text=None),
+    )
+    bridge.authorize_context(active, include_source=True)
+
+    stale = evidence_payload(active.session_id, root, source, source_text="value = 1\n")
+    evidence = stale["evidence"]
+    assert isinstance(evidence, dict)
+    evidence["document_version"] = 2
+    with pytest.raises(TransportError, match="editor_scope_changed"):
+        bridge.handle(active, "coding.editor.notify", stale)
+
+    retry = evidence_payload(active.session_id, root, source, source_text="value = 1\n")
+    with pytest.raises(TransportError, match="trusted_consent_required"):
+        bridge.handle(active, "coding.editor.notify", retry)
+
+
+def test_expired_trusted_context_grant_is_refused_and_disconnect_evicts_cache(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    source = root / "main.py"
+    source.write_text("value = 1\n", encoding="utf-8")
+    bridge = CodingBridge(make_registry(root))
+    active = session(datetime.now(UTC))
+    bridge.handle(
+        active,
+        "coding.editor.notify",
+        evidence_payload(active.session_id, root, source, source_text=None),
+    )
+    bridge.authorize_context(
+        active, include_source=True, now=datetime.now(UTC) - timedelta(minutes=3)
+    )
+    with pytest.raises(TransportError, match="trusted_consent_required"):
+        bridge.handle(
+            active,
+            "coding.editor.notify",
+            evidence_payload(active.session_id, root, source, source_text="value = 1\n"),
+        )
+    assert bridge.context_sessions((active,))
+    bridge.clear_session(active.session_id)
+    assert bridge.context_sessions((active,)) == []
+    assert active.session_id not in bridge._evidence
+    assert active.session_id not in bridge._metadata
+
+
+def test_unavailable_context_clears_evidence_without_allowing_workspace_rescope(tmp_path: Path) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    source1 = first / "main.py"
+    source2 = second / "main.py"
+    source1.write_text("value = 1\n", encoding="utf-8")
+    source2.write_text("value = 2\n", encoding="utf-8")
+    registry = make_registry(first)
+    registry.register_root("second", second, allowed_capabilities=frozenset({"fs.read_file"}))
+    bridge = CodingBridge(registry)
+    active = session(datetime.now(UTC))
+    bridge.handle(active, "coding.editor.notify", evidence_payload(active.session_id, first, source1, source_text=None))
+    original_workspace = active.workspace_id
+
+    bridge.handle(active, "coding.editor.unavailable", {"status": "unavailable", "reason": "no_active_editor"})
+    assert active.workspace_id == original_workspace
+    assert active.session_id not in bridge._metadata
+    assert active.session_id not in bridge._evidence
+
+    with pytest.raises(TransportError, match="workspace_changed_repair_required"):
+        bridge.handle(active, "coding.editor.notify", evidence_payload(active.session_id, second, source2, source_text=None))
+    assert not active.connected

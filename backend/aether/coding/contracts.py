@@ -288,6 +288,44 @@ class WorkspaceContextEvidence(BaseModel):
     data_class: DataClass = DataClass.PRIVATE
 
 
+class WorkspaceContextInbound(BaseModel):
+    """Strict TypeScript extension wire schema without client workspace identity."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    user_invoked: bool = False
+    source_consent: bool = False
+    workspace_folders: tuple[str, ...] = Field(default=(), max_length=16)
+    active_editor_uri: str | None = Field(default=None, max_length=1_000)
+    active_resource_id: str | None = Field(default=None, pattern=_RESOURCE_ID)
+    source_text: str | None = Field(default=None, max_length=49_152)
+    source_truncated: bool = False
+    selected_text: str | None = Field(default=None, max_length=8_192)
+    selection_truncated: bool = False
+    document_version: int | None = Field(default=None, ge=0)
+    dirty: bool = False
+    line_ending: LineEnding = LineEnding.LF
+    encoding: SupportedEncoding = SupportedEncoding.UTF_8
+    buffer_sha256: str | None = Field(default=None, pattern=_HEX_SHA256)
+    disk_sha256: str | None = Field(default=None, pattern=_HEX_SHA256)
+    selection: EditorSelection | None = None
+    diagnostics: tuple[DiagnosticEvidence, ...] = Field(default=(), max_length=200)
+    git_branch: str | None = Field(default=None, max_length=256)
+    git_status: tuple[GitFileEvidence, ...] = Field(default=(), max_length=200)
+    observed_at: datetime
+    data_class: DataClass = DataClass.PRIVATE
+
+
+class WorkspaceUnavailable(BaseModel):
+    """Explicit absence of an active document; never masquerades as evidence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["unavailable"]
+    reason: Literal["no_active_editor", "unsupported_document", "unsafe_path"]
+
+
 class TestRunOutcome(BaseModel):
     """Structured test-runner outcome. A skipped run is never a pass."""
 
@@ -358,5 +396,7 @@ __all__ = [
     "TestRunArguments",
     "TestRunOutcome",
     "WorkspaceContextEvidence",
+    "WorkspaceContextInbound",
+    "WorkspaceUnavailable",
     "coding_capability_registry",
 ]

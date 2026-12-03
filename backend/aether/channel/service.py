@@ -49,6 +49,7 @@ from __future__ import annotations
 import asyncio
 import os
 import platform
+import re
 import secrets
 import sys
 import threading
@@ -419,13 +420,68 @@ class _CodingTransportHost:
                 code = self._transport.create_pairing_code()
             except Exception:
                 return {"status": "unavailable", "reason": "pairing_capacity"}
-            return {"status": "ready", "pairingCode": code, "port": 47652, "expiresSeconds": 300}
+            expires_at = self._transport.pairing_expires_at(code)
+            if expires_at is None:
+                return {"status": "unavailable", "reason": "pairing_expiry_unavailable"}
+            return {
+                "status": "ready",
+                "pairingCode": code,
+                "port": 47652,
+                "expiresAt": expires_at.isoformat(),
+            }
 
         future: Future[dict[str, object]] = asyncio.run_coroutine_threadsafe(create(), loop)
         try:
             return future.result(timeout=10)
         except Exception:
             return {"status": "unavailable", "reason": "coding_transport_start_failed"}
+
+    def cancel_pairing_code(self, code: str) -> dict[str, object]:
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return {"status": "unavailable", "reason": "coding_transport_unavailable"}
+
+        async def cancel() -> bool:
+            return self._transport.cancel_pairing_code(code) if self._transport else False
+
+        future = asyncio.run_coroutine_threadsafe(cancel(), loop)
+        try:
+            return {"status": "cancelled" if future.result(timeout=5) else "expired"}
+        except Exception:
+            return {"status": "unavailable", "reason": "pairing_cancel_failed"}
+
+    def context_sessions(self) -> dict[str, object]:
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return {"status": "unavailable", "sessions": []}
+
+        async def list_sessions() -> list[dict[str, object]]:
+            if self._transport is None:
+                return []
+            return self._bridge.context_sessions(self._transport.sessions())
+
+        future = asyncio.run_coroutine_threadsafe(list_sessions(), loop)
+        try:
+            return {"status": "ready", "sessions": future.result(timeout=5)}
+        except Exception:
+            return {"status": "unavailable", "sessions": []}
+
+    def authorize_context(self, session_id: str, include_source: bool) -> dict[str, object]:
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return {"status": "unavailable", "reason": "coding_transport_unavailable"}
+
+        async def authorize() -> dict[str, object]:
+            if self._transport is None:
+                return {"status": "unavailable", "reason": "coding_transport_unavailable"}
+            session = self._transport.session(session_id)
+            return self._bridge.authorize_context(session, include_source=include_source)
+
+        future = asyncio.run_coroutine_threadsafe(authorize(), loop)
+        try:
+            return future.result(timeout=5)
+        except Exception:
+            return {"status": "unavailable", "reason": "context_scope_unavailable"}
 
     def close(self) -> None:
         loop = self._loop
@@ -626,6 +682,42 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 else:
                     response_kind = "coding.pairing"
                     response_payload = coding_host.create_pairing_code()
+            elif kind == "coding.pairing.cancel":
+                code = payload.get("pairingCode")
+                if (
+                    set(payload) != {"pairingCode"}
+                    or not isinstance(code, str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", code)
+                ):
+                    raise ValueError("pairing cancellation request is invalid")
+                response_kind = "coding.pairing.cancelled"
+                response_payload = (
+                    coding_host.cancel_pairing_code(code) if coding_host else {"status": "expired"}
+                )
+            elif kind == "coding.context.sessions":
+                if payload:
+                    raise ValueError("context session listing does not accept arguments")
+                response_kind = "coding.context.sessions"
+                response_payload = (
+                    coding_host.context_sessions()
+                    if coding_host
+                    else {"status": "unavailable", "sessions": []}
+                )
+            elif kind == "coding.context.authorize":
+                session_id, include_source = payload.get("sessionId"), payload.get("includeSource")
+                if (
+                    set(payload) != {"sessionId", "includeSource"}
+                    or not isinstance(session_id, str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", session_id)
+                    or type(include_source) is not bool
+                ):
+                    raise ValueError("context authorization request is invalid")
+                response_kind = "coding.context.authorized"
+                response_payload = (
+                    coding_host.authorize_context(session_id, include_source)
+                    if coding_host
+                    else {"status": "unavailable", "reason": "composition_unavailable"}
+                )
             else:
                 raise ValueError("unsupported channel message")
 

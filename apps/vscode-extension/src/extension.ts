@@ -2,10 +2,23 @@ import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
 import { RpcClient } from './rpcClient';
 import { collectContext } from './context';
+import { makeWorkspaceContextWire } from './evidenceContract';
 
 let client: RpcClient;
 let status: vscode.StatusBarItem;
 let output: vscode.OutputChannel;
+const reviewContent = new Map<string, string>();
+let reviewSequence = 0;
+
+class ReviewContentProvider implements vscode.TextDocumentContentProvider {
+  provideTextDocumentContent(uri: vscode.Uri): string {
+    const content = reviewContent.get(uri.toString());
+    if (content === undefined) throw new Error('This AETHER review preview has expired.');
+    return content;
+  }
+}
+
+function clearReviewContent(): void { reviewContent.clear(); }
 
 export function activate(context: vscode.ExtensionContext): void {
   client = new RpcClient({
@@ -20,26 +33,27 @@ export function activate(context: vscode.ExtensionContext): void {
         const title = params.title;
         if (typeof before !== 'string' || typeof after !== 'string' || typeof title !== 'string' ||
             before.length > 48_000 || after.length > 48_000 || title.length > 120) throw new Error('The native diff request is malformed or too large.');
-        const left = vscode.Uri.parse(`untitled:AETHER/${randomBytes(8).toString('hex')}/before`);
-        const right = vscode.Uri.parse(`untitled:AETHER/${randomBytes(8).toString('hex')}/after`);
-        await vscode.workspace.openTextDocument(left);
-        const beforeEdit = new vscode.WorkspaceEdit();
-        beforeEdit.insert(left, new vscode.Position(0, 0), before);
-        if (!await vscode.workspace.applyEdit(beforeEdit)) throw new Error('Could not prepare the read-only before-preview document.');
-        await vscode.workspace.openTextDocument(right);
-        const afterEdit = new vscode.WorkspaceEdit();
-        afterEdit.insert(right, new vscode.Position(0, 0), after);
-        if (!await vscode.workspace.applyEdit(afterEdit)) throw new Error('Could not prepare the read-only after-preview document.');
+        const id = `${Date.now().toString(36)}-${randomBytes(8).toString('hex')}-${++reviewSequence}`;
+        const left = vscode.Uri.parse(`aether-review:/before/${id}`);
+        const right = vscode.Uri.parse(`aether-review:/after/${id}`);
+        reviewContent.set(left.toString(), before);
+        reviewContent.set(right.toString(), after);
+        while (reviewContent.size > 16) reviewContent.delete(reviewContent.keys().next().value as string);
         await vscode.commands.executeCommand('vscode.diff', left, right, `AETHER review — ${title.slice(0, 120)}`, { preview: true });
-        return { shown: true, applied: false };
+        return { shown: true, applied: false, readOnly: true };
       }
       if (method === 'coding.editor.apply') throw new Error('Approved editor mutation is unavailable: Phase 4 effectful capabilities are default-off pending native race acceptance.');
       if (method === 'coding.test.run') throw new Error('Project test execution is unavailable: strong isolation is not implemented.');
       if (method === 'coding.editor.open' || method === 'coding.editor.readback') throw new Error('This editor operation is not enabled in this extension build.');
       throw new Error('Unknown AETHER RPC method.');
     },
+  }, () => {
+    clearReviewContent();
+    if (status) { status.text = '$(plug) AETHER disconnected'; status.command = 'aether.connect'; }
+    if (output) output.appendLine('AETHER session invalidated; evidence and preview cache cleared.');
   });
   output = vscode.window.createOutputChannel('AETHER Private Companion');
+  context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider('aether-review', new ReviewContentProvider()));
   status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 20);
   status.command = 'aether.connect';
   status.text = '$(plug) AETHER disconnected';
@@ -84,6 +98,7 @@ async function connect(): Promise<void> {
 
 async function disconnect(): Promise<void> {
   if (client) await client.disconnect();
+  clearReviewContent();
   if (status) {
     status.text = '$(plug) AETHER disconnected';
     status.command = 'aether.connect';
@@ -108,10 +123,15 @@ async function inspectContext(): Promise<void> {
     if (consent !== 'Send active document') return;
   }
   try {
-    const evidence = await collectContext(includeSource);
-    evidence.session_id = client.sessionId;
-    evidence.user_invoked = true;
-    evidence.source_consent = includeSource;
+    const collected = await collectContext(includeSource);
+    if (collected.status === 'unavailable') {
+      await client.request('coding.editor.unavailable', collected, 5_000);
+      void vscode.window.showInformationMessage(`AETHER context unavailable: ${collected.reason.replaceAll('_', ' ')}.`);
+      return;
+    }
+    const sessionId = client.sessionId;
+    if (!sessionId) throw new Error('The companion session expired before context submission.');
+    const evidence = makeWorkspaceContextWire(collected.evidence, sessionId, includeSource);
     await client.request('coding.editor.notify', { event: 'workspace_context', evidence }, 20_000);
     output.appendLine(`Context observation sent; source=${includeSource ? 'explicitly included' : 'omitted'}.`);
     void vscode.window.showInformationMessage('AETHER received the requested context observation. Source text was not included unless explicitly selected.');
@@ -120,4 +140,4 @@ async function inspectContext(): Promise<void> {
   }
 }
 
-export function deactivate(): void { void client?.disconnect(); }
+export function deactivate(): void { clearReviewContent(); void client?.disconnect(); }

@@ -20,11 +20,11 @@
 
 ## Current evidence and checks
 
-- Backend full suite: `source /tmp/aether-wp03-venv/bin/activate && pytest -o addopts= -q` — **1338 passed, 8 skipped**, exit 0, one Starlette/httpx deprecation warning. The 8 skips are not acceptance evidence.
-- Backend coding static checks: Ruff clean; mypy clean for 10 source files.
-- VS Code extension: four Node tests passed; private VSIX built at `apps/vscode-extension/aether-private-companion-0.1.0.vsix` (SHA-256 `fee6bd90d5f3cd70e9aff9360537e17bee1affe21cdbe333e48bdadc6aac5bca`), `npm audit` reported 0 vulnerabilities. Packaging intentionally reports no LICENSE file because the manifest is private/UNLICENSED; do not distribute until licensing is resolved. This generated artifact is ignored by Git.
-- Desktop: `npm run check` passed: lint/typecheck, renderer build, 171 tests (162 passed, 9 skipped), Python child tests (8 run, 2 skipped), Electron build. Skips are not acceptance evidence.
-- These checks are Linux/container checks. No Windows behavior is inferred from them.
+- Latest backend full suite, after the continuation changes: `source /tmp/aether-wp03-venv/bin/activate && pytest -o addopts= -q` — **1342 passed, 8 skipped**, exit 0, one Starlette/httpx deprecation warning. Skips are not acceptance evidence.
+- Latest backend scoped static checks: `ruff check aether/channel/service.py aether/coding tests/coding && mypy aether/channel/service.py aether/coding` — exit 0; Ruff clean, mypy clean for 10 source files. `ruff format aether/coding tests/coding` was also run. Coding-only pytest had **30 passed** before the full suite.
+- Latest VS Code extension check, after the current `rpcClient.ts`/context edits: `npm test` — TypeScript compile succeeded and **5 Node tests passed**, 0 failed/skipped. `npm run package:vsix` succeeded, creating private package `apps/vscode-extension/aether-private-companion-0.1.0.vsix`, SHA-256 `5b747ec34d4319c4964af954c6255acc3cc641bfb570f44c6586203021569bda`. Packaging warned there is no LICENSE file because the manifest is private/UNLICENSED; do not distribute until licensing is resolved. The generated VSIX is ignored by Git. Tests/package do not exercise a live VS Code host, Electron handshake, or Windows behavior.
+- Latest desktop `npm run check` — exit 0: lint, typecheck, renderer build, **174 tests (165 passed, 9 skipped)**, Python child tests (**8 run, 2 skipped**) and Electron build. The skipped tests are not acceptance evidence.
+- `git diff --check` passed. These are Linux/container checks. No Windows behavior, enforceable project-code isolation, real-workspace safety, or operational efficacy is inferred from them.
 
 ## Blocking P0/P1/P2/P3 items
 

@@ -26,6 +26,7 @@ import asyncio
 import contextlib
 import inspect
 import secrets
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -126,15 +127,22 @@ class _Connection:
         self._c2s_seq = 0
         self._s2c_seq = 0
         self._seen_nonces: set[str] = set()
+        self._nonce_order: deque[str] = deque()
         self._pending: dict[str, asyncio.Future[object]] = {}
         self._send_lock = asyncio.Lock()
         self._closed = False
 
     async def run(self) -> None:
         try:
-            async for raw in self._websocket:
+            while True:
+                try:
+                    raw = await asyncio.wait_for(
+                        self._websocket.recv(), timeout=self._transport._idle_timeout
+                    )
+                except TimeoutError:
+                    raise ProtocolFailure("session_idle_timeout") from None
                 if isinstance(raw, str):
-                    await self._transport._reject(self, "binary_frame_rejected")
+                    await self._transport._reject(self, "text_frame_rejected")
                     return
                 await self._on_frame(bytes(raw))
         except ConnectionClosed:
@@ -184,6 +192,10 @@ class _Connection:
             seen_nonces=self._seen_nonces,
         )
         self._c2s_seq += 1
+        nonce = str(envelope["nonce"])
+        self._nonce_order.append(nonce)
+        if len(self._nonce_order) > 256:
+            self._seen_nonces.discard(self._nonce_order.popleft())
         method = str(envelope["method"])
         if method not in self._transport.allowed_client_methods:
             await self._respond_error(envelope, "unknown_method", "method is not supported")
@@ -202,67 +214,75 @@ class _Connection:
             await self.close()
 
     async def _respond_ok(self, envelope: dict[str, object], result: object) -> None:
-        await self._send(
-            protocol.build_response(
+        await self._send_sequenced(
+            lambda seq: protocol.build_response(
                 session=self._session.session_id,
                 key=self._session.key,
                 direction=protocol.SERVER_TO_CLIENT,
-                seq=self._s2c_seq,
+                seq=seq,
                 nonce=secrets.token_hex(16),
                 message_id=str(envelope["id"]),
                 result=result,
             )
         )
-        self._s2c_seq += 1
 
     async def _respond_error(self, envelope: dict[str, object], code: str, message: str) -> None:
-        try:
-            await self._send(
-                protocol.build_error(
+        with contextlib.suppress(Exception):
+            await self._send_sequenced(
+                lambda seq: protocol.build_error(
                     session=self._session.session_id,
                     key=self._session.key,
                     direction=protocol.SERVER_TO_CLIENT,
-                    seq=self._s2c_seq,
+                    seq=seq,
                     nonce=secrets.token_hex(16),
                     message_id=str(envelope["id"]),
                     code=code,
                     message=message,
                 )
             )
-            self._s2c_seq += 1
-        except Exception:
-            pass
 
     async def _send(self, body: bytes) -> None:
+        """Send the initial pairing response before authenticated sequencing starts."""
         if len(body) > protocol.MAX_FRAME:
             raise ProtocolFailure("response_too_large")
         async with self._send_lock:
             await self._websocket.send(body)
 
+    async def _send_sequenced(self, build: Callable[[int], bytes]) -> None:
+        async with self._send_lock:
+            body = build(self._s2c_seq)
+            if len(body) > protocol.MAX_FRAME:
+                raise ProtocolFailure("response_too_large")
+            await self._websocket.send(body)
+            self._s2c_seq += 1
+
     async def request(self, method: str, params: dict[str, object], *, timeout: float) -> object:
         """Issue a server-to-extension request and await its response."""
-
         if self._closed:
             raise SessionInvalidated("session_disconnected", "the extension is disconnected")
         if method not in self._transport.allowed_server_methods:
             raise TransportError("unknown_method", "method is not supported")
+        if len(self._pending) >= 32:
+            raise TransportError(
+                "pending_request_capacity", "too many extension requests are outstanding"
+            )
         message_id = str(uuid4())
         loop = asyncio.get_running_loop()
         future: asyncio.Future[object] = loop.create_future()
         self._pending[message_id] = future
-        body = protocol.build_request(
-            session=self._session.session_id,
-            key=self._session.key,
-            direction=protocol.SERVER_TO_CLIENT,
-            seq=self._s2c_seq,
-            nonce=secrets.token_hex(16),
-            message_id=message_id,
-            method=method,
-            params=params,
-        )
         try:
-            await self._send(body)
-            self._s2c_seq += 1
+            await self._send_sequenced(
+                lambda seq: protocol.build_request(
+                    session=self._session.session_id,
+                    key=self._session.key,
+                    direction=protocol.SERVER_TO_CLIENT,
+                    seq=seq,
+                    nonce=secrets.token_hex(16),
+                    message_id=message_id,
+                    method=method,
+                    params=params,
+                )
+            )
             return await asyncio.wait_for(future, timeout=timeout)
         finally:
             self._pending.pop(message_id, None)
@@ -325,6 +345,7 @@ class CodingTransport:
             "coding.session.ping",
             "coding.session.disconnect",
             "coding.editor.notify",
+            "coding.editor.unavailable",
             "coding.test.result",
         }
     )
@@ -358,6 +379,7 @@ class CodingTransport:
         self._port = port
         self._session_ttl = session_ttl
         self._request_timeout = request_timeout
+        self._idle_timeout = min(DEFAULT_IDLE_TIMEOUT, session_ttl.total_seconds())
         self._pairing_ttl = pairing_ttl
         self._clock = clock or (lambda: datetime.now(UTC))
         self._allowed_origins = allowed_origins
@@ -401,6 +423,11 @@ class CodingTransport:
         for connection in list(self._connections.values()):
             await connection.close()
         self._connections.clear()
+        for session in self._sessions.values():
+            session.connected = False
+            session.key = b""
+            session.documents.clear()
+            self._clear_handler_session(session.session_id)
         self._sessions.clear()
         self._pairings.clear()
 
@@ -425,14 +452,37 @@ class CodingTransport:
         pairing.used = True
         return True
 
+    def cancel_pairing_code(self, code: str) -> bool:
+        """Revoke one pending code after trusted-dialog cancellation/expiry."""
+        pairing = self._pairings.get(code)
+        if pairing is None:
+            return False
+        pairing.used = True
+        self._pairings.pop(code, None)
+        return True
+
+    def pairing_expires_at(self, code: str) -> datetime | None:
+        pairing = self._pairings.get(code)
+        if pairing is None or pairing.used:
+            return None
+        return pairing.expires_at
+
     def invalidate(self, session_id: str, reason: str) -> None:
         session = self._sessions.pop(session_id, None)
         if session is not None:
             session.connected = False
+            session.key = b""
+            session.documents.clear()
             session.invalidated_reason = reason
+        self._clear_handler_session(session_id)
         connection = self._connections.pop(session_id, None)
         if connection is not None:
             asyncio.get_running_loop().create_task(connection.close())
+
+    def _clear_handler_session(self, session_id: str) -> None:
+        clear = getattr(self._handler, "clear_session", None)
+        if callable(clear):
+            clear(session_id)
 
     def invalidate_workspace(self, workspace_id: str) -> None:
         for session_id in [
@@ -444,16 +494,19 @@ class CodingTransport:
         session = self._sessions.get(session_id)
         if session is None or not session.connected:
             raise SessionInvalidated("session_invalidated", "the session is no longer valid")
-        session.touch(self._clock())
+        try:
+            session.touch(self._clock())
+        except SessionInvalidated:
+            self.invalidate(session_id, "session_expired")
+            raise
         return session
 
     def sessions(self) -> tuple[ExtensionSession, ...]:
         now = self._clock()
-        return tuple(
-            session
-            for session in self._sessions.values()
-            if session.connected and now < session.expires_at
-        )
+        expired = [sid for sid, session in self._sessions.items() if now >= session.expires_at]
+        for sid in expired:
+            self.invalidate(sid, "session_expired")
+        return tuple(session for session in self._sessions.values() if session.connected)
 
     async def call(
         self,
@@ -612,7 +665,10 @@ class CodingTransport:
         self._connections.pop(session.session_id, None)
         self._sessions.pop(session.session_id, None)
         session.connected = False
+        session.key = b""
+        session.documents.clear()
         session.invalidated_reason = "disconnected"
+        self._clear_handler_session(session.session_id)
 
 
 __all__ = [

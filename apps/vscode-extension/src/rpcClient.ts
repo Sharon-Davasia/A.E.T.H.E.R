@@ -18,10 +18,15 @@ export class RpcClient {
   private c2sSeq = 0;
   private s2cSeq = 1;
   private readonly seenNonces = new Set<string>();
+  private readonly nonceOrder: string[] = [];
+  private sessionExpiryTimer?: NodeJS.Timeout;
   private readonly pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   private connectPromise?: Promise<void>;
 
-  constructor(private readonly handler: ExtensionRpcHandler) {}
+  constructor(
+    private readonly handler: ExtensionRpcHandler,
+    private readonly onInvalidated: () => void = () => undefined,
+  ) {}
 
   get connected(): boolean { return this.socket?.readyState === WebSocket.OPEN && this.session !== undefined; }
   get sessionId(): string | undefined { return this.session?.id; }
@@ -30,32 +35,43 @@ export class RpcClient {
     if (this.connected) throw new Error('Already connected to AETHER.');
     const socket = new WebSocket(URL, { handshakeTimeout: 5_000, perMessageDeflate: false, maxPayload: 64 * 1024 });
     this.socket = socket;
-    await new Promise<void>((resolve, reject) => {
+    try {
+      await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => { socket.terminate(); reject(new Error('Connection timed out.')); }, 7_000);
       socket.once('open', () => { clearTimeout(timer); resolve(); });
       socket.once('error', e => { clearTimeout(timer); reject(new Error(`AETHER is unavailable on its private loopback endpoint: ${e.message}`)); });
-    });
-    const pairing = makePairing(code, this.instanceId);
-    const pairingReply = new Promise<Buffer>((resolve, reject) => {
+      });
+      const pairing = makePairing(code, this.instanceId);
+      const pairingReply = new Promise<Buffer>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Pairing timed out.')), 7_000);
       const onMessage = (data: WebSocket.RawData): void => {
         clearTimeout(timer); socket.off('message', onMessage);
         resolve(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer));
       };
       socket.on('message', onMessage);
-      socket.send(pairing.body, e => { if (e) { clearTimeout(timer); reject(e); } });
-    });
-    try {
+        socket.send(pairing.body, e => { if (e) { clearTimeout(timer); reject(e); } });
+      });
       const session = verifyPairing(await pairingReply, code, pairing.id);
+      const expiresAt = Date.parse(session.expiresAt);
+      if (!Number.isFinite(expiresAt) || expiresAt <= Date.now() || expiresAt - Date.now() > 8 * 60 * 60 * 1000 + 30_000) {
+        throw new Error('The backend supplied an invalid session expiry.');
+      }
       this.session = { id: session.sessionId, key: session.sessionKey, expiresAt: session.expiresAt };
       this.c2sSeq = 0;
       this.s2cSeq = 1;
+      this.sessionExpiryTimer = setTimeout(() => {
+        this.invalidate('The AETHER session expired; pair again.');
+        socket.close(1000, 'session expired');
+        if (this.socket === socket) this.socket = undefined;
+      }, expiresAt - Date.now());
+      this.sessionExpiryTimer.unref();
       socket.on('message', data => { void this.receive(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer)); });
       socket.once('close', () => this.invalidate('The AETHER connection closed; pair again.'));
       socket.once('error', () => this.invalidate('The AETHER connection failed; pair again.'));
     } catch (error) {
+      this.invalidate('Pairing failed; pair again.');
       socket.close();
-      this.session = undefined;
+      if (this.socket === socket) this.socket = undefined;
       throw error;
     }
   }
@@ -75,6 +91,7 @@ export class RpcClient {
 
   request(method: string, params: Record<string, unknown>, timeoutMs = 20_000): Promise<unknown> {
     if (!this.session || !this.connected) return Promise.reject(new Error('Not connected.'));
+    if (this.pending.size >= 32) return Promise.reject(new Error('Too many outstanding AETHER requests.'));
     const id = crypto.randomUUID();
     const key = this.session.key;
     const session = this.session.id;
@@ -104,6 +121,8 @@ export class RpcClient {
         return;
       }
       const request = verifyRequest(raw, session.key, 's2c', this.s2cSeq++, session.id, this.seenNonces);
+      this.nonceOrder.push(request.nonce);
+      if (this.nonceOrder.length > 256) this.seenNonces.delete(this.nonceOrder.shift()!);
       let result: unknown = null;
       let error: { code: string; message: string } | null = null;
       try {
@@ -121,10 +140,15 @@ export class RpcClient {
   }
 
   private invalidate(message: string): void {
+    const hadSession = this.session !== undefined;
+    if (this.sessionExpiryTimer) clearTimeout(this.sessionExpiryTimer);
+    this.sessionExpiryTimer = undefined;
+    this.session?.key.fill(0);
     this.session = undefined;
-    this.c2sSeq = 0; this.s2cSeq = 1; this.seenNonces.clear();
+    this.c2sSeq = 0; this.s2cSeq = 1; this.seenNonces.clear(); this.nonceOrder.length = 0;
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error(message)); }
     this.pending.clear();
+    if (hadSession) this.onInvalidated();
   }
 }
 

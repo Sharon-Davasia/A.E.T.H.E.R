@@ -31,6 +31,7 @@ declare global {
       getBackendStatus: () => Promise<{ state: string; message: string }>;
       demoPing: () => Promise<string>;
       pairVSCodeExtension: () => Promise<{ status: 'ready' | 'cancelled' | 'unavailable'; reason?: string; expiresSeconds?: number }>;
+      authorizeVSCodeContext: () => Promise<{ status: 'authorized' | 'cancelled' | 'unavailable'; reason?: string }>;
       getApprovalReview: () => Promise<ReviewPreviewState>;
       recordReviewOutcome: (request: ReturnType<typeof reviewRequestFor>) => Promise<ReviewAcknowledgement>;
       approveLiveAction: () => Promise<LiveApprovalState>;
@@ -334,6 +335,19 @@ function App(): React.JSX.Element {
     } finally { setLiveBusy(false); }
   }
 
+  async function authorizeVSCodeContext(): Promise<void> {
+    setLiveBusy(true);
+    setCodingPairingStatus(undefined);
+    try {
+      const result = await window.aetherDesktop.authorizeVSCodeContext();
+      setCodingPairingStatus(result.status === 'authorized'
+        ? 'A trusted one-use context authorization was issued for the selected companion session.'
+        : result.status === 'cancelled' ? 'Context authorization cancelled.' : `Context authorization unavailable (${result.reason ?? 'unknown'}).`);
+    } catch {
+      setCodingPairingStatus('Context authorization failed. Source and diagnostics were not authorized.');
+    } finally { setLiveBusy(false); }
+  }
+
   async function recordOutcome(outcome: ReviewOutcome, fullDiffAcknowledged: boolean): Promise<void> {
     if (reviewState.status !== 'ready') return;
     setReviewBusy(true);
@@ -473,6 +487,9 @@ function App(): React.JSX.Element {
     {liveResult && <p className="result" role="status">{liveResult}</p>}
     <button type="button" className="ping-button" onClick={() => void pairVSCode()} disabled={liveBusy || !status.startsWith('ready')}>
       Pair private VS Code companion…
+    </button>
+    <button type="button" className="ping-button" onClick={() => void authorizeVSCodeContext()} disabled={liveBusy || !status.startsWith('ready')}>
+      Authorize next VS Code context inspection…
     </button>
     {codingPairingStatus && <p className="result" role="status">{codingPairingStatus}</p>}
     <LiveWorkflowSurface

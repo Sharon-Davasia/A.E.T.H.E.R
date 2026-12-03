@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+from functools import wraps
+from typing import Any, Callable
 import os
 import stat
 from dataclasses import dataclass
@@ -20,6 +23,15 @@ from aether.core.resources.path_safety import (
     reject_reparse_components,
     relative_parts,
 )
+
+
+def _synchronized(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Serialize registry state transitions across the backend and coding loop."""
+    @wraps(method)
+    def wrapped(self: ResourceRegistry, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapped
 
 
 class ResourceRegistryError(ValueError):
@@ -72,6 +84,7 @@ class ResourceRegistry:
         registration_boundary: Path | None = None,
         registration_boundary_identity: tuple[int, int] | None = None,
     ) -> None:
+        self._lock = threading.RLock()
         self._volume_inspector = volume_inspector or _SystemVolumeInspector()
         self._allowed_volume_kinds = allowed_volume_kinds
         # Controlled-activation boundary (Activation B): when set, roots
@@ -106,6 +119,7 @@ class ResourceRegistry:
         self._aliases: dict[str, UUID] = {}
         self._resources: dict[str, ResolvedResource] = {}
 
+    @_synchronized
     def register_root(
         self,
         alias: str,
@@ -202,6 +216,7 @@ class ResourceRegistry:
             raise ResourceRegistryError("registration_boundary_identity_mismatch")
         return self._registration_boundary
 
+    @_synchronized
     def is_within_registration_boundary(self, path: Path) -> bool:
         """Whether a path lies inside the registration boundary.
 
@@ -218,10 +233,12 @@ class ResourceRegistry:
             return False
         return canonical.is_relative_to(self._registration_boundary)
 
+    @_synchronized
     def known_roots(self) -> tuple[RegisteredRoot, ...]:
         """Read-only enumeration of registered roots (CP6 detection)."""
         return tuple(self._roots.values())
 
+    @_synchronized
     def known_resources(self) -> tuple[ResolvedResource, ...]:
         """Return every resource this registry has issued, in issuance order.
 
@@ -232,6 +249,7 @@ class ResourceRegistry:
 
         return tuple(self._resources.values())
 
+    @_synchronized
     def resource_by_id(self, resource_id: str) -> ResolvedResource:
         """Return a previously issued resource or raise ``resource_id_not_registered``."""
 
@@ -240,12 +258,14 @@ class ResourceRegistry:
             raise ResourceRegistryError("resource_id_not_registered")
         return resource
 
+    @_synchronized
     def root_by_alias(self, alias: str) -> RegisteredRoot:
         root_id = self._aliases.get(alias.strip().casefold())
         if root_id is None:
             raise ResourceRegistryError("root_not_registered")
         return self.root_by_id(root_id)
 
+    @_synchronized
     def root_by_id(self, root_id: UUID) -> RegisteredRoot:
         root = self._roots.get(root_id)
         if root is None:
@@ -253,6 +273,7 @@ class ResourceRegistry:
         self._verify_root(root)
         return root
 
+    @_synchronized
     def resolve(
         self,
         root_id: UUID,
@@ -345,6 +366,7 @@ class ResourceRegistry:
         self._resources[resource_id] = result
         return result
 
+    @_synchronized
     def authorize_ref(
         self,
         ref: ResourceRef,

@@ -22,13 +22,13 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO
+from typing import IO, cast
 from urllib.parse import unquote, urlparse
 from uuid import UUID
 
 from pydantic import ValidationError
 
-from aether.coding.contracts import WorkspaceContextEvidence
+from aether.coding.contracts import WorkspaceContextEvidence, WorkspaceContextInbound
 from aether.core.resources.path_safety import (
     PathSafetyError,
     is_protected_path,
@@ -65,9 +65,17 @@ def validate_workspace_evidence(
     """
 
     try:
-        evidence = WorkspaceContextEvidence.model_validate(raw)
+        inbound = WorkspaceContextInbound.model_validate(raw)
     except ValidationError as exc:
         raise EvidenceError("evidence_invalid", "the context evidence violates its schema") from exc
+    # Inbound schema intentionally has no workspace_id field. The only domain
+    # WorkspaceContextEvidence object is constructed below after registry
+    # resolution, so client data cannot name its own authority.
+    evidence = inbound
+    if registry is None:
+        raise EvidenceError(
+            "resource_registry_required", "workspace evidence requires the authoritative registry"
+        )
     if evidence.data_class.value == "SECRET":
         raise EvidenceError("secret_evidence_denied", "SECRET evidence is never accepted")
     if not evidence.workspace_folders:
@@ -126,19 +134,12 @@ def validate_workspace_evidence(
                     "resource_identity_mismatch",
                     "the extension resource identity differs from the registry-issued identity",
                 )
-            evidence = evidence.model_copy(
-                update={
-                    "active_resource_id": resolved.ref.resource_id,
-                    "workspace_id": _workspace_identity(roots),
-                }
-            )
+            evidence = evidence.model_copy(update={"active_resource_id": resolved.ref.resource_id})
     elif evidence.active_resource_id is not None:
         raise EvidenceError(
             "active_resource_without_editor",
             "a resource identity cannot appear without its editor URI",
         )
-    elif registry is not None:
-        evidence = evidence.model_copy(update={"workspace_id": _workspace_identity(roots)})
     if evidence.buffer_sha256 is not None and evidence.source_text is not None:
         source_hash = hashlib.sha256(evidence.source_text.encode("utf-8")).hexdigest()
         # A truncated excerpt is not the whole-document hash. Only compare when
@@ -150,7 +151,14 @@ def validate_workspace_evidence(
     for item in evidence.git_status:
         if is_protected_relative(item.path):
             raise EvidenceError("protected_repository_path", "a Git path is protected")
-    return evidence
+    try:
+        return WorkspaceContextEvidence.model_validate(
+            {**evidence.model_dump(mode="python"), "workspace_id": _workspace_identity(roots)}
+        )
+    except ValidationError as exc:
+        raise EvidenceError(
+            "evidence_invalid", "the derived workspace evidence is invalid"
+        ) from exc
 
 
 def _workspace_identity(roots: list[RegisteredRoot]) -> str:
@@ -291,7 +299,7 @@ class RepositoryInspector:
             raise EvidenceError(
                 "repository_unavailable", "the registered Git root is not a directory"
             )
-        return authorized.canonical_path
+        return cast(Path, authorized.canonical_path)
 
     def _verify_identity(self) -> str:
         path = Path(self._executable)
