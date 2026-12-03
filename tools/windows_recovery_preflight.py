@@ -772,30 +772,37 @@ def _check_retained_exit(
     detail = "no verified retained handle"
     if process is not None:
         try:
-            before = process.handle.describe()
-            identity_before = (
-                process.handle.pid == process.info.pid
-                and wd.identity_matches(process.info, before)
-            )
-            observed = (
-                process.handle.wait_confirmed(5.0)
-                if expected_exited
-                else process.handle.has_exited()
-            )
-            after = process.handle.describe()
-            identity_after = wd.identity_matches(process.info, after)
-            state_after = process.handle.has_exited()
-            ok = (
-                identity_before
-                and identity_after
-                and observed is expected_exited
-                and state_after is expected_exited
-            )
-            detail = (
-                f"identity_before={identity_before} identity_after={identity_after} "
-                f"wait={observed!r} state_after={state_after!r} "
-                f"expected_exited={expected_exited}"
-            )
+            handle_pid_matches = process.handle.pid == process.info.pid
+            if expected_exited:
+                # Identity and liveness were verified before termination. Keep
+                # using that same retained handle; image queries may be
+                # unavailable once the process has exited.
+                observed = process.handle.wait_confirmed(5.0)
+                ok = handle_pid_matches and observed is True
+                detail = (
+                    f"handle_pid_matches={handle_pid_matches} "
+                    f"wait_confirmed={observed!r} expected_exited=True"
+                )
+            else:
+                before = process.handle.describe()
+                identity_before = handle_pid_matches and wd.identity_matches(
+                    process.info, before
+                )
+                observed = process.handle.has_exited()
+                after = process.handle.describe()
+                identity_after = wd.identity_matches(process.info, after)
+                state_after = process.handle.has_exited()
+                ok = (
+                    identity_before
+                    and identity_after
+                    and observed is False
+                    and state_after is False
+                )
+                detail = (
+                    f"identity_before={identity_before} identity_after={identity_after} "
+                    f"state_before={observed!r} state_after={state_after!r} "
+                    "expected_exited=False"
+                )
         except Exception as exc:  # noqa: BLE001 - unknown remains failure
             detail = f"retained-handle check raised {type(exc).__name__}"
     _check(label, ok, failures, detail)

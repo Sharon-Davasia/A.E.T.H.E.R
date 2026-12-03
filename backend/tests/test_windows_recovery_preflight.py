@@ -53,6 +53,27 @@ class _Handle:
         self.closed = True
 
 
+class _DescribeUnavailableAfterExitHandle(_Handle):
+    def __init__(self, info: Any, *, wait_result: bool | None) -> None:
+        super().__init__(info)
+        self.wait_result = wait_result
+        self.describe_calls = 0
+        self.wait_calls = 0
+
+    def describe(self):  # type: ignore[no-untyped-def]
+        self.describe_calls += 1
+        if self._exited is True:
+            raise OSError("process image is unavailable after exit")
+        return self._info
+
+    def wait_confirmed(self, timeout_seconds: float) -> bool | None:
+        del timeout_seconds
+        self.wait_calls += 1
+        if self.wait_result is True:
+            self._exited = True
+        return self.wait_result
+
+
 class _Provider:
     def __init__(self, handle: _Handle | None) -> None:
         self.handle = handle
@@ -103,6 +124,43 @@ def _pid_payload(
         "creation_token": creation_token,
         "ready_seen": True,
     }
+
+
+def test_retained_exit_succeeds_when_image_query_fails_after_confirmed_exit() -> None:
+    info = wd.ProcessInfo(101, sys.executable, "10001")
+    handle = _DescribeUnavailableAfterExitHandle(info, wait_result=True)
+    retained = preflight.VerifiedSupervisor(pid=info.pid, info=info, handle=handle)
+    failures: list[str] = []
+
+    assert preflight._check_retained_exit(
+        "retained handle confirms exit",
+        retained,
+        expected_exited=True,
+        failures=failures,
+    )
+    assert handle.wait_calls == 1
+    assert handle.describe_calls == 0
+    assert failures == []
+
+
+@pytest.mark.parametrize("wait_result", [False, None])
+def test_retained_exit_rejects_unconfirmed_wait_result(
+    wait_result: bool | None,
+) -> None:
+    info = wd.ProcessInfo(101, sys.executable, "10001")
+    handle = _DescribeUnavailableAfterExitHandle(info, wait_result=wait_result)
+    retained = preflight.VerifiedSupervisor(pid=info.pid, info=info, handle=handle)
+    failures: list[str] = []
+
+    assert not preflight._check_retained_exit(
+        "retained handle exit is unconfirmed",
+        retained,
+        expected_exited=True,
+        failures=failures,
+    )
+    assert handle.wait_calls == 1
+    assert handle.describe_calls == 0
+    assert failures == ["retained handle exit is unconfirmed"]
 
 
 def _fake_clock(
