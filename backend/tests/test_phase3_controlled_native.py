@@ -714,6 +714,7 @@ def test_complete_controlled_acceptance_workflow(tmp_path: Path) -> None:
             pid=4242,
             process_creation_time="fake-creation-1",
             app_identity="C:/Apps/Fixture App.exe",
+            identity_method=LaunchMethod.APPROVED_EXECUTABLE,
             classification=ContextClassification.PERMITTED_METADATA,
             elevated=False,
         )
@@ -821,6 +822,7 @@ def test_changed_counter_invalidates_approval(tmp_path: Path) -> None:
             pid=4242,
             process_creation_time="fake-creation-1",
             app_identity="C:/Apps/Fixture App.exe",
+            identity_method=LaunchMethod.APPROVED_EXECUTABLE,
             classification=ContextClassification.PERMITTED_METADATA,
             elevated=False,
         )
@@ -925,6 +927,7 @@ def _registered_window(h, comp, *, hwnd: int, app_identity: str) -> str:  # type
             pid=4242,
             process_creation_time="fake-creation-1",
             app_identity=app_identity,
+            identity_method=LaunchMethod.APPROVED_EXECUTABLE,
             classification=ContextClassification.PERMITTED_METADATA,
             elevated=False,
         )
@@ -1149,6 +1152,7 @@ def test_separate_owned_modal_window_blocks_dispatch(tmp_path: Path) -> None:
                 pid=4242,
                 process_creation_time="fake-creation-1",
                 app_identity="C:/Apps/Fixture App.exe",
+                identity_method=LaunchMethod.APPROVED_EXECUTABLE,
                 classification=ContextClassification.PERMITTED_METADATA,
                 elevated=False,
             )
@@ -1188,6 +1192,7 @@ def test_resume_after_opt_out_requires_and_uses_fresh_observation(tmp_path: Path
                 pid=4242,
                 process_creation_time="fake-creation-1",
                 app_identity="C:/Apps/Fixture App.exe",
+                identity_method=LaunchMethod.APPROVED_EXECUTABLE,
                 classification=ContextClassification.PERMITTED_METADATA,
                 elevated=False,
             )
@@ -1213,18 +1218,21 @@ def test_observe_fixture_returns_only_exact_fixture_instance() -> None:
 
     fixture = _record("app:fixture", "Fixture App")
     notepad = _record("app:notepad", "Notepad")
-    evidence = IntegrityEvidence(
-        location_digest=fixture.location_digest or "",
-        content_sha256="a" * 64,
-        signer_identity="FakeSigner",
-        package_identity=None,
-        verified_at=datetime.now(UTC),
-        file_identity="3:42:100:1",
-    )
+
+    def _evidence_for(record: ApplicationRecord) -> IntegrityEvidence:
+        return IntegrityEvidence(
+            location_digest=record.location_digest or "",
+            content_sha256="a" * 64,
+            signer_identity="FakeSigner",
+            package_identity=None,
+            verified_at=datetime.now(UTC),
+            file_identity="3:42:100:1",
+        )
+
     verifier = FakeIntegrityVerifier(
         evidence_by_location={
-            fixture.location_digest or "": evidence,
-            notepad.location_digest or "": evidence,
+            fixture.location_digest or "": _evidence_for(fixture),
+            notepad.location_digest or "": _evidence_for(notepad),
         }
     )
 

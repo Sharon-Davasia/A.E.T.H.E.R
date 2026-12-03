@@ -521,6 +521,7 @@ class Phase3Composition:
         from aether.core.apps.ui_executor import UiOperationExecutor
         from aether.core.apps.uia_snapshot import UiaSnapshotService
         from aether.core.apps.verification import LaunchVerifier
+        from aether.core.contracts.app_window import application_identity_key
         from aether.core.planning.authorizing_gesture import (
             GestureNonceRegister,
             TrustedGestureAuthority,
@@ -577,16 +578,25 @@ class Phase3Composition:
             )
             if worker is not None:
                 worker.on_worker_restart = snapshots.note_privacy_change
-            from pathlib import PureWindowsPath as _PWP
-
+            identity_claimants: dict[tuple[str, str], list[str]] = {}
+            for record in records:
+                identity_key = application_identity_key(
+                    record.launch_method, record.executable_identity
+                )
+                if identity_key is not None:
+                    identity_claimants.setdefault(identity_key, []).append(record.app_id)
+            # Duplicate registrations are deliberately omitted here;
+            # NativeObservationProvider also rejects those claimants.
+            # WorldState never resolves a basename or a display label.
+            app_id_by_identity = {
+                identity_key: app_ids[0]
+                for identity_key, app_ids in identity_claimants.items()
+                if len(app_ids) == 1
+            }
             world_state = InMemoryWorldState(
                 policy=privacy.policy,
                 authority=authority,
-                app_id_by_identity={
-                    _PWP(r.executable_identity or "").as_posix().casefold(): r.app_id
-                    for r in records
-                    if r.executable_identity
-                },
+                app_id_by_identity=app_id_by_identity,
             )
             # C2: bounded one-shot project-context capture. Arming
             # is established by the trusted main process (through
@@ -682,6 +692,33 @@ class Phase3Composition:
             if providers.event_source is not None:
                 from dataclasses import replace as _event_replace
 
+                from aether.adapters.windows.native_observer import NativeWindowsEventSource
+                from aether.world_state.observer import WindowEvent, WindowEventKind
+                from aether.world_state.privacy import ContextClassification
+
+                def _attribute_native_event(event: WindowEvent) -> WindowEvent:
+                    """Attribute only events from the native source via the
+                    same method-aware verifier used by reconciliation and
+                    launch verification. Unknown/malformed results lose all
+                    identity and positive privacy classification.
+                    """
+                    if not isinstance(providers.event_source, NativeWindowsEventSource):
+                        return event  # explicit fake seams remain test-only
+                    attributor = getattr(providers.observation_provider, "attribute_event", None)
+                    if callable(attributor):
+                        try:
+                            attributed = attributor(event)
+                            if isinstance(attributed, WindowEvent):
+                                return attributed
+                        except Exception:
+                            pass
+                    return _event_replace(
+                        event,
+                        app_identity=None,
+                        identity_method=None,
+                        classification=ContextClassification.UNKNOWN,
+                    )
+
                 def _handle_observer_event(event):  # type: ignore[no-untyped-def]
                     """Boundary translation for incremental events.
 
@@ -694,9 +731,21 @@ class Phase3Composition:
                     WorldState's current generation. Paused/policy
                     checks inside WorldState remain authoritative.
                     """
+                    event = _attribute_native_event(event)
                     world_state.handle_event(event, now=now_fn(), generation=world_state.generation)
-                    if getattr(event.kind, "value", event.kind) == "foreground_changed":
-                        _capture_foreground(int(getattr(event, "hwnd", 0) or 0))
+                    if (
+                        isinstance(providers.event_source, NativeWindowsEventSource)
+                        and event.kind is WindowEventKind.FOREGROUND_CHANGED
+                        and event.pid > 0
+                        and bool(event.process_creation_time)
+                        and event.elevated is False
+                    ):
+                        # Explorer is intentionally not a launch-authorized
+                        # app record. The native event must still carry a
+                        # verified process instance/non-elevated result; the
+                        # Explorer provider independently confirms this exact
+                        # HWND belongs to a Shell window before returning a path.
+                        _capture_foreground(event.hwnd)
 
                 def _apply_observer_snapshot(events):  # type: ignore[no-untyped-def]
                     """Explicit initial/reconciled snapshot wiring.
@@ -712,7 +761,10 @@ class Phase3Composition:
                     queued events never take this path.
                     """
                     generation = world_state.generation
-                    translated = [_event_replace(event, generation=generation) for event in events]
+                    translated = [
+                        _event_replace(_attribute_native_event(event), generation=generation)
+                        for event in events
+                    ]
                     return world_state.apply_snapshot(translated, now=now_fn())
 
                 observer_service = ObserverService(
@@ -1631,6 +1683,9 @@ class NativePlatformSeams:
     explorer_folder: Callable[..., object] | None = None
     worker_command: list[str] | None = None
     pywinauto_module: object | None = None
+    # Explicit fake-platform identity; production derives the real
+    # Windows fixture path from the checked-out executable location.
+    fixture_executable_identity: str | None = None
 
 
 def _native_explorer_folder(hwnd: object = None) -> object:  # pragma: no cover - Windows COM
@@ -1711,6 +1766,7 @@ def build_native_platform(
     from aether.core.contracts.app_window import (
         DiscoverySource,
         LaunchMethod,
+        application_identity_key,
         location_identity_digest,
         registration_app_id,
     )
@@ -1746,6 +1802,10 @@ def build_native_platform(
     fixture_exe = str(
         _Path(__file__).resolve().parents[4] / "tools" / "windows-fixture" / FIXTURE_EXECUTABLE_NAME
     )
+    if seams.fixture_executable_identity is not None:
+        fixture_exe = seams.fixture_executable_identity
+    if application_identity_key(LaunchMethod.APPROVED_EXECUTABLE, fixture_exe) is None:
+        raise CompositionUnavailable("fixture_identity_invalid")
     expected_fixture_id = registration_app_id(
         display_name="AETHER Fixture",
         executable_identity=fixture_exe,
@@ -1797,6 +1857,11 @@ def build_native_platform(
             "expires_at": authorization.expires_at.timestamp(),
         },
     )
+    observation_provider = NativeObservationProvider(
+        api=seams.observer_api,  # type: ignore[arg-type]
+        records=records,
+        integrity_verifier=seams.integrity_verifier,
+    )
     return NativePlatformProviders(
         records=records,
         fixture_record=fixture_record,
@@ -1816,11 +1881,7 @@ def build_native_platform(
         activate=seams.foreground_provider.activate,  # type: ignore[attr-defined]
         foreground_hwnd=seams.foreground_provider.foreground_hwnd,  # type: ignore[attr-defined]
         event_source=NativeWindowsEventSource(api=seams.observer_api, activation=activation),  # type: ignore[arg-type]
-        observation_provider=NativeObservationProvider(
-            api=seams.observer_api,  # type: ignore[arg-type]
-            records=records,
-            integrity_verifier=seams.integrity_verifier,
-        ),
+        observation_provider=observation_provider,
         explorer_folder=seams.explorer_folder,
         worker=worker,
     )

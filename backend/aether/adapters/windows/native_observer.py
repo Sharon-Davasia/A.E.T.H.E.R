@@ -29,10 +29,17 @@ import contextlib
 import sys
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
+from aether.core.apps.launch_authority import (
+    IntegrityEvidence,
+    evidence_satisfies_method,
+    integrity_digest_of,
+)
+from aether.core.contracts.app_window import LaunchMethod, application_identity_key
 from aether.world_state.observer import ObserverUnavailable, WindowEvent, WindowEventKind
+from aether.world_state.privacy import ContextClassification
 
 EVENT_SYSTEM_FOREGROUND = 0x0003
 EVENT_OBJECT_CREATE = 0x8000
@@ -146,6 +153,8 @@ class Win32ObserverApi(Protocol):
     def get_process_name(self, pid: int) -> str | None: ...
 
     def get_process_image_path(self, pid: int) -> str | None: ...
+
+    def get_process_aumid(self, pid: int) -> str | None: ...
 
     def get_process_package_full_name(self, pid: int) -> str | None: ...
     def is_process_elevated(self, pid: int) -> bool | None: ...  # None = unknown
@@ -284,44 +293,32 @@ class NativeWindowsEventSource:
         self._emit(self._normalize(event_type, hwnd, pid))
 
     def _normalize(self, event_type: int, hwnd: int, pid: int) -> WindowEvent:
+        """Capture only the process-instance and privilege facts.
+
+        Attribution/integrity verification runs after this event has
+        entered the bounded observer consumer (or reconciliation
+        snapshot path), never in the native callback. In particular,
+        a process basename is not an application identity and is not
+        copied into the event as a fallback.
+        """
         kind = _EVENT_MAP.get(event_type, WindowEventKind.WINDOW_STATE_CHANGED)
         creation: str | None = None
-        name: str | None = None
         elevated: bool | None = None
         if pid:
             with contextlib.suppress(Exception):
                 creation = self._api.get_process_creation_time(pid)
             with contextlib.suppress(Exception):
-                name = self._api.get_process_name(pid)
-            with contextlib.suppress(Exception):
                 elevated = self._api.is_process_elevated(pid)
-        from aether.world_state.privacy import ContextClassification
-
-        # Authorization-grade identity is the full process image
-        # path, never a basename: two different executables sharing
-        # a filename must not be conflated.
-        image_path = None
-        if pid:
-            getter = getattr(self._api, "get_process_image_path", None)
-            if getter is not None:
-                with contextlib.suppress(Exception):
-                    image_path = getter(pid)
         return WindowEvent(
             kind=kind,
             hwnd=hwnd,
             pid=pid,
             process_creation_time=creation,
-            app_identity=image_path or name,
-            # Positive classification only from confirmed
-            # non-elevated inspection; unknown elevation stays
-            # UNKNOWN and therefore uncollectable (fail closed).
-            classification=(
-                ContextClassification.PERMITTED_METADATA
-                if elevated is False
-                else ContextClassification.UNKNOWN
-            ),
-            # None stays unknown: failed elevation inspection is
-            # never represented as confirmed non-elevated.
+            app_identity=None,
+            identity_method=None,
+            # Exact attribution is required before the composition
+            # boundary can positively classify metadata collection.
+            classification=ContextClassification.UNKNOWN,
             elevated=elevated,
             source="windows-winevent",
         )
@@ -640,14 +637,26 @@ def _live_package_matches(evidence: object, live_package_full_name: str | None) 
     return True
 
 
-class NativeObservationProvider:
-    """Independent launch-verification observation (A01).
+@dataclass(frozen=True, slots=True)
+class VerifiedProcessAttribution:
+    """One process identity verified by method, instance, session and integrity."""
 
-    Enumerates top-level windows/processes directly from Win32 —
-    deliberately separate from the launch adapter — and correlates
-    processes to registered applications by executable basename plus
-    integrity evidence. Used by ``LaunchVerifier``; never grants
-    authority by itself.
+    app_id: str
+    identity: str
+    launch_method: LaunchMethod
+    process_token: str
+    process_creation_time: str
+    integrity_sha256: str
+
+
+class NativeObservationProvider:
+    """Independent, method-aware native process observation (A01).
+
+    Executable records require an exact absolute image path; AppsFolder
+    records require the process's exact AUMID and live package evidence.
+    Both routes require unique registration, known creation/session identity,
+    and fresh method-appropriate integrity evidence. No basename, display-name,
+    or catalogue-only fallback can attribute a process.
     """
 
     def __init__(
@@ -658,129 +667,246 @@ class NativeObservationProvider:
         integrity_verifier: object,
     ) -> None:
         self._api = api
-        self._records = records
+        self._records = tuple(records)
         self._verifier = integrity_verifier
+        # Index both identity namespaces independently. Unsupported launch
+        # methods still count as claimants for ambiguity, but are never
+        # returned as an authorized attribution.
+        self._by_executable_path: dict[tuple[str, str], list[Any]] = {}
+        self._by_aumid: dict[tuple[str, str], list[Any]] = {}
+        for record in self._records:
+            identity = getattr(record, "executable_identity", None)
+            path_key = application_identity_key(LaunchMethod.APPROVED_EXECUTABLE, identity)
+            if path_key is not None:
+                self._by_executable_path.setdefault(path_key, []).append(record)
+            aumid_key = application_identity_key(LaunchMethod.APPS_FOLDER_ACTIVATION, identity)
+            if aumid_key is not None:
+                self._by_aumid.setdefault(aumid_key, []).append(record)
+
+    def _session_id(self, pid: int) -> int | None:
+        getter = getattr(self._api, "get_process_session_id", None)
+        if not callable(getter):
+            return None
+        try:
+            value = getter(pid)
+        except Exception:
+            return None
+        if not isinstance(value, int) or isinstance(value, bool):
+            return None
+        return value
+
+    def _fresh_integrity_evidence(self, record: Any) -> IntegrityEvidence | None:
+        verify = getattr(self._verifier, "verify", None)
+        if not callable(verify):
+            return None
+        try:
+            evidence = verify(record)
+        except Exception:
+            return None
+        if not isinstance(evidence, IntegrityEvidence):
+            return None
+        if evidence.location_digest != getattr(record, "location_digest", None):
+            return None
+        method = getattr(record, "launch_method", None)
+        if not isinstance(method, LaunchMethod) or not evidence_satisfies_method(evidence, method):
+            return None
+        return evidence
+
+    def _attribute_process(
+        self,
+        pid: int,
+        *,
+        own_session: int,
+        expected_creation_time: str | None = None,
+    ) -> VerifiedProcessAttribution | None:
+        if pid <= 0:
+            return None
+
+        image_path: str | None = None
+        image_getter = getattr(self._api, "get_process_image_path", None)
+        if callable(image_getter):
+            try:
+                observed_path = image_getter(pid)
+            except Exception:
+                observed_path = None
+            if isinstance(observed_path, str):
+                image_path = observed_path
+        path_key = application_identity_key(LaunchMethod.APPROVED_EXECUTABLE, image_path)
+        path_claimants = self._by_executable_path.get(path_key, []) if path_key else []
+        if len(path_claimants) > 1:
+            return None  # duplicate exact executable identity: ambiguous
+        path_record = path_claimants[0] if path_claimants else None
+
+        observed_aumid: str | None = None
+        aumid_getter = getattr(self._api, "get_process_aumid", None)
+        if callable(aumid_getter):
+            try:
+                value = aumid_getter(pid)
+            except Exception:
+                value = None
+            if isinstance(value, str):
+                observed_aumid = value
+        aumid_key = application_identity_key(LaunchMethod.APPS_FOLDER_ACTIVATION, observed_aumid)
+        aumid_claimants = self._by_aumid.get(aumid_key, []) if aumid_key else []
+        if len(aumid_claimants) > 1:
+            return None  # duplicate exact AUMID identity: ambiguous
+        aumid_record = aumid_claimants[0] if aumid_claimants else None
+
+        if path_record is not None and aumid_record is not None and path_record is not aumid_record:
+            return None  # independent exact identity routes disagree
+        if aumid_record is not None:
+            if (
+                getattr(aumid_record, "launch_method", None)
+                is not LaunchMethod.APPS_FOLDER_ACTIVATION
+            ):
+                return None  # a matching but unsupported record cannot authorize
+            record = aumid_record
+            identity = observed_aumid
+            launch_method = LaunchMethod.APPS_FOLDER_ACTIVATION
+        elif (
+            path_record is not None
+            and getattr(path_record, "launch_method", None) is LaunchMethod.APPROVED_EXECUTABLE
+        ):
+            record = path_record
+            identity = image_path
+            launch_method = LaunchMethod.APPROVED_EXECUTABLE
+        else:
+            return None  # unknown, unsupported or inaccessible identity
+        if not identity or application_identity_key(launch_method, identity) is None:
+            return None
+
+        creation_getter = getattr(self._api, "get_process_creation_time", None)
+        if not callable(creation_getter):
+            return None
+        try:
+            creation = creation_getter(pid)
+        except Exception:
+            return None
+        if not isinstance(creation, str) or not creation:
+            return None
+        if expected_creation_time is not None and creation != expected_creation_time:
+            return None  # PID changed between event capture and attribution
+
+        session = self._session_id(pid)
+        if session is None or session != own_session:
+            return None  # unknown or foreign session: deny identity
+
+        evidence = self._fresh_integrity_evidence(record)
+        if evidence is None:
+            return None
+        if launch_method is LaunchMethod.APPS_FOLDER_ACTIVATION:
+            full_name_getter = getattr(self._api, "get_process_package_full_name", None)
+            if not callable(full_name_getter):
+                return None
+            try:
+                live_package_full_name = full_name_getter(pid)
+            except Exception:
+                return None
+            if not isinstance(live_package_full_name, str) or not _live_package_matches(
+                evidence, live_package_full_name
+            ):
+                return None  # live package/version is absent or disagrees
+
+        return VerifiedProcessAttribution(
+            app_id=str(getattr(record, "app_id", "")),
+            identity=identity,
+            launch_method=launch_method,
+            process_token=f"{pid}:{creation}",
+            process_creation_time=creation,
+            integrity_sha256=integrity_digest_of(evidence),
+        )
+
+    def attribute_process(
+        self, pid: int, *, expected_creation_time: str | None = None
+    ) -> VerifiedProcessAttribution | None:
+        """Resolve one process using the same policy as full observation."""
+        import os
+
+        own_session = self._session_id(os.getpid())
+        if own_session is None:
+            return None
+        return self._attribute_process(
+            pid,
+            own_session=own_session,
+            expected_creation_time=expected_creation_time,
+        )
+
+    def attribute_event(self, event: WindowEvent) -> WindowEvent:
+        """Return a native event with verified identity or fail-closed unknown.
+
+        This is called by the bounded observer consumer/snapshot path, not the
+        WinEvent callback. Caller-supplied identity fields are always cleared
+        before verification, so an event basename or display label cannot
+        survive as an authorization claim.
+        """
+        unknown = replace(
+            event,
+            app_identity=None,
+            identity_method=None,
+            classification=ContextClassification.UNKNOWN,
+        )
+        if event.kind in (
+            WindowEventKind.WINDOW_DESTROYED,
+            WindowEventKind.PROCESS_EXITED,
+            WindowEventKind.RECONCILIATION_REQUIRED,
+        ):
+            return unknown
+        if event.elevated is not False or not event.process_creation_time:
+            return unknown  # positive non-elevated classification is required
+        attribution = self.attribute_process(
+            event.pid, expected_creation_time=event.process_creation_time
+        )
+        if attribution is None:
+            return unknown
+        return replace(
+            unknown,
+            app_identity=attribution.identity,
+            identity_method=attribution.launch_method,
+            classification=ContextClassification.PERMITTED_METADATA,
+        )
 
     def observe(self):  # type: ignore[no-untyped-def]
-        """Attribute windows/processes only on verified identity.
-
-        A process is attributed to a registered application only
-        when its *full* observed image path equals the registered
-        executable identity, its creation time is known, it runs in
-        this session, exactly one registered application claims that
-        identity (ambiguity denies), and trusted integrity evidence
-        for the registered executable exists. A different executable
-        sharing a basename is never attributed.
-        """
+        """Return only processes/windows passing the same verified attribution."""
         import os
-        from pathlib import PureWindowsPath
 
-        from aether.core.apps.launch_authority import integrity_digest_of
         from aether.core.apps.verification import (
             ObservedProcess,
             ObservedWindow,
             PlatformObservation,
         )
 
-        def _key(value: object) -> str:
-            return PureWindowsPath(str(value or "")).as_posix().casefold()
-
-        from aether.core.contracts.app_window import LaunchMethod
-
-        by_identity: dict[str, list] = {}  # type: ignore[type-arg]
-        by_aumid: dict[str, list] = {}  # type: ignore[type-arg]
-        for record in self._records:
-            identity = getattr(record, "executable_identity", None)
-            if not identity:
-                continue
-            if getattr(record, "launch_method", None) is LaunchMethod.APPS_FOLDER_ACTIVATION:
-                # Packaged identity is an AUMID, not a filesystem
-                # path: it can only be attributed through the
-                # process's own application user model id.
-                by_aumid.setdefault(_key(identity), []).append(record)
-            else:
-                by_identity.setdefault(_key(identity), []).append(record)
-        own_session = None
-        with contextlib.suppress(Exception):
-            own_session = self._api.get_process_session_id(os.getpid())
+        own_session = self._session_id(os.getpid())
         if own_session is None:
-            # Unknown own-session identity: no process identity can
-            # be verified, so the observation is incomplete and
-            # empty (fail closed, as in observe_fixture).
             return PlatformObservation(processes=(), windows=(), complete=False)
-        processes: dict[str, ObservedProcess] = {}
-        windows = []
         try:
             enumerated = self._api.enumerate_windows()
         except Exception:
             return PlatformObservation(processes=(), windows=(), complete=False)
+
+        processes: dict[str, ObservedProcess] = {}
+        windows: list[ObservedWindow] = []
         for hwnd, pid in enumerated:
-            image_getter = getattr(self._api, "get_process_image_path", None)
-            image_path = image_getter(pid) if image_getter is not None else None
-            matches = by_identity.get(_key(image_path), []) if image_path else []
-            if len(matches) > 1:
-                continue  # ambiguous executable identity: deny attribution
-            record = matches[0] if matches else None
-            # Method-aware packaged attribution: the process's exact
-            # AUMID (platform-reported) against packaged records. If
-            # both identity routes resolve and disagree, attribution
-            # is ambiguous and denied; basename/display-name matching
-            # is never used.
-            aumid_getter = getattr(self._api, "get_process_aumid", None)
-            if aumid_getter is not None:
-                observed_aumid = None
-                with contextlib.suppress(Exception):
-                    observed_aumid = aumid_getter(pid)
-                if observed_aumid:
-                    claimants = by_aumid.get(_key(observed_aumid), [])
-                    if len(claimants) > 1:
-                        continue  # ambiguous packaged identity
-                    if claimants:
-                        if record is not None and claimants[0] is not record:
-                            continue  # identity disagreement: ambiguous
-                        record = claimants[0]
-            if record is None:
-                continue  # unknown or inaccessible identity: deny attribution
-            creation = self._api.get_process_creation_time(pid)
-            if not creation:
-                continue  # creation identity unknown: deny
-            session = None
-            with contextlib.suppress(Exception):
-                session = self._api.get_process_session_id(pid)
-            if session is None or session != own_session:
-                continue  # unknown or foreign session: deny identity
-            # Live packaged identity (R1): a process attributed to a
-            # packaged record must independently prove its exact
-            # running package identity (GetPackageFullName class);
-            # the registered catalogue alone never verifies a live
-            # process.
-            live_package_full_name: str | None = None
-            packaged = getattr(record, "launch_method", None) is LaunchMethod.APPS_FOLDER_ACTIVATION
-            if packaged:
-                full_name_getter = getattr(self._api, "get_process_package_full_name", None)
-                if full_name_getter is not None:
-                    with contextlib.suppress(Exception):
-                        live_package_full_name = full_name_getter(pid)
-                if not live_package_full_name:
-                    continue  # live package identity unavailable: deny
-            token = f"{pid}:{creation}"
-            if token not in processes:
-                evidence = self._verifier.verify(record)  # type: ignore[attr-defined]
-                if evidence is None:
-                    continue  # no trusted evidence: deny
-                if packaged and not _live_package_matches(evidence, live_package_full_name):
-                    continue  # running package != authorized package: deny
-                processes[token] = ObservedProcess(
-                    process_token=token,
-                    app_id=record.app_id,
-                    integrity_sha256=integrity_digest_of(evidence),
+            attribution = self._attribute_process(pid, own_session=own_session)
+            if attribution is None:
+                continue
+            existing = processes.get(attribution.process_token)
+            if existing is not None and (
+                existing.app_id != attribution.app_id
+                or existing.integrity_sha256 != attribution.integrity_sha256
+            ):
+                continue  # process identity changed across windows: ambiguous
+            if existing is None:
+                processes[attribution.process_token] = ObservedProcess(
+                    process_token=attribution.process_token,
+                    app_id=attribution.app_id,
+                    integrity_sha256=attribution.integrity_sha256,
                     started_after_attempt=True,
                 )
             windows.append(
                 ObservedWindow(
                     window_token=f"hwnd:{hwnd}",
-                    process_token=token,
-                    app_id=record.app_id,
+                    process_token=attribution.process_token,
+                    app_id=attribution.app_id,
                 )
             )
         return PlatformObservation(
@@ -788,29 +914,20 @@ class NativeObservationProvider:
         )
 
     def observe_fixture(self, fixture=None, process_token=None, hwnd=None, *, app_id=None):  # type: ignore[no-untyped-def]
-        """Fixture-only live observation for fixture verification.
+        """Fixture-only live observation for the exact approved executable.
 
-        Unlike ``observe()`` (the broad launch-verification
-        enumeration), this returns only the exact fixture process /
-        window instance requested. The fixture executable identity
-        must be claimed by exactly one registered record, the live
-        process image path must equal that full identity, creation
-        time and session must be known and current, and trusted
-        integrity evidence must exist. Any ambiguity, inaccessibility
-        or mismatch yields no fixture process (denial upstream).
+        This returns only the requested fixture process/window instance. The
+        record must use the approved executable method and its full absolute
+        image path must have one unique claimant. Creation/session identity and
+        fresh method-appropriate integrity evidence are mandatory.
         """
         import os
-        from pathlib import PureWindowsPath
 
-        from aether.core.apps.launch_authority import integrity_digest_of
         from aether.core.apps.verification import (
             ObservedProcess,
             ObservedWindow,
             PlatformObservation,
         )
-
-        def _key(value: object) -> str:
-            return PureWindowsPath(str(value or "")).as_posix().casefold()
 
         record = None
         if (
@@ -827,26 +944,31 @@ class NativeObservationProvider:
             if len(matches) != 1:
                 return PlatformObservation(processes=(), windows=(), complete=False)
             record = matches[0]
+
         identity = getattr(record, "executable_identity", None)
-        if not identity:
+        identity_key = application_identity_key(LaunchMethod.APPROVED_EXECUTABLE, identity)
+        if (
+            getattr(record, "launch_method", None) is not LaunchMethod.APPROVED_EXECUTABLE
+            or identity_key is None
+        ):
             return PlatformObservation(processes=(), windows=(), complete=False)
         claimants = [
             r
             for r in self._records
-            if _key(getattr(r, "executable_identity", None)) == _key(identity)
+            if application_identity_key(
+                LaunchMethod.APPROVED_EXECUTABLE, getattr(r, "executable_identity", None)
+            )
+            == identity_key
         ]
         if len(claimants) != 1 or getattr(claimants[0], "app_id", None) != record.app_id:
             return PlatformObservation(processes=(), windows=(), complete=False)
-        evidence = self._verifier.verify(record)  # type: ignore[attr-defined]
+        evidence = self._fresh_integrity_evidence(record)
         if evidence is None:
             return PlatformObservation(processes=(), windows=(), complete=False)
         digest = integrity_digest_of(evidence)
-        own_session = None
-        with contextlib.suppress(Exception):
-            own_session = self._api.get_process_session_id(os.getpid())
+
+        own_session = self._session_id(os.getpid())
         if own_session is None:
-            # Unknown own session: no fixture identity can be
-            # verified, so the observation is incomplete and empty.
             return PlatformObservation(processes=(), windows=(), complete=False)
         target_pid: int | None = None
         if process_token is not None:
@@ -858,28 +980,41 @@ class NativeObservationProvider:
             enumerated = self._api.enumerate_windows()
         except Exception:
             return PlatformObservation(processes=(), windows=(), complete=False)
+
         processes: dict[str, ObservedProcess] = {}
-        windows = []
+        windows: list[ObservedWindow] = []
         for found_hwnd, pid in enumerated:
             if hwnd is not None and found_hwnd != hwnd:
                 continue
             if target_pid is not None and pid != target_pid:
                 continue
             image_getter = getattr(self._api, "get_process_image_path", None)
-            image_path = image_getter(pid) if image_getter is not None else None
-            if not image_path or _key(image_path) != _key(identity):
+            if not callable(image_getter):
                 continue
-            creation = self._api.get_process_creation_time(pid)
-            if not creation:
+            try:
+                image_path = image_getter(pid)
+            except Exception:
+                continue
+            if (
+                application_identity_key(LaunchMethod.APPROVED_EXECUTABLE, image_path)
+                != identity_key
+            ):
+                continue
+            creation_getter = getattr(self._api, "get_process_creation_time", None)
+            if not callable(creation_getter):
+                continue
+            try:
+                creation = creation_getter(pid)
+            except Exception:
+                continue
+            if not isinstance(creation, str) or not creation:
                 continue
             token = f"{pid}:{creation}"
             if process_token is not None and token != process_token:
                 continue
-            session = None
-            with contextlib.suppress(Exception):
-                session = self._api.get_process_session_id(pid)
+            session = self._session_id(pid)
             if session is None or session != own_session:
-                continue  # unknown or foreign session: deny identity
+                continue
             if token not in processes:
                 processes[token] = ObservedProcess(
                     process_token=token,

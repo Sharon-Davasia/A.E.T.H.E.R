@@ -186,16 +186,22 @@ not retry in the same run.
 ## Stage B — explicit unresolved acceptance blockers
 
 Stage A success closes none of these. They remain blockers for any
-future Stage B decision:
+future Stage B decision. The cross-platform fake seam now denies
+health for queued/in-flight consumer work, compares callback,
+enqueue, and acknowledgement watermarks, and conservatively records
+takeover for a stamped signal received before startup generation
+binding. Those regressions do not establish native Windows coverage.
 
-- Consumer-in-flight activity can remain unresolved while
-  `healthy()` returns true.
-- Input counters may contain activity not yet enqueued or
-  acknowledged by the consumer.
-- Native signals may be rejected during the monitor
-  startup-generation binding interval.
-- Silent low-level hook removal remains undetectable by the
-  existing health predicate.
+- Production `NativeActivitySource.start()` is fail-closed while
+  native hook coverage cannot be independently verified; controlled
+  Stage B operations therefore remain unavailable.
+- Actual native callback-to-consumer acknowledgement has not been
+  verified with physical input on Windows.
+- Native signals and startup-generation binding have not been
+  validated in a Windows runtime, even though the unbound interval
+  now fails closed in deterministic tests.
+- Silent low-level hook removal remains undetectable by the existing
+  Win32 hook API/health surface.
 - Repeated health checks cannot establish coverage that the
   underlying mechanism cannot observe.
 

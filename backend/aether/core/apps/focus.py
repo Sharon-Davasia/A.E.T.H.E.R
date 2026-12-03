@@ -56,10 +56,10 @@ class ActivitySignal:
     at: datetime
     # Monitoring-cycle generation (N3-R): signals stamped by an
     # activity source with the generation of the monitoring cycle
-    # that produced them. 0 means unbound (test fakes); a coordinator
-    # with an expected generation ignores any other generation, so
-    # pending signals from an earlier operation can never authorize
-    # or contaminate a later one.
+    # that produced them. 0 means unbound (test fakes). A mismatched
+    # nonzero signal is ignored after a generation is bound; while an
+    # operation is active but startup has not bound its generation,
+    # it conservatively records takeover rather than losing evidence.
     generation: int = 0
 
 
@@ -260,21 +260,21 @@ class FocusCoordinator:
         it marks the active operation, conservatively.
         """
         with self._lock:
-            # Generation binding: a signal stamped by a monitoring
-            # cycle other than the currently expected one is stale
-            # evidence from an earlier operation - it is ignored, so
-            # it can neither authorize nor contaminate this one.
-            signal_generation = getattr(signal, "generation", 0)
-            if signal_generation and (
-                not self._expected_activity_generation
-                or signal_generation != self._expected_activity_generation
-            ):
-                # A generation-stamped (native) signal is only ever
-                # evidence for the monitoring cycle currently bound
-                # to an operation. Unbound or stale generations are
-                # rejected outright (N3-R2 C1).
-                return
             active = self._active_operation_window
+            # A signal from a different already-bound cycle is stale
+            # and cannot contaminate this operation. During startup,
+            # however, the operation target exists before composition
+            # can bind the new monitoring generation. Any stamped
+            # signal in that unbound interval is conservatively treated
+            # as takeover for the active target rather than dropped.
+            # This may deny on stale startup evidence, but can never
+            # authorize after losing an input event.
+            signal_generation = getattr(signal, "generation", 0)
+            expected_generation = self._expected_activity_generation
+            if signal_generation and signal_generation != expected_generation:
+                if expected_generation == 0 and active is not None:
+                    self._takeover_windows.add(active)
+                return
             if signal.kind == "foreground_changed":
                 if (active is not None and signal.window_id != active) or (
                     signal.window_id is None and active is not None

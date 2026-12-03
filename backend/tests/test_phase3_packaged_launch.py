@@ -74,6 +74,33 @@ class _QueryApi:
         return list(self._apps) if self._apps is not None else None
 
 
+def test_application_identity_keys_are_method_scoped_and_strict() -> None:
+    from aether.core.contracts.app_window import application_identity_key
+
+    windows_path = r"C:\\Apps\\Notes.exe"
+    assert application_identity_key(LaunchMethod.APPROVED_EXECUTABLE, windows_path) == (
+        application_identity_key(LaunchMethod.APPROVED_EXECUTABLE, "c:/apps/notes.EXE")
+    )
+    assert application_identity_key(LaunchMethod.APPROVED_EXECUTABLE, windows_path) != (
+        application_identity_key(LaunchMethod.APPS_FOLDER_ACTIVATION, windows_path)
+    )
+    assert application_identity_key(LaunchMethod.APPS_FOLDER_ACTIVATION, AUMID) is not None
+    assert application_identity_key(LaunchMethod.APPROVED_EXECUTABLE, AUMID) is None
+    for invalid in (
+        "",
+        "relative\\Notes.exe",
+        "C:relative\\Notes.exe",
+        " C:\\Apps\\Notes.exe",
+        "Family!",
+        "!App",
+        "Family!App!Other",
+        "Family!App/Other",
+        "Family!App With Space",
+    ):
+        assert application_identity_key(LaunchMethod.APPROVED_EXECUTABLE, invalid) is None
+        assert application_identity_key(LaunchMethod.APPS_FOLDER_ACTIVATION, invalid) is None
+
+
 def test_package_identity_requires_exact_unambiguous_aumid() -> None:
     assert _aumid_parts(AUMID) == ("Synthetic.Notes_8wekyb3d8bbwe", "App")
     for malformed in ("", "no-separator", "!App", "Family!", "a!b!c", "a\x00b!c", 42, None):
@@ -367,8 +394,12 @@ def test_packaged_launch_refused_without_package_evidence(tmp_path: Path) -> Non
 def test_observation_packaged_attribution_rules() -> None:
     """Method-aware observation: exact AUMID only, ambiguity denied,
     image-path disagreement denied."""
+    from dataclasses import replace
+
     from aether.adapters.windows.native_observer import NativeObservationProvider
     from aether.core.apps.launch_authority import IntegrityEvidence
+    from aether.world_state.observer import WindowEvent, WindowEventKind
+    from aether.world_state.privacy import ContextClassification
 
     def record(name: str, aumid: str) -> ApplicationRecord:
         now = datetime.now(UTC)
@@ -504,6 +535,38 @@ def test_observation_packaged_attribution_rules() -> None:
         api=_ForeignSession(), records=[one], integrity_verifier=_VerifierOk()
     )
     assert foreign.observe().processes == ()
+
+    # Incremental native events use the same verifier and overwrite
+    # any caller-supplied identity/method with the exact live AUMID.
+    candidate = WindowEvent(
+        kind=WindowEventKind.FOREGROUND_CHANGED,
+        hwnd=11,
+        pid=501,
+        process_creation_time="creation-1",
+        app_identity=HOST_IMAGE,
+        identity_method=LaunchMethod.APPROVED_EXECUTABLE,
+        classification=ContextClassification.UNKNOWN,
+        elevated=False,
+        source="windows-winevent",
+    )
+    attributed = provider.attribute_event(candidate)
+    assert attributed.app_identity == AUMID
+    assert attributed.identity_method is LaunchMethod.APPS_FOLDER_ACTIVATION
+    assert attributed.classification is ContextClassification.PERMITTED_METADATA
+
+    # Missing/stale process evidence, elevation uncertainty, ambiguous
+    # registrations, and a live package mismatch all stay unattributed.
+    for rejected in (
+        provider.attribute_event(replace(candidate, process_creation_time="recycled")),
+        provider.attribute_event(replace(candidate, elevated=None)),
+        ambiguous.attribute_event(candidate),
+        mismatched.attribute_event(candidate),
+        unattributed.attribute_event(candidate),
+        foreign.attribute_event(candidate),
+    ):
+        assert rejected.app_identity is None
+        assert rejected.identity_method is None
+        assert rejected.classification is ContextClassification.UNKNOWN
 
 
 def test_artifact_requires_unambiguous_identity_selection() -> None:

@@ -15,7 +15,6 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
 
 from aether.adapters.windows.discovery import (
     DiscoveredAppCandidate,
@@ -26,9 +25,9 @@ from aether.core.apps.launch_authority import FakeIntegrityVerifier, IntegrityEv
 from aether.core.contracts.app_window import location_identity_digest
 
 FAKE_NOTEPAD_EXE = "C:\\Windows\\notepad.exe"
-_FIXTURE_EXE = str(
-    Path(__file__).resolve().parents[4] / "tools" / "windows-fixture" / "AETHERFixture.exe"
-)
+# A stable simulated Windows image path. Using the Linux checkout path
+# here would not exercise Windows-path identity validation in fake seams.
+_FIXTURE_EXE = r"C:\AETHER\tools\windows-fixture\AETHERFixture.exe"
 
 
 @dataclass
@@ -226,6 +225,7 @@ def build_fake_seams() -> NativePlatformSeams:
         activity_factory=lambda emit_to: FakeActivitySource(emit_to=emit_to),
         foreground_provider=_FakeForegroundProvider(state),
         explorer_folder=lambda: None,
+        fixture_executable_identity=_FIXTURE_EXE,
         worker_command=default_worker_command(simulated=True),
         pywinauto_module=_FakePywinautoModule(state),
     )

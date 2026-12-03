@@ -78,6 +78,33 @@ def test_missing_process_identity_is_stale_not_authorization_grade() -> None:
     assert observation.availability == "stale" and observation.evidence_strength <= 0.4
 
 
+def test_unattributed_foreground_clears_stale_foreground() -> None:
+    state = InMemoryWorldState(policy=_policy())
+    state.handle_event(
+        _event(
+            WindowEventKind.FOREGROUND_CHANGED,
+            hwnd=1,
+            process_creation_time="t1",
+        ),
+        now=NOW,
+    )
+    assert state.foreground(now=NOW) is not None
+
+    # The new foreground is a real focus change, but its process could
+    # not be attributed. Do not keep exposing the old window as current.
+    state.handle_event(
+        WindowEvent(
+            kind=WindowEventKind.FOREGROUND_CHANGED,
+            hwnd=2,
+            pid=11,
+            app_identity=None,
+            classification=ContextClassification.UNKNOWN,
+        ),
+        now=NOW,
+    )
+    assert state.foreground(now=NOW) is None
+
+
 def test_foreground_replaced_by_excluded_window_clears_active() -> None:
     state = InMemoryWorldState(policy=_policy())
     state.handle_event(
@@ -263,6 +290,56 @@ def _authority_world():  # type: ignore[no-untyped-def]
 
     authority = AppWindowResourceAuthority()
     return InMemoryWorldState(policy=_policy(), authority=authority), authority
+
+
+def test_world_state_maps_aumid_only_in_matching_launch_namespace() -> None:
+    from aether.core.contracts.app_window import (
+        LaunchMethod,
+        application_identity_key,
+        registration_app_id,
+    )
+    from aether.core.resources.app_window_authority import AppWindowResourceAuthority
+
+    aumid = "Synthetic.Notes_8wekyb3d8bbwe!App"
+    app_id = registration_app_id(
+        display_name="Notes",
+        executable_identity=aumid,
+        launch_method=LaunchMethod.APPS_FOLDER_ACTIVATION,
+    )
+    key = application_identity_key(LaunchMethod.APPS_FOLDER_ACTIVATION, aumid)
+    assert key is not None
+    authority = AppWindowResourceAuthority()
+    state = InMemoryWorldState(
+        policy=_policy(),
+        authority=authority,
+        app_id_by_identity={key: app_id},
+    )
+
+    for hwnd, method in (
+        (1, LaunchMethod.APPS_FOLDER_ACTIVATION),
+        (2, LaunchMethod.APPROVED_EXECUTABLE),
+    ):
+        state.handle_event(
+            WindowEvent(
+                kind=WindowEventKind.WINDOW_CREATED,
+                hwnd=hwnd,
+                pid=hwnd + 10,
+                process_creation_time=f"creation-{hwnd}",
+                app_identity=aumid,
+                identity_method=method,
+                classification=ContextClassification.PERMITTED_METADATA,
+                elevated=False,
+            ),
+            now=NOW,
+        )
+
+    bindings = {
+        authority.resolve_window(item.resource_id).hwnd: authority.resolve_window(item.resource_id)
+        for item in state.current(now=NOW)
+        if item.resource_id is not None
+    }
+    assert bindings[1].app_resource_id == app_id
+    assert bindings[2].app_resource_id is None  # method tags cannot be crossed
 
 
 def test_snapshot_publication_is_atomic_and_drops_refs() -> None:

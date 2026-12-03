@@ -22,6 +22,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from aether.core.contracts.app_window import application_identity_key
 from aether.core.contracts.resource import DataClass, Provenance
 from aether.core.contracts.world_state import WorldStateObservation
 from aether.world_state.observer import GenerationClock, WindowEvent, WindowEventKind
@@ -57,9 +58,10 @@ class InMemoryWorldState:
     max_windows: int = DEFAULT_MAX_WINDOWS
     generation_clock: GenerationClock | None = None
     authority: object | None = None  # AppWindowResourceAuthority (avoid cycle)
-    # Process-identity (full executable image path, normalized) ->
-    # app_id. Basename matches are never authorization-grade.
-    app_id_by_identity: dict[str, str] | None = None
+    # Method-scoped exact process identity key -> app_id. Executable
+    # paths and AppsFolder AUMIDs occupy separate namespaces; unknown,
+    # ambiguous, basename-only, and unsupported identities have no key.
+    app_id_by_identity: dict[tuple[str, str], str] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
     _windows: dict[int, _WindowEntry] = field(default_factory=dict, init=False)
     _foreground_hwnd: int | None = field(default=None, init=False)
@@ -154,14 +156,10 @@ class InMemoryWorldState:
         # not merely its process: process token + instance generation.
         version_token = f"{entry.process_token}#{instance_generation}"
         app_resource_id = None
-        if self.app_id_by_identity and event.app_identity:
-            from pathlib import PureWindowsPath
-
-            # Exact full-path identity only: an executable with the
-            # same basename in another location is a different app.
-            app_resource_id = self.app_id_by_identity.get(
-                PureWindowsPath(event.app_identity).as_posix().casefold()
-            )
+        if self.app_id_by_identity and event.app_identity and event.identity_method is not None:
+            identity_key = application_identity_key(event.identity_method, event.app_identity)
+            if identity_key is not None:
+                app_resource_id = self.app_id_by_identity.get(identity_key)
         ref = self.authority.register_window(
             hwnd=event.hwnd,
             process_token=entry.process_token,
@@ -287,16 +285,6 @@ class InMemoryWorldState:
                 return
 
             is_foreground = event.kind is WindowEventKind.FOREGROUND_CHANGED
-            classification = classify_context(
-                event.app_identity,
-                adapter_classification=event.classification,
-                elevated=event.elevated,
-            )
-            if is_foreground and classification is ContextClassification.PROHIBITED_SENSITIVE:
-                # Focus moved to an excluded/inaccessible app: the
-                # previously active foreground is no longer current.
-                self._foreground_hwnd = None
-                return
             if not collect_permitted(
                 self.policy,
                 app_identity=event.app_identity,
@@ -304,6 +292,12 @@ class InMemoryWorldState:
                 elevated=event.elevated,
                 is_foreground=is_foreground,
             ):
+                # An unattributed/excluded foreground is still a real
+                # focus change. Never leave the previously observed
+                # window exposed as current when the new foreground
+                # cannot be safely collected.
+                if is_foreground:
+                    self._foreground_hwnd = None
                 # No longer collectable: a retained window for this
                 # HWND loses its authorization-grade reference too.
                 if event.hwnd in self._windows:

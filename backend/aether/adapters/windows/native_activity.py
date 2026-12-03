@@ -19,26 +19,28 @@ N3 input-safety contract (after the b89ce6d campaign freeze):
   increment as bookkeeping. No authority lookup, foreground query,
   database, IPC, filesystem, waiting or logging happens inside an
   input callback, and callback failures can never alter, delay or
-  consume the user's input event. Foreground identity resolution
-  happens later, on the hook thread's pump tick.
+  consume the user's input event. Pump ticks only enqueue a
+  content-free marker; foreground identity resolution and signal
+  emission happen on the separate bounded consumer thread.
 - All Win32 signatures are declared pointer-width (HHOOK/HWND/
   LRESULT/WPARAM/LPARAM), verified against the official Windows
   documentation for LowLevelMouseProc / LowLevelKeyboardProc /
   CallNextHookEx.
 - Lifecycle: the owning thread initializes its message queue before
   startup is acknowledged; partial installation rolls back every
-  installed hook on the owning thread; ``healthy()`` requires the
-  full monitoring coverage (both WinEvent hooks AND both low-level
-  hooks, live thread, ready queue); ``stop()`` is bounded and
-  retains the thread reference when termination cannot be
-  confirmed, so no duplicate monitoring instance can start over an
-  unresolved one. Diagnostics are bounded and content-free.
+  installed hook on the owning thread; the test seam's ``healthy()``
+  checks lifecycle, queue, in-flight consumer, and input acknowledgement
+  state. It is not proof of native hook coverage. Silent low-level hook
+  removal is not observable through this API, so native activity startup
+  is disabled until an independently verifiable coverage mechanism exists.
+  ``stop()`` retains thread/handle references when cleanup is unconfirmed.
+  Diagnostics are bounded and content-free.
 
-On any non-Windows platform, or without trusted activation,
-construction raises. ``FakeActivitySource`` serves tests; fake
-evidence is never native evidence. The precise native mechanism of
-the b89ce6d freeze remains unconfirmed; this module removes the
-identified unsafe conditions without claiming a reproduced cause.
+On non-Windows platforms, or without trusted activation, construction
+raises. ``FakeActivitySource`` and ``for_testing()`` serve tests only;
+fake evidence is never native evidence. The precise native mechanism
+of the b89ce6d freeze remains unconfirmed, and repeated health checks
+cannot establish unobservable native input coverage.
 """
 
 from __future__ import annotations
@@ -232,6 +234,7 @@ class NativeActivitySource:
         emit_to: Callable[[ActivitySignal], None],
         resolve_window_id: Callable[[int], str | None] | None = None,
         api: ActivityWin32Api | None = None,
+        _test_only: bool = False,
     ) -> None:
         if activation is None or (api is None and sys.platform != "win32"):
             raise NativeActivityDisabled(
@@ -245,7 +248,17 @@ class NativeActivitySource:
         # focus coordinator treats conservatively.
         self._resolve_window_id = resolve_window_id
         self._api: ActivityWin32Api | None = api
+        # Only for_testing() may exercise the hook lifecycle. Native
+        # low-level-hook coverage cannot currently be independently
+        # verified, so production startup fails closed before installing.
+        self._test_only = _test_only
         self._lock = threading.Lock()
+        # Serializes queue ownership transitions with health snapshots so
+        # a just-dequeued event cannot disappear between qsize() and the
+        # consumer-in-flight watermark. The low-level input callback never
+        # takes this lock; it only increments its O(1) counter.
+        self._work_lock = threading.Lock()
+        self._events_ready = threading.Event()
         self._stop = threading.Event()
         self._consumer_stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -258,6 +271,7 @@ class NativeActivitySource:
         self._callback_failures = 0
         self._input_events = 0
         self._emitted_events = 0
+        self._acknowledged_input_events = 0
         self._foreground_window_id: str | None = None
         self._lifecycle_error: str | None = None
         # N3-R1: all authority resolution and signal emission happen
@@ -265,7 +279,7 @@ class NativeActivitySource:
         # thread only enqueues content-free (kind, hwnd) items and
         # increments the input counter - no lookups, locks that can
         # block on authority state, IPC, storage or logging.
-        self._events: queue.Queue[tuple[str, int, int]] = queue.Queue(maxsize=256)
+        self._events: queue.Queue[tuple[str, int, int, int]] = queue.Queue(maxsize=256)
         self._generation = 0
         self._overflowed = False
         self._dropped_events = 0
@@ -273,6 +287,7 @@ class NativeActivitySource:
         self._consumer_failed = False
         self._last_pump_tick: float = 0.0
         self._consumer_busy_since: float = 0.0
+        self._consumer_in_flight = False
 
     @property
     def monitoring_generation(self) -> int:
@@ -293,6 +308,7 @@ class NativeActivitySource:
             emit_to=emit_to,
             resolve_window_id=resolve_window_id,
             api=api,
+            _test_only=True,
         )
 
     def bind_window_id_resolver(self, resolver: Callable[[int], str | None]) -> None:
@@ -314,17 +330,22 @@ class NativeActivitySource:
             return resolver(hwnd)
         return None
 
-    def _enqueue(self, kind: str, hwnd: int) -> None:
+    def _enqueue(self, kind: str, hwnd: int, input_sequence: int = 0) -> bool:
         """Bounded, non-blocking handoff from the hook thread.
 
-        On overflow the event is dropped and the overflow is
-        latched: health() then denies automation (unknown coverage
-        fails closed for AETHER, never for the user's input)."""
-        try:
-            self._events.put_nowait((kind, hwnd, self._generation))
-        except queue.Full:
-            self._overflowed = True
-            self._dropped_events += 1
+        On overflow the event is dropped and the overflow is latched.
+        Input markers carry the last callback counter they represent so
+        health can require callback -> enqueue -> consumer acknowledgement.
+        """
+        with self._work_lock:
+            try:
+                self._events.put_nowait((kind, hwnd, self._generation, input_sequence))
+            except queue.Full:
+                self._overflowed = True
+                self._dropped_events += 1
+                return False
+            self._events_ready.set()
+            return True
 
     def _on_foreground_event(self, hwnd: int) -> None:
         self._enqueue("foreground", hwnd)
@@ -344,22 +365,44 @@ class NativeActivitySource:
 
         No foreground query, no authority resolution, no emission
         happens here; the consumer thread does that work. At most
-        one input item per tick regardless of event volume."""
-        self._last_pump_tick = time.monotonic()
-        if self._emitted_events == self._input_events:
+        one input item per tick regardless of event volume. The emitted
+        watermark advances only after the bounded queue accepts the item.
+        """
+        with self._work_lock:
+            self._last_pump_tick = time.monotonic()
+            input_sequence = self._input_events
+            emitted_sequence = self._emitted_events
+        if emitted_sequence == input_sequence:
             return
-        self._emitted_events = self._input_events
-        self._enqueue("input", 0)
+        if self._enqueue("input", 0, input_sequence):
+            with self._work_lock:
+                self._emitted_events = max(self._emitted_events, input_sequence)
 
     # -- consumer thread: resolution + emission, bounded -----------------
 
     def _consume(self) -> None:
         while not self._consumer_stop.is_set():
-            try:
-                kind, hwnd, generation = self._events.get(timeout=0.05)
-            except queue.Empty:
+            # Dequeue and publish the in-flight marker under the same
+            # lock used by enqueue and health snapshots. There is no
+            # interval where qsize is zero but this item is unclaimed.
+            with self._work_lock:
+                try:
+                    item = self._events.get_nowait()
+                except queue.Empty:
+                    self._events_ready.clear()
+                    item = None
+                else:
+                    self._consumer_busy_since = time.monotonic()
+                    self._consumer_in_flight = True
+                    if self._events.empty():
+                        self._events_ready.clear()
+                    else:
+                        self._events_ready.set()
+            if item is None:
+                self._events_ready.wait(timeout=0.05)
                 continue
-            self._consumer_busy_since = time.monotonic()
+
+            kind, hwnd, generation, input_sequence = item
             try:
                 if kind == "foreground":
                     window_id = self._resolve(hwnd)
@@ -400,24 +443,43 @@ class NativeActivitySource:
                             generation=generation,
                         )
                     )
-                self._consumer_failures = 0
+                with self._work_lock:
+                    if kind == "input" and generation == self._generation:
+                        self._acknowledged_input_events = max(
+                            self._acknowledged_input_events, input_sequence
+                        )
+                    self._consumer_failures = 0
             except Exception:
                 # Bounded consumer failure: repeated failures mark
                 # monitoring failed (health denies automation) and
                 # the consumer exits rather than spinning.
-                self._consumer_failures += 1
-                self._callback_failures += 1
-                if self._consumer_failures >= 8:
-                    self._consumer_failed = True
-                    self._consumer_busy_since = 0.0
+                with self._work_lock:
+                    self._consumer_failures += 1
+                    self._callback_failures += 1
+                    failed = self._consumer_failures >= 8
+                    if failed:
+                        self._consumer_failed = True
+                if failed:
                     return
             finally:
-                self._consumer_busy_since = 0.0
+                with self._work_lock:
+                    self._consumer_busy_since = 0.0
+                    self._consumer_in_flight = False
+                    if self._events.empty():
+                        self._events_ready.clear()
+                    else:
+                        self._events_ready.set()
 
     # -- lifecycle ---------------------------------------------------------
 
     def start(self, *, timeout: float = 5.0) -> None:
         with self._lock:
+            if not self._test_only:
+                self._stage = "coverage_unverifiable"
+                self._lifecycle_error = "native_coverage_unverifiable"
+                raise NativeActivityDisabled(
+                    "native input coverage is not independently verifiable; Stage B is disabled"
+                )
             if self._thread is not None or self._consumer_thread is not None:
                 if self._started and self.healthy():
                     return  # already monitoring: no duplicate instance
@@ -444,12 +506,19 @@ class NativeActivitySource:
             # Fresh monitoring cycle: new generation, empty bounded
             # queue (pending signals from any earlier cycle are
             # discarded, never carried into this operation).
-            self._generation += 1
-            self._events = queue.Queue(maxsize=256)
-            self._overflowed = False
-            self._dropped_events = 0
-            self._consumer_failures = 0
-            self._consumer_failed = False
+            with self._work_lock:
+                self._generation += 1
+                self._events = queue.Queue(maxsize=256)
+                self._events_ready.clear()
+                self._overflowed = False
+                self._dropped_events = 0
+                self._input_events = 0
+                self._emitted_events = 0
+                self._acknowledged_input_events = 0
+                self._consumer_in_flight = False
+                self._consumer_busy_since = 0.0
+                self._consumer_failures = 0
+                self._consumer_failed = False
             self._consumer_stop.clear()
 
             def _run() -> None:
@@ -513,7 +582,9 @@ class NativeActivitySource:
                 self._hooks = hooks
                 self._started = True
                 self._stage = _STAGE_RUNNING
-                ready.set()  # startup acknowledged only with full coverage live
+                with self._work_lock:
+                    self._last_pump_tick = time.monotonic()
+                ready.set()  # startup acknowledged only with simulated hooks live
                 try:
                     api.message_pump(self._stop.is_set, self._drain_input_activity)
                 finally:
@@ -539,6 +610,7 @@ class NativeActivitySource:
             if failure:
                 thread.join(timeout=timeout)
                 self._consumer_stop.set()
+                self._events_ready.set()
                 consumer.join(timeout=timeout)
                 if not thread.is_alive():
                     self._thread = None
@@ -549,40 +621,44 @@ class NativeActivitySource:
                 )
 
     def healthy(self) -> bool:
-        """Defensible monitoring-health contract (N3-R2).
+        """Check test-seam liveness and acknowledgement state only.
 
-        Cached handles alone never establish coverage. Health
-        requires ALL of: the full hook set recorded installed, the
-        hook thread alive AND its message pump heartbeat fresh
-        (a silently stalled pump is not coverage), the bounded
-        consumer alive and not failed, no queue overflow, no
-        unresolved cleanup, and no stop in progress. Unknown or
-        stale coverage denies automation. (A low-level hook removed
-        silently by Windows after a callback timeout cannot be
-        positively distinguished from this side; the contract
-        therefore also requires the executor to revalidate health
-        and takeover immediately before dispatch and again before
-        verified success, and treats post-dispatch loss as
-        uncertainty - see the verification doc's limitations.)
+        This predicate is not proof of native input-hook coverage.
+        The production source cannot start while silent hook removal
+        remains unobservable; repeated calls never upgrade coverage.
+        In the explicit fake seam, health requires the full simulated
+        hook set, live threads/pump, no queued or in-flight consumer
+        work, and equality of callback, enqueue, and acknowledgement
+        watermarks. Any uncertainty denies the controlled operation.
         """
+        if not self._test_only:
+            return False
         thread = self._thread
         consumer = self._consumer_thread
         if not self._started or thread is None or not thread.is_alive():
             return False
-        if consumer is None or not consumer.is_alive() or self._consumer_failed:
+        if consumer is None or not consumer.is_alive():
             return False
-        if not self._queue_ready or self._stop.is_set() or self._overflowed:
+        if not self._queue_ready or self._stop.is_set():
             return False
-        if time.monotonic() - self._last_pump_tick > 2.0:
+        with self._work_lock:
+            consumer_failed = self._consumer_failed
+            overflowed = self._overflowed
+            last_pump_tick = self._last_pump_tick
+            pending = self._events.qsize() > 0 or self._consumer_in_flight
+            input_events = self._input_events
+            enqueued_events = self._emitted_events
+            acknowledged_events = self._acknowledged_input_events
+        if consumer_failed or overflowed:
             return False
-        # Pending or overdue consumer work is not clean authority:
-        # unprocessed takeover evidence sitting in the queue (or a
-        # consumer stuck processing one event) means coverage is
-        # not currently established, even without overflow.
-        if self._events.qsize() > 0:
+        if time.monotonic() - last_pump_tick > 2.0:
             return False
-        if self._consumer_busy_since and (time.monotonic() - self._consumer_busy_since > 2.0):
+        if pending:
             return False
+        if input_events != enqueued_events:
+            return False  # callback counted, marker not yet enqueued
+        if enqueued_events != acknowledged_events:
+            return False  # consumer has not acknowledged the marker
         return all(self._hooks.get(name) for name in ("mouse", "keyboard", "foreground", "focus"))
 
     def stop(self, *, timeout: float = 5.0) -> bool:
@@ -611,6 +687,7 @@ class NativeActivitySource:
             # enqueueing; pending items are discarded, not emitted
             # into a later operation.
             self._consumer_stop.set()
+            self._events_ready.set()
             consumer = self._consumer_thread
             consumer_alive = False
             if consumer is not None:
@@ -633,8 +710,10 @@ class NativeActivitySource:
                 return False
             # Invalidate the cycle: queued leftovers and the
             # generation stamp can never leak into a later operation.
-            self._generation += 1
-            self._events = queue.Queue(maxsize=256)
+            with self._work_lock:
+                self._generation += 1
+                self._events = queue.Queue(maxsize=256)
+                self._events_ready.clear()
             self._stage = _STAGE_IDLE
             return True
 
@@ -642,33 +721,46 @@ class NativeActivitySource:
         """Bounded, content-free lifecycle diagnostics (no payload)."""
         thread = self._thread
         consumer = self._consumer_thread
+        with self._work_lock:
+            last_pump_tick = self._last_pump_tick
+            generation = self._generation
+            input_events = self._input_events
+            enqueued_input_events = self._emitted_events
+            acknowledged_input_events = self._acknowledged_input_events
+            consumer_in_flight = self._consumer_in_flight
+            consumer_busy_since = self._consumer_busy_since
+            pending_events = self._events.qsize() + (1 if consumer_in_flight else 0)
+            dropped_events = self._dropped_events
+            overflowed = self._overflowed
+            consumer_failures = self._consumer_failures
+            callback_failures = self._callback_failures
         return {
             "stage": self._stage,
+            "coverage_status": "test_fake_only" if self._test_only else "unverifiable",
             "thread_alive": bool(thread is not None and thread.is_alive()),
             "consumer_alive": bool(consumer is not None and consumer.is_alive()),
             "queue_ready": self._queue_ready,
             "pump_heartbeat_age_ms": (
-                int((time.monotonic() - self._last_pump_tick) * 1000)
-                if self._last_pump_tick
-                else None
+                int((time.monotonic() - last_pump_tick) * 1000) if last_pump_tick else None
             ),
             "hooks": {
                 name: bool(self._hooks.get(name))
                 for name in ("mouse", "keyboard", "foreground", "focus")
             },
-            "generation": self._generation,
-            "input_events": self._input_events,
-            "pending_events": self._events.qsize() + (1 if self._consumer_busy_since else 0),
+            "generation": generation,
+            "input_events": input_events,
+            "enqueued_input_events": enqueued_input_events,
+            "acknowledged_input_events": acknowledged_input_events,
+            "pending_events": pending_events,
+            "consumer_in_flight": consumer_in_flight,
             "consumer_busy_ms": (
-                int((time.monotonic() - self._consumer_busy_since) * 1000)
-                if self._consumer_busy_since
-                else 0
+                int((time.monotonic() - consumer_busy_since) * 1000) if consumer_busy_since else 0
             ),
-            "dropped_events": self._dropped_events,
-            "overflowed": self._overflowed,
-            "consumer_failures": self._consumer_failures,
+            "dropped_events": dropped_events,
+            "overflowed": overflowed,
+            "consumer_failures": consumer_failures,
             "cleanup_failures": self._cleanup_failures,
-            "callback_failures": self._callback_failures,
+            "callback_failures": callback_failures,
             "lifecycle_error": self._lifecycle_error,
             "healthy": self.healthy(),
         }
@@ -679,9 +771,9 @@ class _CtypesActivityApi:  # pragma: no cover - exercised only on Windows
 
     Every signature is pointer-width via
     ``_configure_activity_user32``. Callback objects are retained
-    for the life of their hooks. The message pump polls so input
-    activity can be drained (resolved and emitted) on the hook
-    thread, never inside a low-level input callback.
+    for the life of their hooks. The message pump polls input
+    counters and enqueues a bounded marker; foreground resolution
+    and signal emission are performed by the separate consumer.
     """
 
     def __init__(self) -> None:

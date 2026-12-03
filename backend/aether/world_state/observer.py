@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Protocol
 
+from aether.core.contracts.app_window import LaunchMethod
 from aether.world_state.privacy import ContextClassification
 
 # Provisional engineering defaults (not measured guarantees).
@@ -66,7 +67,10 @@ class WindowEvent:
     # Process creation instant (ISO string) disambiguating PID reuse.
     # Missing identity is never authorization-grade (F04).
     process_creation_time: str | None = None
+    # Exact method-scoped identity from the platform verifier. An image
+    # basename or display name never fills these fields.
     app_identity: str | None = None
+    identity_method: LaunchMethod | None = None
     title: str | None = None  # only ever retained after privacy gating
     elevated: bool | None = None  # None = unknown, never assumed non-elevated
     # Adapter-supplied context classification (F04 three-valued).

@@ -39,6 +39,7 @@ class FakeActivityApi:
         self.order: list[str] = []
         self.fail: dict[str, str] = {}
         self.block_pump = threading.Event()
+        self.pump_blocked = threading.Event()
         self.unhook_calls: list[tuple[str, int]] = []
         self.install_counts: dict[str, int] = {}
         self.winevent_callbacks: dict[int, object] = {}
@@ -96,8 +97,10 @@ class FakeActivityApi:
         while True:
             if self.block_pump.is_set():
                 # Stuck pump: cannot observe the stop request at all.
+                self.pump_blocked.set()
                 time.sleep(0.01)
                 continue
+            self.pump_blocked.clear()
             if should_stop():  # type: ignore[operator]
                 return
             on_tick()  # type: ignore[operator]
@@ -217,6 +220,7 @@ def test_input_payload_is_never_read_or_retained() -> None:
         # Diagnostics carry counters/stages only - no payload fields.
         assert set(diagnostics) == {
             "stage",
+            "coverage_status",
             "thread_alive",
             "consumer_alive",
             "queue_ready",
@@ -224,7 +228,10 @@ def test_input_payload_is_never_read_or_retained() -> None:
             "hooks",
             "generation",
             "input_events",
+            "enqueued_input_events",
+            "acknowledged_input_events",
             "pending_events",
+            "consumer_in_flight",
             "consumer_busy_ms",
             "dropped_events",
             "overflowed",
@@ -280,6 +287,27 @@ def test_healthy_requires_full_coverage_and_queue_order() -> None:
     finally:
         assert source.stop() is True
     assert source.healthy() is False
+
+
+def test_native_hook_start_fails_closed_when_coverage_is_unverifiable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aether.adapters.windows.native_activity import ActivationContext
+
+    monkeypatch.setattr("aether.adapters.windows.native_activity.sys.platform", "win32")
+    source = NativeActivitySource(
+        activation=ActivationContext(issuer="test-native-coverage-gate"),
+        emit_to=lambda _signal: None,
+    )
+    with pytest.raises(NativeActivityDisabled, match="coverage is not independently verifiable"):
+        source.start()
+    diagnostics = source.diagnostics()
+    assert diagnostics["coverage_status"] == "unverifiable"
+    assert diagnostics["thread_alive"] is False
+    assert diagnostics["consumer_alive"] is False
+    assert not any(diagnostics["hooks"].values())  # type: ignore[union-attr]
+    assert source.healthy() is False
+    assert source.stop() is True
 
 
 def test_foreground_identity_resolution_and_unknown_is_conservative() -> None:
@@ -524,6 +552,84 @@ def test_queue_overflow_is_latched_and_fails_health() -> None:
         source.stop()
 
 
+def test_consumer_in_flight_event_fails_health_immediately() -> None:
+    api = FakeActivityApi()
+    consumer_entered = threading.Event()
+    release_consumer = threading.Event()
+
+    def blocked_emit(_signal: ActivitySignal) -> None:
+        consumer_entered.set()
+        release_consumer.wait(timeout=5)
+
+    source = NativeActivitySource.for_testing(api, emit_to=blocked_emit)
+    source.start()
+    try:
+        api.fire_foreground(FG_HWND)
+        assert consumer_entered.wait(timeout=1)
+        diagnostics = source.diagnostics()
+        assert diagnostics["consumer_in_flight"] is True
+        assert diagnostics["consumer_busy_ms"] < 2000
+        assert diagnostics["overflowed"] is False
+        # A single signal held by the consumer is unhealthy immediately;
+        # the previous two-second grace period could claim healthy here.
+        assert source.healthy() is False
+        release_consumer.set()
+        assert _wait_for(lambda: source.healthy())
+    finally:
+        release_consumer.set()
+        assert source.stop() is True
+
+
+def test_input_callback_not_yet_enqueued_fails_health() -> None:
+    api = FakeActivityApi()
+    source = _source(api, [])
+    source.start()
+    try:
+        assert _wait_for(lambda: source.healthy())
+        api.block_pump.set()
+        assert api.pump_blocked.wait(timeout=1)
+        assert api.fire_ll(0, 0x200, 0) == 4242
+        diagnostics = source.diagnostics()
+        assert diagnostics["input_events"] == 1
+        assert diagnostics["enqueued_input_events"] == 0
+        assert diagnostics["acknowledged_input_events"] == 0
+        assert source.healthy() is False
+    finally:
+        api.block_pump.clear()
+        assert source.stop() is True
+
+
+def test_input_marker_waiting_for_consumer_ack_fails_health() -> None:
+    api = FakeActivityApi()
+    consumer_entered = threading.Event()
+    release_consumer = threading.Event()
+
+    def blocked_emit(signal: ActivitySignal) -> None:
+        if signal.kind == "manual_activity_in_window":
+            consumer_entered.set()
+            release_consumer.wait(timeout=5)
+
+    source = NativeActivitySource.for_testing(
+        api, emit_to=blocked_emit, resolve_window_id=lambda _hwnd: WINDOW_ID
+    )
+    source.start()
+    try:
+        assert api.fire_ll(0, 0x41, 0) == 4242
+        assert consumer_entered.wait(timeout=1)
+        diagnostics = source.diagnostics()
+        assert diagnostics["input_events"] == 1
+        assert diagnostics["enqueued_input_events"] == 1
+        assert diagnostics["acknowledged_input_events"] == 0
+        assert diagnostics["consumer_in_flight"] is True
+        assert source.healthy() is False
+        release_consumer.set()
+        assert _wait_for(lambda: source.healthy())
+        assert source.diagnostics()["acknowledged_input_events"] == 1
+    finally:
+        release_consumer.set()
+        assert source.stop() is True
+
+
 def test_single_pending_event_fails_health_without_overflow() -> None:
     api = FakeActivityApi()
     release_resolver = threading.Event()
@@ -640,6 +746,27 @@ def test_unknown_manual_activity_during_active_operation_is_takeover() -> None:
         focus.release(handle)
     # Release paths cleared the active-operation marker.
     assert focus.active_operation_window is None
+
+
+def test_startup_generation_binding_race_fails_closed_as_takeover() -> None:
+    from datetime import UTC, datetime
+
+    focus = FocusCoordinator()
+    focus.begin_operation_tracking(WINDOW_ID)
+    # The hook source can emit its new generation before the composition
+    # thread binds it. An unbound signal must not be silently discarded.
+    focus.note_activity(
+        ActivitySignal(
+            kind="manual_activity_in_window",
+            window_id=WINDOW_ID,
+            at=datetime.now(UTC),
+            generation=7,
+        )
+    )
+    assert focus.takeover_detected(WINDOW_ID) is True
+    focus.set_expected_activity_generation(7)
+    assert focus.takeover_detected(WINDOW_ID) is True  # no recovery within the operation
+    focus.clear_operation_tracking(WINDOW_ID)
 
 
 def test_stale_generation_signals_are_ignored() -> None:

@@ -54,6 +54,42 @@ class LaunchMethod(StrEnum):
     NONE = "none"
 
 
+def application_identity_key(
+    launch_method: LaunchMethod, identity: object
+) -> tuple[str, str] | None:
+    """Return a method-scoped exact process identity key.
+
+    AppsFolder records carry an AUMID, not an executable path. Approved
+    executable records require an absolute Windows image path. Unsupported
+    launch methods, malformed AUMIDs, relative paths, and padded values have
+    no process identity key; callers must leave those windows unattributed.
+    The method tag prevents path/AUMID namespaces from being conflated.
+    """
+    from pathlib import PureWindowsPath
+
+    if not isinstance(identity, str) or not identity or identity != identity.strip():
+        return None
+    if len(identity) > 1024 or "\x00" in identity:
+        return None
+    if launch_method is LaunchMethod.APPS_FOLDER_ACTIVATION:
+        family, separator, application = identity.partition("!")
+        if (
+            not separator
+            or not family
+            or not application
+            or "!" in application
+            or any(char.isspace() or char in "\\/" for char in identity)
+        ):
+            return None
+        return (launch_method.value, identity.casefold())
+    if launch_method is LaunchMethod.APPROVED_EXECUTABLE:
+        path = PureWindowsPath(identity)
+        if not path.is_absolute():
+            return None
+        return (launch_method.value, path.as_posix().casefold())
+    return None
+
+
 IntegrityStatus = Literal["unavailable", "verified", "drifted"]
 
 
