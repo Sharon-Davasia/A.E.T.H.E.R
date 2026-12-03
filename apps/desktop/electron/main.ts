@@ -13,6 +13,7 @@ import { LiveWorkflow } from './workflow';
 import { parseEditReceipt, parsePlannedPreview } from '../shared/live';
 import { parseReviewOutcomeRequest } from '../shared/review';
 import { clearIfMatching, schedulePairingClipboardClear } from './pairing-clipboard';
+import { isCodingContextSession } from './coding-context';
 
 const APP_ROOT = app.getAppPath();
 const RENDERER_FILE = resolve(join(APP_ROOT, 'dist', 'index.html'));
@@ -315,28 +316,7 @@ function registerIpc(): void {
     if (value.status !== 'ready' || !Array.isArray(value.sessions) || value.sessions.length === 0 || value.sessions.length > 8) {
       return { status: 'unavailable', reason: 'no_scoped_companion_session' };
     }
-    type ContextSession = {
-      sessionId: string; workspaceId: string; roots: Array<{ alias: string; path: string }>;
-      activeEditorUri: string; resourceId: string; documentVersion: number;
-      bufferSha256: string; diskSha256: string; observationId: string;
-      observationRevision: number; observationDigest: string;
-    };
-    const sessions = value.sessions.filter((item): item is ContextSession => {
-      if (!item || typeof item !== 'object') return false;
-      const candidate = item as Record<string, unknown>;
-      return typeof candidate.sessionId === 'string' && /^[a-f0-9]{32}$/.test(candidate.sessionId) &&
-        typeof candidate.workspaceId === 'string' && candidate.workspaceId.startsWith('workspace:') &&
-        Array.isArray(candidate.roots) && candidate.roots.length > 0 && candidate.roots.length <= 16 &&
-        candidate.roots.every((root) => !!root && typeof root === 'object' &&
-          typeof (root as Record<string, unknown>).alias === 'string' && typeof (root as Record<string, unknown>).path === 'string') &&
-        typeof candidate.activeEditorUri === 'string' && typeof candidate.resourceId === 'string' &&
-        Number.isSafeInteger(candidate.documentVersion) &&
-        typeof candidate.bufferSha256 === 'string' && /^[a-f0-9]{64}$/.test(candidate.bufferSha256) &&
-        typeof candidate.diskSha256 === 'string' && /^[a-f0-9]{64}$/.test(candidate.diskSha256) &&
-        typeof candidate.observationId === 'string' && /^[a-f0-9]{32}$/.test(candidate.observationId) &&
-        Number.isSafeInteger(candidate.observationRevision) &&
-        typeof candidate.observationDigest === 'string' && /^[a-f0-9]{64}$/.test(candidate.observationDigest);
-    });
+    const sessions = value.sessions.filter(isCodingContextSession);
     if (sessions.length === 0) return { status: 'unavailable', reason: 'no_scoped_companion_session' };
     let selected = 0;
     if (sessions.length > 1) {
@@ -364,16 +344,22 @@ function registerIpc(): void {
     ].join('\n');
     const consent = await dialog.showMessageBox(mainWindow, {
       type: 'warning', title: 'Authorize one VS Code inspection', message: 'Choose the exact evidence scope for this paired workspace.', detail: scopeDetail,
-      buttons: ['Metadata only', 'Diagnostics only (no source text)', 'Source and diagnostics', 'Cancel'], defaultId: 3, cancelId: 3, noLink: true,
+      buttons: [
+        'Metadata only',
+        'Diagnostics only (no source text)',
+        'Source text only (no diagnostics)',
+        'Source text and diagnostics',
+        'Cancel',
+      ], defaultId: 4, cancelId: 4, noLink: true,
     });
-    if (consent.response === 3) return { status: 'cancelled' };
+    if (consent.response === 4) return { status: 'cancelled' };
     const scope = {
       sessionId: target.sessionId,
       observationId: target.observationId,
       observationRevision: target.observationRevision,
       observationDigest: target.observationDigest,
-      includeSource: consent.response === 2,
-      includeDiagnostics: consent.response === 1 || consent.response === 2,
+      includeSource: consent.response === 2 || consent.response === 3,
+      includeDiagnostics: consent.response === 1 || consent.response === 3,
     };
     const authorized = await backend.codingAuthorizeContext(scope);
     if (!authorized || typeof authorized !== 'object' || (authorized as { status?: unknown }).status !== 'authorized') {
@@ -393,25 +379,7 @@ function registerIpc(): void {
       return { status: 'unavailable', reason: 'no_authorized_workspace_context' };
     }
     const rawSessions = (listed as { sessions: unknown[] }).sessions;
-    const sessions = rawSessions.filter((item): item is {
-      sessionId: string; workspaceId: string; roots: Array<{ alias: string; path: string }>;
-      activeEditorUri: string; resourceId: string; documentVersion: number;
-      bufferSha256: string; diskSha256: string; observationId: string;
-      observationRevision: number; observationDigest: string;
-    } => {
-      if (!item || typeof item !== 'object') return false;
-      const x = item as Record<string, unknown>;
-      return typeof x.sessionId === 'string' && /^[a-f0-9]{32}$/.test(x.sessionId) &&
-        typeof x.workspaceId === 'string' && x.workspaceId.startsWith('workspace:') &&
-        Array.isArray(x.roots) && x.roots.length > 0 && x.roots.length <= 16 &&
-        x.roots.every((root) => !!root && typeof root === 'object' &&
-          typeof (root as Record<string, unknown>).alias === 'string' && typeof (root as Record<string, unknown>).path === 'string') &&
-        typeof x.activeEditorUri === 'string' && typeof x.resourceId === 'string' &&
-        Number.isSafeInteger(x.documentVersion) && typeof x.bufferSha256 === 'string' && /^[a-f0-9]{64}$/.test(x.bufferSha256) &&
-        typeof x.diskSha256 === 'string' && /^[a-f0-9]{64}$/.test(x.diskSha256) &&
-        typeof x.observationId === 'string' && /^[a-f0-9]{32}$/.test(x.observationId) &&
-        Number.isSafeInteger(x.observationRevision) && typeof x.observationDigest === 'string' && /^[a-f0-9]{64}$/.test(x.observationDigest);
-    });
+    const sessions = rawSessions.filter(isCodingContextSession);
     if (!sessions.length || sessions.length > 8) return { status: 'unavailable', reason: 'no_authorized_workspace_context' };
     let selected = 0;
     if (sessions.length > 1) {

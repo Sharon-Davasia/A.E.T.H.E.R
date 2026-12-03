@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { RpcClient } from './rpcClient';
 import { collectContext } from './context';
 import { makeWorkspaceContextWire } from './evidenceContract';
+import { parseServerContextRequest } from './contextRequest';
 
 let client: RpcClient;
 let status: vscode.StatusBarItem;
@@ -24,20 +25,16 @@ export function activate(context: vscode.ExtensionContext): void {
   client = new RpcClient({
     async handle(method, params) {
       if (method === 'coding.editor.context') {
-        if (typeof params.consentToken !== 'string' || !/^[A-Za-z0-9_-]{32,128}$/.test(params.consentToken) ||
-            typeof params.observationId !== 'string' || !/^[a-f0-9]{32}$/.test(params.observationId) ||
-            !Number.isSafeInteger(params.observationRevision) || (params.observationRevision as number) < 1 ||
-            typeof params.observationDigest !== 'string' || !/^[a-f0-9]{64}$/.test(params.observationDigest) ||
-            typeof params.includeSource !== 'boolean' || typeof params.includeDiagnostics !== 'boolean') {
-          throw new Error('Server context collection requires a scoped trusted-consent capability.');
-        }
-        const collected = await collectContext(params.includeSource, params.includeDiagnostics);
+        let request;
+        try { request = parseServerContextRequest(params); }
+        catch { throw new Error('Server context collection requires a scoped trusted-consent capability.'); }
+        const collected = await collectContext(request.includeSource, request.includeDiagnostics);
         if (collected.status !== 'ready') return collected;
         const sessionId = client.sessionId;
         if (!sessionId) throw new Error('The companion session expired before context submission.');
         return {
-          consentToken: params.consentToken,
-          evidence: makeWorkspaceContextWire(collected.evidence, sessionId, params.includeSource, params.includeDiagnostics),
+          consentToken: request.consentToken,
+          evidence: makeWorkspaceContextWire(collected.evidence, sessionId, request.includeSource, request.includeDiagnostics),
         };
       }
       if (method === 'coding.editor.preview') {

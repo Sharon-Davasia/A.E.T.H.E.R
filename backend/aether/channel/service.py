@@ -493,6 +493,8 @@ class _CodingTransportHost:
         if loop is None or not loop.is_running():
             return {"status": "unavailable", "reason": "coding_transport_unavailable"}
 
+        consent_token_ref: list[str] = []
+
         async def authorize_and_collect() -> dict[str, object]:
             if self._transport is None:
                 return {"status": "unavailable", "reason": "coding_transport_unavailable"}
@@ -505,21 +507,25 @@ class _CodingTransportHost:
                 include_source=include_source,
                 include_diagnostics=include_diagnostics,
             )
-            request = self._bridge.server_context_request(
-                session,
-                consent_token=str(grant["consentToken"]),
-                observation_id=observation_id,
-                observation_revision=observation_revision,
-                observation_digest=observation_digest,
-                include_source=include_source,
-                include_diagnostics=include_diagnostics,
-            )
-            response = await self._transport.call(
-                session_id, "coding.editor.context", request, timeout=20.0
-            )
-            self._bridge.accept_server_context(
-                session, response, consent_token=str(grant["consentToken"])
-            )
+            consent_token = str(grant["consentToken"])
+            consent_token_ref.append(consent_token)
+            try:
+                request = self._bridge.server_context_request(
+                    session,
+                    consent_token=consent_token,
+                    observation_id=observation_id,
+                    observation_revision=observation_revision,
+                    observation_digest=observation_digest,
+                    include_source=include_source,
+                    include_diagnostics=include_diagnostics,
+                )
+                response = await self._transport.call(
+                    session_id, "coding.editor.context", request, timeout=20.0
+                )
+                self._bridge.accept_server_context(session, response, consent_token=consent_token)
+            except BaseException:
+                self._bridge.revoke_context(session_id, consent_token)
+                raise
             current = self._bridge.context_sessions((session,))
             fresh = current[0] if current else {}
             return {
@@ -533,8 +539,16 @@ class _CodingTransportHost:
 
         future = asyncio.run_coroutine_threadsafe(authorize_and_collect(), loop)
         try:
-            return future.result(timeout=25)
+            return future.result(timeout=30)
+        except TimeoutError:
+            future.cancel()
+            if consent_token_ref:
+                self._bridge.revoke_context(session_id, consent_token_ref[0])
+            return {"status": "unavailable", "reason": "context_collection_timeout"}
         except Exception:
+            future.cancel()
+            if consent_token_ref:
+                self._bridge.revoke_context(session_id, consent_token_ref[0])
             return {"status": "unavailable", "reason": "context_collection_refused"}
 
     def propose_coding_goal(
@@ -560,6 +574,23 @@ class _CodingTransportHost:
                 observation_revision=observation_revision,
                 observation_digest=observation_digest,
             )
+
+            def context_is_current() -> bool:
+                transport = self._transport
+                if transport is None:
+                    return False
+                try:
+                    current_session = transport.session(session_id)
+                    self._bridge.context_for_proposal(
+                        current_session,
+                        observation_id=observation_id,
+                        observation_revision=observation_revision,
+                        observation_digest=observation_digest,
+                    )
+                    return True
+                except Exception:
+                    return False
+
             gateway = await self._model_runtime.gateway()
             assistant = CodingAssistantService(
                 gateway,
@@ -573,7 +604,13 @@ class _CodingTransportHost:
                 session_id=session_id,
                 evidence_raw=evidence,
                 include_source=True,
+                context_is_current=context_is_current,
             )
+            if not context_is_current():
+                assistant.cancel_proposal(task_id, reason="coding_context_stale")
+                raise CodingAssistantError(
+                    "coding_context_stale", "the editor observation changed before publication"
+                )
             post_image = assistant.take_post_image(task_id)
             return (
                 {
@@ -588,6 +625,9 @@ class _CodingTransportHost:
         future = asyncio.run_coroutine_threadsafe(propose(), loop)
         try:
             return future.result(timeout=180)
+        except TimeoutError:
+            future.cancel()
+            return {"status": "unavailable", "reason": "coding_proposal_timeout"}
         except CodingAssistantError as exc:
             return {"status": "unavailable", "reason": exc.reason_code}
         except Exception:

@@ -12,6 +12,9 @@ import {
 
 const MAX_PENDING = 32;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
+const CODING_CONTEXT_TIMEOUT_MS = 35_000;
+const CODING_PROPOSAL_TIMEOUT_MS = 190_000;
+const MAX_ABANDONED_REQUESTS = 64;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 1_500;
 const BOOTSTRAP_MAGIC = Buffer.from([0x41, 0x45, 0x54, 0x48, 0x52, 0x31, 0x00, 0x01]);
@@ -54,6 +57,14 @@ interface Pending {
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
   expectedKinds: readonly string[];
+  abortSignal?: AbortSignal;
+  abortHandler?: () => void;
+}
+interface RequestOptions {
+  timeoutMs?: number;
+  /** Long coding operations can time out without retiring the authenticated session. */
+  failSessionOnTimeout?: boolean;
+  signal?: AbortSignal;
 }
 interface Session {
   readonly child: Child;
@@ -64,6 +75,7 @@ interface Session {
   readonly hello: Deferred<void>;
   readonly exited: Deferred<void>;
   readonly pending: Map<string, Pending>;
+  readonly abandoned: Set<string>;
   phase: 'starting' | 'ready' | 'stopping' | 'failed' | 'closed';
   guard: SessionGuard | undefined;
   decoder: FrameDecoder | undefined;
@@ -205,6 +217,7 @@ export class BackendClient {
       hello: deferred<void>(),
       exited: deferred<void>(),
       pending: new Map(),
+      abandoned: new Set(),
       phase: 'starting',
       guard: undefined,
       decoder: undefined,
@@ -269,16 +282,44 @@ export class BackendClient {
     kind: string,
     payload: unknown,
     expectedKinds: readonly string[],
+    options: RequestOptions = {},
   ): Promise<unknown> {
     if (session.pending.size >= MAX_PENDING) throw backendError('backend request capacity reached');
+    if (options.signal?.aborted) throw backendError('backend request cancelled');
     const requestId = randomUUID();
+    const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
+    const failSessionOnTimeout = options.failSessionOnTimeout ?? true;
     return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const abandon = (reason: string, retireSession: boolean): void => {
+        const pending = session.pending.get(requestId);
+        if (!pending) return;
         session.pending.delete(requestId);
-        reject(backendError('backend request timed out'));
-        this.failSession(session, backendError('backend request timed out'));
-      }, this.requestTimeoutMs);
-      session.pending.set(requestId, { resolve, reject, timer, expectedKinds });
+        clearTimeout(pending.timer);
+        if (pending.abortSignal && pending.abortHandler) {
+          pending.abortSignal.removeEventListener('abort', pending.abortHandler);
+        }
+        session.abandoned.add(requestId);
+        while (session.abandoned.size > MAX_ABANDONED_REQUESTS) {
+          const oldest = session.abandoned.values().next().value as string | undefined;
+          if (oldest === undefined) break;
+          session.abandoned.delete(oldest);
+        }
+        reject(backendError(reason));
+        if (retireSession) this.failSession(session, backendError(reason));
+      };
+      const timer = setTimeout(
+        () => abandon(`${kind} request timed out`, failSessionOnTimeout),
+        timeoutMs,
+      );
+      const pending: Pending = {
+        resolve, reject, timer, expectedKinds,
+        abortSignal: options.signal,
+        abortHandler: () => abandon(`${kind} request cancelled`, false),
+      };
+      session.pending.set(requestId, pending);
+      if (options.signal && pending.abortHandler) {
+        options.signal.addEventListener('abort', pending.abortHandler, { once: true });
+      }
       this.send(session, kind, requestId, payload)
         .catch(() => this.failSession(session, backendError('backend channel write failed')));
     });
@@ -436,7 +477,10 @@ export class BackendClient {
     includeDiagnostics: boolean;
   }): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.context.authorize', scope, ['coding.context.authorized']);
+    return this.request(session, 'coding.context.authorize', scope, ['coding.context.authorized'], {
+      timeoutMs: CODING_CONTEXT_TIMEOUT_MS,
+      failSessionOnTimeout: false,
+    });
   }
 
   async codingPropose(scope: {
@@ -447,7 +491,10 @@ export class BackendClient {
     observationDigest: string;
   }): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.goal.propose', scope, ['coding.proposal']);
+    return this.request(session, 'coding.goal.propose', scope, ['coding.proposal'], {
+      timeoutMs: CODING_PROPOSAL_TIMEOUT_MS,
+      failSessionOnTimeout: false,
+    });
   }
 
   /** FI-02 workflow: register one user-authorized project directory. */
@@ -748,11 +795,15 @@ export class BackendClient {
     if (session.phase !== 'ready') return;
     session.guard?.accept(envelope);
     const pending = session.pending.get(envelope.requestId);
+    if (!pending && session.abandoned.delete(envelope.requestId)) return;
     if (!pending || !pending.expectedKinds.includes(envelope.kind)) {
       throw backendError('unsolicited or invalid backend response');
     }
     session.pending.delete(envelope.requestId);
     clearTimeout(pending.timer);
+    if (pending.abortSignal && pending.abortHandler) {
+      pending.abortSignal.removeEventListener('abort', pending.abortHandler);
+    }
     if (envelope.kind === 'review.error') {
       const reason = (envelope.payload as { reason?: unknown } | null | undefined)?.reason;
       pending.reject(new ReviewChannelError(
@@ -853,9 +904,13 @@ export class BackendClient {
   private rejectPending(session: Session, error: Error): void {
     for (const pending of session.pending.values()) {
       clearTimeout(pending.timer);
+      if (pending.abortSignal && pending.abortHandler) {
+        pending.abortSignal.removeEventListener('abort', pending.abortHandler);
+      }
       pending.reject(error);
     }
     session.pending.clear();
+    session.abandoned.clear();
   }
 
   private zeroSecrets(session: Session): void {

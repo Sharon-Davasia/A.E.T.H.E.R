@@ -160,10 +160,22 @@ async def test_synthetic_coding_goal_exact_preview_approval_receipt_and_separate
             include_diagnostics=False,
         )
         assert grant["status"] == "authorized"
-        coding.handle(
+        collection_request = coding.server_context_request(
             session,
-            "coding.editor.notify",
-            _context_payload(session.session_id, project, target, original, text=original.decode()),
+            consent_token=grant["consentToken"],
+            observation_id=row["observationId"],
+            observation_revision=row["observationRevision"],
+            observation_digest=row["observationDigest"],
+            include_source=True,
+            include_diagnostics=False,
+        )
+        collected = _context_payload(
+            session.session_id, project, target, original, text=original.decode()
+        )
+        coding.accept_server_context(
+            session,
+            {"consentToken": collection_request["consentToken"], "evidence": collected["evidence"]},
+            consent_token=grant["consentToken"],
         )
         observed = coding.context_sessions((session,))[0]
         evidence = coding.context_for_proposal(

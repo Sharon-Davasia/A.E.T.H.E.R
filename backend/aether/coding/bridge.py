@@ -57,6 +57,8 @@ class CodingBridge:
         self._evidence: dict[str, WorkspaceContextEvidence] = {}
         self._metadata: dict[str, WorkspaceContextEvidence] = {}
         self._consents: dict[str, ContextConsent] = {}
+        self._pending_collections: dict[str, str] = {}
+        self._evidence_expires_at: dict[str, datetime] = {}
         self._observations: dict[str, ContextObservation] = {}
         self._observation_revisions: dict[str, int] = {}
         self._scopes: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {}
@@ -84,7 +86,13 @@ class CodingBridge:
             raise TransportError("test_evidence_untrusted", "test outcomes are not authoritative")
         raise TransportError("unknown_method", "method is not supported")
 
-    def _accept_context(self, session: ExtensionSession, params: dict[str, object]) -> None:
+    def _accept_context(
+        self,
+        session: ExtensionSession,
+        params: dict[str, object],
+        *,
+        server_grant: ContextConsent | None = None,
+    ) -> None:
         if set(params) != {"event", "evidence"} or params.get("event") != "workspace_context":
             raise TransportError("invalid_request", "context notification schema is invalid")
         raw = params.get("evidence")
@@ -93,57 +101,63 @@ class CodingBridge:
         has_source = raw.get("source_text") is not None or raw.get("selected_text") is not None
         has_diagnostics = bool(raw.get("diagnostics"))
         has_sensitive = has_source or has_diagnostics or bool(raw.get("git_status"))
-        now = datetime.now(UTC)
-        grant = self._consents.get(session.session_id)
         observation = self._observations.get(session.session_id)
-        if grant is not None and (
-            now >= grant.expires_at
-            or grant.workspace_id != session.workspace_id
-            or observation is None
-            or observation.observation_id != grant.observation_id
-            or observation.revision != grant.observation_revision
-            or observation.digest != grant.observation_digest
-        ):
-            self._consents.pop(session.session_id, None)
-            grant = None
-        if has_sensitive and grant is None:
+        if server_grant is None and has_sensitive:
+            # An extension-originated notification is never the response to a
+            # server-issued collection request. In particular, it cannot spend
+            # an outstanding one-use grant by racing the real response.
             raise TransportError(
                 "trusted_consent_required",
-                "source, diagnostics and repository evidence require an unexpired scoped desktop grant",
+                "sensitive context must arrive as the correlated server collection response",
             )
-        if grant is not None and (
-            (has_source and not grant.include_source)
-            or (has_diagnostics and not grant.include_diagnostics)
-            or (raw.get("source_consent") is True and not grant.include_source)
-        ):
-            self._consents.pop(session.session_id, None)
-            raise TransportError(
-                "context_scope_mismatch", "submitted evidence exceeds the approved scope"
-            )
-        if grant is not None:
-            # Single-use consumption occurs before validation; malformed data
-            # cannot preserve a trusted authorization window.
-            self._consents.pop(session.session_id, None)
+        if server_grant is not None:
+            current = self._consents.get(session.session_id)
+            pending_token = self._pending_collections.get(session.session_id)
+            if (
+                current != server_grant
+                or pending_token != server_grant.consent_token
+                or not session.connected
+                or datetime.now(UTC) >= server_grant.expires_at
+                or server_grant.workspace_id != session.workspace_id
+                or observation is None
+                or observation.observation_id != server_grant.observation_id
+                or observation.revision != server_grant.observation_revision
+                or observation.digest != server_grant.observation_digest
+            ):
+                raise TransportError(
+                    "trusted_consent_required",
+                    "the outstanding context grant is stale or mismatched",
+                )
+            if (
+                (has_source and not server_grant.include_source)
+                or (has_diagnostics and not server_grant.include_diagnostics)
+                or (server_grant.include_source and not has_source)
+                or (server_grant.include_diagnostics and not has_diagnostics)
+            ):
+                raise TransportError(
+                    "context_scope_mismatch", "the response differs from the approved scope"
+                )
         try:
             evidence = validate_workspace_evidence(raw, registry=self.registry)
         except EvidenceError as exc:
             raise TransportError(exc.reason_code, "workspace evidence was refused") from exc
-        if grant is not None and (
-            grant.session_id != session.session_id
-            or grant.workspace_id != evidence.workspace_id
-            or grant.resource_id != (evidence.active_resource_id or "")
-            or grant.editor_uri != (evidence.active_editor_uri or "")
-            or grant.document_version
+        if server_grant is not None and (
+            server_grant.session_id != session.session_id
+            or server_grant.workspace_id != evidence.workspace_id
+            or server_grant.resource_id != (evidence.active_resource_id or "")
+            or server_grant.editor_uri != (evidence.active_editor_uri or "")
+            or server_grant.document_version
             != (evidence.document_version if evidence.document_version is not None else -1)
-            or grant.buffer_sha256 != (evidence.buffer_sha256 or "")
-            or grant.disk_sha256 != (evidence.disk_sha256 or "")
-            or grant.observation_id != (observation.observation_id if observation else "")
-            or grant.observation_revision != (observation.revision if observation else -1)
-            or grant.observation_digest != (observation.digest if observation else "")
+            or server_grant.buffer_sha256 != (evidence.buffer_sha256 or "")
+            or server_grant.disk_sha256 != (evidence.disk_sha256 or "")
+            or server_grant.observation_id != (observation.observation_id if observation else "")
+            or server_grant.observation_revision != (observation.revision if observation else -1)
+            or server_grant.observation_digest != (observation.digest if observation else "")
         ):
             raise TransportError(
                 "editor_scope_changed", "the editor observation changed after trusted consent"
             )
+        grant = server_grant
         if session.workspace_id and session.workspace_id != evidence.workspace_id:
             session.invalidated_reason = "workspace_changed"
             session.connected = False
@@ -200,6 +214,7 @@ class CodingBridge:
             )
             self._metadata[session.session_id] = evidence
             self._evidence.pop(session.session_id, None)
+            self._evidence_expires_at.pop(session.session_id, None)
         session.documents.clear()
         if evidence.active_resource_id is not None and evidence.active_editor_uri is not None:
             session.documents[evidence.active_resource_id] = DocumentState(
@@ -214,6 +229,8 @@ class CodingBridge:
                 observed_at=evidence.observed_at.astimezone(UTC),
             )
         self._record_observation(session, evidence)
+        if server_grant is not None and has_sensitive:
+            self._evidence_expires_at[session.session_id] = datetime.now(UTC) + timedelta(minutes=5)
 
     def _record_observation(
         self, session: ExtensionSession, evidence: WorkspaceContextEvidence
@@ -234,10 +251,12 @@ class CodingBridge:
         digest = hashlib.sha256(
             json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
-        observation = ContextObservation(str(uuid4()), revision, digest)
+        observation = ContextObservation(uuid4().hex, revision, digest)
         self._observation_revisions[session.session_id] = revision
         self._observations[session.session_id] = observation
         self._consents.pop(session.session_id, None)
+        self._pending_collections.pop(session.session_id, None)
+        self._evidence_expires_at.pop(session.session_id, None)
         return observation
 
     def _accept_unavailable(self, session: ExtensionSession, params: dict[str, object]) -> None:
@@ -253,6 +272,8 @@ class CodingBridge:
         self._evidence.pop(session.session_id, None)
         self._metadata.pop(session.session_id, None)
         self._consents.pop(session.session_id, None)
+        self._pending_collections.pop(session.session_id, None)
+        self._evidence_expires_at.pop(session.session_id, None)
         session.documents.clear()
 
     def context_sessions(self, sessions: tuple[ExtensionSession, ...]) -> list[dict[str, object]]:
@@ -325,6 +346,10 @@ class CodingBridge:
             )
         if type(include_source) is not bool or type(include_diagnostics) is not bool:
             raise TransportError("invalid_context_scope", "context scope flags must be boolean")
+        if self._pending_collections.get(session.session_id) is not None:
+            raise TransportError(
+                "context_collection_pending", "one collection request is already outstanding"
+            )
         expiry = (now or datetime.now(UTC)) + _CONTEXT_CONSENT_TTL
         consent_token = uuid4().hex
         self._consents[session.session_id] = ContextConsent(
@@ -356,10 +381,21 @@ class CodingBridge:
             "observationDigest": observation.digest,
         }
 
+    def revoke_context(self, session_id: str, consent_token: str | None = None) -> None:
+        grant = self._consents.get(session_id)
+        if grant is not None and (consent_token is None or grant.consent_token == consent_token):
+            self._consents.pop(session_id, None)
+        pending = self._pending_collections.get(session_id)
+        if pending is not None and (consent_token is None or pending == consent_token):
+            self._pending_collections.pop(session_id, None)
+
     def clear_session(self, session_id: str) -> None:
         self._evidence.pop(session_id, None)
+        self._evidence_expires_at.pop(session_id, None)
         self._metadata.pop(session_id, None)
         self._consents.pop(session_id, None)
+        self._pending_collections.pop(session_id, None)
+        self._observations.pop(session_id, None)
         self._scopes.pop(session_id, None)
 
     def server_context_request(
@@ -394,9 +430,15 @@ class CodingBridge:
             or grant.include_source != include_source
             or grant.include_diagnostics != include_diagnostics
         ):
+            self.revoke_context(session.session_id, consent_token)
             raise TransportError(
                 "trusted_consent_required", "no live exact-scope context grant exists"
             )
+        if self._pending_collections.get(session.session_id) is not None:
+            raise TransportError(
+                "context_collection_pending", "one collection request is already outstanding"
+            )
+        self._pending_collections[session.session_id] = grant.consent_token
         return {
             "consentToken": grant.consent_token,
             "observationId": grant.observation_id,
@@ -409,19 +451,29 @@ class CodingBridge:
     def accept_server_context(
         self, session: ExtensionSession, result: object, *, consent_token: str
     ) -> None:
-        if not isinstance(result, dict) or set(result) != {"consentToken", "evidence"}:
+        grant = self._consents.get(session.session_id)
+        if (
+            not isinstance(result, dict)
+            or set(result) != {"consentToken", "evidence"}
+            or not isinstance(consent_token, str)
+            or grant is None
+            or grant.consent_token != consent_token
+            or self._pending_collections.get(session.session_id) != consent_token
+            or result.get("consentToken") != consent_token
+        ):
+            self.revoke_context(session.session_id)
             raise TransportError(
-                "invalid_context_response", "server context response schema is invalid"
+                "trusted_consent_required",
+                "context response token does not match an outstanding grant",
             )
-        if result.get("consentToken") != consent_token:
-            raise TransportError(
-                "trusted_consent_required", "context response token does not match"
+        try:
+            self._accept_context(
+                session,
+                {"event": "workspace_context", "evidence": result.get("evidence")},
+                server_grant=grant,
             )
-        self.handle(
-            session,
-            "coding.editor.notify",
-            {"event": "workspace_context", "evidence": result.get("evidence")},
-        )
+        finally:
+            self.revoke_context(session.session_id, consent_token)
 
     def context_for_proposal(
         self,
@@ -435,6 +487,11 @@ class CodingBridge:
             raise TransportError("context_unavailable", "the coding session is disconnected")
         observation = self._observations.get(session.session_id)
         evidence = self._evidence.get(session.session_id)
+        evidence_expires_at = self._evidence_expires_at.get(session.session_id)
+        if evidence_expires_at is not None and datetime.now(UTC) >= evidence_expires_at:
+            self._evidence.pop(session.session_id, None)
+            self._evidence_expires_at.pop(session.session_id, None)
+            evidence = None
         if (
             observation is None
             or observation.observation_id != observation_id

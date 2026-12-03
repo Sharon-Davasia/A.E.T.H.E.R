@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -66,36 +67,52 @@ def authorize_current(
         observation_revision=int(item["observationRevision"]),
         observation_digest=str(item["observationDigest"]),
         include_source=include_source,
-        include_diagnostics=include_source,
+        include_diagnostics=False,
     )
 
 
-def test_bridge_accepts_only_authenticated_user_invoked_context(tmp_path: Path) -> None:
+def test_bridge_accepts_sensitive_context_only_as_correlated_server_response(
+    tmp_path: Path,
+) -> None:
     root = tmp_path / "root"
     root.mkdir()
     source = root / "main.py"
     source.write_text("value = 1\n", encoding="utf-8")
     bridge = CodingBridge(make_registry(root))
     active = session(datetime.now(UTC))
-    metadata = evidence_payload(active.session_id, root, source, source_text=None)
-    bridge.handle(active, "coding.editor.notify", metadata)
-    workspace_id = active.workspace_id
-    authorize_current(bridge, active)
+    bridge.handle(
+        active,
+        "coding.editor.notify",
+        evidence_payload(active.session_id, root, source, source_text=None),
+    )
+    grant = authorize_current(bridge, active)
     params = evidence_payload(active.session_id, root, source, source_text="value = 1\n")
     evidence_raw = params["evidence"]
     assert isinstance(evidence_raw, dict)
-    evidence_raw["user_invoked"] = False
-    evidence_raw["source_consent"] = False
-    assert bridge.handle(active, "coding.editor.notify", params) == {
-        "accepted": True,
-        "workspaceId": workspace_id,
-    }
+
+    # An unsolicited notification cannot consume or borrow a pending grant.
+    with pytest.raises(TransportError, match="trusted_consent_required"):
+        bridge.handle(active, "coding.editor.notify", params)
+    assert active.session_id in bridge._consents
+
+    observation = bridge.context_sessions((active,))[0]
+    request = bridge.server_context_request(
+        active,
+        consent_token=str(grant["consentToken"]),
+        observation_id=str(observation["observationId"]),
+        observation_revision=int(observation["observationRevision"]),
+        observation_digest=str(observation["observationDigest"]),
+        include_source=True,
+        include_diagnostics=False,
+    )
+    assert request["consentToken"] == grant["consentToken"]
+    response = {"consentToken": request["consentToken"], "evidence": evidence_raw}
+    bridge.accept_server_context(active, response, consent_token=str(grant["consentToken"]))
     context = bridge.context(active)
     assert context.active_resource_id is not None
     assert context.source_text == "value = 1\n"
     assert context.workspace_id.startswith("workspace:")
-    with pytest.raises(TransportError, match="trusted_consent_required"):
-        bridge.handle(active, "coding.editor.notify", params)
+    assert active.session_id not in bridge._consents
 
 
 def test_bridge_refuses_missing_consent_forged_session_and_unregistered_root(
@@ -137,9 +154,7 @@ def test_bridge_never_authorizes_editor_mutation_or_test_execution(tmp_path: Pat
         bridge.handle(active, "coding.test.result", {"status": "SUCCEEDED"})
 
 
-def test_trusted_context_grant_is_one_use_bound_to_session_workspace_and_editor(
-    tmp_path: Path,
-) -> None:
+def test_trusted_context_grant_is_revoked_when_observation_changes(tmp_path: Path) -> None:
     root = tmp_path / "root"
     root.mkdir()
     source = root / "main.py"
@@ -151,18 +166,58 @@ def test_trusted_context_grant_is_one_use_bound_to_session_workspace_and_editor(
         "coding.editor.notify",
         evidence_payload(active.session_id, root, source, source_text=None),
     )
-    authorize_current(bridge, active)
+    grant = authorize_current(bridge, active)
 
-    stale = evidence_payload(active.session_id, root, source, source_text="value = 1\n")
-    evidence = stale["evidence"]
-    assert isinstance(evidence, dict)
-    evidence["document_version"] = 2
-    with pytest.raises(TransportError, match="editor_scope_changed"):
-        bridge.handle(active, "coding.editor.notify", stale)
-
-    retry = evidence_payload(active.session_id, root, source, source_text="value = 1\n")
+    changed = evidence_payload(active.session_id, root, source, source_text=None)
+    changed_evidence = changed["evidence"]
+    assert isinstance(changed_evidence, dict)
+    changed_evidence["document_version"] = 2
+    bridge.handle(active, "coding.editor.notify", changed)
+    assert active.session_id not in bridge._consents
     with pytest.raises(TransportError, match="trusted_consent_required"):
-        bridge.handle(active, "coding.editor.notify", retry)
+        bridge.server_context_request(
+            active,
+            consent_token=str(grant["consentToken"]),
+            observation_id=str(grant["observationId"]),
+            observation_revision=int(grant["observationRevision"]),
+            observation_digest=str(grant["observationDigest"]),
+            include_source=True,
+            include_diagnostics=False,
+        )
+
+
+def test_context_response_token_substitution_revokes_the_outstanding_grant(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    source = root / "main.py"
+    source.write_text("value = 1\n", encoding="utf-8")
+    bridge = CodingBridge(make_registry(root))
+    active = session(datetime.now(UTC))
+    bridge.handle(
+        active,
+        "coding.editor.notify",
+        evidence_payload(active.session_id, root, source, source_text=None),
+    )
+    grant = authorize_current(bridge, active)
+    observation = bridge.context_sessions((active,))[0]
+    bridge.server_context_request(
+        active,
+        consent_token=str(grant["consentToken"]),
+        observation_id=str(observation["observationId"]),
+        observation_revision=int(observation["observationRevision"]),
+        observation_digest=str(observation["observationDigest"]),
+        include_source=True,
+        include_diagnostics=False,
+    )
+
+    with pytest.raises(TransportError, match="trusted_consent_required"):
+        bridge.accept_server_context(
+            active,
+            {"consentToken": "f" * 32, "evidence": {"session_id": active.session_id}},
+            consent_token=str(grant["consentToken"]),
+        )
+    assert active.session_id not in bridge._consents
+    assert active.session_id not in bridge._pending_collections
 
 
 def test_expired_trusted_context_grant_is_refused_and_disconnect_evicts_cache(
@@ -283,6 +338,7 @@ def test_server_originated_context_request_requires_live_scoped_grant(tmp_path: 
         evidence_payload(active.session_id, root, source, source_text=None),
     )
     observation = bridge.context_sessions((active,))[0]
+    assert re.fullmatch(r"[a-f0-9]{32}", str(observation["observationId"]))
     scope = {
         "observation_id": str(observation["observationId"]),
         "observation_revision": int(observation["observationRevision"]),

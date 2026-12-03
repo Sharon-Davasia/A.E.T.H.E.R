@@ -38,6 +38,7 @@ class FakeChild extends EventEmitter {
     private readonly helloMode: HelloMode,
     private readonly answerPing: boolean,
     private readonly gracefulExit: boolean,
+    private readonly codingResponseDelayMs = 0,
   ) {
     super();
     this.bootstrapped = new Promise((resolveBootstrap) => { this.bootstrapResolver = resolveBootstrap; });
@@ -109,19 +110,29 @@ class FakeChild extends EventEmitter {
 
   private onRequest(envelope: ReturnType<typeof parseEnvelope>): void {
     this.inbound.push(envelope);
-    if (!this.answerPing) return;
-    const response = signEnvelope({
-      v: PROTOCOL_VERSION,
-      session: this.sessionId,
-      direction: 'child-to-parent',
-      seq: this.responseSequence++,
-      nonce: randomBytes(16).toString('hex'),
-      timestamp: Date.now(),
-      requestId: envelope.requestId,
-      kind: 'demo.pong',
-      payload: { text: 'synthetic-only' },
-    }, this.key);
-    this.stdout.write(encodeFrame(response));
+    const codingResponse = envelope.kind === 'coding.context.authorize'
+      ? 'coding.context.authorized'
+      : envelope.kind === 'coding.goal.propose' ? 'coding.proposal' : undefined;
+    if (!this.answerPing && !codingResponse) return;
+    const respond = (): void => {
+      const response = signEnvelope({
+        v: PROTOCOL_VERSION,
+        session: this.sessionId,
+        direction: 'child-to-parent',
+        seq: this.responseSequence++,
+        nonce: randomBytes(16).toString('hex'),
+        timestamp: Date.now(),
+        requestId: envelope.requestId,
+        kind: codingResponse ?? 'demo.pong',
+        payload: { text: 'synthetic-only' },
+      }, this.key);
+      this.stdout.write(encodeFrame(response));
+    };
+    if (codingResponse && this.codingResponseDelayMs > 0) {
+      setTimeout(respond, this.codingResponseDelayMs);
+    } else {
+      respond();
+    }
   }
 }
 
@@ -134,6 +145,7 @@ function createTestClient(
   modes: HelloMode[],
   answerPing = false,
   gracefulExit = true,
+  codingResponseDelayMs = 0,
 ): { client: BackendClient; children: FakeChild[] } {
   const children: FakeChild[] = [];
   const launchSpec: BackendLaunchSpec = {
@@ -144,7 +156,7 @@ function createTestClient(
   };
   const spawnFactory: SpawnFactory = () => {
     const mode = modes[children.length] ?? 'valid';
-    const child = new FakeChild(mode, answerPing, gracefulExit);
+    const child = new FakeChild(mode, answerPing, gracefulExit, codingResponseDelayMs);
     children.push(child);
     return child as unknown as ChildProcessWithoutNullStreams;
   };
@@ -213,6 +225,28 @@ test('failed startup is rejected and late events from its child cannot change th
   assert.equal(newChild.inbound[0]?.session, newChild.sessionId);
   await client.stop();
   assert.equal(newChild.exitCode, 0);
+});
+
+test('coding context and proposal requests survive responses later than the ordinary IPC deadline', async () => {
+  const { client, children } = createTestClient(['valid'], false, true, 5_200);
+  const start = client.start();
+  const child = await waitForChild(children);
+  await child.bootstrapped;
+  assert.equal((await start).state, 'ready');
+  const context = client.codingAuthorizeContext({
+    sessionId: 'a'.repeat(32), observationId: 'b'.repeat(32), observationRevision: 1,
+    observationDigest: 'c'.repeat(64), includeSource: true, includeDiagnostics: false,
+  });
+  const proposal = client.codingPropose({
+    goal: 'small fixture change', sessionId: 'a'.repeat(32), observationId: 'b'.repeat(32),
+    observationRevision: 1, observationDigest: 'c'.repeat(64),
+  });
+  await Promise.all([context, proposal]);
+  assert.equal(client.status().state, 'ready', 'long local requests do not retire the authenticated session');
+  assert.deepEqual(child.inbound.map((item) => item.kind), [
+    'coding.context.authorize', 'coding.goal.propose',
+  ]);
+  await client.stop();
 });
 
 test('shutdown rejects an in-flight request and waits for forced child termination', async () => {
