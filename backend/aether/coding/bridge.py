@@ -63,9 +63,23 @@ class CodingBridge:
         self._observation_revisions: dict[str, int] = {}
         self._scopes: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {}
 
+    def evict_expired_evidence(self, *, now: datetime | None = None) -> int:
+        """Scrub expired source-bearing evidence and return the number evicted."""
+        current = now or datetime.now(UTC)
+        expired = [
+            session_id
+            for session_id, expires_at in self._evidence_expires_at.items()
+            if current >= expires_at
+        ]
+        for session_id in expired:
+            self._evidence.pop(session_id, None)
+            self._evidence_expires_at.pop(session_id, None)
+        return len(expired)
+
     def handle(
         self, session: ExtensionSession, method: str, params: dict[str, object]
     ) -> dict[str, object] | None:
+        self.evict_expired_evidence()
         if method == "coding.session.ping":
             if params:
                 raise TransportError("invalid_request", "ping does not accept arguments")
@@ -277,6 +291,7 @@ class CodingBridge:
         session.documents.clear()
 
     def context_sessions(self, sessions: tuple[ExtensionSession, ...]) -> list[dict[str, object]]:
+        self.evict_expired_evidence()
         result: list[dict[str, object]] = []
         for session in sessions:
             scope = self._scopes.get(session.session_id)
@@ -315,6 +330,7 @@ class CodingBridge:
         include_diagnostics: bool,
         now: datetime | None = None,
     ) -> dict[str, object]:
+        self.evict_expired_evidence(now=now)
         if not session.connected or not session.workspace_id:
             raise TransportError(
                 "context_scope_unbound", "the extension must first identify a registered workspace"
@@ -411,9 +427,10 @@ class CodingBridge:
         now: datetime | None = None,
     ) -> dict[str, object]:
         """Build a server-originated collection RPC only from a live exact grant."""
+        current_time = now or datetime.now(UTC)
+        self.evict_expired_evidence(now=current_time)
         grant = self._consents.get(session.session_id)
         current = self._observations.get(session.session_id)
-        current_time = now or datetime.now(UTC)
         if (
             not session.connected
             or grant is None
@@ -475,6 +492,104 @@ class CodingBridge:
         finally:
             self.revoke_context(session.session_id, consent_token)
 
+    def validate_live_readback(
+        self,
+        session: ExtensionSession,
+        result: object,
+        expected_state: dict[str, object],
+    ) -> None:
+        """Require a fresh, metadata-only readback after the user closes the file."""
+        self.evict_expired_evidence()
+        if not session.connected:
+            raise TransportError("coding_session_unavailable", "the editor session is disconnected")
+        if (
+            not isinstance(result, dict)
+            or set(result)
+            != {
+                "status",
+                "workspaceFolders",
+                "resourceUri",
+                "documentOpen",
+                "diskSha256",
+                "observedAt",
+            }
+            or result.get("status") != "closed"
+            or result.get("documentOpen") is not False
+            or not isinstance(result.get("workspaceFolders"), list)
+            or not isinstance(result.get("resourceUri"), str)
+            or not isinstance(result.get("diskSha256"), str)
+            or not isinstance(result.get("observedAt"), str)
+        ):
+            raise TransportError(
+                "editor_readback_unavailable",
+                "close the approved document before restricted fixture execution",
+            )
+        if result["resourceUri"] != expected_state.get("editor_uri"):
+            raise TransportError(
+                "coding_editor_precondition_changed", "the approved resource changed"
+            )
+        disk_hash = result["diskSha256"]
+        if disk_hash != expected_state.get("disk_sha256") or disk_hash != expected_state.get(
+            "buffer_sha256"
+        ):
+            raise TransportError(
+                "coding_editor_precondition_changed",
+                "the closed document disk no longer matches the approved clean buffer",
+            )
+        raw = {
+            "session_id": session.session_id,
+            "user_invoked": False,
+            "source_consent": False,
+            "include_diagnostics": False,
+            "workspace_folders": result["workspaceFolders"],
+            "active_editor_uri": result["resourceUri"],
+            "document_version": expected_state.get("editor_revision"),
+            "dirty": False,
+            "line_ending": "lf",
+            "encoding": "utf-8",
+            "buffer_sha256": disk_hash,
+            "disk_sha256": disk_hash,
+            "source_truncated": False,
+            "selection_truncated": False,
+            "selection": None,
+            "diagnostics": [],
+            "observed_at": result["observedAt"],
+        }
+        try:
+            evidence = validate_workspace_evidence(raw, registry=self.registry)
+        except EvidenceError as exc:
+            raise TransportError(exc.reason_code, "closed-resource evidence was refused") from exc
+        expected = {
+            "workspace_id": expected_state.get("workspace_id"),
+            "resource_id": expected_state.get("resource_id"),
+            "editor_uri": expected_state.get("editor_uri"),
+            "document_version": expected_state.get("editor_revision"),
+            "buffer_sha256": expected_state.get("buffer_sha256"),
+            "disk_sha256": expected_state.get("disk_sha256"),
+        }
+        observed = {
+            "workspace_id": evidence.workspace_id,
+            "resource_id": evidence.active_resource_id,
+            "editor_uri": evidence.active_editor_uri,
+            "document_version": evidence.document_version,
+            "buffer_sha256": evidence.buffer_sha256,
+            "disk_sha256": evidence.disk_sha256,
+        }
+        if any(observed[key] != value for key, value in expected.items()):
+            raise TransportError(
+                "coding_editor_precondition_changed",
+                "workspace or approved disk preconditions changed; prepare a fresh proposal",
+            )
+        try:
+            observed_at = datetime.fromisoformat(result["observedAt"].replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise TransportError("editor_readback_stale", "readback timestamp is invalid") from exc
+        age = (datetime.now(UTC) - observed_at.astimezone(UTC)).total_seconds()
+        if age < -5 or age > 30:
+            raise TransportError(
+                "editor_readback_stale", "the closed-resource readback is not fresh"
+            )
+
     def context_for_proposal(
         self,
         session: ExtensionSession,
@@ -483,15 +598,11 @@ class CodingBridge:
         observation_revision: int,
         observation_digest: str,
     ) -> WorkspaceContextEvidence:
+        self.evict_expired_evidence()
         if not session.connected or not session.workspace_id:
             raise TransportError("context_unavailable", "the coding session is disconnected")
         observation = self._observations.get(session.session_id)
         evidence = self._evidence.get(session.session_id)
-        evidence_expires_at = self._evidence_expires_at.get(session.session_id)
-        if evidence_expires_at is not None and datetime.now(UTC) >= evidence_expires_at:
-            self._evidence.pop(session.session_id, None)
-            self._evidence_expires_at.pop(session.session_id, None)
-            evidence = None
         if (
             observation is None
             or observation.observation_id != observation_id
@@ -508,6 +619,7 @@ class CodingBridge:
         return evidence
 
     def context(self, session: ExtensionSession) -> WorkspaceContextEvidence:
+        self.evict_expired_evidence()
         if not session.connected or not session.workspace_id:
             raise TransportError(
                 "context_unavailable", "no authorized workspace context is available"

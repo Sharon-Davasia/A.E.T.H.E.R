@@ -25,14 +25,17 @@ class CodingModelRuntime:
         self._gateway = injected
         self._supervisor: LlamaCppSupervisor | None = None
         self._attempted = injected is not None
+        self._retry_at = 0.0
+        self._failure_count = 0
         self._lock = asyncio.Lock()
 
     async def gateway(self) -> ModelGateway:
         async with self._lock:
             if self._gateway is not None:
                 return self._gateway
-            if self._attempted:
-                return UnavailableGateway("failed", "coding_model_runtime_unavailable")
+            now = asyncio.get_running_loop().time()
+            if self._attempted and now < self._retry_at:
+                return UnavailableGateway("failed", "coding_model_runtime_retry_backoff")
             self._attempted = True
             supervisor: LlamaCppSupervisor | None = None
             gateway: ModelGateway | None = None
@@ -41,10 +44,10 @@ class CodingModelRuntime:
                 if not (
                     settings.model_root and settings.manifest_path and settings.llama_server_path
                 ):
-                    return UnavailableGateway("not_installed", "model_manifest_pending")
+                    return self._failed("not_installed", "model_manifest_pending")
                 manifest = load_manifest(settings.manifest_path)
                 if not manifest.text_generation:
-                    return UnavailableGateway("failed", "model_text_generation_unsupported")
+                    return self._failed("failed", "model_text_generation_unsupported")
                 supervisor = LlamaCppSupervisor(
                     executable=settings.llama_server_path,
                     manifest=manifest,
@@ -57,7 +60,7 @@ class CodingModelRuntime:
                 await supervisor.start()
                 api_key = supervisor.api_key
                 if not api_key:
-                    return UnavailableGateway("failed", "runtime_credential_missing")
+                    return self._failed("failed", "runtime_credential_missing")
                 gateway = LlamaCppGateway(
                     base_url=supervisor.base_url,
                     api_key=api_key,
@@ -66,20 +69,24 @@ class CodingModelRuntime:
                 )
                 health = await gateway.health()
                 if not health.ready:
-                    return UnavailableGateway(
+                    return self._failed(
                         "failed", health.detail_code or "runtime_authentication_failed"
                     )
                 active_gateway = gateway
                 active_supervisor = supervisor
                 self._supervisor = active_supervisor
                 self._gateway = active_gateway
+                self._failure_count = 0
+                self._retry_at = 0.0
                 supervisor = None
                 gateway = None
                 return active_gateway
             except asyncio.CancelledError:
+                self._attempted = False
+                self._retry_at = 0.0
                 raise
             except Exception:
-                return UnavailableGateway("failed", "coding_model_runtime_start_failed")
+                return self._failed("failed", "coding_model_runtime_start_failed")
             finally:
                 if gateway is not None:
                     close = getattr(gateway, "close", None)
@@ -89,6 +96,13 @@ class CodingModelRuntime:
                 if supervisor is not None:
                     with contextlib.suppress(Exception):
                         await supervisor.stop()
+
+    def _failed(self, state: str, detail: str) -> UnavailableGateway:
+        self._failure_count += 1
+        delay = min(30.0, 2.0 ** min(self._failure_count - 1, 5))
+        self._retry_at = asyncio.get_running_loop().time() + delay
+        self._attempted = True
+        return UnavailableGateway(state, detail)
 
     async def close(self) -> None:
         gateway = self._gateway

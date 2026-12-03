@@ -1,0 +1,71 @@
+"""Deterministic coding proposal source for the isolated acceptance fixture only.
+
+This is a simulated model, not inference. The channel service wires it only
+when both the canonical fixture-storage mode and the exact test-only selector
+are present. It accepts one fixed goal and one fixed source image and has no
+filesystem, tool, command or network authority.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+
+from aether.model_gateway.base import GatewayHealth
+
+_GOAL = "Change the fixture answer from 41 to 42."
+_SOURCE = "def answer():\n    return 41\n"
+_POST = "def answer():\n    return 42\n"
+
+
+class FixedAnswerFixtureGateway:
+    """A narrowly fixed deterministic response used only by app-boundary tests."""
+
+    async def health(self) -> GatewayHealth:
+        return GatewayHealth(True, "synthetic-fixed-answer-fixture", "ready")
+
+    async def generate_structured(
+        self, messages: list[dict[str, str]], *, schema: dict[str, object], max_tokens: int
+    ) -> str:
+        del schema, max_tokens
+        try:
+            request = json.loads(messages[-1]["content"])
+        except (IndexError, KeyError, json.JSONDecodeError) as exc:
+            raise ValueError("fixture_model_request_invalid") from exc
+        if request.get("goal") != _GOAL or request.get("source_text_untrusted") != _SOURCE:
+            raise ValueError("fixture_model_case_not_supported")
+        return json.dumps(
+            {
+                "explanation": "Synthetic fixture proposal; no model inference occurred.",
+                "changes": [
+                    {"post_image_base64": base64.b64encode(_POST.encode("utf-8")).decode("ascii")}
+                ],
+                "abstain_reason": None,
+            },
+            separators=(",", ":"),
+        )
+
+    async def generate_text(self, messages: list[dict[str, str]], *, max_tokens: int) -> str:
+        del messages, max_tokens
+        raise RuntimeError("fixture_gateway_has_no_text_endpoint")
+
+    async def count_tokens(self, text: str) -> int | None:
+        del text
+        return None
+
+    async def load(self) -> None:
+        return None
+
+    async def unload(self) -> None:
+        return None
+
+    def capabilities(self) -> dict[str, bool]:
+        return {
+            "generate_text": False,
+            "generate_structured": True,
+            "count_tokens": False,
+            "generate_with_images": False,
+        }
+
+
+__all__ = ["FixedAnswerFixtureGateway"]

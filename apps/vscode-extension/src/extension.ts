@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
 import { RpcClient } from './rpcClient';
-import { collectContext } from './context';
+import { collectContext, readClosedResourceReadback } from './context';
 import { makeWorkspaceContextWire } from './evidenceContract';
 import { parseServerContextRequest } from './contextRequest';
 
@@ -10,6 +10,7 @@ let status: vscode.StatusBarItem;
 let output: vscode.OutputChannel;
 const reviewContent = new Map<string, string>();
 let reviewSequence = 0;
+let metadataRefreshTimer: NodeJS.Timeout | undefined;
 
 class ReviewContentProvider implements vscode.TextDocumentContentProvider {
   provideTextDocumentContent(uri: vscode.Uri): string {
@@ -37,6 +38,22 @@ export function activate(context: vscode.ExtensionContext): void {
           evidence: makeWorkspaceContextWire(collected.evidence, sessionId, request.includeSource, request.includeDiagnostics),
         };
       }
+      if (method === 'coding.editor.readback') {
+        const expected = params as Record<string, unknown>;
+        if (Object.keys(expected).length !== 6 ||
+            typeof expected.editorUri !== 'string' || typeof expected.resourceId !== 'string' ||
+            typeof expected.workspaceId !== 'string' ||
+            !Number.isSafeInteger(expected.documentVersion) ||
+            typeof expected.bufferSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(expected.bufferSha256) ||
+            typeof expected.diskSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(expected.diskSha256)) {
+          throw new Error('The editor readback request is malformed.');
+        }
+        const readback = await readClosedResourceReadback(expected.editorUri);
+        if (readback.diskSha256 !== expected.diskSha256 || readback.diskSha256 !== expected.bufferSha256) {
+          throw new Error('The approved disk or clean-buffer hash changed; prepare a fresh proposal.');
+        }
+        return { status: 'closed', ...readback };
+      }
       if (method === 'coding.editor.preview') {
         const before = params.before;
         const after = params.after;
@@ -54,7 +71,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       if (method === 'coding.editor.apply') throw new Error('Approved editor mutation is unavailable: Phase 4 effectful capabilities are default-off pending native race acceptance.');
       if (method === 'coding.test.run') throw new Error('Project test execution is unavailable: strong isolation is not implemented.');
-      if (method === 'coding.editor.open' || method === 'coding.editor.readback') throw new Error('This editor operation is not enabled in this extension build.');
+      if (method === 'coding.editor.open') throw new Error('This editor operation is not enabled in this extension build.');
       throw new Error('Unknown AETHER RPC method.');
     },
   }, () => {
@@ -76,6 +93,11 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('aether.disconnect', disconnect),
     vscode.commands.registerCommand('aether.inspectContext', inspectContext),
     vscode.workspace.onDidChangeWorkspaceFolders(() => { void disconnect(); }),
+    vscode.window.onDidChangeActiveTextEditor(scheduleMetadataInvalidation),
+    vscode.window.onDidChangeTextEditorSelection(scheduleMetadataInvalidation),
+    vscode.workspace.onDidChangeTextDocument(scheduleMetadataInvalidation),
+    vscode.workspace.onDidSaveTextDocument(scheduleMetadataInvalidation),
+    vscode.workspace.onDidCloseTextDocument(scheduleMetadataInvalidation),
   );
 }
 
@@ -98,6 +120,7 @@ async function connect(): Promise<void> {
     status.text = '$(plug) AETHER connected';
     status.command = 'aether.inspectContext';
     output.appendLine('Connected to the fixed loopback AETHER endpoint. Session credentials remain in memory.');
+    void publishMetadataObservation();
     void vscode.window.showInformationMessage('AETHER extension paired. Evidence and mutation remain separately gated.');
   } catch (e) {
     await client.disconnect();
@@ -114,6 +137,38 @@ async function disconnect(): Promise<void> {
     status.command = 'aether.connect';
   }
   if (output) output.appendLine('Disconnected; the session credential was cleared from memory.');
+}
+
+function scheduleMetadataInvalidation(): void {
+  if (metadataRefreshTimer) clearTimeout(metadataRefreshTimer);
+  metadataRefreshTimer = setTimeout(() => { void publishMetadataObservation(); }, 250);
+  metadataRefreshTimer.unref?.();
+}
+
+async function publishMetadataObservation(): Promise<void> {
+  if (!client?.connected) return;
+  try {
+    const collected = await collectContext(false, false);
+    if (collected.status === 'unavailable') {
+      await client.request('coding.editor.unavailable', collected, 5_000);
+      return;
+    }
+    const sessionId = client.sessionId;
+    if (!sessionId) return;
+    const evidence = makeWorkspaceContextWire(collected.evidence, sessionId, false, false);
+    // This notification contains editor/workspace metadata and hashes only.
+    // It is an invalidation signal, never an implicit source collection.
+    await client.request('coding.editor.notify', { event: 'workspace_context', evidence }, 5_000);
+  } catch {
+    // A failed metadata refresh must not retain old authority indefinitely.
+    if (client?.connected) {
+      try {
+        await client.request('coding.editor.unavailable', {
+          status: 'unavailable', reason: 'unsupported_document',
+        }, 5_000);
+      } catch { /* disconnect cleanup evicts server-side context */ }
+    }
+  }
 }
 
 async function inspectContext(): Promise<void> {

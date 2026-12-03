@@ -14,6 +14,45 @@ type Severity = 'error' | 'warning' | 'information' | 'hint';
 export type ContextEvidenceObservation = Omit<WorkspaceContextWire, 'session_id' | 'user_invoked' | 'source_consent' | 'include_diagnostics'>;
 export type ContextUnavailable = { status: 'unavailable'; reason: 'no_active_editor' | 'unsupported_document' | 'unsafe_path' };
 export type ContextCollection = { status: 'ready'; evidence: ContextEvidenceObservation } | ContextUnavailable;
+export type ClosedResourceReadback = {
+  workspaceFolders: string[];
+  resourceUri: string;
+  documentOpen: false;
+  diskSha256: string;
+  observedAt: string;
+};
+
+export async function readClosedResourceReadback(resourceUri: string): Promise<ClosedResourceReadback> {
+  if (!vscode.workspace.isTrusted || resourceUri.length > 1_000) throw new Error('Workspace Trust or resource identity is unavailable.');
+  const folders = [...(vscode.workspace.workspaceFolders ?? [])];
+  if (folders.length === 0 || folders.length > 16) throw new Error('No supported workspace folder is open.');
+  const folderUris = folders.map(folder => folder.uri.toString());
+  const target = vscode.Uri.parse(resourceUri);
+  if (target.scheme !== 'file' || !target.fsPath) throw new Error('The approved resource is not a local file.');
+  if (vscode.workspace.textDocuments.some(document => document.uri.toString() === target.toString())) {
+    throw new Error('Close the approved document before fixture execution; open buffers cannot be atomically compared with disk.');
+  }
+  const root = vscode.workspace.getWorkspaceFolder(target);
+  if (!root || !folders.some(folder => folder.uri.toString() === root.uri.toString())) throw new Error('The approved resource left its workspace.');
+  const relative = vscode.workspace.asRelativePath(target, false).replaceAll('\\', '/');
+  if (!safeWorkspacePath(relative)) throw new Error('The approved resource path is unsafe.');
+  const [filePath, rootPath] = await Promise.all([realpath(target.fsPath), realpath(root.uri.fsPath)]);
+  const fromRoot = path.relative(rootPath, filePath);
+  if (!fromRoot || fromRoot === '..' || fromRoot.startsWith(`..${path.sep}`) || path.isAbsolute(fromRoot) ||
+      !safeWorkspacePath(fromRoot.replaceAll('\\', '/'))) throw new Error('The approved resource escaped its workspace.');
+  const disk = await readBoundedDisk(filePath);
+  const digest = sha256(disk.bytes);
+  const [finalFilePath, finalRootPath, finalStat] = await Promise.all([
+    realpath(target.fsPath), realpath(root.uri.fsPath), stat(filePath),
+  ]);
+  if (finalFilePath !== filePath || finalRootPath !== rootPath ||
+      !sameStat(disk.identity, identity(finalStat)) ||
+      (vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.toString()).join('\n') !== folderUris.join('\n') ||
+      vscode.workspace.textDocuments.some(document => document.uri.toString() === target.toString())) {
+    throw new Error('The resource or workspace changed during closed-document verification.');
+  }
+  return { workspaceFolders: folderUris, resourceUri: target.toString(), documentOpen: false, diskSha256: digest, observedAt: new Date().toISOString() };
+}
 
 export async function collectContext(includeSource: boolean, includeDiagnostics = false): Promise<ContextCollection> {
   if (!vscode.workspace.isTrusted) throw new Error('Workspace Trust is required before AETHER can inspect project context.');

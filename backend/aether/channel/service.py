@@ -408,11 +408,19 @@ class _CodingTransportHost:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         self._loop = loop
+        maintenance = loop.create_task(self._eviction_loop())
         self._ready.set()
         loop.run_forever()
+        maintenance.cancel()
         if self._transport is not None:
             loop.run_until_complete(self._transport.stop())
+        loop.run_until_complete(asyncio.gather(maintenance, return_exceptions=True))
         loop.close()
+
+    async def _eviction_loop(self) -> None:
+        while True:
+            await asyncio.sleep(15)
+            self._bridge.evict_expired_evidence()
 
     def create_pairing_code(self) -> dict[str, object]:
         loop = self._loop
@@ -633,6 +641,73 @@ class _CodingTransportHost:
         except Exception:
             return {"status": "unavailable", "reason": "coding_proposal_failed"}
 
+    def verify_execution_editor(self, payload: object) -> dict[str, object]:
+        """Perform authenticated metadata-only live readback for coding plans."""
+        if not isinstance(payload, dict) or set(payload) != {"taskId"}:
+            return {"status": "unavailable", "reason": "invalid_request"}
+        try:
+            task_id = UUID(str(payload["taskId"]))
+            task = self._composition.store.get_task(task_id)
+            plan = self._composition.store.get_plan(task_id, int(task.plan_revision))
+            if len(plan.steps) != 1:
+                return {"status": "unavailable", "reason": "coding_single_resource_required"}
+            step = plan.steps[0]
+            state = step.expected_state
+            if "extension_session_id" not in state:
+                return {"status": "not_coding"}
+            required = {
+                "extension_session_id",
+                "workspace_id",
+                "resource_id",
+                "editor_uri",
+                "editor_revision",
+                "buffer_sha256",
+                "disk_sha256",
+            }
+            if not required <= set(state) or not isinstance(state.get("extension_session_id"), str):
+                return {"status": "unavailable", "reason": "coding_plan_scope_invalid"}
+            session_id = str(state["extension_session_id"])
+        except Exception:
+            return {"status": "unavailable", "reason": "coding_plan_unavailable"}
+
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return {"status": "unavailable", "reason": "coding_transport_unavailable"}
+
+        async def readback() -> None:
+            transport = self._transport
+            if transport is None:
+                raise CodingAssistantError("coding_session_unavailable", "pair the companion first")
+            session = transport.session(session_id)
+            response = await transport.call(
+                session_id,
+                "coding.editor.readback",
+                {
+                    "resourceId": state["resource_id"],
+                    "editorUri": state["editor_uri"],
+                    "workspaceId": state["workspace_id"],
+                    "documentVersion": state["editor_revision"],
+                    "bufferSha256": state["buffer_sha256"],
+                    "diskSha256": state["disk_sha256"],
+                },
+                timeout=10.0,
+            )
+            self._bridge.validate_live_readback(session, response, state)
+
+        future = asyncio.run_coroutine_threadsafe(readback(), loop)
+        try:
+            future.result(timeout=12)
+            return {"status": "verified"}
+        except TimeoutError:
+            future.cancel()
+            return {"status": "unavailable", "reason": "editor_readback_timeout"}
+        except Exception as exc:
+            future.cancel()
+            return {
+                "status": "unavailable",
+                "reason": getattr(exc, "reason_code", "coding_editor_precondition_changed"),
+            }
+
     def close(self) -> None:
         loop = self._loop
         if loop is not None and loop.is_running():
@@ -734,7 +809,17 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 activation_scope=activation_scope,
             )
             live_bridge = LiveBridge(composition)
-            coding_host = _CodingTransportHost(CodingBridge(composition.registry), composition)
+            fixture_gateway = None
+            if (
+                fixture_project_root is not None
+                and env.get("AETHER_CODING_ACCEPTANCE_MODEL") == "fixed-answer-fixture-v1"
+            ):
+                from aether.coding.fixture_model import FixedAnswerFixtureGateway
+
+                fixture_gateway = FixedAnswerFixtureGateway()
+            coding_host = _CodingTransportHost(
+                CodingBridge(composition.registry), composition, model_gateway=fixture_gateway
+            )
         except CompositionUnavailable:
             # Fail closed for the trusted-execution tier only; the audit-only
             # review surface is independent and keeps working.
@@ -817,7 +902,19 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     response_kind = "live.error"
                     response_payload = _error_payload("composition_unavailable")
                 else:
-                    result = getattr(live_bridge, method_name)(payload)
+                    if kind == "edit.execute" and coding_host is not None:
+                        precondition = coding_host.verify_execution_editor(payload)
+                        if precondition.get("status") == "unavailable":
+                            result = live_bridge.invalidate_coding_execution(
+                                payload,
+                                reason=str(
+                                    precondition.get("reason", "coding_editor_precondition_changed")
+                                ),
+                            )
+                        else:
+                            result = getattr(live_bridge, method_name)(payload)
+                    else:
+                        result = getattr(live_bridge, method_name)(payload)
                     if result.get("status") == "unavailable":
                         response_kind = "live.error"
                         response_payload = _error_payload(str(result.get("reason")))

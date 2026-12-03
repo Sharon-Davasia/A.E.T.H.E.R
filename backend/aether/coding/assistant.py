@@ -315,6 +315,7 @@ class CodingAssistantService:
                 plan_revision=1,
                 session_id=session_id,
                 workspace_id=evidence.workspace_id,
+                active_editor_uri=evidence.active_editor_uri,
                 files=(patch,),
                 risk_tier=RiskTier.MODIFY,
                 expected_side_effects=("one registered file change; no tests run",),

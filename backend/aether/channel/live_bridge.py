@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import json
 import re
@@ -409,6 +410,38 @@ class LiveBridge:
             return {"approvalId": str(outcome.approval_id), "scopeDigest": outcome.scope_digest}
 
         return self._guarded(run)
+
+    def invalidate_coding_execution(self, payload: object, *, reason: str) -> dict[str, object]:
+        """Revoke approval and abandon a stale coding proposal without replay."""
+        try:
+            if not isinstance(payload, dict) or set(payload) != {"taskId"}:
+                raise _Refused("invalid_request")
+            task_id = _uuid_field(payload["taskId"])
+            task = self._composition.store.get_task(task_id)
+            plan = self._composition.store.get_plan(task_id, int(task.plan_revision))
+            if len(plan.steps) != 1 or "extension_session_id" not in plan.steps[0].expected_state:
+                raise _Refused("not_a_coding_plan")
+            step = plan.steps[0]
+            approval_id = UUID(str(step.arguments["approval_id"]))
+            if self._composition.ledger is not None:
+                # The approval may not have reached issuance yet. The task is
+                # still invalidated below and cannot be replayed.
+                with contextlib.suppress(Exception):
+                    self._composition.ledger.revoke(approval_id, reason_code="SCOPE_INVALIDATED")
+            self._proposed.pop((str(task_id), plan.revision), None)
+            state = PersistentTaskState(task.state)
+            if state in {
+                PersistentTaskState.PREVIEW_READY,
+                PersistentTaskState.AWAITING_APPROVAL,
+            }:
+                self._composition.store.transition_task(
+                    task_id,
+                    PersistentTaskState.CANCELLED,
+                    error_code=reason[:64],
+                )
+            return {"status": "unavailable", "reason": reason[:64]}
+        except Exception:
+            return {"status": "unavailable", "reason": "coding_proposal_invalidation_failed"}
 
     # ------------------------------------------------------------------
     # Approved-edit execution + receipt + undo

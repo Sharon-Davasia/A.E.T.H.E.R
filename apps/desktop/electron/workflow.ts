@@ -117,7 +117,7 @@ export class LiveWorkflow {
     this.proposalOnly = false;
   }
 
-  /** Adopt only a backend-persisted coding plan plus its verified preview. */
+  /** Adopt a coding proposal as preview-only outside isolated acceptance. */
   public adoptPlan(taskId: string, preview: ExactPreview): void {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(taskId)) {
       throw new Error('coding task identity is malformed');
@@ -126,6 +126,22 @@ export class LiveWorkflow {
     this.preview = preview;
     this.executed = null;
     this.proposalOnly = true;
+  }
+
+  /**
+   * Enable coding-plan approval only in the dedicated fixture composition.
+   * The backend independently confines the registered root and grant policy;
+   * ordinary application mode cannot use this switch.
+   */
+  public adoptCodingFixturePlan(taskId: string, preview: ExactPreview, fixtureMode: boolean): void {
+    if (fixtureMode !== true) throw new Error('coding_mutation_requires_fixture_acceptance_mode');
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(taskId)) {
+      throw new Error('coding task identity is malformed');
+    }
+    this.taskId = taskId;
+    this.preview = preview;
+    this.executed = null;
+    this.proposalOnly = false;
   }
 
   public async registerProject(path: string, alias = 'project'): Promise<RegisteredProject> {

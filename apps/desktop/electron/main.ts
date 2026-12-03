@@ -416,7 +416,11 @@ function registerIpc(): void {
       }
       const planned = parsePlannedPreview(await backend.liveGetPlannedPreview(proposal.taskId));
       if (planned.status !== 'ready') return { status: 'unavailable', reason: planned.reason };
-      workflow.adoptPlan(proposal.taskId, planned.value);
+      if (process.env.AETHER_ACCEPTANCE_MODE === 'fixture') {
+        workflow.adoptCodingFixturePlan(proposal.taskId, planned.value, true);
+      } else {
+        workflow.adoptPlan(proposal.taskId, planned.value);
+      }
       return { status: 'ready', taskId: proposal.taskId,
         explanation: typeof proposal.explanation === 'string' ? proposal.explanation : 'Local proposal prepared.',
         modelId: typeof proposal.modelId === 'string' ? proposal.modelId : 'unidentified-local-model' };

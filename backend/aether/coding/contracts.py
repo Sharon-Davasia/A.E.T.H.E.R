@@ -203,6 +203,7 @@ class CodingPatchProposal(BaseModel):
     plan_revision: int = Field(ge=1)
     session_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     workspace_id: str = Field(min_length=1, max_length=128)
+    active_editor_uri: str | None = Field(default=None, max_length=1_000)
     files: tuple[FilePatch, ...] = Field(min_length=1, max_length=32)
     dependencies: tuple[PatchDependency, ...] = Field(default=(), max_length=32)
     risk_tier: RiskTier = RiskTier.MODIFY

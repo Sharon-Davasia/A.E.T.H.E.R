@@ -220,6 +220,52 @@ def test_context_response_token_substitution_revokes_the_outstanding_grant(tmp_p
     assert active.session_id not in bridge._pending_collections
 
 
+def test_closed_editor_readback_is_metadata_only_and_bound_to_plan_preconditions(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    source = root / "main.py"
+    source.write_text("value = 1\n", encoding="utf-8")
+    bridge = CodingBridge(make_registry(root))
+    active = session(datetime.now(UTC))
+    bridge.handle(
+        active,
+        "coding.editor.notify",
+        evidence_payload(active.session_id, root, source, source_text=None),
+    )
+    observed = bridge.context_sessions((active,))[0]
+    expected = {
+        "workspace_id": observed["workspaceId"],
+        "resource_id": observed["resourceId"],
+        "editor_uri": observed["activeEditorUri"],
+        "editor_revision": observed["documentVersion"],
+        "buffer_sha256": observed["bufferSha256"],
+        "disk_sha256": observed["diskSha256"],
+    }
+    readback = {
+        "status": "closed",
+        "workspaceFolders": [root.as_uri()],
+        "resourceUri": source.as_uri(),
+        "documentOpen": False,
+        "diskSha256": observed["diskSha256"],
+        "observedAt": datetime.now(UTC).isoformat(),
+    }
+    bridge.validate_live_readback(active, readback, expected)
+
+    changed = {**readback, "diskSha256": "0" * 64}
+    with pytest.raises(TransportError, match="disk no longer matches"):
+        bridge.validate_live_readback(active, changed, expected)
+
+    open_document = {**readback, "documentOpen": True}
+    with pytest.raises(TransportError, match="close the approved document"):
+        bridge.validate_live_readback(active, open_document, expected)
+
+    leaked = {**readback, "source_text": "value = 1\\n"}
+    with pytest.raises(TransportError, match="readback_unavailable"):
+        bridge.validate_live_readback(active, leaked, expected)
+
+
 def test_expired_trusted_context_grant_is_refused_and_disconnect_evicts_cache(
     tmp_path: Path,
 ) -> None:
@@ -254,6 +300,48 @@ def test_expired_trusted_context_grant_is_refused_and_disconnect_evicts_cache(
     assert bridge.context_sessions((active,)) == []
     assert active.session_id not in bridge._evidence
     assert active.session_id not in bridge._metadata
+
+
+def test_expired_sensitive_evidence_is_evicted_on_session_listing_and_all_context_reads(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    source = root / "main.py"
+    source.write_text("value = 1\n", encoding="utf-8")
+    bridge = CodingBridge(make_registry(root))
+    active = session(datetime.now(UTC))
+    bridge.handle(
+        active,
+        "coding.editor.notify",
+        evidence_payload(active.session_id, root, source, source_text=None),
+    )
+    grant = authorize_current(bridge, active)
+    observation = bridge.context_sessions((active,))[0]
+    request = bridge.server_context_request(
+        active,
+        consent_token=str(grant["consentToken"]),
+        observation_id=str(observation["observationId"]),
+        observation_revision=int(observation["observationRevision"]),
+        observation_digest=str(observation["observationDigest"]),
+        include_source=True,
+        include_diagnostics=False,
+    )
+    evidence = evidence_payload(active.session_id, root, source, source_text="value = 1\n")[
+        "evidence"
+    ]
+    bridge.accept_server_context(
+        active,
+        {"consentToken": request["consentToken"], "evidence": evidence},
+        consent_token=str(grant["consentToken"]),
+    )
+    bridge._evidence_expires_at[active.session_id] = datetime.now(UTC) - timedelta(seconds=1)
+
+    assert bridge.evict_expired_evidence() == 1
+    assert active.session_id not in bridge._evidence
+    assert active.session_id not in bridge._evidence_expires_at
+    with pytest.raises(TransportError, match="context_unavailable"):
+        bridge.context(active)
 
 
 def test_unavailable_context_clears_evidence_without_allowing_workspace_rescope(
