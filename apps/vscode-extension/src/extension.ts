@@ -43,7 +43,7 @@ export function activate(context: vscode.ExtensionContext): void {
         if (Object.keys(expected).length !== 6 ||
             typeof expected.editorUri !== 'string' || typeof expected.resourceId !== 'string' ||
             typeof expected.workspaceId !== 'string' ||
-            !Number.isSafeInteger(expected.documentVersion) ||
+            (expected.documentVersion !== null && !Number.isSafeInteger(expected.documentVersion)) ||
             typeof expected.bufferSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(expected.bufferSha256) ||
             typeof expected.diskSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(expected.diskSha256)) {
           throw new Error('The editor readback request is malformed.');

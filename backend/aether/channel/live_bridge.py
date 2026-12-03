@@ -232,6 +232,7 @@ class LiveBridge:
                         "fs.open_folder",
                         "fs.apply_approved_edit",
                         "fs.undo_edit",
+                        "coding.inspect.repository",
                     }
                 ),
             )
@@ -488,11 +489,19 @@ class LiveBridge:
     def invalidate_coding_execution(self, payload: object, *, reason: str) -> dict[str, object]:
         """Revoke approval and abandon a stale coding proposal without replay."""
         try:
-            if not isinstance(payload, dict) or set(payload) != {"taskId"}:
+            if not isinstance(payload, dict) or set(payload) not in (
+                {"taskId"},
+                {"taskId", "stepId"},
+            ):
                 raise _Refused("invalid_request")
             task_id = _uuid_field(payload["taskId"])
             task = self._composition.store.get_task(task_id)
             plan = self._composition.store.get_plan(task_id, int(task.plan_revision))
+            raw_step_id = payload.get("stepId")
+            if raw_step_id is not None and not any(
+                str(step.step_id) == raw_step_id for step in plan.steps
+            ):
+                raise _Refused("coding_step_unavailable")
             if not plan.steps or any(
                 "extension_session_id" not in step.expected_state for step in plan.steps
             ):
@@ -1007,7 +1016,6 @@ class LiveBridge:
                 }
                 if (
                     original_step.capability_id != "fs.apply_approved_edit"
-                    or len(original_plan.steps) != 1
                     or len(original_step.resources) != 1
                     or original_step.resources[0].resource_id != record.resource_id
                     or not required <= set(expected)

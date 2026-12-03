@@ -494,6 +494,7 @@ class CodingAssistantService:
                     pre_bytes=rendered.pre_bytes,
                     post_bytes=rendered.post_bytes,
                     document_version=source.document_version,
+                    editor_uri=source.uri,
                     buffer_sha256=source.buffer_sha256,
                     disk_sha256=source.disk_sha256,
                     dirty=False,

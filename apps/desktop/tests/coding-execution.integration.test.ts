@@ -35,7 +35,10 @@ const BACKEND_ROOT = resolve(ROOT, '..', '..', 'backend');
 const SKIP_REASON = 'backend interpreter unavailable; set AETHER_DEV_PYTHON to backend/.venv/bin/python';
 const ORIGINAL = 'def answer():\n    return 41\n';
 const POST = 'def answer():\n    return 42\n';
+const SECONDARY_ORIGINAL = 'from answer import answer\n\ndef test_answer():\n    assert answer() == 41\n';
+const SECONDARY_POST = 'from answer import answer\n\ndef test_answer():\n    assert answer() == 42\n';
 const GOAL = 'Change the fixture answer from 41 to 42.';
+const MULTI_GOAL = 'Update answer.py and its dependent test to expect 42.';
 
 function probePython(): { executable: string; version: string } | undefined {
   const candidates = [process.env.AETHER_DEV_PYTHON,
@@ -83,7 +86,9 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
   const storage = join(fixture, 'storage');
   mkdirSync(project);
   const file = join(project, 'answer.py');
+  const secondaryFile = join(project, 'test_answer.py');
   writeFileSync(file, ORIGINAL, 'utf8');
+  writeFileSync(secondaryFile, SECONDARY_ORIGINAL, 'utf8');
   const database = join(storage, 'tasks.sqlite3');
   const client = new BackendClient({ launchSpec: () => launchSpec(PYTHON, {
     AETHER_ACCEPTANCE_MODE: 'fixture',
@@ -96,6 +101,7 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
   let fileOpen = true;
   let source = ORIGINAL;
   const editorUri = pathToFileURL(file).href;
+  const secondaryEditorUri = pathToFileURL(secondaryFile).href;
   const workspaceUri = pathToFileURL(`${project}/`).href;
   const evidence = (withSource: boolean): Record<string, unknown> => ({
     session_id: sessionId,
@@ -131,15 +137,22 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
         };
       }
       if (method === 'coding.editor.readback') {
-        if (fileOpen) throw new Error('Close the approved fixture file before execution.');
-        if (params.editorUri !== editorUri || params.documentVersion !== documentVersion) {
+        if (params.editorUri === editorUri) {
+          if (fileOpen || params.documentVersion !== documentVersion) {
+            throw new Error('Close the approved fixture file before execution.');
+          }
+        } else if (params.editorUri === secondaryEditorUri) {
+          // Additional sources were independently selected from the registered
+          // project; they have no live-buffer version contract to compare.
+        } else {
           throw new Error('fixture_editor_binding_changed');
         }
-        const actual = createHash('sha256').update(readFileSync(file)).digest('hex');
+        const selectedPath = params.editorUri === editorUri ? file : secondaryFile;
+        const actual = createHash('sha256').update(readFileSync(selectedPath)).digest('hex');
         return {
           status: 'closed',
           workspaceFolders: [workspaceUri],
-          resourceUri: editorUri,
+          resourceUri: params.editorUri,
           documentOpen: false,
           diskSha256: actual,
           observedAt: new Date().toISOString(),
@@ -149,24 +162,34 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
     },
   });
 
+  const approvalContext = (workflow: LiveWorkflow, tamperPreview = false) => {
+    const taskId = workflow.plannedTaskId();
+    const plannedPreview = workflow.plannedPreview();
+    if (!taskId || !plannedPreview || workflow.isProposalOnly()) return null;
+    return {
+      taskId,
+      preview: tamperPreview ? { ...plannedPreview, previewDigest: '0'.repeat(64) } : plannedPreview,
+      sessionMarker: client.sessionMarker(),
+      backendAlive: () => client.status().state === 'ready',
+    };
+  };
   const approve = (workflow: LiveWorkflow, affirmed: boolean, tamperPreview = false) => createLiveApprovalProvider({
     backend: client,
-    resolveApprovalContext: () => {
-      const taskId = workflow.plannedTaskId();
-      const preview = workflow.plannedPreview();
-      if (!taskId || !preview || workflow.isProposalOnly()) return null;
-      return {
-        taskId,
-        preview: tamperPreview ? { ...preview, previewDigest: '0'.repeat(64) } : preview,
-        sessionMarker: client.sessionMarker(),
-        backendAlive: () => client.status().state === 'ready',
-      };
-    },
+    resolveApprovalContext: () => approvalContext(workflow, tamperPreview),
     confirm: async (summary) => {
       assert.equal(summary.affectedPaths.length, 1);
       assert.match(summary.affectedPaths[0]!, /answer\.py$/);
       assert.match(summary.renderedPreview, /return 42/);
       return { affirmed, displayedCompletely: true, reviewAcknowledged: true };
+    },
+  });
+  const approveAnyResource = (workflow: LiveWorkflow) => createLiveApprovalProvider({
+    backend: client,
+    resolveApprovalContext: () => approvalContext(workflow),
+    confirm: async (summary) => {
+      assert.equal(summary.affectedPaths.length, 1);
+      assert.ok(summary.renderedPreview.length > 0);
+      return { affirmed: true, displayedCompletely: true, reviewAcknowledged: true };
     },
   });
 
@@ -311,6 +334,121 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
     const undoApproval = await approve(workflow, true).approveAndExecute();
     assert.equal(undoApproval.status, 'executed', JSON.stringify(undoApproval));
     assert.equal(readFileSync(file, 'utf8'), ORIGINAL);
+
+    // Exercise additional-source authorization and a true authenticated
+    // dependency-ordered two-resource proposal through Electron -> channel ->
+    // VS Code companion -> backend. The explicit test consent below represents
+    // the trusted main-process source-consent decision; source refs are issued
+    // only after that affirmative response and are one-use.
+    const projectState = workflow.state().project;
+    assert.ok(projectState);
+    await companion.request('coding.editor.notify', {
+      event: 'workspace_context', evidence: evidence(false),
+    });
+    const refreshRows = await client.codingContextSessions() as { sessions: Array<Record<string, unknown>> };
+    const refreshObservation = refreshRows.sessions[0]!;
+    const refreshGrant = await client.codingAuthorizeContext({
+      sessionId,
+      observationId: String(refreshObservation.observationId),
+      observationRevision: Number(refreshObservation.observationRevision),
+      observationDigest: String(refreshObservation.observationDigest),
+      includeSource: true,
+      includeDiagnostics: false,
+    }) as Record<string, unknown>;
+    assert.equal(refreshGrant.status, 'authorized');
+    const multiContextRows = await client.codingContextSessions() as { sessions: Array<Record<string, unknown>> };
+    const multiContext = multiContextRows.sessions[0]!;
+    const resolvedSecondary = await client.liveResolveResource(projectState.rootId, 'test_answer.py') as Record<string, unknown>;
+    assert.match(String(resolvedSecondary.resourceId), /^file:/);
+    const sourceConsent = await client.codingAuthorizeSources(sessionId, [String(resolvedSecondary.resourceId)]) as Record<string, unknown>;
+    assert.equal(sourceConsent.status, 'authorized', JSON.stringify(sourceConsent));
+    assert.ok(Array.isArray(sourceConsent.sources));
+    const authorizedSource = (sourceConsent.sources as Array<Record<string, unknown>>)[0]!;
+    assert.equal(authorizedSource.resourceId, resolvedSecondary.resourceId);
+    assert.match(String(authorizedSource.resourceRef), /^[a-f0-9]{32}$/);
+    const multiProposal = await client.codingPropose({
+      goal: MULTI_GOAL,
+      sessionId,
+      observationId: String(multiContext.observationId),
+      observationRevision: Number(multiContext.observationRevision),
+      observationDigest: String(multiContext.observationDigest),
+      sourceRefs: [String(authorizedSource.resourceRef)],
+    }) as Record<string, unknown>;
+    assert.equal(multiProposal.status, 'ready', JSON.stringify(multiProposal));
+    const multiTask = String(multiProposal.taskId);
+    const multiPreview = parsePlannedPreview(await client.liveGetPlannedPreview(multiTask));
+    assert.equal(multiPreview.status, 'ready');
+    if (multiPreview.status !== 'ready') throw new Error(multiPreview.reason);
+    assert.equal(multiPreview.value.resources.length, 2);
+    assert.deepEqual(
+      multiPreview.value.resources.map((item) => item.displayName).sort(),
+      ['answer.py', 'test_answer.py'],
+    );
+    assert.equal(multiPreview.value.steps.length, 2);
+    assert.deepEqual(multiPreview.value.steps[0]!.dependencies, []);
+    assert.deepEqual(multiPreview.value.steps[1]!.dependencies, [multiPreview.value.steps[0]!.stepId]);
+    workflow.adoptCodingFixturePlan(multiTask, multiPreview.value, true);
+
+    const reviewedPaths: string[] = [];
+    const multiProvider = createLiveApprovalProvider({
+      backend: client,
+      resolveApprovalContext: () => {
+        const taskId = workflow.plannedTaskId();
+        const plannedPreview = workflow.plannedPreview();
+        if (!taskId || !plannedPreview || workflow.isProposalOnly()) return null;
+        return {
+          taskId,
+          preview: plannedPreview,
+          sessionMarker: client.sessionMarker(),
+          backendAlive: () => client.status().state === 'ready',
+        };
+      },
+      confirm: async (summary) => {
+        assert.equal(summary.affectedPaths.length, 1);
+        const affectedPath = summary.affectedPaths[0]!;
+        assert.ok(affectedPath === file || affectedPath === secondaryFile, affectedPath);
+        reviewedPaths.push(affectedPath);
+        assert.ok(summary.renderedPreview.length > 0);
+        return { affirmed: true, displayedCompletely: true, reviewAcknowledged: true };
+      },
+    });
+    fileOpen = false;
+    const multiAccepted = await multiProvider.approveAndExecute();
+    assert.equal(multiAccepted.status, 'executed', JSON.stringify(multiAccepted));
+    if (multiAccepted.status !== 'executed') throw new Error('two-file fixture did not execute');
+    assert.equal(multiAccepted.outcome, 'SUCCEEDED');
+    assert.deepEqual(reviewedPaths, [file, secondaryFile]);
+    assert.equal(readFileSync(file, 'utf8'), POST);
+    assert.equal(readFileSync(secondaryFile, 'utf8'), SECONDARY_POST);
+    assert.equal(multiAccepted.receipts?.length, 2);
+    const multiReceipts = multiAccepted.receipts ?? [];
+    assert.deepEqual(multiReceipts.map((item) => item.resourceId), [
+      String((await client.liveResolveResource(projectState.rootId, 'answer.py') as Record<string, unknown>).resourceId),
+      String(resolvedSecondary.resourceId),
+    ]);
+    for (const item of multiReceipts) {
+      assert.equal(item.status, 'SUCCEEDED');
+      const durable = parseEditReceipt(await client.liveGetReceipt(item.receiptId));
+      assert.equal(durable.status, 'ready');
+      if (durable.status !== 'ready') throw new Error('per-file receipt unavailable');
+      assert.equal(durable.receipt.status, 'SUCCEEDED');
+      assert.equal(durable.receipt.verified, true);
+    }
+    const multiReplay = await multiProvider.approveAndExecute();
+    assert.notEqual(multiReplay.status, 'executed');
+    assert.equal(readFileSync(file, 'utf8'), POST);
+    assert.equal(readFileSync(secondaryFile, 'utf8'), SECONDARY_POST);
+
+    // Each per-file Undo is prepared and approved as a separate one-resource
+    // plan; no multi-file rollback or atomicity is implied.
+    for (const receipt of multiReceipts) {
+      const undoPrepared = await workflow.prepareUndo(receipt.receiptId);
+      assert.equal(undoPrepared.status, 'ready', JSON.stringify(undoPrepared));
+      const perFileUndo = await approveAnyResource(workflow).approveAndExecute();
+      assert.equal(perFileUndo.status, 'executed', JSON.stringify(perFileUndo));
+    }
+    assert.equal(readFileSync(file, 'utf8'), ORIGINAL);
+    assert.equal(readFileSync(secondaryFile, 'utf8'), SECONDARY_ORIGINAL);
   } finally {
     await companion.disconnect().catch(() => undefined);
     await client.stop();

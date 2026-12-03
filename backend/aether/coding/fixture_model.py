@@ -16,6 +16,9 @@ from aether.model_gateway.base import GatewayHealth
 _GOAL = "Change the fixture answer from 41 to 42."
 _SOURCE = "def answer():\n    return 41\n"
 _POST = "def answer():\n    return 42\n"
+_MULTI_GOAL = "Update answer.py and its dependent test to expect 42."
+_MULTI_TEST_SOURCE = "from answer import answer\n\ndef test_answer():\n    assert answer() == 41\n"
+_MULTI_TEST_POST = "from answer import answer\n\ndef test_answer():\n    assert answer() == 42\n"
 
 
 class FixedAnswerFixtureGateway:
@@ -32,18 +35,51 @@ class FixedAnswerFixtureGateway:
             request = json.loads(messages[-1]["content"])
         except (IndexError, KeyError, json.JSONDecodeError) as exc:
             raise ValueError("fixture_model_request_invalid") from exc
-        if request.get("goal") != _GOAL or request.get("source_text_untrusted") != _SOURCE:
-            raise ValueError("fixture_model_case_not_supported")
-        return json.dumps(
-            {
+        if request.get("goal") == _GOAL and request.get("source_text_untrusted") == _SOURCE:
+            decision: dict[str, object] = {
                 "explanation": "Synthetic fixture proposal; no model inference occurred.",
                 "changes": [
                     {"post_image_base64": base64.b64encode(_POST.encode("utf-8")).decode("ascii")}
                 ],
                 "abstain_reason": None,
-            },
-            separators=(",", ":"),
-        )
+            }
+        elif request.get("goal") == _MULTI_GOAL:
+            resources = request.get("source_resources_untrusted")
+            if not isinstance(resources, list) or len(resources) != 2:
+                raise ValueError("fixture_model_case_not_supported")
+            by_text = {
+                item.get("source_text"): item for item in resources if isinstance(item, dict)
+            }
+            source = by_text.get(_SOURCE)
+            test_source = by_text.get(_MULTI_TEST_SOURCE)
+            if source is None or test_source is None:
+                raise ValueError("fixture_model_case_not_supported")
+            source_ref = source.get("resource_ref")
+            test_ref = test_source.get("resource_ref")
+            if not isinstance(source_ref, str) or not isinstance(test_ref, str):
+                raise ValueError("fixture_model_case_not_supported")
+            decision = {
+                "explanation": "Synthetic two-file dependency fixture; no model inference occurred.",
+                "changes": [
+                    {
+                        "resource_ref": source_ref,
+                        "post_image_base64": base64.b64encode(_POST.encode("utf-8")).decode(
+                            "ascii"
+                        ),
+                    },
+                    {
+                        "resource_ref": test_ref,
+                        "post_image_base64": base64.b64encode(
+                            _MULTI_TEST_POST.encode("utf-8")
+                        ).decode("ascii"),
+                    },
+                ],
+                "dependencies": [{"resource_ref": test_ref, "depends_on_refs": [source_ref]}],
+                "abstain_reason": None,
+            }
+        else:
+            raise ValueError("fixture_model_case_not_supported")
+        return json.dumps(decision, separators=(",", ":"))
 
     async def generate_text(self, messages: list[dict[str, str]], *, max_tokens: int) -> str:
         del messages, max_tokens

@@ -86,8 +86,8 @@ export function canonicalBindingJson(binding: GestureBindingInput): string {
     preview_digest: binding.previewDigest,
     preview_id: binding.previewId,
     scope_digest: binding.scopeDigest,
-    task_id: binding.taskId,
     ...(binding.stepId ? { step_id: binding.stepId } : {}),
+    task_id: binding.taskId,
   };
   return JSON.stringify(canonical);
 }

@@ -325,7 +325,7 @@ def build_coding_plan(
                 "disk_sha256": patch.disk_sha256 or patch.pre_sha256,
                 "extension_session_id": proposal.session_id,
                 "workspace_id": proposal.workspace_id,
-                "editor_uri": proposal.active_editor_uri,
+                "editor_uri": patch.editor_uri or proposal.active_editor_uri,
                 "dirty": patch.dirty,
             },
             expected_effect=expected_effect,

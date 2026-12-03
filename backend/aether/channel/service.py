@@ -560,6 +560,33 @@ class _CodingTransportHost:
                 self._bridge.revoke_context(session_id, consent_token_ref[0])
             return {"status": "unavailable", "reason": "context_collection_refused"}
 
+    def authorize_source_resources(
+        self, session_id: str, resource_ids: tuple[str, ...]
+    ) -> dict[str, object]:
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return {"status": "unavailable", "reason": "coding_transport_unavailable"}
+
+        async def authorize() -> dict[str, object]:
+            if self._transport is None:
+                return {"status": "unavailable", "reason": "coding_transport_unavailable"}
+            session = self._transport.session(session_id)
+            sources = self._bridge.issue_source_contexts(session, resource_ids)
+            return {
+                "status": "authorized",
+                "sources": [
+                    {"resourceRef": item.resource_ref, "resourceId": item.resource_id}
+                    for item in sources
+                ],
+            }
+
+        future = asyncio.run_coroutine_threadsafe(authorize(), loop)
+        try:
+            return future.result(timeout=10)
+        except Exception:
+            future.cancel()
+            return {"status": "unavailable", "reason": "source_consent_refused"}
+
     def propose_coding_goal(
         self,
         *,
@@ -568,6 +595,7 @@ class _CodingTransportHost:
         observation_id: str,
         observation_revision: int,
         observation_digest: str,
+        source_refs: tuple[str, ...] = (),
     ) -> tuple[dict[str, object], dict[str, bytes]] | dict[str, object]:
         loop = self._loop
         if loop is None or self._startup_error is not None or not loop.is_running():
@@ -608,11 +636,15 @@ class _CodingTransportHost:
                 narratives=self._composition.narratives,
                 clock=self._composition.clock,
             )
+            additional_sources = (
+                self._bridge.consume_source_contexts(session, source_refs) if source_refs else ()
+            )
             task_id, _preview, explanation, model_id = await assistant.propose(
                 goal=goal,
                 session_id=session_id,
                 evidence_raw=evidence,
                 include_source=True,
+                additional_sources=additional_sources,
                 context_is_current=context_is_current,
             )
             if not context_is_current():
@@ -639,8 +671,9 @@ class _CodingTransportHost:
             return {"status": "unavailable", "reason": "coding_proposal_timeout"}
         except CodingAssistantError as exc:
             return {"status": "unavailable", "reason": exc.reason_code}
-        except Exception:
-            return {"status": "unavailable", "reason": "coding_proposal_failed"}
+        except Exception as exc:
+            reason = getattr(exc, "reason_code", "coding_proposal_failed")
+            return {"status": "unavailable", "reason": str(reason)[:64]}
 
     def verify_execution_editor(self, payload: object) -> dict[str, object]:
         """Perform authenticated metadata-only live readback for coding plans."""
@@ -1003,21 +1036,53 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     if coding_host
                     else {"status": "unavailable", "reason": "composition_unavailable"}
                 )
+            elif kind == "coding.sources.authorize":
+                session_id = payload.get("sessionId")
+                resource_ids = payload.get("resourceIds")
+                if (
+                    set(payload) != {"sessionId", "resourceIds"}
+                    or not isinstance(session_id, str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", session_id)
+                    or not isinstance(resource_ids, list)
+                    or not 1 <= len(resource_ids) <= 16
+                    or any(
+                        not isinstance(resource_id, str)
+                        or not re.fullmatch(r"file:[0-9a-f-]{36}", resource_id)
+                        for resource_id in resource_ids
+                    )
+                    or len(set(resource_ids)) != len(resource_ids)
+                ):
+                    raise ValueError("source authorization request is invalid")
+                response_kind = "coding.sources.authorized"
+                response_payload = (
+                    coding_host.authorize_source_resources(session_id, tuple(resource_ids))
+                    if coding_host
+                    else {"status": "unavailable", "reason": "composition_unavailable"}
+                )
             elif kind == "coding.goal.propose":
                 goal = payload.get("goal")
                 session_id = payload.get("sessionId")
                 observation_id = payload.get("observationId")
                 observation_revision = payload.get("observationRevision")
                 observation_digest = payload.get("observationDigest")
+                source_refs = payload.get("sourceRefs", [])
+                expected_proposal_keys = {
+                    "goal",
+                    "sessionId",
+                    "observationId",
+                    "observationRevision",
+                    "observationDigest",
+                }
                 if (
                     set(payload)
-                    != {
-                        "goal",
-                        "sessionId",
-                        "observationId",
-                        "observationRevision",
-                        "observationDigest",
-                    }
+                    not in (expected_proposal_keys, expected_proposal_keys | {"sourceRefs"})
+                    or not isinstance(source_refs, list)
+                    or len(source_refs) > 16
+                    or any(
+                        not isinstance(ref, str) or not re.fullmatch(r"[a-f0-9]{32}", ref)
+                        for ref in source_refs
+                    )
+                    or len(set(source_refs)) != len(source_refs)
                     or not isinstance(goal, str)
                     or not goal.strip()
                     or len(goal) > 2_000
@@ -1044,6 +1109,7 @@ def main(env_override: dict[str, str] | None = None) -> int:
                         observation_id=observation_id,
                         observation_revision=observation_revision,
                         observation_digest=observation_digest,
+                        source_refs=tuple(source_refs),
                     )
                     if isinstance(proposed, tuple):
                         proposal_payload, post_images = proposed

@@ -145,6 +145,7 @@ class FilePatch(BaseModel):
     pre_bytes: int = Field(ge=0, le=4_194_304)
     post_bytes: int = Field(ge=0, le=4_194_304)
     document_version: int | None = Field(default=None, ge=0)
+    editor_uri: str | None = Field(default=None, max_length=1_000)
     buffer_sha256: str | None = Field(default=None, pattern=_HEX_SHA256)
     disk_sha256: str | None = Field(default=None, pattern=_HEX_SHA256)
     dirty: bool = False

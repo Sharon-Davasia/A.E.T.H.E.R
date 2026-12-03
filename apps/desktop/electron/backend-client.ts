@@ -487,12 +487,18 @@ export class BackendClient {
     });
   }
 
+  async codingAuthorizeSources(sessionId: string, resourceIds: readonly string[]): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.sources.authorize', { sessionId, resourceIds }, ['coding.sources.authorized']);
+  }
+
   async codingPropose(scope: {
     goal: string;
     sessionId: string;
     observationId: string;
     observationRevision: number;
     observationDigest: string;
+    sourceRefs?: readonly string[];
   }): Promise<unknown> {
     const session = this.reviewSession();
     return this.request(session, 'coding.goal.propose', scope, ['coding.proposal'], {

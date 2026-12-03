@@ -1,5 +1,5 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, session, type IpcMainInvokeEvent } from 'electron';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { BackendClient, type BackendLaunchSpec } from './backend-client';
 import { isFocusedTrustedSender, isTrustedSender, requiresFocusedSender } from './security';
@@ -35,6 +35,7 @@ const reviewProvider = createChannelReviewProvider({ backend, resolveTaskId: con
 // FI-02: the production workflow is main-owned state — project, file,
 // task and exact preview are chosen here, never by the renderer.
 const workflow = new LiveWorkflow(backend);
+let workflowProjectPath: string | null = null;
 let navigationEpoch = 0;
 
 const APPROVAL_FILE = resolve(join(APP_ROOT, 'dist', 'approval.html'));
@@ -404,10 +405,98 @@ function registerIpc(): void {
       buttons: ['Cancel', 'Prepare proposal'], defaultId: 0, cancelId: 0, noLink: true,
     });
     if (confirmed.response !== 1) return { status: 'cancelled' };
+    let sourceRefs: string[] = [];
+    const registeredProject = workflow.state().project;
+    if (registeredProject && workflowProjectPath && !workflow.isProposalOnly()) {
+      const sourceChoice = await dialog.showMessageBox(mainWindow, {
+        type: 'question',
+        title: 'Additional local source files',
+        message: 'Should this proposal include additional files from the registered project?',
+        detail: 'Only files you select will be read. A separate confirmation will list each selected path before their contents are added to the local-only proposal context.',
+        buttons: ['Active editor only', 'Select additional files', 'Cancel'],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+      });
+      if (sourceChoice.response === 2) return { status: 'cancelled' };
+      if (sourceChoice.response === 1) {
+        const selectedFiles = await dialog.showOpenDialog(mainWindow, {
+          title: 'Select additional source files',
+          defaultPath: workflowProjectPath,
+          properties: ['openFile', 'multiSelections'],
+        });
+        if (selectedFiles.canceled) return { status: 'cancelled' };
+        if (selectedFiles.filePaths.length < 1 || selectedFiles.filePaths.length > 16) {
+          return { status: 'unavailable', reason: 'source_selection_limit' };
+        }
+        const resolvedSources: { path: string; resourceId: string }[] = [];
+        const seenResourceIds = new Set<string>([target.resourceId]);
+        for (const selectedPath of selectedFiles.filePaths) {
+          const absolute = resolve(selectedPath);
+          const relativePath = relative(resolve(workflowProjectPath), absolute);
+          if (!relativePath || isAbsolute(relativePath) || relativePath === '..'
+            || relativePath.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`)) {
+            return { status: 'unavailable', reason: 'source_outside_registered_project' };
+          }
+          const resolvedRaw = await backend.liveResolveResource(registeredProject.rootId, relativePath);
+          if (!resolvedRaw || typeof resolvedRaw !== 'object') {
+            return { status: 'unavailable', reason: 'source_resolution_failed' };
+          }
+          const resolvedSource = resolvedRaw as { resourceId?: unknown; kind?: unknown };
+          if (typeof resolvedSource.resourceId !== 'string' || resolvedSource.kind !== 'file'
+            || !/^file:[0-9a-f-]{36}$/.test(resolvedSource.resourceId)
+            || seenResourceIds.has(resolvedSource.resourceId)) {
+            return { status: 'unavailable', reason: 'source_resolution_invalid' };
+          }
+          seenResourceIds.add(resolvedSource.resourceId);
+          resolvedSources.push({ path: absolute, resourceId: resolvedSource.resourceId });
+        }
+        const sourceConsent = await dialog.showMessageBox(mainWindow, {
+          type: 'warning',
+          title: 'Consent to include selected source',
+          message: 'Include the selected file contents in this local coding proposal?',
+          detail: [
+            ...resolvedSources.map((source) => `${source.path} · ${source.resourceId}`),
+            '',
+            'The backend will safely re-resolve each registered resource. Contents are sent only to the configured local model; no cloud or RSI fallback is used. This consent does not authorize file changes.',
+          ].join('\\n'),
+          buttons: ['Cancel', 'Include selected files'],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+        });
+        if (sourceConsent.response !== 1) return { status: 'cancelled' };
+        const authorizedRaw = await backend.codingAuthorizeSources(
+          target.sessionId,
+          resolvedSources.map((source) => source.resourceId),
+        );
+        if (!authorizedRaw || typeof authorizedRaw !== 'object'
+          || (authorizedRaw as { status?: unknown }).status !== 'authorized'
+          || !Array.isArray((authorizedRaw as { sources?: unknown }).sources)) {
+          return { status: 'unavailable', reason: 'source_consent_refused' };
+        }
+        const authorizedSources = (authorizedRaw as { sources: unknown[] }).sources;
+        if (authorizedSources.length !== resolvedSources.length) {
+          return { status: 'unavailable', reason: 'source_consent_scope_mismatch' };
+        }
+        for (let index = 0; index < authorizedSources.length; index += 1) {
+          const item = authorizedSources[index];
+          if (!item || typeof item !== 'object') return { status: 'unavailable', reason: 'source_consent_scope_mismatch' };
+          const authorizedSource = item as { resourceRef?: unknown; resourceId?: unknown };
+          if (authorizedSource.resourceId !== resolvedSources[index]?.resourceId
+            || typeof authorizedSource.resourceRef !== 'string'
+            || !/^[a-f0-9]{32}$/.test(authorizedSource.resourceRef)) {
+            return { status: 'unavailable', reason: 'source_consent_scope_mismatch' };
+          }
+          sourceRefs.push(authorizedSource.resourceRef);
+        }
+      }
+    }
     try {
       const rawProposal = await backend.codingPropose({
         goal: rawGoal.trim(), sessionId: target.sessionId, observationId: target.observationId,
         observationRevision: target.observationRevision, observationDigest: target.observationDigest,
+        ...(sourceRefs.length ? { sourceRefs } : {}),
       });
       if (!rawProposal || typeof rawProposal !== 'object') return { status: 'unavailable', reason: 'coding_proposal_invalid' };
       const proposal = rawProposal as { status?: unknown; reason?: unknown; taskId?: unknown; explanation?: unknown; modelId?: unknown };
@@ -668,6 +757,7 @@ function registerIpc(): void {
     if (granted.response !== 1) return { status: 'unavailable', reason: 'registration_declined' };
     try {
       const project = await workflow.registerProject(directory);
+      workflowProjectPath = directory;
       return { status: 'ready', project };
     } catch {
       return { status: 'unavailable', reason: 'registration_failed' };

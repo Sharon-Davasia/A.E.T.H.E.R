@@ -295,11 +295,46 @@ class RepositoryInspector:
             raise EvidenceError(
                 exc.reason_code, "the Git root is not currently authorized"
             ) from exc
-        if not authorized.canonical_path.is_dir():
+        # Verify the executable before any repository-dependent subprocess.
+        self._verify_identity()
+        repo = cast(Path, authorized.canonical_path)
+        if not repo.is_dir():
             raise EvidenceError(
                 "repository_unavailable", "the registered Git root is not a directory"
             )
-        return cast(Path, authorized.canonical_path)
+        try:
+            reject_reparse_components(repo / ".git")
+        except PathSafetyError as exc:
+            raise EvidenceError(
+                "repository_identity_unavailable", "Git metadata is unsafe"
+            ) from exc
+        git_metadata = repo / ".git"
+        if not git_metadata.is_dir() or git_metadata.is_symlink():
+            # Worktrees, submodules, gitdir files, bare repositories and
+            # reparse-backed metadata are deliberately unsupported here.
+            raise EvidenceError(
+                "repository_layout_unsupported", "the registered root is not a plain Git worktree"
+            )
+        identity, _stderr, _digest, code, _duration = self._run_raw(
+            repo, ["rev-parse", "--show-toplevel", "--absolute-git-dir"]
+        )
+        try:
+            top_text, git_dir_text = identity.decode("utf-8", errors="strict").splitlines()
+            top = Path(top_text).resolve(strict=True)
+            git_dir = Path(git_dir_text).resolve(strict=True)
+        except (UnicodeDecodeError, ValueError, OSError) as exc:
+            raise EvidenceError(
+                "repository_identity_unavailable", "Git returned invalid repository identity"
+            ) from exc
+        if (
+            code != 0
+            or top != repo.resolve(strict=True)
+            or git_dir != git_metadata.resolve(strict=True)
+        ):
+            raise EvidenceError(
+                "repository_identity_mismatch", "Git resolved outside the selected repository root"
+            )
+        return repo
 
     def _verify_identity(self) -> str:
         path = Path(self._executable)
