@@ -1,47 +1,56 @@
-# WP03 Phase 4 coding workflow — current implementation status
+# WP03 Phase 4 coding workflow — implementation status
 
-**Decision:** partial implementation only. This is not Phase 4 completion, Windows acceptance, production readiness, or v1.0 sign-off. Ordinary production coding mutation and project test execution remain disabled. The implementation does not invoke cloud providers or RSI. Fake-gateway test evidence is not real-model acceptance.
+**Decision:** incomplete; no Phase 4 acceptance. No Windows campaign is authorized or run. Ordinary production coding mutation and project-code test execution remain disabled. The synthetic fixture pathway is narrowly enabled only for the canonical acceptance storage/root and fixed one-case gateway; it is not a production mutation mode. The coding test runner remains `UNAVAILABLE`. No cloud/RSI fallback or Phase 3 native effect is enabled.
 
-## Capability activation matrix
+## Capability matrix
 
-| Capability | Current state | Authority / limits |
+| Capability | Current implementation | Evidence / hard limit |
 |---|---|---|
-| VS Code pairing | Available by explicit trusted Electron action when ordinary trusted composition is active; listener starts only on request | One-time 5-minute code, native confirmation, clipboard copy only by choice; memory-only session key. Not an OS sandbox. |
-| Workspace context evidence | Extension/backend bridge supports metadata observation and backend-originated collection | Source and diagnostics have distinct explicit scope flags. Backend grant binds current observation identity (session/workspace, registered resource, exact editor URI, version, buffer/disk hashes and revision), expires, and is consumed once. This is partial race hardening, not proof of VS Code atomicity. |
-| Local model proposal | Desktop coding-goal path invokes a lazy local gateway and persists a review-only exact plan | No cloud/RSI fallback. No verified real Qwen3.5-4B acceptance. Synthetic tests identify the fake gateway explicitly. |
-| Exact proposal / preview | The operational slice supports one clean active resource and transfers its exact post-image to an existing persisted plan | The model contract is bounded to 16 change records but the current service refuses any proposal with more than one. This is not multi-file support. Hash/revalidation and preview checks remain subject to adversarial acceptance. |
-| Electron coding-goal consent and preview | Coding goal, scoped native consent, and exact persisted diff display are wired into the desktop workflow | Proposal is explicitly preview-only; execution approval is blocked at both renderer and main-process provider boundary. Reuses existing workflow state but does not authorize mutation. Full UX/race/cancellation acceptance is incomplete. Authenticated transport is not approval. |
-| Apply edits | Production coding mutation remains disabled | One synthetic-only composition test uses a temporary fixture and test-scoped composition to exercise the existing trusted apply/receipt/undo path. VS Code public APIs do not provide an atomic buffer-and-disk compare-and-swap; no such guarantee is claimed. Dirty editor content is refused. |
-| Test execution | Unavailable; `TestRunner` never starts a child | No project code runs through the application. `UNAVAILABLE`, skipped, timeout or cancellation is not a pass. See `WP03_RUNNER_ISOLATION.md`. |
-| Git evidence | Contract fields exist; no Git collection is wired to this path | No Git command, executable, or project-controlled invocation runs. |
-| Undo / recovery | Existing trusted receipt and undo machinery is exercised in the same synthetic-only composition test | No production coding edit is enabled. Undo is a separate plan and trusted gesture. Failure/uncertain-outcome recovery remains incomplete. |
-| Windows acceptance | Not run | Follow `WP03_WINDOWS_ACCEPTANCE.md` on a candidate-pinned disposable Windows VM. |
-| Native Phase 3 effects | Disabled | No native launch, UIA effects, global hooks or window activation. ADR-014/015 remain proposals. |
+| VS Code pairing and authenticated channel | Explicit Electron pairing, fixed loopback transport, authenticated MAC/sequence/session checks | Linux automated coverage only; target Windows listener, native modal, loopback and shutdown acceptance not run. |
+| Workspace/context authority | Metadata refresh and invalidation on editor/document/workspace events; source-bearing collection remains separately granted; evidence expires/evicts | Closed-file readback only for the constrained fixture execution; no atomic VS Code buffer/disk CAS. Real VS Code host and source-consent UI are not exercised by the new integration. |
+| Local coding proposal | Lazy local gateway; deterministic fixed-answer fixture gateway behind canonical fixture mode plus exact selector | Synthetic only; no Qwen3.5-4B model execution, no local model acceptance. Single active resource only. |
+| Exact preview and approval | Persisted exact plan/preview; trusted Electron approval provider binds display to backend gesture and grant | Existing provider and unit coverage; new integration injects its confirmation callback and does not exercise native approval window or the `main.ts` consent/proposal IPC route. |
+| Fixture edit / receipt / Undo | Backend-only writer; immediate closed-file metadata/hash check before edit; executor independently rechecks disk and post-image; coding-specific Undo plan now carries original session/workspace/resource identity and uses the verified post-image hash | Synthetic application-boundary test passed on Linux using a fake VS Code API response. No native Windows execution; no atomic filesystem CAS; no ordinary production mutation. Uncertain outcome/restart reconciliation is not demonstrated in the coding integration. |
+| Multi-file coding | Schemas and planner can represent bounded dependencies, but assistant refuses more than one file and live execution is one step/one writer | Not complete: no multi-file context consent, ordered application, per-resource UX/grants, or partial-failure/Undo acceptance. |
+| Git inspection | Fixed-argument, bounded, executable-identity-checked collector exists in `coding/workspace.py`; Git evidence is not wired into the current coding consent/proposal path | No explicit consent UX or end-to-end Git evidence test for WP03; arbitrary Git/shell RPC remains absent. |
+| Isolation provider / runner | Exact manifest with Windows alias/case/NFC checks; typed profiles; provider-activation evidence verified by a trusted-composition interface; bounded run/cancel/cleanup; append-only lifecycle/result/cleanup test store; restart marks nonterminal runs cleanup-uncertain | No trusted production issuer/verifier, app-store migration, AppContainer/Hyper-V provider, native harness or composition wiring. The standalone runner receipt store refuses Windows until explicit Windows ACL/path verification and integration with the protected application persistence schema are complete. Provider self-reported `verified_native` is ignored/removed as authority. Runner remains `UNAVAILABLE`; project code is not run. |
+| AppContainer candidate | Proposed design and threat model in `ADR-WP03-APPContainer-Isolation.md`; read-only API-export/host probe at `tools/windows/appcontainer-capability-probe.ps1` | Neither compiled nor run on Windows. Export availability does not prove AppContainer ACL, network, broker, child containment or cleanup security. LPAC remains an investigation item. |
+| Cancellation / uncertain outcome | Model runtime retries startup with bounded backoff; proposal timeout cancels its backend future; existing generic edit journal/reconciler exists | No end-to-end Electron-to-backend-to-model cancellation UI/protocol; coding uncertain-outcome reconciliation is not accepted. Do not blind-replay. |
+| Native acceptance campaigns | Procedures split into read-only pairing/context/preview, disposable fixture mutation, AppContainer, real Qwen model, and pinned bug corpus | None authorized or run. Owner-reported Windows Home preflight is recorded in `WP03_WINDOWS_ACCEPTANCE.md`; no Pro/VM/admin/security-control changes are assumed. |
 
-## Current evidence and checks
+## Windows Home and release gate
 
-Linux/container results for this working tree (not Windows acceptance):
+Owner-reported target is Windows 11 Home Single Language x64 build 26300. Hypervisor presence makes negative virtualization processor flags inconclusive; Hyper-V management and Windows Sandbox are not assumed. Do not request BIOS/boot changes, disabling VBS/Memory Integrity, or admin rights. AppContainer is only a candidate. Its profile SID, ACLs, network/loopback, brokers, child containment, quotas, trusted runtime and cleanup require target-build native security review. A successful read-only probe cannot activate the runner.
 
-- Backend: `source /tmp/aether-wp03-venv/bin/activate && ruff check aether tests && mypy aether/channel/service.py aether/channel/coding_runtime.py aether/coding && pytest -ra` — exit 0; Ruff clean; mypy **11 source files, no issues**; **1345 passed, 8 skipped** in the full suite. Skips: optional real-model integration (1), Windows junction/reparse cases (3), native Windows ACL checks (2), Windows access-denial semantics (1), and wheel packaging because hatchling is absent (1). These skips are not passes. One Starlette/httpx deprecation warning.
-- Backend formatter: changed Python implementation/test files were formatted. A broad `ruff format --check aether tests` also reports the existing CRLF preservation fixture as needing formatting; do not normalize that fixture because its byte format is test evidence. No claim that this broad format-check passed.
-- Synthetic coding composition: `pytest -q tests/test_coding_vertical_slice.py` — exit 0; **1 passed**. It drives a named fake gateway through context grant, persisted exact preview, existing trusted gesture/apply, durable receipt, and a separately planned/approved undo, on a temporary synthetic root with test-scoped storage. It does not establish production enablement, arbitrary project execution, Windows semantics, or model efficacy.
-- Desktop: `AETHER_DEV_PYTHON=/tmp/aether-wp03-venv/bin/python npm run check` — exit 0; ESLint, both TypeScript projects, renderer build, **175 passed, 0 skipped**, Python child suite **8 passed, 0 skipped**, and Electron build. This includes interop and live service integration; it is Linux only.
-- VS Code extension: `npm test` — exit 0; TypeScript compile and **5 passed, 0 skipped** after observation revision/digest validation changes. No native VS Code host was run.
-- `git diff --check` passed. No full branch-specific WP03 acceptance suite for all 14 user-listed cases has been implemented or run. Linux checks do not establish Windows behavior, a verified isolation boundary, or operational efficacy.
+The owner supplied no authorization to run any of the five campaigns. See the five-campaign procedures in `WP03_WINDOWS_ACCEPTANCE.md` and architecture/gates in `WP03_RUNNER_ISOLATION.md` and `ADR-WP03-APPContainer-Isolation.md`.
 
-## Blocking P0/P1/P2/P3 items
+## Linux verification snapshot (2026-12-03)
 
-- **P0 — end-to-end acceptance gap:** the coding-goal path is partial. All 14 requested application-composition cases, adversarial consent races, review/rejection semantics, failure/reconciliation receipts, recovery, and restrictions remain to be completed and verified.
-- **P0 — execution isolation:** no enforceable Windows project-code isolation profile exists. Keep the runner unavailable; no arbitrary project-controlled code is run.
-- **P0 — production mutation:** keep ordinary production mutation disabled. Synthetic test-only use of the existing trusted mutation stack is not production authorization. Native resource/editor/buffer/disk/effect revalidation and fail-closed asynchronous race coverage remain incomplete.
-- **P1 — multi-file proposals:** schema is bounded but runtime supports only one resource. Per-resource authorization/dependencies, exact multi-file review, encoding/line-ending/BOM/EOF preservation and partial-failure recovery need work.
-- **P1 — Windows evidence:** pairing, clipboard, listener ownership, native VS Code/Electron behavior, workspace races, packaging and recovery have not been accepted on Windows.
-- **P1 — test runner candidate:** architecture and native prerequisites are documented in `WP03_RUNNER_ISOLATION.md`, but no implementation or native proof exists.
-- **P1 — Git/source/diagnostics:** Git evidence selection and full diagnostics/source UX remain incomplete; consent UI and backend scope changes need broader adversarial tests.
-- **P2 — packaging/licence:** the extension is private and `UNLICENSED`; resolve distribution rights before transfer.
-- **P2 — lifecycle:** desktop/backend/extension shutdown, invalidation and recovery need adversarial Windows tests.
-- **P3 — usability:** complete proposal progress, cancellation, rejection, stale-state, failure and receipt UX is not accepted.
+- Backend full suite: exit 0; 1,367 collected, 1,359 passed, 8 skipped. Skips: optional model integration (1), Windows reparse/junction tests (3), native Windows ACL tests (2), Windows access-denial semantics (1), and optional wheel packaging (1). Starlette/httpx deprecation warning only.
+- Focused runner/planner/undo suite: exit 0; 29 passed. Ruff check passed; changed-file format check passed (4 files); targeted mypy passed (3 changed modules).
+- Desktop `npm run check`: exit 0. Renderer/Electron lint, typecheck, renderer build and Electron build passed; Node suite 178 tests (177 passed, 1 skipped); Python child suite 8 tests (6 passed, 2 skipped because its AETHER-importable interpreter was unavailable).
+- VS Code extension `npm test`: exit 0; 5 passed, 0 skipped.
+- Repo-wide backend mypy: exit 1 with seven existing errors in `core/resources/registry.py:269,401`, `core/fs/executor.py:167,385`, `core/edits/executor.py:402`, `core/composition.py:147`, and `core/apps/composition.py:1212`. These are not represented as changed-file type-check successes.
+- The CRLF/no-final-newline fixture remained unchanged: SHA-256 `8a9294a311aa6391a4469a89d024b5656eff378c0d8eab285504f5008950fbf3` matches HEAD.
 
-## Acceptance classification
+## Current verification (Linux/container only)
 
-The composition test writes only to a fresh synthetic temporary fixture using test-scoped storage and deliberately exercises the trusted writer; it is not an ordinary production run. No real user workspace, user source/diagnostics, real local model, production edit, arbitrary project test, Windows run, sandbox escape test, or external distribution was used. Phase 4 remains incomplete pending the Master Specification and all required native acceptance gates.
+- Backend full `pytest -q -ra`: exit 0; 1,367 collected, 8 skipped, 0 failures (1,359 passed). Skips: one optional real-model integration (not enabled); three Windows junction cases; two native Windows ACL cases; one Windows access-denial semantics case; and one wheel packaging check (Hatchling absent). These are not passes. One Starlette/httpx deprecation warning.
+- Backend Ruff: `ruff check aether tests` exit 0. Changed-file Ruff format check exit 0. Broad formatter check is intentionally not asserted because the CRLF no-final-newline fixture is test evidence and must not be normalized.
+- Targeted mypy for changed runner, planner and live-bridge sources: exit 0. Repo-wide `mypy aether`: exit 1 with seven errors in unchanged code: `core/resources/registry.py:269,401`, `core/fs/executor.py:167,385`, `core/edits/executor.py:402`, `core/composition.py:147` (`no-any-return`) and `core/apps/composition.py:1212` (`unused-ignore`). These are existing debt outside this change; no claim of repo-wide mypy success.
+- Desktop `npm run check`: exit 0; 177 passed, 1 skipped in Node suite; desktop Python child suite 8 ran, 6 passed, 2 skipped; lint, both TypeScript checks, renderer build and Electron build passed. The coding fixture integration test is included in the Node suite.
+- VS Code extension `npm test`: exit 0; 5 passed, 0 skipped.
+- Targeted coding undo/runner tests and desktop fixture integration passed after the latest safety changes. They remain synthetic Linux evidence only.
+- `backend/tests/fixtures/coding/line_endings/crlf_no_final_newline.py` retains the same SHA-256 as the published parent.
+
+## Blocking P0–P3 items
+
+- **P0 — no verified native isolation:** AppContainer is not implemented or verified; no provider is selected; no project code may run. This is a release blocker, not cosmetic debt.
+- **P0 — native acceptance not authorized/performed:** no Windows pairing/approval UI, fixture-mutation, AppContainer, real-model or pinned corpus campaign has passed. Windows preflight is owner-reported only.
+- **P1 — real app/UI and recovery gaps:** the latest app-boundary test uses synthetic editor RPC and injected confirmation; it does not exercise native Electron consent/approval IPC. Coding uncertain-outcome recovery and end-to-end cancellation are incomplete.
+- **P1 — multi-file and Git consent:** multi-file source selection, exact review, per-resource grant/order, partial-failure recovery, and scoped Git evidence consent are not complete.
+- **P1 — provider persistence/authority:** runner activation evidence verifier and durable lifecycle contract exist, but trusted production issuer, protected app-store integration, OS-resource reconciliation and cleanup sign-off are absent.
+- **P2 — repo-wide mypy debt:** the seven untouched-file errors above remain.
+- **P3 — model and usability:** no real Qwen3.5-4B run or full user-facing progress/cancel/recovery UX has been accepted.
+
+No ordinary production mutation, generic command RPC, unrestricted filesystem effect, cloud fallback, or Phase 3 native effect is enabled. Phase 4 remains incomplete pending the canonical Master Specification gate and all applicable native acceptance evidence.

@@ -255,6 +255,7 @@ class LiveBridge:
             }
             arguments["resource_id"] = resource_id
             proposed: bytes | None = None
+            expected_state: dict[str, object] = {}
             if goal is PlanGoal.APPLY_EDIT:
                 raw = payload.get("proposedContentBase64")
                 if not isinstance(raw, str):
@@ -272,7 +273,9 @@ class LiveBridge:
                 if "proposedContentBase64" in payload:
                     raise _Refused("undo_content_must_be_derived")
                 receipt_id = _uuid_field(payload.get("receiptId"))
-                proposed, undo_arguments = self._derive_undo(receipt_id, resource_id)
+                proposed, undo_arguments, expected_state = self._derive_undo(
+                    receipt_id, resource_id
+                )
                 arguments.update(undo_arguments)
                 resource_id = str(arguments["resource_id"])
             if goal in (PlanGoal.APPLY_EDIT, PlanGoal.UNDO_EDIT):
@@ -303,6 +306,7 @@ class LiveBridge:
                 arguments=arguments,
                 summary=f"{goal_name} via trusted channel",
                 proposed_content=proposed,
+                expected_state=expected_state,
             )
             planned = self._composition.planner.plan(task_id, intent, revision=revision)
             if goal in (PlanGoal.APPLY_EDIT, PlanGoal.UNDO_EDIT) and str(
@@ -317,6 +321,7 @@ class LiveBridge:
                     arguments=arguments,
                     summary=f"{goal_name} via trusted channel",
                     proposed_content=proposed,
+                    expected_state=expected_state,
                 )
                 planned = self._composition.planner.plan(task_id, intent, revision=revision)
             plan_hash = store.save_plan(planned.plan)
@@ -668,7 +673,7 @@ class LiveBridge:
 
     def _derive_undo(
         self, receipt_id: UUID, requested_resource_id: str
-    ) -> tuple[bytes, dict[str, object]]:
+    ) -> tuple[bytes, dict[str, object], dict[str, object]]:
         """Derive an undo plan's bytes and bindings authoritatively (FI-07).
 
         The only caller input is the receipt identity. The durable receipt
@@ -703,12 +708,50 @@ class LiveBridge:
         current_sha256 = self._current_file_sha256(record.resource_id)
         if current_sha256 != record.post_sha256:
             raise _Refused("undo_conflict_newer_change")
-        return restored, {
-            "resource_id": record.resource_id,
-            "receipt_id": str(record.receipt_id),
-            "snapshot_id": record.snapshot_id,
-            "expected_sha256": current_sha256,
-        }
+        coding_state: dict[str, object] = {}
+        try:
+            original_task_id = UUID(record.task_id)
+            original_task = composition.store.get_task(original_task_id)
+            original_plan = composition.store.get_plan(
+                original_task_id, int(original_task.plan_revision)
+            )
+        except Exception as exc:
+            raise _Refused("undo_original_plan_unavailable") from exc
+        if original_plan.steps:
+            original_step = original_plan.steps[0]
+            expected = original_step.expected_state
+            if "extension_session_id" in expected:
+                required = {
+                    "extension_session_id",
+                    "workspace_id",
+                    "editor_uri",
+                    "editor_revision",
+                    "buffer_sha256",
+                    "disk_sha256",
+                }
+                if (
+                    original_step.capability_id != "fs.apply_approved_edit"
+                    or len(original_plan.steps) != 1
+                    or len(original_step.resources) != 1
+                    or original_step.resources[0].resource_id != record.resource_id
+                    or not required <= set(expected)
+                ):
+                    raise _Refused("undo_coding_scope_invalid")
+                coding_state = {key: expected[key] for key in required}
+                # The Undo precondition is the verified post-image, not the
+                # original source image committed by the edit proposal.
+                coding_state["buffer_sha256"] = record.post_sha256
+                coding_state["disk_sha256"] = record.post_sha256
+        return (
+            restored,
+            {
+                "resource_id": record.resource_id,
+                "receipt_id": str(record.receipt_id),
+                "snapshot_id": record.snapshot_id,
+                "expected_sha256": current_sha256,
+            },
+            coding_state,
+        )
 
     def _current_file_sha256(self, resource_id: str) -> str:
         """Bounded, revalidating SHA-256 of a registered file (FI-06/FI-06A).
