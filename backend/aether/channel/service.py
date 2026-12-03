@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import os
 import platform
 import re
@@ -73,7 +74,9 @@ from aether.channel.protocol import canonical
 from aether.channel.review_bridge import ReviewBridge
 from aether.coding.assistant import CodingAssistantError, CodingAssistantService
 from aether.coding.bridge import CodingBridge
+from aether.coding.contracts import RepositoryInspectionEvidence
 from aether.coding.transport import CodingTransport
+from aether.coding.workspace import EvidenceError, RepositoryInspector
 from aether.core.composition import ActivationScope, CompositionUnavailable, TrustedComposition
 from aether.core.persistence.sqlite_store import SQLiteTaskStore
 from aether.model_gateway.base import ModelGateway
@@ -401,6 +404,12 @@ class _CodingTransportHost:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._transport: CodingTransport | None = None
         self._startup_error: str | None = None
+        self._repository_inspections: dict[
+            str, tuple[str, str, dict[str, object], float, str, int, str]
+        ] = {}
+        self._authorized_repository_evidence: dict[
+            str, tuple[str, str, dict[str, object], float, str, int, str]
+        ] = {}
         self._thread.start()
         if not self._ready.wait(5):
             self._startup_error = "coding_transport_start_timeout"
@@ -583,19 +592,146 @@ class _CodingTransportHost:
         future = asyncio.run_coroutine_threadsafe(authorize(), loop)
         try:
             return future.result(timeout=10)
-        except Exception:
+        except Exception as exc:
             future.cancel()
-            return {"status": "unavailable", "reason": "source_consent_refused"}
+            reason = getattr(exc, "reason_code", "source_consent_refused")
+            return {"status": "unavailable", "reason": str(reason)[:64]}
+
+    def inspect_repository(
+        self, session_id: str, root_id: str
+    ) -> dict[str, object]:
+        """Inspect one explicitly selected registered Git root, read-only."""
+        try:
+            parsed_root = UUID(root_id)
+        except ValueError:
+            return {"status": "unavailable", "reason": "repository_root_invalid"}
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return {"status": "unavailable", "reason": "coding_transport_unavailable"}
+
+        async def inspect() -> dict[str, object]:
+            if self._transport is None:
+                raise CodingAssistantError("coding_transport_unavailable", "pair the companion first")
+            session = self._transport.session(session_id)
+            self._bridge.validate_repository_scope(session, parsed_root)
+            observation = self._bridge.current_observation(session)
+            git_executable = _trusted_git_executable(dict(os.environ))
+            if git_executable is None:
+                raise EvidenceError("git_executable_unverified", "no trusted Git installation is configured")
+            executable_digest = hashlib.sha256(Path(git_executable).read_bytes()).hexdigest()
+            inspector = RepositoryInspector(
+                registry=self._composition.registry,
+                root_id=parsed_root,
+                executable=git_executable,
+                executable_sha256=executable_digest,
+                timeout_seconds=10.0,
+                max_output_bytes=12_288,
+                max_entries=100,
+            )
+            status = inspector.status()
+            diff = inspector.diff()
+            if status.executable_sha256 != diff.executable_sha256:
+                raise EvidenceError("git_executable_changed", "the Git executable changed during inspection")
+            evidence = RepositoryInspectionEvidence(
+                root_id=str(parsed_root),
+                executable_sha256=status.executable_sha256,
+                status_return_code=status.return_code,
+                status_text=status.stdout,
+                status_stderr=status.stderr,
+                status_duration_ms=status.duration_ms,
+                diff_return_code=diff.return_code,
+                diff_text=diff.stdout,
+                diff_stderr=diff.stderr,
+                diff_duration_ms=diff.duration_ms,
+            ).model_dump(mode="json")
+            inspection_ref = secrets.token_hex(16)
+            self._repository_inspections[inspection_ref] = (
+                session_id,
+                str(parsed_root),
+                evidence,
+                time.monotonic() + 180.0,
+                observation.observation_id,
+                observation.revision,
+                observation.digest,
+            )
+            return {"status": "ready", "inspectionRef": inspection_ref, "evidence": evidence}
+
+        future = asyncio.run_coroutine_threadsafe(inspect(), loop)
+        try:
+            return future.result(timeout=25)
+        except TimeoutError:
+            future.cancel()
+            return {"status": "unavailable", "reason": "repository_inspection_timeout"}
+        except Exception as exc:
+            reason = getattr(exc, "reason_code", "repository_inspection_refused")
+            return {"status": "unavailable", "reason": str(reason)[:64]}
+
+    def authorize_repository_inclusion(
+        self, session_id: str, inspection_ref: str
+    ) -> dict[str, object]:
+        """Consume reviewed evidence after a separate trusted-UI consent."""
+        row = self._repository_inspections.pop(inspection_ref, None)
+        if row is None:
+            return {"status": "unavailable", "reason": "repository_inspection_expired"}
+        (
+            bound_session,
+            root_id,
+            evidence,
+            expires,
+            observation_id,
+            observation_revision,
+            observation_digest,
+        ) = row
+        if bound_session != session_id or time.monotonic() >= expires:
+            return {"status": "unavailable", "reason": "repository_inspection_expired"}
+        repository_ref = secrets.token_hex(16)
+        self._authorized_repository_evidence[repository_ref] = (
+            session_id,
+            root_id,
+            evidence,
+            time.monotonic() + 120.0,
+            observation_id,
+            observation_revision,
+            observation_digest,
+        )
+        return {"status": "authorized", "repositoryRef": repository_ref}
+
+    def _consume_repository_evidence(
+        self,
+        session_id: str,
+        refs: tuple[str, ...],
+        observation_id: str,
+        observation_revision: int,
+        observation_digest: str,
+    ) -> tuple[dict[str, object], ...]:
+        if len(refs) > 1:
+            raise CodingAssistantError("repository_evidence_limit", "one reviewed repository context is permitted")
+        result: list[dict[str, object]] = []
+        for ref in refs:
+            row = self._authorized_repository_evidence.pop(ref, None)
+            if (
+                row is None
+                or row[0] != session_id
+                or time.monotonic() >= row[3]
+                or row[4] != observation_id
+                or row[5] != observation_revision
+                or row[6] != observation_digest
+            ):
+                raise CodingAssistantError("repository_evidence_expired", "reviewed repository evidence expired or the editor context changed")
+            result.append(row[2])
+        return tuple(result)
 
     def propose_coding_goal(
         self,
         *,
+
         goal: str,
         session_id: str,
         observation_id: str,
         observation_revision: int,
         observation_digest: str,
         source_refs: tuple[str, ...] = (),
+        repository_refs: tuple[str, ...] = (),
     ) -> tuple[dict[str, object], dict[str, bytes]] | dict[str, object]:
         loop = self._loop
         if loop is None or self._startup_error is not None or not loop.is_running():
@@ -639,12 +775,20 @@ class _CodingTransportHost:
             additional_sources = (
                 self._bridge.consume_source_contexts(session, source_refs) if source_refs else ()
             )
+            repository_evidence = self._consume_repository_evidence(
+                session_id,
+                repository_refs,
+                observation_id,
+                observation_revision,
+                observation_digest,
+            )
             task_id, _preview, explanation, model_id = await assistant.propose(
                 goal=goal,
                 session_id=session_id,
                 evidence_raw=evidence,
                 include_source=True,
                 additional_sources=additional_sources,
+                repository_evidence=repository_evidence,
                 context_is_current=context_is_current,
             )
             if not context_is_current():
@@ -1059,6 +1203,40 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     if coding_host
                     else {"status": "unavailable", "reason": "composition_unavailable"}
                 )
+            elif kind == "coding.repository.inspect":
+                session_id = payload.get("sessionId")
+                root_id = payload.get("rootId")
+                if (
+                    set(payload) != {"sessionId", "rootId"}
+                    or not isinstance(session_id, str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", session_id)
+                    or not isinstance(root_id, str)
+                    or not re.fullmatch(r"[a-f0-9-]{36}", root_id)
+                ):
+                    raise ValueError("repository inspection request is invalid")
+                response_kind = "coding.repository.inspected"
+                response_payload = (
+                    coding_host.inspect_repository(session_id, root_id)
+                    if coding_host
+                    else {"status": "unavailable", "reason": "composition_unavailable"}
+                )
+            elif kind == "coding.repository.authorize":
+                session_id = payload.get("sessionId")
+                inspection_ref = payload.get("inspectionRef")
+                if (
+                    set(payload) != {"sessionId", "inspectionRef"}
+                    or not isinstance(session_id, str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", session_id)
+                    or not isinstance(inspection_ref, str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", inspection_ref)
+                ):
+                    raise ValueError("repository inclusion request is invalid")
+                response_kind = "coding.repository.authorized"
+                response_payload = (
+                    coding_host.authorize_repository_inclusion(session_id, inspection_ref)
+                    if coding_host
+                    else {"status": "unavailable", "reason": "composition_unavailable"}
+                )
             elif kind == "coding.goal.propose":
                 goal = payload.get("goal")
                 session_id = payload.get("sessionId")
@@ -1066,6 +1244,7 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 observation_revision = payload.get("observationRevision")
                 observation_digest = payload.get("observationDigest")
                 source_refs = payload.get("sourceRefs", [])
+                repository_refs = payload.get("repositoryRefs", [])
                 expected_proposal_keys = {
                     "goal",
                     "sessionId",
@@ -1074,15 +1253,22 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     "observationDigest",
                 }
                 if (
-                    set(payload)
-                    not in (expected_proposal_keys, expected_proposal_keys | {"sourceRefs"})
+                    not expected_proposal_keys <= set(payload)
+                    or not set(payload) - expected_proposal_keys <= {"sourceRefs", "repositoryRefs"}
                     or not isinstance(source_refs, list)
                     or len(source_refs) > 16
+                    or not isinstance(repository_refs, list)
+                    or len(repository_refs) > 1
+                    or any(
+                        not isinstance(ref, str) or not re.fullmatch(r"[a-f0-9]{32}", ref)
+                        for ref in repository_refs
+                    )
                     or any(
                         not isinstance(ref, str) or not re.fullmatch(r"[a-f0-9]{32}", ref)
                         for ref in source_refs
                     )
                     or len(set(source_refs)) != len(source_refs)
+                    or len(set(repository_refs)) != len(repository_refs)
                     or not isinstance(goal, str)
                     or not goal.strip()
                     or len(goal) > 2_000
@@ -1110,6 +1296,7 @@ def main(env_override: dict[str, str] | None = None) -> int:
                         observation_revision=observation_revision,
                         observation_digest=observation_digest,
                         source_refs=tuple(source_refs),
+                        repository_refs=tuple(repository_refs),
                     )
                     if isinstance(proposed, tuple):
                         proposal_payload, post_images = proposed

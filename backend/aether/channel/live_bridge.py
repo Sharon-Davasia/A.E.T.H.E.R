@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import contextlib
 import hashlib
 import json
 import re
@@ -42,7 +41,7 @@ from aether.core.composition import CompositionUnavailable, TrustedComposition
 from aether.core.edits.executor import EditDenied, EditOutcome, EditRequest
 from aether.core.edits.receipts import ActionReceiptRecord, ReceiptError
 from aether.core.fs.session import CapabilityOutcome
-from aether.core.grants.errors import GrantDeniedError, GrantIssuanceDenied
+from aether.core.grants.errors import GrantDeniedError, GrantIssuanceDenied, GrantNotFoundError
 from aether.core.persistence import (
     ExecutionEvidence,
     PersistentTaskState,
@@ -506,18 +505,9 @@ class LiveBridge:
                 "extension_session_id" not in step.expected_state for step in plan.steps
             ):
                 raise _Refused("not_a_coding_plan")
-            if self._composition.ledger is not None:
-                # The approval may not have reached issuance yet. The task is
-                # still invalidated below and cannot be replayed.
-                for step in plan.steps:
-                    approval_text = step.arguments.get("approval_id")
-                    if isinstance(approval_text, str):
-                        with contextlib.suppress(Exception):
-                            self._composition.ledger.revoke(
-                                UUID(approval_text), reason_code="SCOPE_INVALIDATED"
-                            )
             self._proposed.pop((str(task_id), plan.revision), None)
             state = PersistentTaskState(task.state)
+            prior = self._successful_operation_receipts(task_id)
             if state in {
                 PersistentTaskState.PREVIEW_READY,
                 PersistentTaskState.AWAITING_APPROVAL,
@@ -527,9 +517,94 @@ class LiveBridge:
                     PersistentTaskState.CANCELLED,
                     error_code=reason[:64],
                 )
+                self._revoke_unconsumed_plan_grants(plan)
+                return {"status": "unavailable", "reason": reason[:64]}
+            if state is PersistentTaskState.POSTCHECK and prior:
+                # A preceding file write has a verified durable receipt. The
+                # next resource failed its fresh precondition before entering
+                # the executor, so settle partial completion here rather than
+                # depending on Electron to send coding.approval.cancel.
+                receipt = prior[-1]
+                if receipt.approval_id is None:
+                    raise _Refused("partial_receipt_scope_missing")
+                self._composition.store.advance_execution_state(
+                    task_id,
+                    PersistentTaskState.PARTIALLY_COMPLETED,
+                    evidence=ExecutionEvidence(
+                        approval_id=UUID(receipt.approval_id), receipt_id=receipt.receipt_id
+                    ),
+                )
+                self._revoke_unconsumed_plan_grants(plan)
+                return self._partial_result(task_id, prior)
+            if state in {
+                PersistentTaskState.PRECHECK,
+                PersistentTaskState.EXECUTING,
+                PersistentTaskState.RECOVERING,
+            }:
+                # A live mutation may have crossed its consume point. Preserve
+                # an explicit uncertain state; never describe this as rollback.
+                step = next(
+                    (
+                        item
+                        for item in plan.steps
+                        if raw_step_id is None or str(item.step_id) == raw_step_id
+                    ),
+                    plan.steps[0],
+                )
+                self._composition.store.advance_execution_state(
+                    task_id,
+                    PersistentTaskState.UNVERIFIED,
+                    evidence=ExecutionEvidence(
+                        approval_id=UUID(str(step.arguments["approval_id"])),
+                        mutation_may_have_happened=True,
+                    ),
+                )
+                self._revoke_unconsumed_plan_grants(plan)
+                return {
+                    "taskId": str(task_id),
+                    "status": "UNVERIFIED",
+                    "reasonCode": reason[:64],
+                    "receiptId": None,
+                    "preSha256": None,
+                    "postSha256": None,
+                    "snapshotId": None,
+                    "receipts": [
+                        {
+                            "stepId": item.step_id,
+                            "resourceId": item.resource_id,
+                            "receiptId": str(item.receipt_id),
+                            "preSha256": item.pre_sha256,
+                            "postSha256": item.post_sha256,
+                            "status": item.status,
+                        }
+                        for item in prior
+                    ],
+                }
+            if state in {PersistentTaskState.PARTIALLY_COMPLETED, PersistentTaskState.UNVERIFIED}:
+                return {
+                    "taskId": str(task_id),
+                    "status": state.value,
+                    "reasonCode": reason[:64],
+                    "receiptId": None,
+                    "preSha256": None,
+                    "postSha256": None,
+                    "snapshotId": None,
+                    "receipts": [
+                        {
+                            "stepId": item.step_id,
+                            "resourceId": item.resource_id,
+                            "receiptId": str(item.receipt_id),
+                            "preSha256": item.pre_sha256,
+                            "postSha256": item.post_sha256,
+                            "status": item.status,
+                        }
+                        for item in prior
+                    ],
+                }
             return {"status": "unavailable", "reason": reason[:64]}
-        except Exception:
-            return {"status": "unavailable", "reason": "coding_proposal_invalidation_failed"}
+        except Exception as exc:
+            reason = getattr(exc, "reason_code", getattr(exc, "reason", type(exc).__name__))
+            return {"status": "unavailable", "reason": str(reason).lower()[:64]}
 
     def cancel_coding_approvals(self, payload: object) -> dict[str, object]:
         """Cancel an unexecuted multi-file approval round or settle partial work."""
@@ -816,8 +891,19 @@ class LiveBridge:
         for step in plan.steps:
             raw = step.arguments.get("approval_id")
             if isinstance(raw, str):
-                with contextlib.suppress(Exception):
-                    ledger.revoke(UUID(raw), reason_code="MULTI_OPERATION_STOPPED")
+                approval_id = UUID(raw)
+                # Consumption is authoritative: do not classify a spent grant
+                # as unused authority or attempt to revoke it during settlement.
+                if ledger.list_consumptions(approval_id):
+                    continue
+                try:
+                    ledger.revoke(approval_id, reason_code="SCOPE_INVALIDATED")
+                except GrantNotFoundError:
+                    # No challenge was issued for this operation yet; there is
+                    # no persisted authority to revoke.
+                    continue
+                except Exception as exc:
+                    raise _Refused("coding_grant_revocation_failed") from exc
 
     def get_planned_preview(self, payload: object) -> dict[str, object]:
         """Recompute the authoritative exact preview for the current plan.

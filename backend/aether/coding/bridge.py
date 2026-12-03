@@ -12,7 +12,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from pydantic import ValidationError
 
@@ -428,6 +428,30 @@ class CodingBridge:
         self._observations.pop(session_id, None)
         self._scopes.pop(session_id, None)
         self._source_grants.pop(session_id, None)
+
+    def validate_repository_scope(self, session: ExtensionSession, root_id: UUID) -> None:
+        """Require a live paired workspace and an explicitly registered root."""
+        if not session.connected or not session.workspace_id:
+            raise TransportError("workspace_scope_unavailable", "the paired workspace is unavailable")
+        scope = self._scopes.get(session.session_id)
+        if scope is None or scope[0] != session.workspace_id:
+            raise TransportError("workspace_scope_unavailable", "the session has no registered workspace")
+        try:
+            root = self.registry.root_by_id(root_id)
+        except ResourceRegistryError as exc:
+            raise TransportError(exc.reason_code, "the repository root is not registered") from exc
+        if str(root.canonical_root) not in {path for _alias, path in scope[1]}:
+            raise TransportError("repository_root_outside_workspace", "select a registered paired root")
+        if "coding.inspect.repository" not in root.allowed_capabilities:
+            raise TransportError("capability_outside_root_scope", "Git inspection is not enabled for this root")
+
+    def current_observation(self, session: ExtensionSession) -> ContextObservation:
+        """Return the current authenticated observation for scoped evidence."""
+        self.evict_expired_evidence()
+        observation = self._observations.get(session.session_id)
+        if not session.connected or observation is None:
+            raise TransportError("coding_context_unavailable", "the paired observation is unavailable")
+        return observation
 
     def issue_source_contexts(
         self, session: ExtensionSession, resource_ids: tuple[str, ...]

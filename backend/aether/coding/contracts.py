@@ -68,6 +68,23 @@ class RepositoryInspectArguments(ResourceArguments):
     max_diff_bytes: int = Field(default=32_768, ge=1, le=262_144)
 
 
+class RepositoryInspectionEvidence(BaseModel):
+    """Typed bounded Git output returned for explicit human review."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    root_id: str = Field(min_length=1, max_length=128)
+    executable_sha256: str = Field(pattern=_HEX_SHA256)
+    status_return_code: int
+    status_text: str = Field(max_length=32_768)
+    status_stderr: str = Field(max_length=2_048)
+    status_duration_ms: int = Field(ge=0, le=30_000)
+    diff_return_code: int
+    diff_text: str = Field(max_length=32_768)
+    diff_stderr: str = Field(max_length=2_048)
+    diff_duration_ms: int = Field(ge=0, le=30_000)
+
+
 class TestRunArguments(ResourceArguments):
     """Typed, exact test invocation. No shell string can be expressed.
 

@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -16,7 +16,7 @@ import test from 'node:test';
 import { BackendClient, type BackendLaunchSpec } from '../electron/backend-client';
 import { LiveWorkflow } from '../electron/workflow';
 import { createLiveApprovalProvider } from '../electron/live-approval-provider';
-import { parseEditReceipt, parsePlannedPreview } from '../shared/live';
+import { parseEditReceipt, parseGestureChallenge, parsePlannedPreview } from '../shared/live';
 
 interface CompanionRpc {
   readonly sessionId: string | undefined;
@@ -32,7 +32,8 @@ const { RpcClient } = require('../../vscode-extension/src/rpcClient.ts') as {
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const BACKEND_ROOT = resolve(ROOT, '..', '..', 'backend');
-const SKIP_REASON = 'backend interpreter unavailable; set AETHER_DEV_PYTHON to backend/.venv/bin/python';
+const SKIP_REASON = 'no AETHER-importable development interpreter; configure AETHER_DEV_PYTHON for supplemental tests';
+const REQUIRED_PYTHON_VERSION = '3.12.10';
 const ORIGINAL = 'def answer():\n    return 41\n';
 const POST = 'def answer():\n    return 42\n';
 const SECONDARY_ORIGINAL = 'from answer import answer\n\ndef test_answer():\n    assert answer() == 41\n';
@@ -40,7 +41,7 @@ const SECONDARY_POST = 'from answer import answer\n\ndef test_answer():\n    ass
 const GOAL = 'Change the fixture answer from 41 to 42.';
 const MULTI_GOAL = 'Update answer.py and its dependent test to expect 42.';
 
-function probePython(): { executable: string; version: string } | undefined {
+function probePython(requiredVersion?: string): { executable: string; version: string } | undefined {
   const candidates = [process.env.AETHER_DEV_PYTHON,
     resolve(BACKEND_ROOT, process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python'),
     process.platform === 'win32' ? 'python' : '/usr/bin/python3']
@@ -52,12 +53,26 @@ function probePython(): { executable: string; version: string } | undefined {
         stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: `${dirname(executable)}:/usr/bin:/bin` },
         encoding: 'utf8',
       }).trim();
+      if (requiredVersion && version !== requiredVersion) continue;
       return { executable, version };
     } catch { /* Try the next trusted interpreter. */ }
   }
   return undefined;
 }
 const PYTHON = probePython();
+const PINNED_PYTHON = probePython(REQUIRED_PYTHON_VERSION);
+const PINNED_SKIP_REASON = PINNED_PYTHON
+  ? ''
+  : PYTHON
+    ? `required CPython ${REQUIRED_PYTHON_VERSION} unavailable; supplemental interpreter ${PYTHON.executable} is ${PYTHON.version}`
+    : `required CPython ${REQUIRED_PYTHON_VERSION} unavailable; no AETHER-importable interpreter found`;
+
+test(`required pinned CPython ${REQUIRED_PYTHON_VERSION} acceptance prerequisite`, {
+  skip: PINNED_PYTHON ? false : PINNED_SKIP_REASON,
+}, () => {
+  assert.ok(PINNED_PYTHON);
+  assert.equal(PINNED_PYTHON.version, REQUIRED_PYTHON_VERSION);
+});
 
 function launchSpec(python: { executable: string; version: string }, env: NodeJS.ProcessEnv): BackendLaunchSpec {
   const runtimeDir = dirname(python.executable);
@@ -76,7 +91,7 @@ function launchSpec(python: { executable: string; version: string }, env: NodeJS
 
 function hash(text: string): string { return createHash('sha256').update(text, 'utf8').digest('hex'); }
 
-test('coding proposal, trusted Electron approval, closed-file execution, receipt, rejection and separate Undo', {
+test('supplemental development-interpreter coding flow: authenticated proposal, approval, receipts and Undo', {
   skip: PYTHON ? false : SKIP_REASON,
   timeout: 180_000,
 }, async () => {
@@ -89,6 +104,19 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
   const secondaryFile = join(project, 'test_answer.py');
   writeFileSync(file, ORIGINAL, 'utf8');
   writeFileSync(secondaryFile, SECONDARY_ORIGINAL, 'utf8');
+  const repositoryNote = join(project, 'context.md');
+  writeFileSync(repositoryNote, 'baseline note\n', 'utf8');
+  execFileSync('git', ['init', '--quiet'], { cwd: project, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'fixture@example.invalid'], { cwd: project });
+  execFileSync('git', ['config', 'user.name', 'AETHER Fixture'], { cwd: project });
+  const externalHelper = join(fixture, 'git-diff-helper.sh');
+  const helperMarker = join(fixture, 'external-helper-ran');
+  writeFileSync(externalHelper, `#!/bin/sh\nprintf invoked > '${helperMarker}'\n`, 'utf8');
+  chmodSync(externalHelper, 0o700);
+  execFileSync('git', ['config', 'diff.external', externalHelper], { cwd: project });
+  execFileSync('git', ['add', 'answer.py', 'test_answer.py', 'context.md'], { cwd: project });
+  execFileSync('git', ['commit', '--quiet', '-m', 'fixture baseline'], { cwd: project });
+  writeFileSync(repositoryNote, 'approved local context evidence\n', 'utf8');
   const database = join(storage, 'tasks.sqlite3');
   const client = new BackendClient({ launchSpec: () => launchSpec(PYTHON, {
     AETHER_ACCEPTANCE_MODE: 'fixture',
@@ -100,6 +128,7 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
   let documentVersion = 1;
   let fileOpen = true;
   let source = ORIGINAL;
+  let repositoryRef: string;
   const editorUri = pathToFileURL(file).href;
   const secondaryEditorUri = pathToFileURL(secondaryFile).href;
   const workspaceUri = pathToFileURL(`${project}/`).href;
@@ -198,7 +227,6 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
     assert.equal(started.state, 'ready', started.message);
     const workflow = new LiveWorkflow(client);
     await workflow.registerProject(project, 'coding-fixture');
-
     const pairingRaw = await client.codingCreatePairing() as Record<string, unknown>;
     assert.equal(pairingRaw.status, 'ready', JSON.stringify(pairingRaw));
     assert.equal(pairingRaw.port, 47652);
@@ -211,6 +239,28 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
       event: 'workspace_context', evidence: evidence(false),
     });
     assert.equal((metadataAck as { accepted?: unknown }).accepted, true);
+    const registeredProjectState = workflow.state().project;
+    assert.ok(registeredProjectState);
+    const outsideInspection = await client.codingInspectRepository(
+      sessionId,
+      '00000000-0000-4000-8000-000000000001',
+    ) as Record<string, unknown>;
+    assert.equal(outsideInspection.status, 'unavailable');
+    const gitMetadata = join(project, '.git');
+    const savedGitMetadata = join(project, '.git-saved-for-unsupported-test');
+    renameSync(gitMetadata, savedGitMetadata);
+    writeFileSync(gitMetadata, 'gitdir: /outside/untrusted\n', 'utf8');
+    try {
+      const unsupportedInspection = await client.codingInspectRepository(
+        sessionId,
+        registeredProjectState.rootId,
+      ) as Record<string, unknown>;
+      assert.equal(unsupportedInspection.status, 'unavailable');
+      assert.equal(unsupportedInspection.reason, 'repository_layout_unsupported');
+    } finally {
+      rmSync(gitMetadata, { force: true });
+      renameSync(savedGitMetadata, gitMetadata);
+    }
     const rows = await client.codingContextSessions() as { status: string; sessions: Array<Record<string, unknown>> };
     assert.equal(rows.status, 'ready');
     const initial = rows.sessions[0]!;
@@ -358,6 +408,19 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
     assert.equal(refreshGrant.status, 'authorized');
     const multiContextRows = await client.codingContextSessions() as { sessions: Array<Record<string, unknown>> };
     const multiContext = multiContextRows.sessions[0]!;
+    const inspectionRaw = await client.codingInspectRepository(sessionId, projectState.rootId) as Record<string, unknown>;
+    assert.equal(inspectionRaw.status, 'ready', JSON.stringify(inspectionRaw));
+    const inspectionRef = String(inspectionRaw.inspectionRef);
+    const repositoryEvidence = inspectionRaw.evidence as Record<string, unknown>;
+    assert.equal(repositoryEvidence.root_id, projectState.rootId);
+    assert.match(String(repositoryEvidence.executable_sha256), /^[a-f0-9]{64}$/);
+    assert.match(String(repositoryEvidence.status_text), /context\.md/);
+    assert.match(String(repositoryEvidence.diff_text), /approved local context evidence/);
+    assert.equal(existsSync(helperMarker), false, 'poisoned repository external diff helper never runs');
+    const inclusion = await client.codingAuthorizeRepository(sessionId, inspectionRef) as Record<string, unknown>;
+    assert.equal(inclusion.status, 'authorized');
+    repositoryRef = String(inclusion.repositoryRef);
+    assert.match(repositoryRef, /^[a-f0-9]{32}$/);
     const resolvedSecondary = await client.liveResolveResource(projectState.rootId, 'test_answer.py') as Record<string, unknown>;
     assert.match(String(resolvedSecondary.resourceId), /^file:/);
     const sourceConsent = await client.codingAuthorizeSources(sessionId, [String(resolvedSecondary.resourceId)]) as Record<string, unknown>;
@@ -373,6 +436,7 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
       observationRevision: Number(multiContext.observationRevision),
       observationDigest: String(multiContext.observationDigest),
       sourceRefs: [String(authorizedSource.resourceRef)],
+      repositoryRefs: [repositoryRef],
     }) as Record<string, unknown>;
     assert.equal(multiProposal.status, 'ready', JSON.stringify(multiProposal));
     const multiTask = String(multiProposal.taskId);
@@ -388,6 +452,60 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
     assert.deepEqual(multiPreview.value.steps[0]!.dependencies, []);
     assert.deepEqual(multiPreview.value.steps[1]!.dependencies, [multiPreview.value.steps[0]!.stepId]);
     workflow.adoptCodingFixturePlan(multiTask, multiPreview.value, true);
+    let tamperedMultiConfirmationShown = false;
+    const tamperedMultiProvider = createLiveApprovalProvider({
+      backend: client,
+      resolveApprovalContext: () => ({
+        taskId: multiTask,
+        preview: { ...multiPreview.value, previewDigest: '0'.repeat(64) },
+        sessionMarker: client.sessionMarker(),
+        backendAlive: () => client.status().state === 'ready',
+      }),
+      confirm: async () => {
+        tamperedMultiConfirmationShown = true;
+        return { affirmed: true, displayedCompletely: true, reviewAcknowledged: true };
+      },
+    });
+    const tamperedMulti = await tamperedMultiProvider.approveAndExecute();
+    assert.equal(tamperedMulti.status, 'unavailable');
+    assert.equal(tamperedMulti.gestureSigned, false);
+    assert.equal(tamperedMultiConfirmationShown, false);
+    const dependentStep = multiPreview.value.steps.find((step) => step.dependencies.length > 0);
+    assert.ok(dependentStep);
+    const prematureExecution = await client.liveExecuteEdit(multiTask, dependentStep.stepId) as Record<string, unknown>;
+    assert.equal(prematureExecution.reason, 'coding_dependency_not_satisfied');
+    assert.equal(readFileSync(file, 'utf8'), ORIGINAL);
+    assert.equal(readFileSync(secondaryFile, 'utf8'), SECONDARY_ORIGINAL);
+    const prerequisiteStep = multiPreview.value.steps.find((step) => step.dependencies.length === 0);
+    assert.ok(prerequisiteStep);
+    const challenge = parseGestureChallenge(await client.liveBeginGesture(multiTask, prerequisiteStep.stepId));
+    assert.equal(challenge.status, 'ready');
+    if (challenge.status !== 'ready') throw new Error(challenge.reason);
+    const badScopeBinding = { ...challenge.binding, scopeDigest: '0'.repeat(64) };
+    const badScopeSigned = client.signGesture(challenge.nonce, badScopeBinding, 'APPROVE');
+    const badScopeResult = await client.liveSubmitGesture({
+      nonce: badScopeSigned.nonce,
+      binding: badScopeBinding,
+      assertedAt: badScopeSigned.asserted_at,
+      userIntent: badScopeSigned.user_intent,
+      signature: badScopeSigned.signature,
+    }) as Record<string, unknown>;
+    assert.equal(badScopeResult.reason, 'gesture_binding_mismatch');
+    const identityChallenge = parseGestureChallenge(await client.liveBeginGesture(multiTask, prerequisiteStep.stepId));
+    assert.equal(identityChallenge.status, 'ready');
+    if (identityChallenge.status !== 'ready') throw new Error(identityChallenge.reason);
+    const badIdentityBinding = { ...identityChallenge.binding, stepId: dependentStep.stepId };
+    const badIdentitySigned = client.signGesture(identityChallenge.nonce, badIdentityBinding, 'APPROVE');
+    const badIdentityResult = await client.liveSubmitGesture({
+      nonce: badIdentitySigned.nonce,
+      binding: badIdentityBinding,
+      assertedAt: badIdentitySigned.asserted_at,
+      userIntent: badIdentitySigned.user_intent,
+      signature: badIdentitySigned.signature,
+    }) as Record<string, unknown>;
+    assert.equal(badIdentityResult.reason, 'gesture_binding_mismatch');
+    assert.equal(readFileSync(file, 'utf8'), ORIGINAL);
+    assert.equal(readFileSync(secondaryFile, 'utf8'), SECONDARY_ORIGINAL);
 
     const reviewedPaths: string[] = [];
     const multiProvider = createLiveApprovalProvider({
@@ -449,6 +567,109 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
     }
     assert.equal(readFileSync(file, 'utf8'), ORIGINAL);
     assert.equal(readFileSync(secondaryFile, 'utf8'), SECONDARY_ORIGINAL);
+
+    // Run a second authenticated multi-file proposal that becomes stale on File B
+    // only after File A has a durable success receipt.
+    documentVersion += 1;
+    await companion.request('coding.editor.notify', { event: 'workspace_context', evidence: evidence(false) });
+    const staleRows = await client.codingContextSessions() as { sessions: Array<Record<string, unknown>> };
+    const staleContext = staleRows.sessions[0]!;
+    const staleGrant = await client.codingAuthorizeContext({
+      sessionId,
+      observationId: String(staleContext.observationId),
+      observationRevision: Number(staleContext.observationRevision),
+      observationDigest: String(staleContext.observationDigest),
+      includeSource: true,
+      includeDiagnostics: false,
+    }) as Record<string, unknown>;
+    assert.equal(staleGrant.status, 'authorized');
+    const staleCurrentRows = await client.codingContextSessions() as { sessions: Array<Record<string, unknown>> };
+    const staleCurrent = staleCurrentRows.sessions[0]!;
+    const staleRepositoryInspection = await client.codingInspectRepository(sessionId, projectState.rootId) as Record<string, unknown>;
+    assert.equal(staleRepositoryInspection.status, 'ready');
+    const staleRepoInclusion = await client.codingAuthorizeRepository(
+      sessionId,
+      String(staleRepositoryInspection.inspectionRef),
+    ) as Record<string, unknown>;
+    assert.equal(staleRepoInclusion.status, 'authorized');
+    const staleResolvedSecondary = await client.liveResolveResource(
+      projectState.rootId,
+      'test_answer.py',
+    ) as Record<string, unknown>;
+    const staleSecondaryConsent = await client.codingAuthorizeSources(
+      sessionId,
+      [String(staleResolvedSecondary.resourceId)],
+    ) as Record<string, unknown>;
+    assert.equal(staleSecondaryConsent.status, 'authorized', JSON.stringify(staleSecondaryConsent));
+    const staleSourceRef = String((staleSecondaryConsent.sources as Array<Record<string, unknown>>)[0]!.resourceRef);
+    const staleProposal = await client.codingPropose({
+      goal: MULTI_GOAL,
+      sessionId,
+      observationId: String(staleCurrent.observationId),
+      observationRevision: Number(staleCurrent.observationRevision),
+      observationDigest: String(staleCurrent.observationDigest),
+      sourceRefs: [staleSourceRef],
+      repositoryRefs: [String(staleRepoInclusion.repositoryRef)],
+    }) as Record<string, unknown>;
+    assert.equal(staleProposal.status, 'ready', JSON.stringify(staleProposal));
+    const staleTask = String(staleProposal.taskId);
+    const stalePreview = parsePlannedPreview(await client.liveGetPlannedPreview(staleTask));
+    assert.equal(stalePreview.status, 'ready');
+    if (stalePreview.status !== 'ready') throw new Error(stalePreview.reason);
+    workflow.adoptCodingFixturePlan(staleTask, stalePreview.value, true);
+    const originalCancel = client.liveCancelApprovals.bind(client);
+    client.liveCancelApprovals = async () => { throw new Error('simulated desktop disconnect'); };
+    let staleMutated = false;
+    const stalePartialProvider = createLiveApprovalProvider({
+      backend: client,
+      resolveApprovalContext: () => ({
+        taskId: staleTask,
+        preview: stalePreview.value,
+        sessionMarker: client.sessionMarker(),
+        backendAlive: () => client.status().state === 'ready',
+      }),
+      confirm: async (summary) => {
+        assert.equal(summary.affectedPaths.length, 1);
+        if (summary.affectedPaths[0] === secondaryFile && !staleMutated) {
+          writeFileSync(secondaryFile, 'from answer import answer\n\ndef test_answer():\n    assert answer() == 43\n', 'utf8');
+          staleMutated = true;
+        }
+        return { affirmed: true, displayedCompletely: true, reviewAcknowledged: true };
+      },
+    });
+    const stalePartial = await stalePartialProvider.approveAndExecute();
+    client.liveCancelApprovals = originalCancel;
+    assert.equal(stalePartial.status, 'executed', JSON.stringify(stalePartial));
+    if (stalePartial.status !== 'executed') throw new Error('partial result missing');
+    assert.equal(stalePartial.outcome, 'PARTIALLY_COMPLETED');
+    assert.equal(stalePartial.receipts?.length, 1);
+    assert.equal(readFileSync(file, 'utf8'), POST);
+    assert.equal(readFileSync(secondaryFile, 'utf8'), 'from answer import answer\n\ndef test_answer():\n    assert answer() == 43\n');
+    const settledPreview = await client.liveGetPlannedPreview(staleTask) as Record<string, unknown>;
+    assert.equal(settledPreview.executionState, 'PARTIALLY_COMPLETED');
+    const consumedGrantStates = execFileSync(PYTHON!.executable, ['-c', [
+      'import json, sqlite3, sys',
+      'db, task = sys.argv[1:]',
+      'con = sqlite3.connect(db)',
+      'rows = con.execute("SELECT s.revoked_at FROM exact_approval_grant_consumptions c JOIN exact_approval_grant_state s USING (approval_id) WHERE c.task_id = ?", (task,)).fetchall()',
+      'print(json.dumps(rows))',
+    ].join('; '), database, staleTask], { encoding: 'utf8' }).trim();
+    assert.ok(JSON.parse(consumedGrantStates).length >= 1);
+    assert.ok(JSON.parse(consumedGrantStates).every((row: [string | null]) => row[0] === null), 'consumed grant remains spent, not revoked as unused');
+    const partialReplay = await stalePartialProvider.approveAndExecute();
+    assert.notEqual(partialReplay.status, 'executed');
+    assert.equal(readFileSync(file, 'utf8'), POST);
+    const staleReceipt = stalePartial.receipts![0]!;
+    assert.equal(staleReceipt.resourceId, String((await client.liveResolveResource(projectState.rootId, 'answer.py') as Record<string, unknown>).resourceId));
+    writeFileSync(file, 'def answer():\n    return 99\n', 'utf8');
+    const conflictUndo = await workflow.prepareUndo(staleReceipt.receiptId);
+    assert.equal(conflictUndo.status, 'unavailable');
+    writeFileSync(file, POST, 'utf8');
+    const singleUndo = await workflow.prepareUndo(staleReceipt.receiptId);
+    assert.equal(singleUndo.status, 'ready', JSON.stringify(singleUndo));
+    const undoPartialFile = await approveAnyResource(workflow).approveAndExecute();
+    assert.equal(undoPartialFile.status, 'executed', JSON.stringify(undoPartialFile));
+    assert.equal(readFileSync(file, 'utf8'), ORIGINAL);
   } finally {
     await companion.disconnect().catch(() => undefined);
     await client.stop();

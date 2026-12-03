@@ -44,6 +44,15 @@ class FixedAnswerFixtureGateway:
                 "abstain_reason": None,
             }
         elif request.get("goal") == _MULTI_GOAL:
+            repository_evidence = request.get("repository_evidence_untrusted")
+            if (
+                not isinstance(repository_evidence, list)
+                or len(repository_evidence) != 1
+                or not isinstance(repository_evidence[0], dict)
+                or "context.md" not in str(repository_evidence[0].get("status_text", ""))
+                or "approved local context evidence" not in str(repository_evidence[0].get("diff_text", ""))
+            ):
+                raise ValueError("fixture_repository_evidence_not_included")
             resources = request.get("source_resources_untrusted")
             if not isinstance(resources, list) or len(resources) != 2:
                 raise ValueError("fixture_model_case_not_supported")

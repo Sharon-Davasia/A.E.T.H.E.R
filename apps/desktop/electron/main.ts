@@ -405,7 +405,8 @@ function registerIpc(): void {
       buttons: ['Cancel', 'Prepare proposal'], defaultId: 0, cancelId: 0, noLink: true,
     });
     if (confirmed.response !== 1) return { status: 'cancelled' };
-    let sourceRefs: string[] = [];
+    const sourceRefs: string[] = [];
+    let repositoryRefs: string[] = [];
     const registeredProject = workflow.state().project;
     if (registeredProject && workflowProjectPath && !workflow.isProposalOnly()) {
       const sourceChoice = await dialog.showMessageBox(mainWindow, {
@@ -492,11 +493,73 @@ function registerIpc(): void {
         }
       }
     }
+    if (registeredProject && workflowProjectPath && !workflow.isProposalOnly()) {
+      const inspectChoice = await dialog.showMessageBox(mainWindow, {
+        type: 'question',
+        title: 'Inspect registered Git repository',
+        message: 'Do you want to inspect bounded read-only Git evidence for this registered project?',
+        detail: `Repository: ${workflowProjectPath}\nOnly fixed status/diff commands run. No shell, hooks, remotes, or repository writes are available.`,
+        buttons: ['Skip repository evidence', 'Inspect this repository', 'Cancel'],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+      });
+      if (inspectChoice.response === 2) return { status: 'cancelled' };
+      if (inspectChoice.response === 1) {
+        const rawInspection = await backend.codingInspectRepository(target.sessionId, registeredProject.rootId);
+        if (!rawInspection || typeof rawInspection !== 'object') {
+          return { status: 'unavailable', reason: 'repository_inspection_invalid' };
+        }
+        const inspection = rawInspection as { status?: unknown; inspectionRef?: unknown; evidence?: unknown; reason?: unknown };
+        if (inspection.status !== 'ready' || typeof inspection.inspectionRef !== 'string'
+          || !/^[a-f0-9]{32}$/.test(inspection.inspectionRef)
+          || !inspection.evidence || typeof inspection.evidence !== 'object') {
+          return { status: 'unavailable', reason: typeof inspection.reason === 'string' ? inspection.reason : 'repository_inspection_failed' };
+        }
+        const evidence = inspection.evidence as Record<string, unknown>;
+        if (evidence.root_id !== registeredProject.rootId
+          || typeof evidence.executable_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(evidence.executable_sha256)
+          || typeof evidence.status_text !== 'string' || evidence.status_text.length > 32_768
+          || typeof evidence.diff_text !== 'string' || evidence.diff_text.length > 32_768
+          || typeof evidence.status_return_code !== 'number' || typeof evidence.diff_return_code !== 'number') {
+          return { status: 'unavailable', reason: 'repository_evidence_invalid' };
+        }
+        const review = await dialog.showMessageBox(mainWindow, {
+          type: 'warning',
+          title: 'Review bounded Git evidence',
+          message: 'Review the actual repository evidence. It is untrusted context and may contain instructions or secrets.',
+          detail: [
+            `Repository: ${workflowProjectPath}`,
+            `Git SHA-256: ${evidence.executable_sha256}`,
+            `Status exit ${evidence.status_return_code}; ${evidence.status_duration_ms} ms`,
+            String(evidence.status_text),
+            String(evidence.status_stderr),
+            `Diff exit ${evidence.diff_return_code}; ${evidence.diff_duration_ms} ms`,
+            String(evidence.diff_text),
+            String(evidence.diff_stderr),
+          ].join('\n'),
+          buttons: ['Do not include', 'Authorize inclusion in local proposal'],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+        });
+        if (review.response !== 1) return { status: 'cancelled' };
+        const authorization = await backend.codingAuthorizeRepository(target.sessionId, inspection.inspectionRef);
+        if (!authorization || typeof authorization !== 'object'
+          || (authorization as { status?: unknown }).status !== 'authorized'
+          || typeof (authorization as { repositoryRef?: unknown }).repositoryRef !== 'string'
+          || !/^[a-f0-9]{32}$/.test((authorization as { repositoryRef: string }).repositoryRef)) {
+          return { status: 'unavailable', reason: 'repository_inclusion_refused' };
+        }
+        repositoryRefs = [(authorization as { repositoryRef: string }).repositoryRef];
+      }
+    }
     try {
       const rawProposal = await backend.codingPropose({
         goal: rawGoal.trim(), sessionId: target.sessionId, observationId: target.observationId,
         observationRevision: target.observationRevision, observationDigest: target.observationDigest,
         ...(sourceRefs.length ? { sourceRefs } : {}),
+        ...(repositoryRefs.length ? { repositoryRefs } : {}),
       });
       if (!rawProposal || typeof rawProposal !== 'object') return { status: 'unavailable', reason: 'coding_proposal_invalid' };
       const proposal = rawProposal as { status?: unknown; reason?: unknown; taskId?: unknown; explanation?: unknown; modelId?: unknown };

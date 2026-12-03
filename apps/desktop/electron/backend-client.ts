@@ -492,6 +492,19 @@ export class BackendClient {
     return this.request(session, 'coding.sources.authorize', { sessionId, resourceIds }, ['coding.sources.authorized']);
   }
 
+  async codingInspectRepository(sessionId: string, rootId: string): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.repository.inspect', { sessionId, rootId }, ['coding.repository.inspected'], {
+      timeoutMs: 30_000,
+      failSessionOnTimeout: false,
+    });
+  }
+
+  async codingAuthorizeRepository(sessionId: string, inspectionRef: string): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.repository.authorize', { sessionId, inspectionRef }, ['coding.repository.authorized']);
+  }
+
   async codingPropose(scope: {
     goal: string;
     sessionId: string;
@@ -499,6 +512,7 @@ export class BackendClient {
     observationRevision: number;
     observationDigest: string;
     sourceRefs?: readonly string[];
+    repositoryRefs?: readonly string[];
   }): Promise<unknown> {
     const session = this.reviewSession();
     return this.request(session, 'coding.goal.propose', scope, ['coding.proposal'], {
