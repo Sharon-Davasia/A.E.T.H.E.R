@@ -13,7 +13,6 @@ import {
 const MAX_PENDING = 32;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
 const CODING_CONTEXT_TIMEOUT_MS = 35_000;
-const CODING_PROPOSAL_TIMEOUT_MS = 190_000;
 const MAX_ABANDONED_REQUESTS = 64;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 1_500;
@@ -505,7 +504,7 @@ export class BackendClient {
     return this.request(session, 'coding.repository.authorize', { sessionId, inspectionRef }, ['coding.repository.authorized']);
   }
 
-  async codingPropose(scope: {
+  async codingStartProposal(scope: {
     goal: string;
     sessionId: string;
     observationId: string;
@@ -515,10 +514,72 @@ export class BackendClient {
     repositoryRefs?: readonly string[];
   }): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.goal.propose', scope, ['coding.proposal'], {
-      timeoutMs: CODING_PROPOSAL_TIMEOUT_MS,
+    return this.request(session, 'coding.goal.start', scope, ['coding.operation.started'], {
+      timeoutMs: 30_000,
       failSessionOnTimeout: false,
     });
+  }
+
+  async codingProposalOperationStatus(sessionId: string, operationId: string): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.operation.status', { sessionId, operationId }, ['coding.operation.status']);
+  }
+
+  async codingCancelProposalOperation(sessionId: string, operationId: string): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.operation.cancel', { sessionId, operationId }, ['coding.operation.cancelled']);
+  }
+
+  async codingProposalOperationResult(sessionId: string, operationId: string): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.operation.result', { sessionId, operationId }, ['coding.operation.result']);
+  }
+
+  async codingPropose(
+    scope: {
+      goal: string;
+      sessionId: string;
+      observationId: string;
+      observationRevision: number;
+      observationDigest: string;
+      sourceRefs?: readonly string[];
+      repositoryRefs?: readonly string[];
+    },
+    options: { signal?: AbortSignal } = {},
+  ): Promise<unknown> {
+    const started = await this.codingStartProposal(scope);
+    if (!started || typeof started !== 'object'
+      || (started as { status?: unknown }).status !== 'accepted'
+      || typeof (started as { operationId?: unknown }).operationId !== 'string') return started;
+    const operationId = (started as { operationId: string }).operationId;
+    for (;;) {
+      if (options.signal?.aborted) {
+        const cancelled = await this.codingCancelProposalOperation(scope.sessionId, operationId) as Record<string, unknown>;
+        return cancelled.status === 'cancelled'
+          ? { status: 'cancelled', reason: 'proposal_cancelled', operationId }
+          : { status: 'unavailable', reason: 'proposal_cancellation_unconfirmed', operationId,
+            gatewayCancellationConfirmed: cancelled.gatewayCancellationConfirmed };
+      }
+      const status = await this.codingProposalOperationStatus(scope.sessionId, operationId);
+      if (!status || typeof status !== 'object') return { status: 'unavailable', reason: 'proposal_operation_status_invalid' };
+      const state = (status as { status?: unknown }).status;
+      if (state === 'completed') return this.codingProposalOperationResult(scope.sessionId, operationId);
+      if (state === 'cancelled') return { status: 'cancelled', reason: 'proposal_cancelled', operationId };
+      if (state === 'failed' || state === 'cancellation_unconfirmed') {
+        return { status: 'unavailable', reason: typeof (status as { reason?: unknown }).reason === 'string'
+          ? (status as { reason: string }).reason : state, operationId,
+          gatewayCancellationConfirmed: (status as { gatewayCancellationConfirmed?: unknown }).gatewayCancellationConfirmed };
+      }
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          clearTimeout(timer);
+          options.signal?.removeEventListener('abort', finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, 40);
+        options.signal?.addEventListener('abort', finish, { once: true });
+      });
+    }
   }
 
   /** FI-02 workflow: register one user-authorized project directory. */

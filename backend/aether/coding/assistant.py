@@ -580,7 +580,13 @@ class CodingAssistantService:
             raise
         return task_id, preview, decision.explanation, model_id
 
-    def cancel_proposal(self, task_id: UUID, *, reason: str = "coding_context_stale") -> None:
+    def cancel_proposal(
+        self,
+        task_id: UUID,
+        *,
+        reason: str = "coding_context_stale",
+        operation_id: str | None = None,
+    ) -> None:
         """Invalidate an unpublished proposal after its evidence becomes stale."""
         self._post_images.pop(str(task_id), None)
         try:
@@ -592,6 +598,17 @@ class CodingAssistantService:
                     error_code=reason[:64],
                     now=self._clock(),
                 )
+                if operation_id is not None:
+                    self._store.record_observation_event(
+                        task_id,
+                        "CODING_PROPOSAL_CANCELLED",
+                        values={
+                            "operation_id": operation_id,
+                            "plan_revision": task.plan_revision,
+                            "error_code": reason[:64],
+                        },
+                        now=self._clock(),
+                    )
         except Exception:
             # A cancellation failure is not converted into publication; callers
             # still receive unavailable and must reconcile persisted state.

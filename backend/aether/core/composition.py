@@ -58,10 +58,16 @@ from aether.core.grants.attestation import AuthorizationAttestation
 from aether.core.grants.authority import GrantAuthority
 from aether.core.grants.authorization import operation_hashes
 from aether.core.grants.consumption import ConsumptionLedger, GrantAuthoritySource
+from aether.core.grants.errors import GrantNotFoundError
 from aether.core.grants.issuance import GrantIssuer
 from aether.core.grants.ledger import GrantLedger
 from aether.core.grants.models import GrantIssuanceOutcome
-from aether.core.persistence.models import PlanStep, TaskPlan
+from aether.core.persistence.models import (
+    ExecutionEvidence,
+    PersistentTaskState,
+    PlanStep,
+    TaskPlan,
+)
 from aether.core.persistence.sqlite_store import SQLiteTaskStore
 from aether.core.planning.authorizing_gesture import (
     GestureBinding,
@@ -404,6 +410,88 @@ class TrustedComposition:
                     for receipt_record in receipts.unresolved():
                         with contextlib.suppress(ValueError):
                             unresolved.add(UUID(receipt_record.task_id))
+                    # A coding plan interrupted in POSTCHECK with one or more
+                    # independently verified success receipts and no open or
+                    # unresolved mutation attempt is known partial completion,
+                    # not an uncertain rollback. Promote it from the startup
+                    # PAUSED gate only after the receipt-gated store re-reads
+                    # its durable grant, consumption and receipt facts.
+                    open_intent_tasks = {intent.task_id for intent in journal.open_intents()}
+                    for task_id, prior_state in store.recovered_task_origins():
+                        if (
+                            prior_state is not PersistentTaskState.POSTCHECK
+                            or task_id in unresolved
+                            or task_id in open_intent_tasks
+                        ):
+                            continue
+                        try:
+                            task = store.get_task(task_id)
+                            plan = store.get_plan(task_id, int(task.plan_revision))
+                            if not any(
+                                "extension_session_id" in step.expected_state for step in plan.steps
+                            ):
+                                continue
+                            steps_by_id = {str(step.step_id): step for step in plan.steps}
+                            successful = tuple(
+                                item
+                                for item in receipts.for_task(str(task_id))
+                                if (
+                                    item.status == "SUCCEEDED"
+                                    and item.verified_at is not None
+                                    and item.post_sha256 is not None
+                                    and item.step_id in steps_by_id
+                                    and item.approval_id
+                                    == steps_by_id[item.step_id].arguments.get("approval_id")
+                                    and item.resource_id
+                                    in {
+                                        reference.resource_id
+                                        for reference in steps_by_id[item.step_id].resources
+                                    }
+                                )
+                            )
+                            successful_steps = {item.step_id for item in successful}
+                            planned_steps = set(steps_by_id)
+                            if not successful_steps or not successful_steps <= planned_steps:
+                                continue
+                            if len(successful_steps) == len(plan.steps):
+                                target = PersistentTaskState.COMPLETED
+                            elif len(successful_steps) < len(plan.steps):
+                                target = PersistentTaskState.PARTIALLY_COMPLETED
+                            else:
+                                continue
+                            receipt = sorted(
+                                successful,
+                                key=lambda item: (item.created_at, item.receipt_id.hex),
+                            )[-1]
+                            if receipt.approval_id is None:
+                                continue
+                            store.advance_execution_state(
+                                task_id,
+                                target,
+                                evidence=ExecutionEvidence(
+                                    approval_id=UUID(receipt.approval_id),
+                                    receipt_id=receipt.receipt_id,
+                                ),
+                            )
+                            if (
+                                target is PersistentTaskState.PARTIALLY_COMPLETED
+                                and ledger is not None
+                            ):
+                                for step in plan.steps:
+                                    raw_approval = step.arguments.get("approval_id")
+                                    if not isinstance(raw_approval, str):
+                                        continue
+                                    approval_id = UUID(raw_approval)
+                                    if ledger.list_consumptions(approval_id):
+                                        continue
+                                    try:
+                                        ledger.revoke(approval_id, reason_code="SCOPE_INVALIDATED")
+                                    except GrantNotFoundError:
+                                        continue
+                        except Exception:
+                            # A failed proof does not infer a result. The
+                            # original PAUSED state remains recovery-required.
+                            continue
                 except Exception:
                     reconciliation_failed = True
                     startup_reconciliation = None

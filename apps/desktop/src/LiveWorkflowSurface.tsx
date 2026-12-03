@@ -23,6 +23,8 @@ export interface WorkflowView {
 export function LiveWorkflowSurface(props: {
   view: WorkflowView;
   busy: boolean;
+  proposalBusy: boolean;
+  onCancelCodingProposal: () => void;
   receipt: LiveReceiptState | null;
   codingReceipts: readonly PerFileExecutionReceipt[];
   onSelectProject: () => void;
@@ -104,6 +106,11 @@ export function LiveWorkflowSurface(props: {
         <button type="submit" disabled={props.busy || !goal.trim()}>
           Propose exact patch with local model…
         </button>
+        {props.proposalBusy && (
+          <button type="button" onClick={props.onCancelCodingProposal}>
+            Cancel proposal and wait for backend settlement
+          </button>
+        )}
       </form>
       <form
         onSubmit={(event) => {

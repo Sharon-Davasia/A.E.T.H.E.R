@@ -34,6 +34,7 @@ declare global {
       pairVSCodeExtension: () => Promise<{ status: 'ready' | 'cancelled' | 'unavailable'; reason?: string; expiresSeconds?: number }>;
       authorizeVSCodeContext: () => Promise<{ status: 'authorized' | 'cancelled' | 'unavailable'; reason?: string }>;
       proposeCodingGoal: (goal: string) => Promise<{ status: 'ready'; taskId: string; explanation: string; modelId: string } | { status: 'cancelled' | 'unavailable'; reason?: string }>;
+      cancelCodingProposal: () => Promise<{ status: 'cancellation_requested' | 'no_active_proposal' }>;
       getApprovalReview: () => Promise<ReviewPreviewState>;
       recordReviewOutcome: (request: ReturnType<typeof reviewRequestFor>) => Promise<ReviewAcknowledgement>;
       approveLiveAction: () => Promise<LiveApprovalState>;
@@ -84,6 +85,7 @@ function App(): React.JSX.Element {
   const [reviewAcknowledgement, setReviewAcknowledgement] = React.useState<ReviewAcknowledgement>();
   const [reviewError, setReviewError] = React.useState<string>();
   const [liveBusy, setLiveBusy] = React.useState(false);
+  const [codingProposalBusy, setCodingProposalBusy] = React.useState(false);
   const [liveResult, setLiveResult] = React.useState<string>();
   const [codingPairingStatus, setCodingPairingStatus] = React.useState<string>();
   const [workflow, setWorkflow] = React.useState<WorkflowView>({
@@ -423,6 +425,7 @@ function App(): React.JSX.Element {
 
   async function proposeCodingGoal(goal: string): Promise<void> {
     setLiveBusy(true);
+    setCodingProposalBusy(true);
     try {
       const proposal = await window.aetherDesktop.proposeCodingGoal(goal);
       if (proposal.status === 'ready') {
@@ -431,7 +434,20 @@ function App(): React.JSX.Element {
         setWorkflow((current) => ({ ...current, message: proposal.status === 'cancelled'
           ? 'Coding proposal cancelled.' : `Coding proposal unavailable (${proposal.reason ?? 'unknown'}).` }));
       }
-    } finally { setLiveBusy(false); }
+    } finally {
+      setLiveBusy(false);
+      setCodingProposalBusy(false);
+    }
+  }
+
+  async function cancelCodingProposal(): Promise<void> {
+    const result = await window.aetherDesktop.cancelCodingProposal();
+    setWorkflow((current) => ({
+      ...current,
+      message: result.status === 'cancellation_requested'
+        ? 'Cancellation requested; waiting for backend/model settlement.'
+        : 'No active coding proposal operation.',
+    }));
   }
 
   async function prepareEdit(find: string, replace: string): Promise<void> {
@@ -514,6 +530,8 @@ function App(): React.JSX.Element {
     <LiveWorkflowSurface
       view={workflow}
       busy={liveBusy}
+      proposalBusy={codingProposalBusy}
+      onCancelCodingProposal={() => void cancelCodingProposal()}
       receipt={receipt}
       codingReceipts={codingReceipts}
       onSelectProject={() => void selectProject()}

@@ -112,8 +112,18 @@ class FakeChild extends EventEmitter {
     this.inbound.push(envelope);
     const codingResponse = envelope.kind === 'coding.context.authorize'
       ? 'coding.context.authorized'
-      : envelope.kind === 'coding.goal.propose' ? 'coding.proposal' : undefined;
+      : envelope.kind === 'coding.goal.start' ? 'coding.operation.started'
+        : envelope.kind === 'coding.operation.status' ? 'coding.operation.status'
+          : envelope.kind === 'coding.operation.result' ? 'coding.operation.result'
+            : envelope.kind === 'coding.goal.propose' ? 'coding.proposal' : undefined;
     if (!this.answerPing && !codingResponse) return;
+    const payload = envelope.kind === 'coding.goal.start'
+      ? { status: 'accepted', operationId: 'd'.repeat(32) }
+      : envelope.kind === 'coding.operation.status'
+        ? { status: 'completed' }
+        : envelope.kind === 'coding.operation.result'
+          ? { status: 'completed', proposal: { summary: 'synthetic-only' } }
+          : { text: 'synthetic-only' };
     const respond = (): void => {
       const response = signEnvelope({
         v: PROTOCOL_VERSION,
@@ -124,11 +134,15 @@ class FakeChild extends EventEmitter {
         timestamp: Date.now(),
         requestId: envelope.requestId,
         kind: codingResponse ?? 'demo.pong',
-        payload: { text: 'synthetic-only' },
+        payload,
       }, this.key);
       this.stdout.write(encodeFrame(response));
     };
-    if (codingResponse && this.codingResponseDelayMs > 0) {
+    if (
+      codingResponse
+      && this.codingResponseDelayMs > 0
+      && ['coding.context.authorize', 'coding.goal.start'].includes(envelope.kind)
+    ) {
       setTimeout(respond, this.codingResponseDelayMs);
     } else {
       respond();
@@ -244,7 +258,8 @@ test('coding context and proposal requests survive responses later than the ordi
   await Promise.all([context, proposal]);
   assert.equal(client.status().state, 'ready', 'long local requests do not retire the authenticated session');
   assert.deepEqual(child.inbound.map((item) => item.kind), [
-    'coding.context.authorize', 'coding.goal.propose',
+    'coding.context.authorize', 'coding.goal.start', 'coding.operation.status',
+    'coding.operation.result',
   ]);
   await client.stop();
 });

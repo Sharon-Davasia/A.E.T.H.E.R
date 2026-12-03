@@ -25,6 +25,8 @@ const desktopApi = Object.freeze({
     ipcRenderer.invoke('desktop:vscode-context-authorize'),
   proposeCodingGoal: (goal: string): Promise<{ status: 'ready'; taskId: string; explanation: string; modelId: string } | { status: 'cancelled' | 'unavailable'; reason?: string }> =>
     ipcRenderer.invoke('desktop:coding-propose', goal),
+  cancelCodingProposal: (): Promise<{ status: 'cancellation_requested' | 'no_active_proposal' }> =>
+    ipcRenderer.invoke('desktop:coding-cancel-proposal'),
   getApprovalReview: (): Promise<ReviewPreviewState> => ipcRenderer.invoke('desktop:review-preview'),
   recordReviewOutcome: (request: ReviewOutcomeRequest): Promise<ReviewAcknowledgement> =>
     ipcRenderer.invoke('desktop:record-review-outcome', request),

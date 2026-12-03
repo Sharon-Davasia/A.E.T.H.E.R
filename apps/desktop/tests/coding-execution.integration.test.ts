@@ -91,6 +91,14 @@ function launchSpec(python: { executable: string; version: string }, env: NodeJS
 
 function hash(text: string): string { return createHash('sha256').update(text, 'utf8').digest('hex'); }
 
+async function waitForFile(path: string, timeoutMs = 8_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(path) && Date.now() < deadline) {
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 10));
+  }
+  assert.ok(existsSync(path), `timed out waiting for marker ${path}`);
+}
+
 test('supplemental development-interpreter coding flow: authenticated proposal, approval, receipts and Undo', {
   skip: PYTHON ? false : SKIP_REASON,
   timeout: 180_000,
@@ -113,15 +121,26 @@ test('supplemental development-interpreter coding flow: authenticated proposal, 
   const helperMarker = join(fixture, 'external-helper-ran');
   writeFileSync(externalHelper, `#!/bin/sh\nprintf invoked > '${helperMarker}'\n`, 'utf8');
   chmodSync(externalHelper, 0o700);
-  execFileSync('git', ['config', 'diff.external', externalHelper], { cwd: project });
   execFileSync('git', ['add', 'answer.py', 'test_answer.py', 'context.md'], { cwd: project });
   execFileSync('git', ['commit', '--quiet', '-m', 'fixture baseline'], { cwd: project });
   writeFileSync(repositoryNote, 'approved local context evidence\n', 'utf8');
   const database = join(storage, 'tasks.sqlite3');
+  const startGate = join(fixture, 'hold-before-model-start');
+  const delayNext = join(fixture, 'delay-next-model');
+  const modelStarted = join(fixture, 'delayed-model-started');
+  const modelCancelled = join(fixture, 'delayed-model-cancelled');
+  const publishGate = join(fixture, 'hold-before-publication');
+  const crashAfterPersist = join(fixture, 'crash-after-persist');
   const client = new BackendClient({ launchSpec: () => launchSpec(PYTHON, {
     AETHER_ACCEPTANCE_MODE: 'fixture',
     AETHER_FIXTURE_DB: database,
-    AETHER_CODING_ACCEPTANCE_MODEL: 'fixed-answer-fixture-v1',
+    AETHER_CODING_ACCEPTANCE_MODEL: 'delayed-answer-fixture-v1',
+    AETHER_CODING_FIXTURE_START_GATE: startGate,
+    AETHER_CODING_FIXTURE_DELAY_NEXT: delayNext,
+    AETHER_CODING_FIXTURE_MODEL_STARTED: modelStarted,
+    AETHER_CODING_FIXTURE_MODEL_CANCELLED: modelCancelled,
+    AETHER_CODING_FIXTURE_PUBLISH_GATE: publishGate,
+    AETHER_CODING_FIXTURE_CRASH_AFTER_PERSIST: crashAfterPersist,
   }) });
 
   let sessionId = '';
@@ -416,7 +435,15 @@ test('supplemental development-interpreter coding flow: authenticated proposal, 
     assert.match(String(repositoryEvidence.executable_sha256), /^[a-f0-9]{64}$/);
     assert.match(String(repositoryEvidence.status_text), /context\.md/);
     assert.match(String(repositoryEvidence.diff_text), /approved local context evidence/);
-    assert.equal(existsSync(helperMarker), false, 'poisoned repository external diff helper never runs');
+    execFileSync('git', ['config', 'diff.external', externalHelper], { cwd: project });
+    const poisonedInspection = await client.codingInspectRepository(
+      sessionId,
+      projectState.rootId,
+    ) as Record<string, unknown>;
+    assert.equal(poisonedInspection.status, 'unavailable');
+    assert.equal(poisonedInspection.reason, 'repository_configuration_unsupported');
+    assert.equal(existsSync(helperMarker), false, 'repository-controlled external diff helper is never run');
+    execFileSync('git', ['config', '--unset', 'diff.external'], { cwd: project });
     const inclusion = await client.codingAuthorizeRepository(sessionId, inspectionRef) as Record<string, unknown>;
     assert.equal(inclusion.status, 'authorized');
     repositoryRef = String(inclusion.repositoryRef);
@@ -670,6 +697,196 @@ test('supplemental development-interpreter coding flow: authenticated proposal, 
     const undoPartialFile = await approveAnyResource(workflow).approveAndExecute();
     assert.equal(undoPartialFile.status, 'executed', JSON.stringify(undoPartialFile));
     assert.equal(readFileSync(file, 'utf8'), ORIGINAL);
+
+    const refreshAuthorizedContext = async (): Promise<Record<string, unknown>> => {
+      documentVersion += 1;
+      await companion.request('coding.editor.notify', {
+        event: 'workspace_context', evidence: evidence(false),
+      });
+      const contextRows = await client.codingContextSessions() as { sessions: Array<Record<string, unknown>> };
+      const context = contextRows.sessions.find((item) => item.sessionId === sessionId);
+      assert.ok(context);
+      const consent = await client.codingAuthorizeContext({
+        sessionId,
+        observationId: String(context.observationId),
+        observationRevision: Number(context.observationRevision),
+        observationDigest: String(context.observationDigest),
+        includeSource: true,
+        includeDiagnostics: false,
+      }) as Record<string, unknown>;
+      assert.equal(consent.status, 'authorized', JSON.stringify(consent));
+      const authorizedRows = await client.codingContextSessions() as { sessions: Array<Record<string, unknown>> };
+      const authorizedContext = authorizedRows.sessions.find((item) => item.sessionId === sessionId);
+      assert.ok(authorizedContext);
+      return authorizedContext;
+    };
+    const startProposal = async (context: Record<string, unknown>) => client.codingStartProposal({
+      goal: GOAL,
+      sessionId,
+      observationId: String(context.observationId),
+      observationRevision: Number(context.observationRevision),
+      observationDigest: String(context.observationDigest),
+    }) as Promise<Record<string, unknown>>;
+    const taskCount = (): number => Number(execFileSync(PYTHON!.executable, ['-c', [
+      'import sqlite3, sys',
+      'con = sqlite3.connect(sys.argv[1])',
+      'print(con.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])',
+    ].join('; '), database], { encoding: 'utf8' }).trim());
+
+    // Cancellation before the operation coroutine starts: the pipe remains
+    // responsive and its one-use source evidence is discarded.
+    writeFileSync(startGate, 'hold', 'utf8');
+    const preStartContext = await refreshAuthorizedContext();
+    const preStartOperation = await startProposal(preStartContext);
+    assert.equal(preStartOperation.status, 'accepted', JSON.stringify(preStartOperation));
+    const preStartId = String(preStartOperation.operationId);
+    const preStartCancel = await client.codingCancelProposalOperation(sessionId, preStartId) as Record<string, unknown>;
+    assert.equal(preStartCancel.status, 'cancelled', JSON.stringify(preStartCancel));
+    assert.equal(existsSync(modelStarted), false);
+    rmSync(startGate, { force: true });
+    const preStartStatus = await client.codingProposalOperationStatus(sessionId, preStartId) as Record<string, unknown>;
+    assert.equal(preStartStatus.status, 'cancelled');
+    await client.ping();
+
+    // Cancellation during real await-based synthetic inference. The model
+    // writes its own started/cancelled markers; no Electron promise is merely
+    // abandoned and no proposal task/plan can be replayed.
+    const inferenceContext = await refreshAuthorizedContext();
+    const tasksBeforeInference = taskCount();
+    writeFileSync(delayNext, 'delay', 'utf8');
+    const inferenceOperation = await startProposal(inferenceContext);
+    assert.equal(inferenceOperation.status, 'accepted', JSON.stringify(inferenceOperation));
+    const inferenceId = String(inferenceOperation.operationId);
+    const inferenceDeadline = Date.now() + 8_000;
+    let inferenceStatus = await client.codingProposalOperationStatus(sessionId, inferenceId) as Record<string, unknown>;
+    while (!existsSync(modelStarted) && Date.now() < inferenceDeadline) {
+      if (['failed', 'cancelled', 'cancellation_unconfirmed'].includes(String(inferenceStatus.status))) {
+        throw new Error(`proposal settled before synthetic inference marker: ${JSON.stringify(inferenceStatus)}`);
+      }
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
+      inferenceStatus = await client.codingProposalOperationStatus(sessionId, inferenceId) as Record<string, unknown>;
+    }
+    assert.ok(existsSync(modelStarted), `delayed gateway start missing: ${JSON.stringify(inferenceStatus)}`);
+    assert.equal(inferenceStatus.status, 'running');
+    assert.equal(inferenceStatus.modelStarted, true);
+    const inferenceCancel = await client.codingCancelProposalOperation(sessionId, inferenceId) as Record<string, unknown>;
+    assert.equal(inferenceCancel.status, 'cancelled', JSON.stringify(inferenceCancel));
+    assert.equal(inferenceCancel.gatewayCancellationConfirmed, true);
+    await waitForFile(modelCancelled);
+    const inferenceResult = await client.codingProposalOperationResult(sessionId, inferenceId) as Record<string, unknown>;
+    assert.equal(inferenceResult.status, 'cancelled');
+    assert.equal(inferenceStatus.taskId, null);
+    assert.equal(taskCount(), tasksBeforeInference);
+    await client.ping();
+
+    // Inject cancellation after plan persistence but before operation result
+    // publication. The durable task must be terminal/non-authorizable and its
+    // process-local proposal bytes are removed by the backend.
+    const publicationContext = await refreshAuthorizedContext();
+    writeFileSync(publishGate, 'hold', 'utf8');
+    const publicationOperation = await startProposal(publicationContext);
+    assert.equal(publicationOperation.status, 'accepted', JSON.stringify(publicationOperation));
+    const publicationId = String(publicationOperation.operationId);
+    let publicationStatus: Record<string, unknown> = {};
+    const publicationDeadline = Date.now() + 10_000;
+    while (Date.now() < publicationDeadline) {
+      publicationStatus = await client.codingProposalOperationStatus(sessionId, publicationId) as Record<string, unknown>;
+      if (publicationStatus.status === 'persisted') break;
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
+    }
+    assert.equal(publicationStatus.status, 'persisted', JSON.stringify(publicationStatus));
+    const cancelledTaskId = String(publicationStatus.taskId);
+    const publicationCancel = await client.codingCancelProposalOperation(sessionId, publicationId) as Record<string, unknown>;
+    assert.equal(publicationCancel.status, 'cancelled', JSON.stringify(publicationCancel));
+    assert.equal(publicationCancel.gatewayCancellationConfirmed, null);
+    rmSync(publishGate, { force: true });
+    const cancelledPreview = await client.liveGetPlannedPreview(cancelledTaskId) as Record<string, unknown>;
+    assert.equal(cancelledPreview.executionState, 'CANCELLED');
+    const persistedOperationEvents = JSON.parse(execFileSync(PYTHON!.executable, ['-c', [
+      'import json, sqlite3, sys',
+      'con = sqlite3.connect(sys.argv[1])',
+      'rows = con.execute("SELECT event_type, data_json FROM task_events WHERE task_id = ? ORDER BY seq", (sys.argv[2],)).fetchall()',
+      'print(json.dumps(rows))',
+    ].join('; '), database, cancelledTaskId], { encoding: 'utf8' }).trim()) as Array<[string, string]>;
+    const persistedEvent = persistedOperationEvents.find(([kind]) => kind === 'CODING_PROPOSAL_OPERATION_PERSISTED');
+    const cancelledEvent = persistedOperationEvents.find(([kind]) => kind === 'CODING_PROPOSAL_CANCELLED');
+    assert.ok(persistedEvent);
+    assert.ok(cancelledEvent);
+    assert.equal(JSON.parse(persistedEvent[1]).operation_id, publicationId);
+    assert.equal(JSON.parse(cancelledEvent[1]).operation_id, publicationId);
+    assert.equal(typeof JSON.parse(persistedEvent[1]).plan_hash, 'string');
+    const cancelledReplay = await client.codingProposalOperationResult(sessionId, publicationId) as Record<string, unknown>;
+    assert.equal(cancelledReplay.status, 'cancelled');
+
+    // A later independently consented request succeeds. Cancellation after
+    // completion is too late and cannot rewrite or suppress that result.
+    const freshProposalContext = await refreshAuthorizedContext();
+    const successfulOperation = await startProposal(freshProposalContext);
+    assert.equal(successfulOperation.status, 'accepted', JSON.stringify(successfulOperation));
+    const successfulId = String(successfulOperation.operationId);
+    let successfulStatus: Record<string, unknown> = {};
+    const successDeadline = Date.now() + 10_000;
+    while (Date.now() < successDeadline) {
+      successfulStatus = await client.codingProposalOperationStatus(sessionId, successfulId) as Record<string, unknown>;
+      if (successfulStatus.status === 'completed') break;
+      if (['failed', 'cancelled', 'cancellation_unconfirmed'].includes(String(successfulStatus.status))) break;
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
+    }
+    assert.equal(successfulStatus.status, 'completed', JSON.stringify(successfulStatus));
+    const lateCancel = await client.codingCancelProposalOperation(sessionId, successfulId) as Record<string, unknown>;
+    assert.equal(lateCancel.status, 'completed');
+    const successfulResult = await client.codingProposalOperationResult(sessionId, successfulId) as Record<string, unknown>;
+    assert.equal(successfulResult.status, 'ready');
+
+    // Kill the real backend child immediately after its proposal plan and
+    // operation identity have committed, before publication/receipt delivery.
+    // Startup must pause the plan and never resume it automatically.
+    const tasksBeforeCrash = taskCount();
+    const crashContext = await refreshAuthorizedContext();
+    writeFileSync(publishGate, 'hold', 'utf8');
+    const crashOperation = await startProposal(crashContext);
+    assert.equal(crashOperation.status, 'accepted', JSON.stringify(crashOperation));
+    const crashOperationId = String(crashOperation.operationId);
+    let crashStatus: Record<string, unknown> = {};
+    const persistenceDeadline = Date.now() + 10_000;
+    while (Date.now() < persistenceDeadline) {
+      crashStatus = await client.codingProposalOperationStatus(sessionId, crashOperationId) as Record<string, unknown>;
+      if (crashStatus.status === 'persisted') break;
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
+    }
+    assert.equal(crashStatus.status, 'persisted', JSON.stringify(crashStatus));
+    writeFileSync(crashAfterPersist, 'crash', 'utf8');
+    rmSync(publishGate, { force: true });
+    const exitDeadline = Date.now() + 10_000;
+    while (client.status().state === 'ready' && Date.now() < exitDeadline) {
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
+    }
+    assert.notEqual(client.status().state, 'ready', 'fault injection terminated the backend child');
+    assert.equal(existsSync(crashAfterPersist), false);
+    assert.equal(taskCount(), tasksBeforeCrash + 1);
+    const restarted = await client.start();
+    assert.equal(restarted.state, 'ready', restarted.message);
+    const recoveredTaskRows = JSON.parse(execFileSync(PYTHON!.executable, ['-c', [
+      'import json, sqlite3, sys',
+      'con = sqlite3.connect(sys.argv[1])',
+      'row = con.execute("SELECT id, state FROM tasks ORDER BY created_at DESC LIMIT 1").fetchone()',
+      'events = con.execute("SELECT event_type, data_json FROM task_events WHERE task_id = ? ORDER BY seq", (row[0],)).fetchall()',
+      'print(json.dumps({"task": row, "events": events}))',
+    ].join('; '), database], { encoding: 'utf8' }).trim()) as {
+      task: [string, string]; events: Array<[string, string]>;
+    };
+    assert.equal(recoveredTaskRows.task[1], 'PAUSED');
+    const crashEvent = recoveredTaskRows.events.find(([kind]) => kind === 'CODING_PROPOSAL_OPERATION_PERSISTED');
+    assert.ok(crashEvent);
+    assert.equal(JSON.parse(crashEvent[1]).operation_id, crashOperationId);
+    assert.ok(recoveredTaskRows.events.some(([kind]) => kind === 'RESTART_RECOVERY_PAUSED'));
+    const noGrant = execFileSync(PYTHON!.executable, ['-c', [
+      'import sqlite3, sys',
+      'con = sqlite3.connect(sys.argv[1])',
+      'print(con.execute("SELECT COUNT(*) FROM exact_approval_grants WHERE task_id = ?", (sys.argv[2],)).fetchone()[0])',
+    ].join('; '), database, recoveredTaskRows.task[0]], { encoding: 'utf8' }).trim();
+    assert.equal(noGrant, '0');
+    assert.equal(readFileSync(file, 'utf8'), ORIGINAL, 'restart did not replay or mutate the fixture');
   } finally {
     await companion.disconnect().catch(() => undefined);
     await client.stop();

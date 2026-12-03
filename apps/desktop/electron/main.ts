@@ -21,6 +21,7 @@ const PRELOAD_FILE = resolve(join(APP_ROOT, 'dist-electron', 'electron', 'preloa
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'";
 const backend = new BackendClient({ launchSpec: resolveBackendLaunchSpec });
 const pairingClipboardTimers = new Map<string, NodeJS.Timeout>();
+const activeCodingProposals = new Map<number, AbortController>();
 
 async function revokePairingCode(code: string): Promise<void> {
   const timer = pairingClipboardTimers.get(code);
@@ -554,15 +555,20 @@ function registerIpc(): void {
         repositoryRefs = [(authorization as { repositoryRef: string }).repositoryRef];
       }
     }
+    const proposalController = new AbortController();
+    const senderId = event.sender.id;
+    activeCodingProposals.get(senderId)?.abort();
+    activeCodingProposals.set(senderId, proposalController);
     try {
       const rawProposal = await backend.codingPropose({
         goal: rawGoal.trim(), sessionId: target.sessionId, observationId: target.observationId,
         observationRevision: target.observationRevision, observationDigest: target.observationDigest,
         ...(sourceRefs.length ? { sourceRefs } : {}),
         ...(repositoryRefs.length ? { repositoryRefs } : {}),
-      });
+      }, { signal: proposalController.signal });
       if (!rawProposal || typeof rawProposal !== 'object') return { status: 'unavailable', reason: 'coding_proposal_invalid' };
       const proposal = rawProposal as { status?: unknown; reason?: unknown; taskId?: unknown; explanation?: unknown; modelId?: unknown };
+      if (proposal.status === 'cancelled') return { status: 'cancelled', reason: 'proposal_cancelled' };
       if (proposal.status !== 'ready' || typeof proposal.taskId !== 'string' || !UUID.test(proposal.taskId)) {
         return { status: 'unavailable', reason: typeof proposal.reason === 'string' ? proposal.reason : 'coding_proposal_failed' };
       }
@@ -579,7 +585,18 @@ function registerIpc(): void {
     } catch {
       workflow.clearPlan();
       return { status: 'unavailable', reason: 'coding_proposal_failed' };
+    } finally {
+      if (activeCodingProposals.get(senderId) === proposalController) {
+        activeCodingProposals.delete(senderId);
+      }
     }
+  });
+  ipcMain.handle('desktop:coding-cancel-proposal', (event) => {
+    validateInvokeFor(event, 'desktop:coding-cancel-proposal');
+    const controller = activeCodingProposals.get(event.sender.id);
+    if (!controller) return { status: 'no_active_proposal' };
+    controller.abort();
+    return { status: 'cancellation_requested' };
   });
   ipcMain.handle('desktop:review-preview', async (event) => {
     validateInvokeFor(event, 'desktop:review-preview');

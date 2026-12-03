@@ -57,6 +57,7 @@ import sys
 import threading
 import time
 from concurrent.futures import Future
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -80,6 +81,38 @@ from aether.coding.workspace import EvidenceError, RepositoryInspector
 from aether.core.composition import ActivationScope, CompositionUnavailable, TrustedComposition
 from aether.core.persistence.sqlite_store import SQLiteTaskStore
 from aether.model_gateway.base import ModelGateway
+
+
+@dataclass(slots=True)
+class _ProposalOperation:
+    operation_id: str
+    owner_session_id: str
+    owner_channel_session_id: str
+    owner_request_id: str
+    goal: str
+    observation_id: str
+    observation_revision: int
+    observation_digest: str
+    source_refs: tuple[str, ...]
+    repository_refs: tuple[str, ...]
+    status: str = "queued"
+    reason: str | None = None
+    model_started: bool = False
+    model_completed: bool = False
+    gateway_cancellation_confirmed: bool | None = None
+    task_id: str | None = None
+    task: asyncio.Task[None] | None = None
+    assistant: CodingAssistantService | None = None
+    gateway: ModelGateway | None = None
+    result: tuple[dict[str, object], dict[str, bytes]] | None = None
+    cancel_requested: bool = False
+    created_at: float = field(default_factory=time.monotonic)
+    result_delivered: bool = False
+
+
+_MAX_PROPOSAL_OPERATIONS = 2
+_MAX_RETAINED_PROPOSAL_OPERATIONS = 32
+_PROPOSAL_OPERATION_TTL = 300.0
 
 _PING_KIND = "demo.ping"
 _GET_PREVIEW_KIND = "review.get_preview"
@@ -410,6 +443,10 @@ class _CodingTransportHost:
         self._authorized_repository_evidence: dict[
             str, tuple[str, str, dict[str, object], float, str, int, str]
         ] = {}
+        self._proposal_operations: dict[str, _ProposalOperation] = {}
+        self._git_inspection_slots = asyncio.Semaphore(1)
+        self._bridge.add_session_clear_listener(self._cancel_session_proposals)
+        self._bridge.add_observation_change_listener(self._cancel_stale_observation_proposals)
         self._thread.start()
         if not self._ready.wait(5):
             self._startup_error = "coding_transport_start_timeout"
@@ -431,6 +468,41 @@ class _CodingTransportHost:
         while True:
             await asyncio.sleep(15)
             self._bridge.evict_expired_evidence()
+            self._evict_repository_evidence()
+
+    def _evict_repository_evidence(self) -> None:
+        now = time.monotonic()
+        self._repository_inspections = {
+            key: row for key, row in self._repository_inspections.items() if now < row[3]
+        }
+        self._authorized_repository_evidence = {
+            key: row for key, row in self._authorized_repository_evidence.items() if now < row[3]
+        }
+        while len(self._repository_inspections) + len(self._authorized_repository_evidence) > 8:
+            if self._repository_inspections:
+                self._repository_inspections.pop(next(iter(self._repository_inspections)))
+            elif self._authorized_repository_evidence:
+                self._authorized_repository_evidence.pop(
+                    next(iter(self._authorized_repository_evidence))
+                )
+        while (
+            sum(
+                len(canonical(row[2]))
+                for row in (
+                    *self._repository_inspections.values(),
+                    *self._authorized_repository_evidence.values(),
+                )
+            )
+            > 128 * 1024
+        ):
+            if self._repository_inspections:
+                self._repository_inspections.pop(next(iter(self._repository_inspections)))
+            elif self._authorized_repository_evidence:
+                self._authorized_repository_evidence.pop(
+                    next(iter(self._authorized_repository_evidence))
+                )
+            else:
+                break
 
     def create_pairing_code(self) -> dict[str, object]:
         loop = self._loop
@@ -597,9 +669,7 @@ class _CodingTransportHost:
             reason = getattr(exc, "reason_code", "source_consent_refused")
             return {"status": "unavailable", "reason": str(reason)[:64]}
 
-    def inspect_repository(
-        self, session_id: str, root_id: str
-    ) -> dict[str, object]:
+    def inspect_repository(self, session_id: str, root_id: str) -> dict[str, object]:
         """Inspect one explicitly selected registered Git root, read-only."""
         try:
             parsed_root = UUID(root_id)
@@ -611,14 +681,29 @@ class _CodingTransportHost:
 
         async def inspect() -> dict[str, object]:
             if self._transport is None:
-                raise CodingAssistantError("coding_transport_unavailable", "pair the companion first")
+                raise CodingAssistantError(
+                    "coding_transport_unavailable", "pair the companion first"
+                )
             session = self._transport.session(session_id)
             self._bridge.validate_repository_scope(session, parsed_root)
             observation = self._bridge.current_observation(session)
-            git_executable = _trusted_git_executable(dict(os.environ))
-            if git_executable is None:
-                raise EvidenceError("git_executable_unverified", "no trusted Git installation is configured")
-            executable_digest = hashlib.sha256(Path(git_executable).read_bytes()).hexdigest()
+            if os.environ.get("AETHER_ACCEPTANCE_MODE") == "fixture" and os.environ.get(
+                "AETHER_CODING_ACCEPTANCE_MODEL"
+            ) in {"fixed-answer-fixture-v1", "delayed-answer-fixture-v1"}:
+                # Test-only identity. Production must have an independently
+                # approved Git/runtime manifest; hashing the discovered binary
+                # here would be trust-on-first-use and is deliberately refused.
+                git_executable = _trusted_git_executable(dict(os.environ))
+                if git_executable is None:
+                    raise EvidenceError(
+                        "git_executable_unverified", "fixture Git executable is unavailable"
+                    )
+                executable_digest = hashlib.sha256(Path(git_executable).read_bytes()).hexdigest()
+            else:
+                raise EvidenceError(
+                    "git_approved_identity_missing",
+                    "no independently approved Git installation/runtime identity is configured",
+                )
             inspector = RepositoryInspector(
                 registry=self._composition.registry,
                 root_id=parsed_root,
@@ -628,10 +713,14 @@ class _CodingTransportHost:
                 max_output_bytes=12_288,
                 max_entries=100,
             )
-            status = inspector.status()
-            diff = inspector.diff()
+            async with self._git_inspection_slots:
+                status, diff = await asyncio.to_thread(
+                    lambda: (inspector.status(), inspector.diff())
+                )
             if status.executable_sha256 != diff.executable_sha256:
-                raise EvidenceError("git_executable_changed", "the Git executable changed during inspection")
+                raise EvidenceError(
+                    "git_executable_changed", "the Git executable changed during inspection"
+                )
             evidence = RepositoryInspectionEvidence(
                 root_id=str(parsed_root),
                 executable_sha256=status.executable_sha256,
@@ -644,6 +733,21 @@ class _CodingTransportHost:
                 diff_stderr=diff.stderr,
                 diff_duration_ms=diff.duration_ms,
             ).model_dump(mode="json")
+            self._evict_repository_evidence()
+            pending_size = sum(
+                len(canonical(row[2]))
+                for row in (
+                    *self._repository_inspections.values(),
+                    *self._authorized_repository_evidence.values(),
+                )
+            )
+            if (
+                len(self._repository_inspections) + len(self._authorized_repository_evidence) >= 8
+                or pending_size + len(canonical(evidence)) > 128 * 1024
+            ):
+                raise EvidenceError(
+                    "repository_evidence_capacity", "pending repository evidence is at capacity"
+                )
             inspection_ref = secrets.token_hex(16)
             self._repository_inspections[inspection_ref] = (
                 session_id,
@@ -670,6 +774,7 @@ class _CodingTransportHost:
         self, session_id: str, inspection_ref: str
     ) -> dict[str, object]:
         """Consume reviewed evidence after a separate trusted-UI consent."""
+        self._evict_repository_evidence()
         row = self._repository_inspections.pop(inspection_ref, None)
         if row is None:
             return {"status": "unavailable", "reason": "repository_inspection_expired"}
@@ -704,8 +809,11 @@ class _CodingTransportHost:
         observation_revision: int,
         observation_digest: str,
     ) -> tuple[dict[str, object], ...]:
+        self._evict_repository_evidence()
         if len(refs) > 1:
-            raise CodingAssistantError("repository_evidence_limit", "one reviewed repository context is permitted")
+            raise CodingAssistantError(
+                "repository_evidence_limit", "one reviewed repository context is permitted"
+            )
         result: list[dict[str, object]] = []
         for ref in refs:
             row = self._authorized_repository_evidence.pop(ref, None)
@@ -717,35 +825,160 @@ class _CodingTransportHost:
                 or row[5] != observation_revision
                 or row[6] != observation_digest
             ):
-                raise CodingAssistantError("repository_evidence_expired", "reviewed repository evidence expired or the editor context changed")
+                raise CodingAssistantError(
+                    "repository_evidence_expired",
+                    "reviewed repository evidence expired or the editor context changed",
+                )
             result.append(row[2])
         return tuple(result)
 
-    def propose_coding_goal(
+    def _cancel_session_proposals(self, session_id: str) -> None:
+        """Invalidate all in-flight proposal authority when its paired session ends."""
+        self._repository_inspections = {
+            key: row for key, row in self._repository_inspections.items() if row[0] != session_id
+        }
+        self._authorized_repository_evidence = {
+            key: row
+            for key, row in self._authorized_repository_evidence.items()
+            if row[0] != session_id
+        }
+        for operation in tuple(self._proposal_operations.values()):
+            if operation.owner_session_id != session_id or operation.status not in {
+                "queued",
+                "running",
+                "persisted",
+                "cancellation_requested",
+            }:
+                continue
+            operation.cancel_requested = True
+            operation.status = "cancellation_requested"
+            if operation.assistant is not None and operation.task_id is not None:
+                operation.assistant.cancel_proposal(
+                    UUID(operation.task_id),
+                    reason="coding_session_disconnected",
+                    operation_id=operation.operation_id,
+                )
+            if operation.task is not None and not operation.task.done():
+                operation.task.cancel()
+
+    def _cancel_stale_observation_proposals(
+        self, session_id: str, stale_observation_id: str
+    ) -> None:
+        self._repository_inspections = {
+            key: row
+            for key, row in self._repository_inspections.items()
+            if not (row[0] == session_id and row[4] == stale_observation_id)
+        }
+        self._authorized_repository_evidence = {
+            key: row
+            for key, row in self._authorized_repository_evidence.items()
+            if not (row[0] == session_id and row[4] == stale_observation_id)
+        }
+        for operation in tuple(self._proposal_operations.values()):
+            if (
+                operation.owner_session_id != session_id
+                or operation.observation_id != stale_observation_id
+                or operation.status not in {"queued", "running", "persisted"}
+            ):
+                continue
+            operation.cancel_requested = True
+            operation.status = "cancellation_requested"
+            if operation.assistant is not None and operation.task_id is not None:
+                operation.assistant.cancel_proposal(
+                    UUID(operation.task_id),
+                    reason="coding_context_stale",
+                    operation_id=operation.operation_id,
+                )
+            if operation.task is not None and not operation.task.done():
+                operation.task.cancel()
+
+    def start_proposal_operation(
         self,
         *,
-
+        owner_session_id: str,
+        owner_channel_session_id: str,
+        owner_request_id: str,
         goal: str,
-        session_id: str,
         observation_id: str,
         observation_revision: int,
         observation_digest: str,
         source_refs: tuple[str, ...] = (),
         repository_refs: tuple[str, ...] = (),
-    ) -> tuple[dict[str, object], dict[str, bytes]] | dict[str, object]:
+    ) -> dict[str, object]:
+        """Admit a bounded proposal operation without blocking the pipe reader."""
         loop = self._loop
         if loop is None or self._startup_error is not None or not loop.is_running():
             return {"status": "unavailable", "reason": "coding_transport_unavailable"}
 
-        async def propose() -> tuple[dict[str, object], dict[str, bytes]]:
-            if self._transport is None:
-                raise CodingAssistantError("coding_session_unavailable", "pair the companion first")
-            session = self._transport.session(session_id)
-            evidence = self._bridge.context_for_proposal(
-                session,
+        async def register() -> dict[str, object]:
+            now = time.monotonic()
+            for key, item in tuple(self._proposal_operations.items()):
+                if now - item.created_at >= _PROPOSAL_OPERATION_TTL and (
+                    item.task is None or item.task.done()
+                ):
+                    self._proposal_operations.pop(key, None)
+            active = sum(
+                item.status in {"queued", "running", "persisted", "cancellation_requested"}
+                for item in self._proposal_operations.values()
+            )
+            if active >= _MAX_PROPOSAL_OPERATIONS:
+                return {"status": "unavailable", "reason": "proposal_operation_capacity"}
+            if len(self._proposal_operations) >= _MAX_RETAINED_PROPOSAL_OPERATIONS:
+                removable = next(
+                    (
+                        key
+                        for key, item in self._proposal_operations.items()
+                        if item.status
+                        in {"completed", "cancelled", "cancellation_unconfirmed", "failed"}
+                    ),
+                    None,
+                )
+                if removable is None:
+                    return {"status": "unavailable", "reason": "proposal_operation_capacity"}
+                self._proposal_operations.pop(removable, None)
+            operation_id = secrets.token_hex(16)
+            operation = _ProposalOperation(
+                operation_id=operation_id,
+                owner_session_id=owner_session_id,
+                owner_channel_session_id=owner_channel_session_id,
+                owner_request_id=owner_request_id,
+                goal=goal,
                 observation_id=observation_id,
                 observation_revision=observation_revision,
                 observation_digest=observation_digest,
+                source_refs=source_refs,
+                repository_refs=repository_refs,
+            )
+            self._proposal_operations[operation_id] = operation
+            operation.task = asyncio.create_task(self._run_proposal_operation(operation))
+            return {
+                "status": "accepted",
+                "operationId": operation_id,
+                "ownerRequestId": owner_request_id,
+            }
+
+        try:
+            return asyncio.run_coroutine_threadsafe(register(), loop).result(timeout=5)
+        except Exception:
+            return {"status": "unavailable", "reason": "proposal_operation_start_failed"}
+
+    async def _run_proposal_operation(self, operation: _ProposalOperation) -> None:
+        assistant: CodingAssistantService | None = None
+        gateway: ModelGateway | None = None
+        try:
+            if os.environ.get("AETHER_CODING_ACCEPTANCE_MODEL") == "delayed-answer-fixture-v1":
+                gate = os.environ.get("AETHER_CODING_FIXTURE_START_GATE")
+                while gate and Path(gate).is_file():
+                    await asyncio.sleep(0.01)
+            operation.status = "running"
+            if self._transport is None:
+                raise CodingAssistantError("coding_session_unavailable", "pair the companion first")
+            session = self._transport.session(operation.owner_session_id)
+            evidence = self._bridge.context_for_proposal(
+                session,
+                observation_id=operation.observation_id,
+                observation_revision=operation.observation_revision,
+                observation_digest=operation.observation_digest,
             )
 
             def context_is_current() -> bool:
@@ -753,18 +986,19 @@ class _CodingTransportHost:
                 if transport is None:
                     return False
                 try:
-                    current_session = transport.session(session_id)
+                    current_session = transport.session(operation.owner_session_id)
                     self._bridge.context_for_proposal(
                         current_session,
-                        observation_id=observation_id,
-                        observation_revision=observation_revision,
-                        observation_digest=observation_digest,
+                        observation_id=operation.observation_id,
+                        observation_revision=operation.observation_revision,
+                        observation_digest=operation.observation_digest,
                     )
                     return True
                 except Exception:
                     return False
 
             gateway = await self._model_runtime.gateway()
+            operation.gateway = gateway
             assistant = CodingAssistantService(
                 gateway,
                 store=self._composition.store,
@@ -772,32 +1006,76 @@ class _CodingTransportHost:
                 narratives=self._composition.narratives,
                 clock=self._composition.clock,
             )
+            operation.assistant = assistant
+            source_refs = operation.source_refs
+            repository_refs = operation.repository_refs
             additional_sources = (
                 self._bridge.consume_source_contexts(session, source_refs) if source_refs else ()
             )
             repository_evidence = self._consume_repository_evidence(
-                session_id,
+                operation.owner_session_id,
                 repository_refs,
-                observation_id,
-                observation_revision,
-                observation_digest,
+                operation.observation_id,
+                operation.observation_revision,
+                operation.observation_digest,
             )
+            operation.model_started = True
             task_id, _preview, explanation, model_id = await assistant.propose(
-                goal=goal,
-                session_id=session_id,
+                goal=operation.goal,
+                session_id=operation.owner_session_id,
                 evidence_raw=evidence,
                 include_source=True,
                 additional_sources=additional_sources,
                 repository_evidence=repository_evidence,
                 context_is_current=context_is_current,
             )
+            operation.task_id = str(task_id)
+            persisted_task = self._composition.store.get_task(task_id)
+            self._composition.store.record_observation_event(
+                task_id,
+                "CODING_PROPOSAL_OPERATION_PERSISTED",
+                values={
+                    "operation_id": operation.operation_id,
+                    "plan_revision": persisted_task.plan_revision,
+                    "plan_hash": persisted_task.plan_hash,
+                },
+                now=self._composition.clock(),
+            )
+            operation.model_completed = True
+            operation.status = "persisted"
+            # Test-only deterministic fault gate, available exclusively to the
+            # canonical fixture launcher; production never reads this variable.
+            if os.environ.get("AETHER_CODING_ACCEPTANCE_MODEL") == "delayed-answer-fixture-v1":
+                publish_gate = os.environ.get("AETHER_CODING_FIXTURE_PUBLISH_GATE")
+                while publish_gate and Path(publish_gate).is_file():
+                    await asyncio.sleep(0.01)
+                crash_after_persist = os.environ.get("AETHER_CODING_FIXTURE_CRASH_AFTER_PERSIST")
+                if crash_after_persist and Path(crash_after_persist).is_file():
+                    Path(crash_after_persist).unlink(missing_ok=True)
+                    # Deliberate acceptance fault injection at the durable
+                    # persistence/publication boundary. Never enabled outside
+                    # the canonical fixture model and dedicated fixture DB.
+                    os._exit(86)
+            # Yield at the persistence/publication boundary so an authenticated
+            # cancel can invalidate the plan before bytes become available.
+            await asyncio.sleep(0)
+            if operation.cancel_requested:
+                assistant.cancel_proposal(
+                    task_id, reason="coding_proposal_cancelled", operation_id=operation.operation_id
+                )
+                operation.status = "cancelled"
+                operation.gateway_cancellation_confirmed = True
+                operation.task_id = str(task_id)
+                return
             if not context_is_current():
-                assistant.cancel_proposal(task_id, reason="coding_context_stale")
+                assistant.cancel_proposal(
+                    task_id, reason="coding_context_stale", operation_id=operation.operation_id
+                )
                 raise CodingAssistantError(
                     "coding_context_stale", "the editor observation changed before publication"
                 )
             post_images = assistant.take_post_images(task_id)
-            return (
+            operation.result = (
                 {
                     "status": "ready",
                     "taskId": str(task_id),
@@ -806,18 +1084,174 @@ class _CodingTransportHost:
                 },
                 post_images,
             )
-
-        future = asyncio.run_coroutine_threadsafe(propose(), loop)
-        try:
-            return future.result(timeout=180)
-        except TimeoutError:
-            future.cancel()
-            return {"status": "unavailable", "reason": "coding_proposal_timeout"}
-        except CodingAssistantError as exc:
-            return {"status": "unavailable", "reason": exc.reason_code}
+            operation.status = "completed"
+        except asyncio.CancelledError:
+            if assistant is not None and operation.task_id is not None:
+                assistant.cancel_proposal(
+                    UUID(operation.task_id),
+                    reason="coding_proposal_cancelled",
+                    operation_id=operation.operation_id,
+                )
+            operation.result = None
+            if not operation.model_started or operation.model_completed:
+                operation.gateway_cancellation_confirmed = None
+                operation.status = "cancelled"
+            else:
+                operation.gateway_cancellation_confirmed = bool(
+                    gateway is not None and getattr(gateway, "cancellation_is_confirmed", False)
+                )
+                operation.status = (
+                    "cancelled"
+                    if operation.gateway_cancellation_confirmed
+                    else "cancellation_unconfirmed"
+                )
         except Exception as exc:
-            reason = getattr(exc, "reason_code", "coding_proposal_failed")
-            return {"status": "unavailable", "reason": str(reason)[:64]}
+            if assistant is not None and operation.task_id is not None:
+                assistant.cancel_proposal(
+                    UUID(operation.task_id),
+                    reason="coding_proposal_failed",
+                    operation_id=operation.operation_id,
+                )
+            operation.result = None
+            operation.reason = str(
+                getattr(exc, "reason_code", getattr(exc, "code", type(exc).__name__))
+            ).casefold()[:64]
+            operation.status = "failed"
+        finally:
+            # Drop goal/source refs and repository evidence references when the
+            # operation settles; the bridge's one-use grants are separately
+            # scrubbed if they had not yet been consumed.
+            if operation.status in {"cancelled", "cancellation_unconfirmed", "failed"}:
+                self._bridge.discard_source_contexts(
+                    operation.owner_session_id, operation.source_refs
+                )
+                for ref in operation.repository_refs:
+                    self._authorized_repository_evidence.pop(ref, None)
+                self._bridge.scrub_proposal_evidence(
+                    operation.owner_session_id, operation.observation_id
+                )
+            operation.goal = ""
+            operation.source_refs = ()
+            operation.repository_refs = ()
+            operation.assistant = None
+            operation.gateway = None
+
+    def proposal_operation_status(
+        self, *, session_id: str, channel_session_id: str, operation_id: str
+    ) -> dict[str, object]:
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return {"status": "unavailable", "reason": "coding_transport_unavailable"}
+
+        async def get_status() -> dict[str, object]:
+            operation = self._proposal_operations.get(operation_id)
+            if (
+                operation is None
+                or operation.owner_session_id != session_id
+                or operation.owner_channel_session_id != channel_session_id
+            ):
+                return {"status": "unavailable", "reason": "proposal_operation_not_found"}
+            return {
+                "status": operation.status,
+                "operationId": operation.operation_id,
+                "ownerRequestId": operation.owner_request_id,
+                "modelStarted": operation.model_started,
+                "taskId": operation.task_id,
+                "reason": operation.reason,
+                "gatewayCancellationConfirmed": operation.gateway_cancellation_confirmed,
+            }
+
+        try:
+            return asyncio.run_coroutine_threadsafe(get_status(), loop).result(timeout=3)
+        except Exception:
+            return {"status": "unavailable", "reason": "proposal_operation_status_failed"}
+
+    def cancel_proposal_operation(
+        self, *, session_id: str, channel_session_id: str, operation_id: str
+    ) -> dict[str, object]:
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return {"status": "unavailable", "reason": "coding_transport_unavailable"}
+
+        async def cancel() -> dict[str, object]:
+            operation = self._proposal_operations.get(operation_id)
+            if (
+                operation is None
+                or operation.owner_session_id != session_id
+                or operation.owner_channel_session_id != channel_session_id
+            ):
+                return {"status": "unavailable", "reason": "proposal_operation_not_found"}
+            if operation.status in {"completed", "failed", "cancelled", "cancellation_unconfirmed"}:
+                return {"status": operation.status, "operationId": operation_id}
+            prior_status = operation.status
+            operation.cancel_requested = True
+            operation.status = "cancellation_requested"
+            if operation.assistant is not None and operation.task_id is not None:
+                operation.assistant.cancel_proposal(
+                    UUID(operation.task_id),
+                    reason="coding_proposal_cancelled",
+                    operation_id=operation.operation_id,
+                )
+            task = operation.task
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+            if prior_status == "queued" and operation.status == "cancellation_requested":
+                self._bridge.discard_source_contexts(
+                    operation.owner_session_id, operation.source_refs
+                )
+                for ref in operation.repository_refs:
+                    self._authorized_repository_evidence.pop(ref, None)
+                self._bridge.scrub_proposal_evidence(
+                    operation.owner_session_id, operation.observation_id
+                )
+                operation.goal = ""
+                operation.source_refs = ()
+                operation.repository_refs = ()
+                operation.gateway_cancellation_confirmed = None
+                operation.status = "cancelled"
+            if operation.status == "cancellation_requested":
+                operation.status = "cancellation_unconfirmed"
+            return {
+                "status": operation.status,
+                "operationId": operation_id,
+                "gatewayCancellationConfirmed": operation.gateway_cancellation_confirmed,
+            }
+
+        try:
+            return asyncio.run_coroutine_threadsafe(cancel(), loop).result(timeout=4)
+        except Exception:
+            return {"status": "unavailable", "reason": "proposal_operation_cancel_failed"}
+
+    def take_proposal_operation_result(
+        self, *, session_id: str, channel_session_id: str, operation_id: str
+    ) -> tuple[dict[str, object], dict[str, bytes]] | dict[str, object]:
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return {"status": "unavailable", "reason": "coding_transport_unavailable"}
+
+        async def take() -> tuple[dict[str, object], dict[str, bytes]] | dict[str, object]:
+            operation = self._proposal_operations.get(operation_id)
+            if (
+                operation is None
+                or operation.owner_session_id != session_id
+                or operation.owner_channel_session_id != channel_session_id
+            ):
+                return {"status": "unavailable", "reason": "proposal_operation_not_found"}
+            if operation.status != "completed" or operation.result is None:
+                return {"status": operation.status, "operationId": operation_id}
+            if operation.result_delivered:
+                return {"status": "unavailable", "reason": "proposal_result_already_delivered"}
+            operation.result_delivered = True
+            result = operation.result
+            operation.result = None
+            return result
+
+        try:
+            return asyncio.run_coroutine_threadsafe(take(), loop).result(timeout=3)
+        except Exception:
+            return {"status": "unavailable", "reason": "proposal_result_unavailable"}
 
     def verify_execution_editor(self, payload: object) -> dict[str, object]:
         """Perform authenticated metadata-only live readback for coding plans."""
@@ -993,14 +1427,19 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 activation_scope=activation_scope,
             )
             live_bridge = LiveBridge(composition)
-            fixture_gateway = None
-            if (
-                fixture_project_root is not None
-                and env.get("AETHER_CODING_ACCEPTANCE_MODEL") == "fixed-answer-fixture-v1"
-            ):
-                from aether.coding.fixture_model import FixedAnswerFixtureGateway
+            fixture_gateway: ModelGateway | None = None
+            if fixture_project_root is not None and env.get("AETHER_CODING_ACCEPTANCE_MODEL") in {
+                "fixed-answer-fixture-v1",
+                "delayed-answer-fixture-v1",
+            }:
+                if env.get("AETHER_CODING_ACCEPTANCE_MODEL") == "delayed-answer-fixture-v1":
+                    from aether.coding.delayed_fixture_model import DelayedFixtureGateway
 
-                fixture_gateway = FixedAnswerFixtureGateway()
+                    fixture_gateway = DelayedFixtureGateway()
+                else:
+                    from aether.coding.fixture_model import FixedAnswerFixtureGateway
+
+                    fixture_gateway = FixedAnswerFixtureGateway()
             coding_host = _CodingTransportHost(
                 CodingBridge(composition.registry), composition, model_gateway=fixture_gateway
             )
@@ -1237,7 +1676,7 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     if coding_host
                     else {"status": "unavailable", "reason": "composition_unavailable"}
                 )
-            elif kind == "coding.goal.propose":
+            elif kind == "coding.goal.start":
                 goal = payload.get("goal")
                 session_id = payload.get("sessionId")
                 observation_id = payload.get("observationId")
@@ -1245,7 +1684,7 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 observation_digest = payload.get("observationDigest")
                 source_refs = payload.get("sourceRefs", [])
                 repository_refs = payload.get("repositoryRefs", [])
-                expected_proposal_keys = {
+                required = {
                     "goal",
                     "sessionId",
                     "observationId",
@@ -1253,19 +1692,15 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     "observationDigest",
                 }
                 if (
-                    not expected_proposal_keys <= set(payload)
-                    or not set(payload) - expected_proposal_keys <= {"sourceRefs", "repositoryRefs"}
+                    not required <= set(payload)
+                    or not set(payload) - required <= {"sourceRefs", "repositoryRefs"}
                     or not isinstance(source_refs, list)
                     or len(source_refs) > 16
                     or not isinstance(repository_refs, list)
                     or len(repository_refs) > 1
                     or any(
                         not isinstance(ref, str) or not re.fullmatch(r"[a-f0-9]{32}", ref)
-                        for ref in repository_refs
-                    )
-                    or any(
-                        not isinstance(ref, str) or not re.fullmatch(r"[a-f0-9]{32}", ref)
-                        for ref in source_refs
+                        for ref in (*source_refs, *repository_refs)
                     )
                     or len(set(source_refs)) != len(source_refs)
                     or len(set(repository_refs)) != len(repository_refs)
@@ -1282,39 +1717,74 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     or not re.fullmatch(r"[a-f0-9]{64}", observation_digest)
                 ):
                     raise ValueError("coding proposal request is invalid")
-                if coding_host is None or live_bridge is None:
-                    response_kind = "coding.proposal"
-                    response_payload = {
-                        "status": "unavailable",
-                        "reason": "composition_unavailable",
-                    }
-                else:
-                    proposed = coding_host.propose_coding_goal(
+                response_kind = "coding.operation.started"
+                response_payload = (
+                    coding_host.start_proposal_operation(
+                        owner_session_id=session_id,
+                        owner_channel_session_id=session,
+                        owner_request_id=request_id,
                         goal=goal,
-                        session_id=session_id,
                         observation_id=observation_id,
                         observation_revision=observation_revision,
                         observation_digest=observation_digest,
                         source_refs=tuple(source_refs),
                         repository_refs=tuple(repository_refs),
                     )
-                    if isinstance(proposed, tuple):
-                        proposal_payload, post_images = proposed
+                    if coding_host is not None and live_bridge is not None
+                    else {"status": "unavailable", "reason": "composition_unavailable"}
+                )
+            elif kind in {
+                "coding.operation.status",
+                "coding.operation.cancel",
+                "coding.operation.result",
+            }:
+                session_id = payload.get("sessionId")
+                operation_id = payload.get("operationId")
+                if (
+                    set(payload) != {"sessionId", "operationId"}
+                    or not isinstance(session_id, str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", session_id)
+                    or not isinstance(operation_id, str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", operation_id)
+                ):
+                    raise ValueError("coding operation request is invalid")
+                if coding_host is None or live_bridge is None:
+                    operation_result: Any = {
+                        "status": "unavailable",
+                        "reason": "composition_unavailable",
+                    }
+                elif kind == "coding.operation.status":
+                    operation_result = coding_host.proposal_operation_status(
+                        session_id=session_id, channel_session_id=session, operation_id=operation_id
+                    )
+                elif kind == "coding.operation.cancel":
+                    operation_result = coding_host.cancel_proposal_operation(
+                        session_id=session_id, channel_session_id=session, operation_id=operation_id
+                    )
+                else:
+                    operation_result = coding_host.take_proposal_operation_result(
+                        session_id=session_id, channel_session_id=session, operation_id=operation_id
+                    )
+                    if isinstance(operation_result, tuple):
+                        proposal_payload, post_images = operation_result
                         try:
                             live_bridge.attach_coding_post_images(
                                 task_id=UUID(str(proposal_payload["taskId"])),
                                 session_id=session_id,
                                 proposed_content_by_resource=post_images,
                             )
-                            response_payload = proposal_payload
+                            operation_result = proposal_payload
                         except Exception:
-                            response_payload = {
+                            operation_result = {
                                 "status": "unavailable",
                                 "reason": "coding_plan_binding_failed",
                             }
-                    else:
-                        response_payload = proposed
-                    response_kind = "coding.proposal"
+                response_kind = {
+                    "coding.operation.status": "coding.operation.status",
+                    "coding.operation.cancel": "coding.operation.cancelled",
+                    "coding.operation.result": "coding.operation.result",
+                }[kind]
+                response_payload = operation_result
             else:
                 raise ValueError("unsupported channel message")
 

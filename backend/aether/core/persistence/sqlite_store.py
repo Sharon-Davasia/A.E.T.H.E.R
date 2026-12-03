@@ -229,6 +229,13 @@ _TRANSITIONS: dict[PersistentTaskState, frozenset[PersistentTaskState]] = {
 # these rows, so they can never drive these states. On a schema-v1 database
 # the ledger tables do not exist and every edge fails closed.
 _EXECUTION_TRANSITIONS: dict[PersistentTaskState, dict[PersistentTaskState, str]] = {
+    PersistentTaskState.PAUSED: {
+        # Startup may only promote a crashed task when durable verified receipt
+        # evidence proves the exact completed step(s); unknown mutation states
+        # remain PAUSED/recovery-required.
+        PersistentTaskState.COMPLETED: "receipt",
+        PersistentTaskState.PARTIALLY_COMPLETED: "receipt",
+    },
     PersistentTaskState.AWAITING_APPROVAL: {
         PersistentTaskState.PRECHECK: "grant",
     },
@@ -2889,6 +2896,26 @@ class SQLiteTaskStore:
             except (ValidationError, ValueError, TypeError) as exc:
                 raise PersistenceIntegrityError("stored audit event is invalid") from exc
         return tuple(result)
+
+    def recovered_task_origins(self) -> tuple[tuple[UUID, PersistentTaskState], ...]:
+        """Return paused tasks' exact pre-restart state from the durable event."""
+        with self._lock:
+            self._verify_database_location()
+            rows = self._connection.execute(
+                "SELECT e.task_id, e.data_json FROM task_events e "
+                "JOIN tasks t ON t.id = e.task_id "
+                "WHERE e.event_type = 'RESTART_RECOVERY_PAUSED' AND t.state = 'PAUSED' "
+                "AND e.seq = (SELECT MAX(e2.seq) FROM task_events e2 "
+                "WHERE e2.task_id = e.task_id AND e2.event_type = 'RESTART_RECOVERY_PAUSED')"
+            ).fetchall()
+        origins: list[tuple[UUID, PersistentTaskState]] = []
+        for row in rows:
+            try:
+                values = json.loads(row["data_json"])
+                origins.append((UUID(row["task_id"]), PersistentTaskState(values["from_state"])))
+            except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                raise PersistenceIntegrityError("restart recovery event is invalid") from exc
+        return tuple(origins)
 
     def recover_on_startup(self, *, now: datetime | None = None) -> int:
         """Pause every nonterminal in-flight task and force replanning/consent."""

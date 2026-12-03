@@ -315,6 +315,7 @@ class RepositoryInspector:
             raise EvidenceError(
                 "repository_layout_unsupported", "the registered root is not a plain Git worktree"
             )
+        self._preflight_repository(repo, git_metadata)
         identity, _stderr, _digest, code, _duration = self._run_raw(
             repo, ["rev-parse", "--show-toplevel", "--absolute-git-dir"]
         )
@@ -336,6 +337,128 @@ class RepositoryInspector:
             )
         return repo
 
+    def _preflight_repository(self, repo: Path, git_metadata: Path) -> None:
+        """Accept only plain repos whose local metadata cannot select helpers."""
+        config = git_metadata / "config"
+        try:
+            reject_reparse_components(config)
+            if config.is_symlink() or not config.is_file() or config.stat().st_size > 65_536:
+                raise EvidenceError(
+                    "repository_configuration_unsupported",
+                    "Git config is not a bounded regular file",
+                )
+            lines = config.read_text(encoding="utf-8", errors="strict").splitlines()
+        except (OSError, UnicodeError, PathSafetyError) as exc:
+            raise EvidenceError(
+                "repository_configuration_unsupported", "Git config cannot be read safely"
+            ) from exc
+        allowed = {
+            "core.repositoryformatversion",
+            "core.filemode",
+            "core.bare",
+            "core.logallrefupdates",
+            "user.name",
+            "user.email",
+        }
+        section = ""
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", ";")):
+                continue
+            if stripped.startswith("["):
+                match = re.fullmatch(r"\[([A-Za-z0-9.-]+)\]", stripped)
+                if match is None:
+                    raise EvidenceError(
+                        "repository_configuration_unsupported",
+                        "config includes and subsections are unsupported",
+                    )
+                section = match.group(1).casefold()
+                if section not in {"core", "user"}:
+                    raise EvidenceError(
+                        "repository_configuration_unsupported",
+                        "unsupported local Git config section",
+                    )
+                continue
+            match = re.fullmatch(r"([A-Za-z][A-Za-z0-9.-]*)\s*(?:=\s*(.*))?", stripped)
+            if match is None:
+                raise EvidenceError(
+                    "repository_configuration_unsupported", "Git config syntax is unsupported"
+                )
+            key = f"{section}.{match.group(1).casefold()}"
+            value = match.group(2) or "true"
+            if key not in allowed or len(value) > 1_024 or "\\n" in value or "\\r" in value:
+                raise EvidenceError(
+                    "repository_configuration_unsupported",
+                    "local Git config may not select executable helpers",
+                )
+        forbidden_metadata = [
+            git_metadata / "config.worktree",
+            git_metadata / "commondir",
+            git_metadata / "objects" / "info" / "alternates",
+            git_metadata / "info" / "attributes",
+            repo / ".gitmodules",
+        ]
+        if any(path.exists() or path.is_symlink() for path in forbidden_metadata):
+            raise EvidenceError(
+                "repository_layout_unsupported",
+                "worktrees, alternates, submodules and info attributes are unsupported",
+            )
+        pack_dir = git_metadata / "objects" / "pack"
+        try:
+            if pack_dir.exists() and any(pack_dir.glob("*.promisor")):
+                raise EvidenceError(
+                    "repository_layout_unsupported", "partial-clone promisor packs are unsupported"
+                )
+            visited = 0
+            for current, directories, files in os.walk(repo, followlinks=False):
+                current_path = Path(current)
+                if current_path == git_metadata:
+                    directories[:] = []
+                    continue
+                for name in (*directories, *files):
+                    candidate = current_path / name
+                    if name == ".git":
+                        if current_path == repo and candidate == git_metadata:
+                            continue
+                        raise EvidenceError(
+                            "repository_layout_unsupported",
+                            "nested repositories and submodule worktrees are unsupported",
+                        )
+                    if name == ".gitmodules":
+                        raise EvidenceError(
+                            "repository_layout_unsupported",
+                            "submodule declarations are unsupported",
+                        )
+                    visited += 1
+                    if visited > 20_000:
+                        raise EvidenceError(
+                            "repository_entry_limit",
+                            "repository metadata preflight exceeded its bound",
+                        )
+                    if name == ".gitattributes":
+                        raise EvidenceError(
+                            "repository_attributes_unsupported",
+                            "repository attributes may invoke filters or text conversion",
+                        )
+                    if candidate.is_symlink():
+                        raise EvidenceError(
+                            "repository_symlink_unsupported",
+                            "symbolic links in the selected checkout are unsupported",
+                        )
+                    try:
+                        reject_reparse_components(candidate)
+                    except PathSafetyError as exc:
+                        raise EvidenceError(
+                            "repository_reparse_unsupported",
+                            "reparse points in the selected checkout are unsupported",
+                        ) from exc
+                if current_path == repo:
+                    directories[:] = [name for name in directories if name != ".git"]
+        except OSError as exc:
+            raise EvidenceError(
+                "repository_preflight_failed", "repository structure could not be verified"
+            ) from exc
+
     def _verify_identity(self) -> str:
         path = Path(self._executable)
         if (
@@ -354,7 +477,15 @@ class RepositoryInspector:
     def status(self) -> GitResult:
         repo = self._repository()
         raw, _stderr, digest, code, duration = self._run_raw(
-            repo, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]
+            repo,
+            [
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=normal",
+                "--no-renames",
+                "--ignore-submodules=all",
+            ],
         )
         entries = raw.split(b"\0")
         safe_lines: list[str] = []
@@ -387,7 +518,17 @@ class RepositoryInspector:
         repo = self._repository()
         names, _name_error, digest, code, duration = self._run_raw(
             repo,
-            ["diff", "HEAD", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--no-color"],
+            [
+                "diff",
+                "HEAD",
+                "--name-only",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--no-renames",
+                "--ignore-submodules=all",
+            ],
         )
         if code != 0:
             return GitResult(digest, code, "", "git_diff_name_list_failed", False, duration)
@@ -408,7 +549,17 @@ class RepositoryInspector:
                 raise EvidenceError("git_entry_limit", "the repository has too many diff entries")
         if not paths:
             return GitResult(digest, 0, "", "", False, duration)
-        args = ["diff", "HEAD", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3", "--"]
+        args = [
+            "diff",
+            "HEAD",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--ignore-submodules=all",
+            "--unified=3",
+            "--",
+        ]
         args.extend(f":(literal){name}" for name in paths)
         diff, _stderr, digest, code, duration = self._run_raw(repo, args)
         return GitResult(
@@ -431,6 +582,9 @@ class RepositoryInspector:
             "LC_ALL": "C.UTF-8",
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_ATTR_NOSYSTEM": "1",
+            "GIT_NO_LAZY_FETCH": "1",
+            "GIT_NO_REPLACE_OBJECTS": "1",
             "GIT_OPTIONAL_LOCKS": "0",
             "GIT_PAGER": "cat",
             "PAGER": "cat",
@@ -496,18 +650,24 @@ def _communicate_bounded(
         raise EvidenceError("git_pipe_unavailable", "Git output pipes could not be established")
     chunks: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
     overflow = threading.Event()
+    aggregate_lock = threading.Lock()
+    aggregate_size = 0
 
     def drain(name: str, pipe: IO[bytes]) -> None:
+        nonlocal aggregate_size
         while True:
             piece = pipe.read(8192)
             if not piece:
                 break
             target = chunks[name]
-            remaining = max_bytes + 1 - len(target)
-            if remaining > 0:
-                target.extend(piece[:remaining])
-            if len(target) > max_bytes:
-                overflow.set()
+            with aggregate_lock:
+                remaining = max_bytes + 1 - aggregate_size
+                accepted = piece[: max(0, remaining)]
+                aggregate_size += len(piece)
+                if accepted:
+                    target.extend(accepted)
+                if aggregate_size > max_bytes:
+                    overflow.set()
 
     readers = [
         threading.Thread(target=drain, args=("stdout", process.stdout), daemon=True),
@@ -541,11 +701,11 @@ def _communicate_bounded(
 
 
 def _terminate_tree(process: subprocess.Popen[bytes]) -> None:
-    """Terminate a process and its descendants (best effort, fixed commands)."""
+    """Terminate the isolated Git process group/tree and verify parent exit."""
 
-    if process.poll() is not None:
-        return
     if sys.platform == "win32":
+        if process.poll() is not None:
+            return
         system_root = os.environ.get("SYSTEMROOT")
         taskkill = Path(system_root) / "System32" / "taskkill.exe" if system_root else None
         if taskkill is not None and taskkill.is_file():
@@ -562,11 +722,25 @@ def _terminate_tree(process: subprocess.Popen[bytes]) -> None:
                 process.kill()
         return
     try:
-        os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except PermissionError as exc:
+        raise EvidenceError(
+            "git_process_termination_denied", "the owned Git process group could not be signalled"
+        ) from exc
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=0.5)
+    # The group can outlive its leader if a child inherited either pipe. Send
+    # a final group kill even when Popen.poll() already reports leader exit.
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
         process.wait(timeout=3)
-    except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
-        with contextlib.suppress(OSError):
-            process.kill()
+    if process.poll() is None:
+        raise EvidenceError(
+            "git_process_termination_unverified", "the owned Git process did not exit"
+        )
 
 
 __all__ = [

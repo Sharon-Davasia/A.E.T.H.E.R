@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
@@ -70,6 +71,8 @@ class CodingBridge:
         self._observation_revisions: dict[str, int] = {}
         self._scopes: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {}
         self._source_grants: dict[str, dict[str, tuple[ConsentedSourceContext, datetime]]] = {}
+        self._session_clear_callbacks: list[Callable[[str], None]] = []
+        self._observation_change_callbacks: list[Callable[[str, str], None]] = []
 
     def evict_expired_evidence(self, *, now: datetime | None = None) -> int:
         """Scrub expired source-bearing evidence and return the number evicted."""
@@ -280,6 +283,10 @@ class CodingBridge:
             json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
         observation = ContextObservation(uuid4().hex, revision, digest)
+        old_observation = self._observations.get(session.session_id)
+        if old_observation is not None:
+            for callback in tuple(self._observation_change_callbacks):
+                callback(session.session_id, old_observation.observation_id)
         self._observation_revisions[session.session_id] = revision
         self._observations[session.session_id] = observation
         self._consents.pop(session.session_id, None)
@@ -419,6 +426,12 @@ class CodingBridge:
         if pending is not None and (consent_token is None or pending == consent_token):
             self._pending_collections.pop(session_id, None)
 
+    def add_session_clear_listener(self, callback: Callable[[str], None]) -> None:
+        self._session_clear_callbacks.append(callback)
+
+    def add_observation_change_listener(self, callback: Callable[[str, str], None]) -> None:
+        self._observation_change_callbacks.append(callback)
+
     def clear_session(self, session_id: str) -> None:
         self._evidence.pop(session_id, None)
         self._evidence_expires_at.pop(session_id, None)
@@ -428,29 +441,41 @@ class CodingBridge:
         self._observations.pop(session_id, None)
         self._scopes.pop(session_id, None)
         self._source_grants.pop(session_id, None)
+        for callback in tuple(self._session_clear_callbacks):
+            callback(session_id)
 
     def validate_repository_scope(self, session: ExtensionSession, root_id: UUID) -> None:
         """Require a live paired workspace and an explicitly registered root."""
         if not session.connected or not session.workspace_id:
-            raise TransportError("workspace_scope_unavailable", "the paired workspace is unavailable")
+            raise TransportError(
+                "workspace_scope_unavailable", "the paired workspace is unavailable"
+            )
         scope = self._scopes.get(session.session_id)
         if scope is None or scope[0] != session.workspace_id:
-            raise TransportError("workspace_scope_unavailable", "the session has no registered workspace")
+            raise TransportError(
+                "workspace_scope_unavailable", "the session has no registered workspace"
+            )
         try:
             root = self.registry.root_by_id(root_id)
         except ResourceRegistryError as exc:
             raise TransportError(exc.reason_code, "the repository root is not registered") from exc
         if str(root.canonical_root) not in {path for _alias, path in scope[1]}:
-            raise TransportError("repository_root_outside_workspace", "select a registered paired root")
+            raise TransportError(
+                "repository_root_outside_workspace", "select a registered paired root"
+            )
         if "coding.inspect.repository" not in root.allowed_capabilities:
-            raise TransportError("capability_outside_root_scope", "Git inspection is not enabled for this root")
+            raise TransportError(
+                "capability_outside_root_scope", "Git inspection is not enabled for this root"
+            )
 
     def current_observation(self, session: ExtensionSession) -> ContextObservation:
         """Return the current authenticated observation for scoped evidence."""
         self.evict_expired_evidence()
         observation = self._observations.get(session.session_id)
         if not session.connected or observation is None:
-            raise TransportError("coding_context_unavailable", "the paired observation is unavailable")
+            raise TransportError(
+                "coding_context_unavailable", "the paired observation is unavailable"
+            )
         return observation
 
     def issue_source_contexts(
@@ -555,6 +580,24 @@ class CodingBridge:
             contexts.append(context)
         self._source_grants[session.session_id] = grants
         return tuple(contexts)
+
+    def discard_source_contexts(self, session_id: str, refs: tuple[str, ...]) -> None:
+        """Scrub unconsumed one-use source grants for an abandoned proposal."""
+        grants = self._source_grants.get(session_id)
+        if grants is None:
+            return
+        for ref in refs:
+            grants.pop(ref, None)
+        if not grants:
+            self._source_grants.pop(session_id, None)
+
+    def scrub_proposal_evidence(self, session_id: str, observation_id: str) -> None:
+        """Remove source-bearing evidence for the cancelled observation only."""
+        observation = self._observations.get(session_id)
+        if observation is None or observation.observation_id != observation_id:
+            return
+        self._evidence.pop(session_id, None)
+        self._evidence_expires_at.pop(session_id, None)
 
     def consume_source_contexts(
         self, session: ExtensionSession, resource_refs: tuple[str, ...]
