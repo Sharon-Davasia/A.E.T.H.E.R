@@ -141,3 +141,20 @@ def test_acceptance_harness_claim_is_scoped_to_not_executed() -> None:
         "the claims index no longer scopes the harness claim to 'not executed'"
     )
     assert "reviewable" in section.lower() or "structurally" in section.lower()
+
+
+def test_no_bare_node_citation() -> None:
+    """Every `::test_...` citation must carry its file path.
+
+    A bare `::test_name` looks like a citation and is not one: the node
+    checker cannot resolve it, so it would pass forever without verifying
+    anything. This guard exists because exactly that happened while the
+    partial-promotion rows were being added.
+    """
+
+    text = _index_text()
+    for match in re.finditer(r"`([^`]*::test_[^`]*)`", text):
+        citation = match.group(1)
+        assert citation.startswith("tests/"), (
+            f"citation without a file path cannot be checked: {citation!r}"
+        )

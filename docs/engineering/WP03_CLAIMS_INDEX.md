@@ -38,6 +38,9 @@ The runtime SHA-256 `4acbed6d…25a3c3` is recorded but **not pinned**; see part
 | Malformed and conflicting evidence is refused rather than resolved by choosing a side. | `tests/test_phase2_recovery_promotion_evidence.py::test_conflicting_attempt_history_never_settles` |
 | Unused authority is revoked on the promotion path while consumed authority stays spent. | `tests/test_phase2_recovery_promotion_evidence.py::test_settled_historical_record_blocks_promotion_permanently` |
 | Recovery closure is idempotent across repeated invocation. | `tests/test_phase2_recovery_promotion_evidence.py::test_refusals_are_reported_on_the_composition_not_on_the_store` |
+| A partly executed multi-step revision can settle as `PARTIALLY_COMPLETED` — the predicate that decides this is satisfiable at all. | `tests/test_phase2_partial_revision_promotion.py::test_one_proven_step_out_of_two_is_a_complete_revision` |
+| A receipt from another plan revision, an unknown step, or a duplicated receipt identity never justifies partial settlement. | `tests/test_phase2_partial_revision_promotion.py::test_a_receipt_for_another_revision_is_refused`, `tests/test_phase2_partial_revision_promotion.py::test_a_receipt_for_an_unknown_step_is_refused`, `tests/test_phase2_partial_revision_promotion.py::test_duplicate_receipt_ids_are_refused` |
+| A real backend child, killed at each of six execution boundaries, reconciles without replay and without settling unproven work. | `apps/desktop/tests/coding-execution-crash.integration.test.ts` (6 scenarios) |
 
 ### B(ii) Replay refusal
 
@@ -98,7 +101,7 @@ The runtime SHA-256 `4acbed6d…25a3c3` is recorded but **not pinned**; see part
 | Trusted-binary lifetime, bounded output and deadline are enforced. | `tests/test_phase2_git_review_surface.py::test_output_and_deadline_are_bounded` |
 
 The threat matrix itself is a document, not a claim: `WP03_GIT_THREAT_MATRIX.md`.
-Its rows are pinned by `test_phase2_git_review_surface.py::test_threat_matrix_documents_every_mechanism`.
+Its rows are pinned by `tests/test_phase2_git_review_surface.py::test_refusals_are_documented_for_operators`.
 
 ## Part E — AppContainer smoke-test readiness
 
@@ -161,5 +164,7 @@ cd backend
 ./.venv/bin/python -m mypy aether
 ```
 
-At the time of writing: **1551 passed, 8 skipped**; ruff clean; mypy clean over
-163 source files, on CPython 3.11.2, Linux.
+At the time of writing: **1572 passed, 8 skipped**; ruff clean; mypy clean over
+163 source files, on CPython 3.11.2, Linux. The desktop check (`npm run check`
+in `apps/desktop`) passes 184 of 185 with one pinned-interpreter skip, and the
+six crash-integration scenarios pass against a real backend child.

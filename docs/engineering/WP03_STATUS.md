@@ -14,7 +14,7 @@ interesting part of a checkpoint, it is stated rather than softened.
 | Branch | `arena/fe75dbf4-a-e-t-h-e-r` |
 | Main baseline | `891deb53b1a0c7815d00a51b91fbcc17f551789a` |
 | Preservation checkpoint | `b97ab094f534fb4134a8e712a08d72a058509fcf` (preserved, not rewritten) |
-| CP13 commits | `cbf3ffb`, `dbd09cb`, `289008d`, `f49a884` (+ this consolidation) |
+| CP13 commits | `cbf3ffb`, `dbd09cb`, `289008d`, `f49a884`, `60b746f` (+ this consolidation) |
 | Claims → evidence | `WP03_CLAIMS_INDEX.md`, machine-checked |
 
 This file replaces both earlier status documents. The checkpoint-11 text that
@@ -30,10 +30,16 @@ current state.
 
 | Check | Result |
 | --- | --- |
-| Backend pytest (`tests/`) | **1559 passed, 8 skipped** (~70 s) |
+| Backend pytest (`tests/`) | **1572 passed, 8 skipped** (~72 s) |
 | Ruff (`aether`, `tests`) | **All checks passed** |
 | mypy (`aether`) | **no issues found, 163 source files** |
+| Desktop `npm run check` | **passed** — 185 tests, 184 pass, 1 skip, lint, typecheck, electron build |
+| Crash integration (`coding-execution-crash.integration.test.ts`) | **6/6 scenarios** |
+| VS Code extension `npm test` | **8 passed** |
 | `git diff --check` | clean |
+
+The single desktop skip is the pinned-3.12.10 prerequisite, and it is the
+honest one: the check does not pretend to have run it.
 
 The 8 skips are unchanged and all environmental: optional real-model
 integration (1), Windows junction/reparse (3), native Windows ACL (2), Windows
@@ -41,6 +47,22 @@ access-denial semantics (1), optional wheel packaging (1).
 
 There is no randomness-relaxed rerun. The concurrent-receipt failure from
 checkpoint 12 is now a deterministic barrier test, not a flake to be rerun away.
+
+### A defect the desktop suite caught that review did not
+
+`_is_complete_approved_revision` could never return `True`. Its first guard
+required every step of the revision to be proven, while its only caller
+reaches it with fewer steps proven than the plan contains. Partial promotion —
+the entire purpose of the helper — was dead code.
+
+A two-step approved plan whose first step had been applied, verified and
+receipted across a restart therefore stayed `PAUSED` forever and reported
+`recovery_task_unresolved`. Nothing failed, because the evidence was sound;
+the task simply never progressed. That is the failure mode recovery code must
+not have, and it took a real multi-step integration run to surface it. Fixed in
+`60b746f`; pinned by 6 tests that build a genuine two-step plan through
+`build_coding_plan`, and restoring the old guard fails
+`test_one_proven_step_out_of_two_is_a_complete_revision`.
 
 ---
 
