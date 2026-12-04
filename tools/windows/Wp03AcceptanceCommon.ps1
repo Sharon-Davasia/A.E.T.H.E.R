@@ -40,7 +40,16 @@ $script:ExpectedPythonVersion = '3.12.10'
 # apps/vscode-extension/package.json -> engines.vscode
 $script:ExpectedVSCodeEngine = '^1.95.0'
 # backend/aether/channel/app_storage.py -> FIXTURE_MARKER
+# Retained because the campaign must still *recognise* fixture storage in order
+# to refuse it. It is no longer the marker this campaign creates.
 $script:FixtureMarker = 'AETHER-Phase2-Fixture-'
+# backend/aether/channel/app_storage.py -> METADATA_ONLY_MARKER
+# The campaign namespace. Distinct from the fixture marker by design: fixture
+# storage carries mutation authority through ActivationScope, and the backend
+# refuses a metadata-only launch configured with it. The campaign used to
+# create AETHER-Phase2-Fixture-* roots while the backend refused exactly those
+# paths - a contradiction that made the campaign unrunnable as written.
+$script:MetadataOnlyMarker = 'AETHER-Phase2-MetadataOnly-'
 # backend/aether/coding/transport.py -> DEFAULT_PORT
 $script:ChannelPort = 47652
 # Leave the fixture database alone for a fixed beat so a crashed previous run
@@ -278,6 +287,18 @@ function Assert-SourceContract {
     if ($storageText -notmatch 'AETHER_ACCEPTANCE_MODE' -or $storageText -notmatch 'AETHER_FIXTURE_DB') {
         $problems.Add('app_storage.py no longer reads the acceptance-mode / fixture-db environment variables')
     }
+    # The campaign namespace must agree with the backend, in both directions:
+    # the marker we create has to be the marker the backend validates, and it
+    # must not be the fixture marker that carries mutation authority.
+    if ($storageText -notmatch "METADATA_ONLY_MARKER = `"([^`"]+)`"") {
+        $problems.Add('app_storage.py no longer declares METADATA_ONLY_MARKER')
+    }
+    elseif ($matches[1] -ne $script:MetadataOnlyMarker) {
+        $problems.Add("app_storage.py METADATA_ONLY_MARKER is '$($matches[1])', expected '$($script:MetadataOnlyMarker)'")
+    }
+    if ($script:MetadataOnlyMarker -eq $script:FixtureMarker) {
+        $problems.Add('the metadata-only campaign marker must differ from the fixture marker')
+    }
 
     $transportPath = Join-Path $RepoRoot 'backend\aether\coding\transport.py'
     $transportText = [System.IO.File]::ReadAllText($transportPath, [System.Text.Encoding]::UTF8)
@@ -325,7 +346,7 @@ function New-CampaignRoot {
         throw "campaign parent does not exist: $Parent (create it explicitly; the campaign does not create parents)"
     }
     $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
-    $name = "$($script:FixtureMarker)$Label-$stamp"
+    $name = "$($script:MetadataOnlyMarker)$Label-$stamp"
     $root = Join-Path $Parent $name
     if (Test-Path -LiteralPath $root) {
         throw "campaign root already exists: $root (refusing to reuse state)"
@@ -350,8 +371,14 @@ function New-CampaignRoot {
 function Get-CampaignLayout {
     param([Parameter(Mandatory = $true)][string]$CampaignRoot)
     $root = (Resolve-Path -LiteralPath $CampaignRoot).Path
-    if ((Split-Path -Leaf $root) -notlike "$($script:FixtureMarker)*") {
-        throw "campaign root is not named with the fixture marker: $root"
+    if ((Split-Path -Leaf $root) -notlike "$($script:MetadataOnlyMarker)*") {
+        throw "campaign root is not named with the metadata-only campaign marker: $root"
+    }
+    # A fixture root must never be adopted as a metadata-only campaign. The
+    # backend refuses that combination too; failing here means the operator
+    # learns before anything is created rather than at launch.
+    if ((Split-Path -Leaf $root) -like "$($script:FixtureMarker)*") {
+        throw "campaign root is a fixture root, which carries mutation authority: $root"
     }
     $project = Join-Path $root 'project'
     $storage = Join-Path $root 'storage'
@@ -601,7 +628,11 @@ function Get-ProcessIdentity {
 function Test-ProcessIdentity {
     param(
         [Parameter(Mandatory = $true)]$Identity,
-        [Parameter(Mandatory = $true)][int]$ProcessId
+        [Parameter(Mandatory = $true)][int]$ProcessId,
+        # The exact process object about to be signalled. Optional, but a caller
+        # that is about to signal MUST pass it: a check against a pid is a check
+        # against a number, while the signal is delivered to an object.
+        $Process
     )
 
     if ($Identity.processId -ne $ProcessId) { return $false }
@@ -613,6 +644,21 @@ function Test-ProcessIdentity {
     if ([string]$Identity.executablePath -ne [string]$live.executablePath) { return $false }
     if ([string]::IsNullOrWhiteSpace([string]$Identity.executableSha256)) { return $false }
     if ([string]$Identity.executableSha256 -ne [string]$live.executableSha256) { return $false }
+
+    if ($null -ne $Process) {
+        # The object we hold must still be the process the identity describes.
+        # If it exited, StartTime throws; if the pid was reused, the creation
+        # time differs. Either way this is not ours to signal.
+        if ([int]$Process.Id -ne $ProcessId) { return $false }
+        try {
+            $retrieved = $Process.StartTime.ToUniversalTime().Ticks
+        }
+        catch {
+            return $false
+        }
+        if ($retrieved -ne [long]$Identity.creationTicks) { return $false }
+        if ($Process.HasExited) { return $false }
+    }
     return $true
 }
 

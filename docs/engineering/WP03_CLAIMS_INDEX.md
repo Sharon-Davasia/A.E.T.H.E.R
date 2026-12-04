@@ -128,6 +128,40 @@ Its rows are pinned by `tests/test_phase2_git_review_surface.py::test_refusals_a
 | The allow-list contains no authority-granting kind. | `tests/test_phase2_metadata_only_launch.py::test_allowed_kinds_contain_no_authority_granting_operation` |
 | The launch script assigns only the metadata-only marker and isolated database. | `tests/test_wp03_windows_acceptance_scripts.py::test_launch_never_sets_authority_variables` |
 
+## Part A3 — the launch is actually integrated (CP15)
+
+| Claim | Evidence |
+| --- | --- |
+| The production resolver forwards the metadata-only marker and the campaign database. | `apps/desktop/tests/launch-spec.metadata-only.test.ts::the resolver forwards the metadata-only marker and campaign database` |
+| Presence, not truthiness, requests metadata-only mode - matching the backend. | `apps/desktop/tests/launch-spec.metadata-only.test.ts::presence, not truthiness, requests metadata-only mode` |
+| The resolver refuses every authority-bearing variable. | `apps/desktop/tests/launch-spec.metadata-only.test.ts::the resolver refuses authority-bearing configuration` |
+| The resolver refuses fixture storage, non-campaign paths, relative paths and absent databases - it never falls back to ordinary storage. | `apps/desktop/tests/launch-spec.metadata-only.test.ts::the resolver refuses fixture storage and non-campaign paths` |
+| The real backend reaches authenticated readiness on the resolver's own spec. | `apps/desktop/tests/launch-spec.metadata-only.test.ts::the real backend reaches authenticated readiness on the resolver spec` |
+| Through the application client, observation is permitted and mutation is refused. | `apps/desktop/tests/launch-spec.metadata-only.test.ts::a metadata-only launch permits observation and refuses mutation` |
+| The metadata-only campaign namespace is distinct from the fixture namespace. | `tests/test_phase2_metadata_only_launch.py::test_the_metadata_only_namespace_is_distinct_from_the_fixture_namespace` |
+| Fixture storage nested in a campaign root is still refused. | `tests/test_phase2_metadata_only_launch.py::test_fixture_storage_inside_a_campaign_root_is_still_refused` |
+| The runbook describes the launch that actually exists. | `tests/test_wp03_windows_acceptance_scripts.py::test_runbook_documents_the_metadata_only_contract` |
+| Every exit code a script returns is documented, and every documented code is reachable. | `tests/test_wp03_windows_acceptance_scripts.py::test_runbook_exit_codes_match_the_scripts` |
+
+## Part B3 — no identity, no signal (CP15)
+
+| Claim | Evidence |
+| --- | --- |
+| A legacy identity-absent record cannot close a window. | `tests/test_wp03_windows_acceptance_scripts.py::test_legacy_session_without_identity_cannot_close_a_window` |
+| Both signal paths verify the exact process object they signal. | `tests/test_wp03_windows_acceptance_scripts.py::test_every_signal_revalidates_the_actual_process_object` |
+| Identity verification rejects a recycled pid via the held object's creation time. | `tests/test_wp03_windows_acceptance_scripts.py::test_identity_verification_rejects_a_recycled_pid_object` |
+| The script states its native handle-race limitations. | `tests/test_wp03_windows_acceptance_scripts.py::test_stop_documents_its_native_handle_race_limitations` |
+
+## Part C2 — provider work survives eviction (CP15)
+
+| Claim | Evidence |
+| --- | --- |
+| An unconfirmed cancellation keeps its slot past the 300-second TTL. | `tests/test_phase2_proposal_operation_lifecycle.py::test_unconfirmed_cancellation_survives_the_ttl` |
+| Retention pressure cannot evict a reserved record. | `tests/test_phase2_proposal_operation_lifecycle.py::test_unconfirmed_cancellation_survives_capacity_eviction` |
+| Repeated admission keeps refusing while work remains active. | `tests/test_phase2_proposal_operation_lifecycle.py::test_repeated_admission_while_work_remains_active` |
+| The reservation is released only after confirmed termination. | `tests/test_phase2_proposal_operation_lifecycle.py::test_reservation_is_released_after_confirmed_termination` |
+| An orphaned reservation still occupies capacity. | `tests/test_phase2_proposal_operation_lifecycle.py::test_an_orphaned_reservation_still_occupies_capacity` |
+
 ## Part B2 — process ownership (CP14)
 
 | Claim | Evidence |
@@ -211,7 +245,7 @@ cd backend
 ./.venv/bin/python -m mypy aether
 ```
 
-At the time of writing: **1634 passed, 8 skipped**; ruff clean; mypy clean over
+At the time of writing: **1650 passed, 8 skipped**; ruff clean; mypy clean over
 163 source files, on CPython 3.11.2, Linux. The desktop check (`npm run check`
 in `apps/desktop`) passes 184 of 185 with one pinned-interpreter skip, and the
 six crash-integration scenarios pass against a real backend child. The VS Code

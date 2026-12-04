@@ -361,3 +361,174 @@ def test_unconfirmed_cancellation_keeps_the_capacity_slot(store) -> None:
         )
         assert refused["reason"] == "proposal_operation_capacity", refused
     gate.clear()
+
+
+# ---------------------------------------------------------------------------
+# 8. Provider work survives eviction (WP03 CP15, part C)
+# ---------------------------------------------------------------------------
+#
+# CP14 made `cancellation_unconfirmed` count against admission. That was not
+# enough: TTL eviction and capacity eviction both remove the *record*, and a
+# removed record is not evidence that the worker stopped. These four tests
+# cover the reservation that outlives the record.
+
+
+def test_unconfirmed_cancellation_survives_the_ttl(store) -> None:
+    """Expiring a record must not free the slot of a worker still running."""
+
+    gate = threading.Event()
+    gate.set()
+    with proposal_host(store, gate=gate, confirms_cancellation=False) as fixture:
+        first = str(fixture.start()["operationId"])
+        _wait_for(fixture, first, {"running"})
+        fixture.cancel(first)
+        status = _wait_for(fixture, first, {"cancellation_unconfirmed", "cancelled"})
+        assert status["status"] == "cancellation_unconfirmed", status
+
+        # Age it far past the 300-second TTL, exactly as the sweep would see it.
+        fixture.host._proposal_operations[first].created_at = time.monotonic() - 10_000
+        assert first in fixture.host._provider_reservations, (
+            "an unconfirmed cancellation must keep its provider reservation"
+        )
+
+        second = str(fixture.start()["operationId"])
+        _wait_for(fixture, second, {"running"})
+
+        # The next admission runs the TTL sweep. It must not evict the record of
+        # an operation whose worker was never proven stopped: eviction also
+        # invalidates the published proposal, which would mean invalidating a
+        # proposal while its worker may still be computing.
+        refused = fixture.start()
+        assert refused["status"] == "unavailable", refused
+        assert refused["reason"] == "proposal_operation_capacity", refused
+        assert first in fixture.host._provider_reservations
+        assert first in fixture.host._proposal_operations, (
+            "the TTL sweep removed the record of an operation whose worker was "
+            "never proven stopped; the record is the only pointer to it"
+        )
+    gate.clear()
+
+
+def test_unconfirmed_cancellation_survives_capacity_eviction(store) -> None:
+    """Retention pressure must not delete the last pointer to a live worker."""
+
+    gate = threading.Event()
+    gate.set()
+    with proposal_host(store, gate=gate, confirms_cancellation=False) as fixture:
+        first = str(fixture.start()["operationId"])
+        _wait_for(fixture, first, {"running"})
+        fixture.cancel(first)
+        _wait_for(fixture, first, {"cancellation_unconfirmed"})
+        second = str(fixture.start()["operationId"])
+        _wait_for(fixture, second, {"running"})
+
+        # Squeeze retention so a naive eviction would target the unconfirmed
+        # record (it is terminal-looking and therefore the obvious candidate).
+        host = fixture.host
+        before = len(host._proposal_operations)
+        refused = fixture.start()
+        assert refused["status"] == "unavailable", refused
+        assert len(host._proposal_operations) == before, (
+            "capacity pressure removed a record that still had provider work"
+        )
+        assert first in host._provider_reservations
+    gate.clear()
+
+
+def test_repeated_admission_while_work_remains_active(store) -> None:
+    """Admission must keep refusing, not eventually succeed through attrition."""
+
+    gate = threading.Event()
+    gate.set()
+    with proposal_host(store, gate=gate, confirms_cancellation=False) as fixture:
+        for _ in range(2):
+            operation_id = str(fixture.start()["operationId"])
+            _wait_for(fixture, operation_id, {"running"})
+            fixture.cancel(operation_id)
+            _wait_for(fixture, operation_id, {"cancellation_unconfirmed"})
+
+        refusals = []
+        for _ in range(10):
+            attempt = fixture.start()
+            refusals.append((attempt["status"], attempt.get("reason")))
+            # Age everything on every pass: if any eviction path can be walked
+            # into freeing a slot, ten attempts with aggressive ageing is how
+            # it would surface.
+            for item in fixture.host._proposal_operations.values():
+                item.created_at = time.monotonic() - 10_000
+
+        assert all(status == "unavailable" for status, _ in refusals), refusals
+        assert all(reason == "proposal_operation_capacity" for _, reason in refusals), (
+            refusals
+        )
+        assert len(fixture.host._provider_reservations) == 2
+    gate.clear()
+
+
+def test_reservation_is_released_after_confirmed_termination(store) -> None:
+    """The reservation must be dropped once termination is established.
+
+    A fix that simply never releases would pass the three tests above and
+    deadlock the campaign, so the release direction is asserted too.
+    """
+
+    gate = threading.Event()
+    gate.set()
+    with proposal_host(store, gate=gate, confirms_cancellation=True) as fixture:
+        operation_id = str(fixture.start()["operationId"])
+        _wait_for(fixture, operation_id, {"running"})
+        result = fixture.cancel(operation_id)
+        assert result["gatewayCancellationConfirmed"] is True, result
+        _wait_for(fixture, operation_id, {"cancelled"})
+        assert operation_id not in fixture.host._provider_reservations, (
+            "confirmed termination must release the provider reservation"
+        )
+
+        # And the slot really is usable again.
+        accepted = fixture.start()
+        assert accepted["status"] == "accepted", accepted
+    gate.clear()
+
+
+def test_completed_operation_releases_its_provider_reservation(store) -> None:
+    """Completion does not need a reservation; the slot rule already covers it."""
+
+    with proposal_host(store) as fixture:
+        operation_id = str(fixture.start()["operationId"])
+        _wait_for(fixture, operation_id, {"completed"})
+        assert operation_id not in fixture.host._provider_reservations
+
+
+def test_an_orphaned_reservation_still_occupies_capacity(store) -> None:
+    """The reservation must count even when no record points at it.
+
+    Both eviction paths here refuse to drop reserved records, so this state is
+    not normally reachable - which is exactly why it is tested directly. The
+    invariant is that *capacity counts work, not records*: if a future change
+    (or a crash between two bookkeeping steps) leaves a reservation without a
+    record, admission must still see it. Otherwise the reservation would only
+    be as durable as the dictionary it was meant to outlive.
+    """
+
+    gate = threading.Event()
+    gate.set()
+    with proposal_host(store, gate=gate, confirms_cancellation=False) as fixture:
+        first = str(fixture.start()["operationId"])
+        _wait_for(fixture, first, {"running"})
+        fixture.cancel(first)
+        _wait_for(fixture, first, {"cancellation_unconfirmed"})
+
+        # Simulate the lost-record case the reservation exists to survive.
+        fixture.host._proposal_operations.pop(first, None)
+        assert first in fixture.host._provider_reservations
+
+        second = str(fixture.start()["operationId"])
+        _wait_for(fixture, second, {"running"})
+
+        # One record (second, running) + one orphaned reservation = 2.
+        refused = fixture.start()
+        assert refused["status"] == "unavailable", (
+            "capacity counted records and ignored a live provider reservation"
+        )
+        assert refused["reason"] == "proposal_operation_capacity", refused
+    gate.clear()

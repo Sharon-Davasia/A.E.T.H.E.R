@@ -1,6 +1,6 @@
 # WP03 — status
 
-**Checkpoint 14. Decision: incomplete; not accepted for release, production or
+**Checkpoint 15. Decision: incomplete; not accepted for release, production or
 native use.**
 
 Everything below was produced on **Linux with CPython 3.11.2**. The required
@@ -15,7 +15,8 @@ interesting part of a checkpoint, it is stated rather than softened.
 | Main baseline | `891deb53b1a0c7815d00a51b91fbcc17f551789a` |
 | Preservation checkpoint | `b97ab094f534fb4134a8e712a08d72a058509fcf` (preserved, not rewritten) |
 | CP13 commits | `cbf3ffb`, `dbd09cb`, `289008d`, `f49a884`, `60b746f`, `6c22be5`, `ffb6043` |
-| CP14 commits | `48a2239`, `e30846d` (+ this update) |
+| CP14 commits | `48a2239`, `e30846d`, `8d5816c`, `a41d2c5`, `4e9cc78` |
+| CP15 commits | (+ this update) |
 | Claims → evidence | `WP03_CLAIMS_INDEX.md`, machine-checked |
 
 This file replaces both earlier status documents. The checkpoint-11 text that
@@ -31,7 +32,7 @@ current state.
 
 | Check | Result |
 | --- | --- |
-| Backend pytest (`tests/`) | **1634 passed, 8 skipped** (~86 s) |
+| Backend pytest (`tests/`) | **1650 passed, 8 skipped** (~80 s) |
 | Ruff (`aether`, `tests`) | **All checks passed** |
 | mypy (`aether`) | **no issues found, 163 source files** |
 | Desktop `npm run check` | **passed** — 185 tests, 184 pass, 1 skip, lint, typecheck, electron build |
@@ -286,6 +287,88 @@ are the ones reviewed. It does not prove the extension loads, that pairing
 succeeds, that observation receives metadata, or that the backend accepts the
 workspace — none of which has run. **Status: PREPARED / NOT AUTHORIZED / NOT
 RUN.**
+
+## 2c. Checkpoint 15 — the launch contract was not actually integrated
+
+CP14 built a correct metadata-only backend contract and tested it by spawning
+the backend with an environment the tests constructed themselves. The
+application never passed that environment. Three defects, all real.
+
+### The application dropped the metadata-only contract
+
+`resolveBackendLaunchSpec()` in `main.ts` had no metadata-only branch at all.
+It read `AETHER_ACCEPTANCE_MODE`, `AETHER_FIXTURE_DB` and the ordinary
+per-user application-data directory - and nothing else. So a campaign that set
+`AETHER_METADATA_ONLY_LAUNCH=1` and an explicit `AETHER_APP_DB` got a backend
+launched in the **ordinary** mode, against **per-user storage**, with mutation
+available. The marker was discarded silently; the database path was discarded
+silently. Every CP14 backend test passed, because none of them went through the
+resolver.
+
+The resolver now lives in `electron/launch-spec.ts` as a pure function of an
+explicit context, so it can be tested without launching the application, and
+`main.ts` delegates to it with no decisions of its own. Metadata-only mode:
+
+- is requested by **presence** of the marker, matching the backend (`0` is a
+  request, not "off");
+- forwards the marker verbatim and the database path;
+- requires an absolute path inside the `AETHER-Phase2-MetadataOnly-*` namespace;
+- refuses `AETHER_ACCEPTANCE_MODE`, `AETHER_FIXTURE_DB`,
+  `AETHER_PHASE3_AUTHORIZATION`, `AETHER_GIT_EXECUTABLE`, `AETHER_REVIEW_DB`,
+  `AETHER_REVIEW_NARRATIVE`, `AETHER_REVIEW_DEV_SEED`;
+- never falls back to ordinary storage, and never selects the controlled entry.
+
+Seven tests exercise the real resolver; two of them spawn the **real backend**
+from the spec it produces and assert authenticated readiness, that
+`coding.pairing.create` succeeds, and that `task.create` is refused with
+`metadata_only_launch_refused`. Removing the metadata-only branch fails five.
+
+### The campaign created roots the backend refuses
+
+`validate_metadata_only_launch()` rejects fixture-marked storage;
+`New-CampaignRoot.ps1` named every root `AETHER-Phase2-Fixture-*`. The campaign
+as written could not have launched. There is now a separate
+`AETHER-Phase2-MetadataOnly-*` namespace with its own validated layout
+(`<root>/storage`), and the fixture refusal is **unchanged** - a fixture path
+nested inside a campaign root is still rejected. The PowerShell tooling refuses
+to adopt a fixture root at all, and the source contract asserts both markers
+match `app_storage.py` and differ from each other.
+
+### A legacy session could still be signalled
+
+`Stop-IsolatedSession.ps1:123` read:
+
+```
+$verified = -not $identityKnown -or (Test-ProcessIdentity ...)
+```
+
+An identity-absent record therefore reached `CloseMainWindow()`, which posts
+WM_CLOSE and terminates the application. The else-branch above had just decided
+*not* to act, and had populated `$rootProcess` only for reporting - so the
+bypass contradicted the branch it followed. It is now
+`$identityKnown -and (...)`. Both signal paths also verify the **exact process
+object** they will signal, not a pid re-resolved afterwards: the forced path
+does `$target = Get-Process`, verifies `$target`, and calls `$target.Kill()`.
+
+The honest limitation is documented in the script: this is check-then-act over
+Windows process APIs, not a kernel binding. A Job Object with
+`KILL_ON_JOB_CLOSE` is the real fix and is **not implemented**. The failure
+mode that occurs in practice is refusing to terminate something unprovable
+(exit 34/35), not killing a stranger.
+
+### Provider capacity survived only until eviction
+
+CP14 counted `cancellation_unconfirmed` against admission, but TTL eviction and
+capacity eviction both remove the *record* - and a removed record is not
+evidence that the worker stopped. Provider work now holds an independent
+reservation keyed by operation id, released only when the operation settles
+cancelled/failed/stale or completes. Admission counts reservations whose record
+is gone, and neither eviction path will drop a reserved record.
+
+Five tests: past the 300-second TTL, under retention pressure, ten repeated
+admission attempts while work stays active, release after confirmed
+termination, and an orphaned reservation with no record at all. Removing the
+release call fails three; releasing on unconfirmed cancellation fails four.
 
 ### Dependency security
 

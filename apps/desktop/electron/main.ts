@@ -1,7 +1,8 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, session, type IpcMainInvokeEvent } from 'electron';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { BackendClient, type BackendLaunchSpec } from './backend-client';
+import { resolveBackendLaunchSpec as resolveLaunchSpec } from './launch-spec';
 import { isFocusedTrustedSender, isTrustedSender, requiresFocusedSender } from './security';
 import { createChannelReviewProvider } from './channel-review-provider';
 import { createLiveApprovalProvider } from './live-approval-provider';
@@ -109,7 +110,6 @@ let mainWindow: BrowserWindow | undefined;
 let shuttingDown = false;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const PYTHON_VERSION = /^\d{1,2}\.\d{1,2}\.\d{1,3}$/;
 // Fixed synthetic task id used only by the development seed scenario
 // (`aether.channel.dev_seed`). Never set in packaged builds.
 const DEV_SEED_TASK_ID = '123e4567-e89b-42d3-a456-4266141740a1';
@@ -128,109 +128,18 @@ function configuredReviewTaskId(): string | undefined {
 }
 
 function resolveBackendLaunchSpec(): BackendLaunchSpec {
-  const packaged = app.isPackaged;
-  const executable = packaged
-    ? join(process.resourcesPath, 'backend', process.platform === 'win32' ? 'python.exe' : 'python')
-    : process.env.AETHER_DEV_PYTHON;
-  if (!executable || !isAbsolute(executable)) throw new Error('Backend runtime is not configured');
-  const absoluteExecutable = resolve(executable);
-  // The trusted backend-hosted channel service. The launch uses the hardened
-  // `-P -I -B -u` flags: `-I` implies `-E` (ignore PYTHON* environment
-  // variables, including PYTHONPATH and PYTHONHOME) and `-s` (suppress user
-  // site-packages); `-P` (Python >= 3.11, safe_path) keeps the current working
-  // directory and the script directory off sys.path. Imports therefore resolve
-  // only through the selected interpreter's own installation metadata. Note:
-  // `-I` does NOT prove every module physically lives in site-packages — an
-  // editable development install (pip/uv editable) legitimately imports the
-  // AETHER source checkout through a `.pth`/editable-finder installed in the
-  // venv; that is a controlled mechanism of the selected interpreter, not a
-  // run-time path injection. Development: trusted selected interpreter with a
-  // controlled editable or installed AETHER package. Packaged release
-  // (future): non-editable, verified package installation with independent
-  // import-provenance and integrity checks as the Master Spec requires;
-  // bundling is not implemented in this PR.
-  const backendRoot = packaged
-    ? join(process.resourcesPath, 'backend')
-    : resolve(join(APP_ROOT, '..', '..', 'backend'));
-  const runtimeDir = dirname(absoluteExecutable);
-  const systemRoot = process.env.SystemRoot ?? 'C:\\Windows';
-  const env: NodeJS.ProcessEnv = process.platform === 'win32'
-    ? { SYSTEMROOT: systemRoot, WINDIR: systemRoot, PATH: `${runtimeDir};${join(systemRoot, 'System32')}` }
-    : { PATH: `${runtimeDir}:/usr/bin:/bin`, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' };
-  // FI-02A: supported application storage for EVERY build. The database
-  // lives in the OS per-user application-data directory; the renderer
-  // can neither see nor influence the path.
-  //
-  // Controlled-activation acceptance launches set
-  // AETHER_ACCEPTANCE_MODE=fixture: storage MUST be the explicitly
-  // configured fixture database under an AETHER-Phase2-Fixture-*
-  // directory. An invalid or missing fixture configuration throws here
-  // — the backend refuses to start rather than fall back to the real
-  // application database — and development review-seed settings are
-  // never passed through, so they cannot redirect the launch.
-  const acceptanceFixture = process.env.AETHER_ACCEPTANCE_MODE === 'fixture';
-  const fixtureDb = process.env.AETHER_FIXTURE_DB;
-  if (acceptanceFixture) {
-    if (!fixtureDb || !isAbsolute(fixtureDb) || !fixtureDb.includes('AETHER-Phase2-Fixture-')) {
-      throw new Error('acceptance fixture storage is not explicitly configured');
-    }
-    env.AETHER_ACCEPTANCE_MODE = 'fixture';
-    env.AETHER_FIXTURE_DB = resolve(fixtureDb);
-    env.AETHER_APP_DB = resolve(fixtureDb);
-  } else {
-    const appDatabasePath = (!packaged && fixtureDb && isAbsolute(fixtureDb))
-      ? resolve(fixtureDb)
-      : join(app.getPath('userData'), 'aether', 'tasks.sqlite3');
-    env.AETHER_APP_DB = appDatabasePath;
-  }
-  if (!packaged && !acceptanceFixture) {
-    // Development-only, absolute-path passthroughs for the trusted review
-    // source. The renderer can neither see nor influence them. Without them
-    // the review surface reports unavailable by design.
-    const db = process.env.AETHER_REVIEW_DB;
-    if (db && isAbsolute(db)) env.AETHER_REVIEW_DB = db;
-    const narrative = process.env.AETHER_REVIEW_NARRATIVE;
-    if (narrative && isAbsolute(narrative)) env.AETHER_REVIEW_NARRATIVE = narrative;
-    if (process.env.AETHER_REVIEW_DEV_SEED === 'synthetic-review') {
-      env.AETHER_REVIEW_DEV_SEED = 'synthetic-review';
-    }
-  }
-  // A01 controlled acceptance: only an explicit owner-set absolute
-  // authorization-artifact path in the *main process* environment
-  // (never renderer input) selects the dedicated controlled backend
-  // entry point. Ordinary launches always use the disabled service.
-  const controlledAuth = !packaged ? process.env.AETHER_PHASE3_AUTHORIZATION : undefined;
-  const controlled = typeof controlledAuth === 'string' && isAbsolute(controlledAuth);
-  if (controlled) {
-    env.AETHER_PHASE3_AUTHORIZATION = controlledAuth;
-    delete env.AETHER_APP_DB;
-    // The sanitized backend PATH (runtime dir + System32) excludes
-    // the normal Git installation directory, so the controlled
-    // backend cannot resolve `git` by name. Forward an owner-set
-    // absolute Git executable path from the main-process
-    // environment only (never renderer input); the backend
-    // validates it as an existing regular git/git.exe file before
-    // use and denies controlled startup when it cannot.
-    const gitExecutable = process.env.AETHER_GIT_EXECUTABLE;
-    if (typeof gitExecutable === 'string' && isAbsolute(gitExecutable)) {
-      env.AETHER_GIT_EXECUTABLE = resolve(gitExecutable);
-    }
-  }
-  const spec: BackendLaunchSpec = {
-    executable: absoluteExecutable,
-    args: [
-      '-P', '-I', '-B', '-u', '-m',
-      controlled ? 'aether.channel.controlled_service' : 'aether.channel.service',
-    ],
-    // cwd is inert for imports under -P (kept only for deterministic diagnostics).
-    cwd: backendRoot,
-    env,
-  };
-  const pythonVersion = process.env.AETHER_DEV_PYTHON_VERSION;
-  if (!packaged && typeof pythonVersion === 'string' && PYTHON_VERSION.test(pythonVersion)) {
-    spec.expectedPythonVersion = pythonVersion;
-  }
-  return spec;
+  // The contract lives in ./launch-spec so it can be exercised by tests
+  // without launching the application. This wrapper supplies the ambient
+  // context and nothing else - it must not make decisions of its own, or the
+  // tested resolver and the shipped one would be different resolvers.
+  return resolveLaunchSpec({
+    packaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    appRoot: APP_ROOT,
+    userDataPath: app.getPath('userData'),
+    platform: process.platform,
+    env: process.env,
+  });
 }
 
 // Two sender classes, both requiring exact WebContents/frame/URL

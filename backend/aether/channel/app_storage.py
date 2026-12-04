@@ -37,6 +37,12 @@ APP_DB_ENV = "AETHER_APP_DB"
 ACCEPTANCE_MODE_ENV = "AETHER_ACCEPTANCE_MODE"
 FIXTURE_DB_ENV = "AETHER_FIXTURE_DB"
 FIXTURE_MARKER = "AETHER-Phase2-Fixture-"
+#: The metadata-only campaign namespace. Deliberately a *different* marker from
+#: :data:`FIXTURE_MARKER`: fixture storage carries mutation authority through
+#: ``ActivationScope``, and a metadata-only launch must not be able to reach it.
+#: A distinct name means the two layouts can never be confused by a prefix test,
+#: and the fixture refusal below stays exactly as strict as it was.
+METADATA_ONLY_MARKER = "AETHER-Phase2-MetadataOnly-"
 
 
 class AcceptanceStorageError(RuntimeError):
@@ -244,6 +250,85 @@ def metadata_only_requested(env: dict[str, str]) -> bool:
 class MetadataOnlyLaunchError(RuntimeError):
     """A metadata-only launch was configured in a way that could grant authority."""
 
+def metadata_only_campaign_root_for(candidate: Path) -> Path | None:
+    """Locate the designated metadata-only campaign root of a path, if any."""
+
+    for parent in (candidate, *candidate.parents):
+        if parent.name.startswith(METADATA_ONLY_MARKER):
+            return parent
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class MetadataOnlyCampaignLayout:
+    """The validated metadata-only campaign layout.
+
+    Mirrors :class:`FixtureLayout` in shape but grants nothing. The marker
+    *locates* the campaign root the operator designated; canonical validation
+    is what makes the layout trustworthy.
+    """
+
+    campaign_root: Path
+    storage_dir: Path
+
+
+def validate_metadata_only_campaign_layout(candidate: Path) -> MetadataOnlyCampaignLayout:
+    """Validate the metadata-only campaign layout, or refuse.
+
+    Separate from :func:`fixture_layout` on purpose. Reusing the fixture
+    layout would mean reusing the fixture *namespace*, and a metadata-only
+    launch sitting in an ``AETHER-Phase2-Fixture-*`` directory is one env-var
+    mistake away from controlled activation. The two layouts therefore have
+    distinct markers, distinct validation and no shared acceptance.
+
+    Requirements: the root is named with the metadata-only marker, the database
+    lives in ``<root>/storage``, no reparse point appears in the original or
+    canonical paths, and the canonical storage directory is exactly the
+    designated one. There is no project directory — a metadata-only campaign
+    must not register or mutate a project tree.
+    """
+
+    root = metadata_only_campaign_root_for(candidate)
+    if root is None:
+        raise MetadataOnlyLaunchError(
+            "metadata-only application database must live under an "
+            f"{METADATA_ONLY_MARKER}* campaign root"
+        )
+    storage_dir = candidate.parent
+    if storage_dir.parent != root or storage_dir.name != "storage":
+        raise MetadataOnlyLaunchError(
+            "metadata-only database must live in the designated <root>/storage directory"
+        )
+    try:
+        reject_reparse_components(candidate)
+        reject_reparse_components(root)
+        reject_reparse_components(storage_dir)
+    except (OSError, PathSafetyError) as exc:
+        raise MetadataOnlyLaunchError(
+            "metadata-only campaign layout contains a reparse point"
+        ) from exc
+    if not storage_dir.is_dir():
+        raise MetadataOnlyLaunchError(
+            "the designated metadata-only storage directory (<root>/storage) does not exist"
+        )
+    try:
+        canonical_root = root.resolve(strict=True)
+        reject_reparse_components(canonical_root)
+        canonical_storage = storage_dir.resolve(strict=True)
+        reject_reparse_components(canonical_storage)
+    except (OSError, PathSafetyError) as exc:
+        raise MetadataOnlyLaunchError(
+            "metadata-only campaign layout could not be validated"
+        ) from exc
+    if canonical_storage != canonical_root / "storage":
+        raise MetadataOnlyLaunchError(
+            "the canonical metadata-only storage directory is not exactly "
+            "the designated <root>/storage"
+        )
+    return MetadataOnlyCampaignLayout(
+        campaign_root=canonical_root, storage_dir=canonical_storage
+    )
+
 
 def validate_metadata_only_launch(env: dict[str, str]) -> None:
     """Refuse any configuration that contradicts metadata-only operation.
@@ -277,6 +362,11 @@ def validate_metadata_only_launch(env: dict[str, str]) -> None:
         raise MetadataOnlyLaunchError(
             "metadata-only launch must not use acceptance-fixture storage"
         )
+    # The campaign namespace is validated, not merely permitted. An isolated
+    # path is not the same thing as a *campaign* path: the former only says
+    # where the file is, the latter says the owner designated a throwaway
+    # layout for this run.
+    validate_metadata_only_campaign_layout(Path(raw))
 
 
 def open_application_store(env: dict[str, str]) -> SQLiteTaskStore | None:
@@ -300,13 +390,17 @@ __all__ = [
     "FIXTURE_DB_ENV",
     "METADATA_ONLY_ALLOWED_KINDS",
     "METADATA_ONLY_ENV",
+    "METADATA_ONLY_MARKER",
     "AcceptanceStorageError",
     "FixtureLayout",
+    "MetadataOnlyCampaignLayout",
     "MetadataOnlyLaunchError",
     "fixture_layout",
     "fixture_root_for",
+    "metadata_only_campaign_root_for",
     "metadata_only_requested",
     "open_application_store",
     "open_fixture_store",
+    "validate_metadata_only_campaign_layout",
     "validate_metadata_only_launch",
 ]

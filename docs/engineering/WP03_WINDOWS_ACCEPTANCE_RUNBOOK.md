@@ -67,16 +67,40 @@ These are **not** downloaded or installed by the campaign.
 
 ---
 
+## 1b. What the launch actually is
+
+The campaign runs the **ordinary** backend entry point, not the
+fixture/controlled one. It sets exactly:
+
+| Variable | Value |
+| --- | --- |
+| `AETHER_METADATA_ONLY_LAUNCH` | `1` (presence requests the mode; `0` also does) |
+| `AETHER_APP_DB` | `<campaign root>\storage\tasks.sqlite3` |
+| `AETHER_DEV_PYTHON` | absolute path to the pinned 3.12.10 interpreter |
+| `AETHER_DEV_PYTHON_VERSION` | `3.12.10` |
+
+It must **not** set `AETHER_ACCEPTANCE_MODE`, `AETHER_FIXTURE_DB`,
+`AETHER_PHASE3_AUTHORIZATION`, `AETHER_GIT_EXECUTABLE`, `AETHER_REVIEW_DB`,
+`AETHER_REVIEW_NARRATIVE` or `AETHER_REVIEW_DEV_SEED`. The backend refuses
+startup (exit 4, no hello, never ready) if any is present, and the Electron main
+process refuses to build the launch spec at all.
+
+The campaign root name is `AETHER-Phase2-MetadataOnly-*`. It is deliberately
+**not** `AETHER-Phase2-Fixture-*`: fixture storage carries mutation authority
+through `ActivationScope`, and the backend rejects a metadata-only launch
+configured with it. Earlier revisions of this runbook created fixture roots,
+which the backend would have refused — the campaign could not have run.
+
 ## 2. Stage map
 
 | Stage | Script | Produces |
 | --- | --- | --- |
-| 0 | `New-CampaignRoot.ps1` | fresh `AETHER-Phase2-Fixture-*` root |
+| 0 | `New-CampaignRoot.ps1` | fresh `AETHER-Phase2-MetadataOnly-*` root |
 | 1 | `Prepare-Candidate.ps1` | checkout + toolchain + dependency proof |
 | 2 | `Prepare-Candidate.ps1` | reproducible build outputs |
 | 3 | `Prepare-Candidate.ps1` | private VSIX + canonical archive + inventory |
 | 4 | `Prepare-Candidate.ps1` | `evidence\artifacts.json` identity record |
-| 5 | `Start-IsolatedSession.ps1` | isolation refusal checks, layout |
+| 5 | `Start-IsolatedSession.ps1` | isolation refusal checks, layout, launch-time storage baseline |
 | 6 | `Start-IsolatedSession.ps1` | isolated launch + `evidence\session.json` |
 | 7 | `Stop-IsolatedSession.ps1` | graceful shutdown |
 | 8 | `Stop-IsolatedSession.ps1` | listener + process cleanup verdict |
@@ -170,7 +194,13 @@ expected to differ between builds and is not an identity.
 | 20 | environment refused (forbidden variable, bad layout, port in use) |
 | 21 | artifact identity does not match the prepared record |
 | 22 | Electron did not start |
+| 23 | no process identity, or an unhashable one (ownership cannot be established) |
+| 24 | backend readiness not sustained, or listener ownership/isolation unproven |
+| 25 | synthetic workspace drifted during the campaign |
+| 26 | checkout not clean, or HEAD moved during the campaign |
 | 30 | graceful shutdown did not complete; tree was terminated |
+| 34 | cleanup uncertain: a process could not be proven campaign-owned and was left running |
+| 35 | ownership unverified: the root identity could not be re-established before shutdown |
 | 31 | a listener survived cleanup |
 | 32 | data containment breach |
 | 33 | no session record to stop |
@@ -182,7 +212,10 @@ expected to differ between builds and is not an identity.
 
 | Symptom | Cause | Action |
 | --- | --- | --- |
-| exit 22, Electron exits immediately | missing/invalid `AETHER_FIXTURE_DB` | the backend refuses to start rather than fall back — check the root name and that `storage\` exists |
+| exit 22, Electron exits immediately | missing/invalid metadata-only database | the backend refuses to start rather than fall back — check the root name carries `AETHER-Phase2-MetadataOnly-` and that `storage\` exists |
+| exit 4 from the backend, never ready | the launch contract was refused | a fixture/authority variable is present, or the database is not a metadata-only campaign path. The launch must not be "fixed" by loosening the backend |
+| exit 34 | a process survived that could not be proven campaign-owned | this is the *safe* outcome. Record it; do not add a broader kill |
+| exit 35 | identity could not be re-established | a stale or recycled pid. Nothing was signalled |
 | exit 21 | rebuild since preparation | re-run `Prepare-Candidate.ps1` |
 | exit 15 | checkout drifted from the contract | review the drift; do not edit the script constants to match |
 | exit 20, port in use | another AETHER instance | stop it; the campaign will not share a port |

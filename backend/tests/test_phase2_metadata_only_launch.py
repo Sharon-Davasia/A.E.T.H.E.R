@@ -31,7 +31,9 @@ import pytest
 from stage4_support import NOW  # noqa: F401  (import parity with sibling suites)
 
 from aether.channel.app_storage import (
+    FIXTURE_MARKER,
     METADATA_ONLY_ALLOWED_KINDS,
+    METADATA_ONLY_MARKER,
     MetadataOnlyLaunchError,
     metadata_only_requested,
     validate_metadata_only_launch,
@@ -126,10 +128,65 @@ def test_acceptance_fixture_storage_is_refused_even_when_absolute() -> None:
         )
 
 
-def test_a_clean_isolated_launch_is_accepted() -> None:
+def test_a_clean_campaign_launch_is_accepted(tmp_path: Path) -> None:
+    """A properly designated campaign layout is accepted."""
+
+    root = tmp_path / "AETHER-Phase2-MetadataOnly-run-1"
+    (root / "storage").mkdir(parents=True, mode=0o700)
+    (root / "storage").chmod(0o700)
     validate_metadata_only_launch(
-        {"AETHER_METADATA_ONLY_LAUNCH": "1", "AETHER_APP_DB": "/srv/iso/app.sqlite3"}
+        {
+            "AETHER_METADATA_ONLY_LAUNCH": "1",
+            "AETHER_APP_DB": str(root / "storage" / "app.sqlite3"),
+        }
     )
+
+
+def test_an_arbitrary_isolated_path_is_not_a_campaign_layout(tmp_path: Path) -> None:
+    """Isolation is not the same claim as a designated campaign layout.
+
+    CP14 accepted any absolute non-fixture path here, which meant the backend
+    could not tell a campaign database from an arbitrary file. The campaign
+    must now name its root.
+    """
+
+    plain = tmp_path / "somewhere-else"
+    plain.mkdir()
+    with pytest.raises(MetadataOnlyLaunchError, match="campaign root"):
+        validate_metadata_only_launch(
+            {"AETHER_METADATA_ONLY_LAUNCH": "1", "AETHER_APP_DB": str(plain / "app.sqlite3")}
+        )
+
+
+def test_the_metadata_only_namespace_is_distinct_from_the_fixture_namespace() -> None:
+    """The two namespaces must never collide by prefix.
+
+    Fixture storage carries mutation authority. If the metadata-only marker
+    were a prefix of (or identical to) the fixture marker, a campaign path
+    could be accepted by both validators and one env-var mistake would turn a
+    metadata-only launch into a controlled-activation one.
+    """
+
+    assert not METADATA_ONLY_MARKER.startswith(FIXTURE_MARKER)
+    assert not FIXTURE_MARKER.startswith(METADATA_ONLY_MARKER)
+    assert METADATA_ONLY_MARKER != FIXTURE_MARKER
+
+
+def test_fixture_storage_inside_a_campaign_root_is_still_refused(tmp_path: Path) -> None:
+    """Nesting must not launder a fixture path into an acceptable one."""
+
+    root = tmp_path / "AETHER-Phase2-MetadataOnly-run-2"
+    storage = root / "storage"
+    storage.mkdir(parents=True)
+    nested = storage / "AETHER-Phase2-Fixture-sneaky"
+    nested.mkdir()
+    with pytest.raises(MetadataOnlyLaunchError, match="fixture"):
+        validate_metadata_only_launch(
+            {
+                "AETHER_METADATA_ONLY_LAUNCH": "1",
+                "AETHER_APP_DB": str(nested / "app.sqlite3"),
+            }
+        )
 
 
 def test_allowed_kinds_contain_no_authority_granting_operation() -> None:
@@ -275,10 +332,13 @@ def isolated_db(tmp_path: Path) -> Path:
     permissive runner and fail on a hardened one.
     """
 
-    root = tmp_path / "campaign"
+    root = tmp_path / "AETHER-Phase2-MetadataOnly-campaign"
     root.mkdir(mode=0o700)
     root.chmod(0o700)
-    return root / "app.sqlite3"
+    storage = root / "storage"
+    storage.mkdir(mode=0o700)
+    storage.chmod(0o700)
+    return storage / "app.sqlite3"
 
 
 @pytest.fixture

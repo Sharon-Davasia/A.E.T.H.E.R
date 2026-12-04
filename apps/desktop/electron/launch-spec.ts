@@ -1,0 +1,256 @@
+/**
+ * The trusted backend launch specification (WP03 CP15, part A).
+ *
+ * This resolver was previously private to `main.ts`, which meant the launch
+ * contract could only be exercised by launching the whole application. The
+ * CP14 metadata-only tests spawned the backend directly with an environment
+ * they constructed themselves, so they proved what the *backend* does with a
+ * correct environment - not what the *application* actually passes it.
+ *
+ * It is now a pure function of an explicit context. There is no `process.env`
+ * read and no `app.getPath()` call inside: those are injected. A test can
+ * therefore exercise the real production resolver and spawn the real backend
+ * with the spec it produces, which is the only way to test this contract.
+ *
+ * The context is deliberately not the ambient environment. A resolver that
+ * reads `process.env` directly is a resolver whose behaviour depends on
+ * whatever the launching shell happened to export.
+ */
+
+import { isAbsolute, join, resolve } from 'node:path';
+
+import type { BackendLaunchSpec } from './backend-client';
+
+/** Environment variable the backend reads to enter metadata-only mode. */
+export const METADATA_ONLY_ENV = 'AETHER_METADATA_ONLY_LAUNCH';
+
+/**
+ * The metadata-only campaign namespace.
+ *
+ * Must match `METADATA_ONLY_MARKER` in `backend/aether/channel/app_storage.py`.
+ * Deliberately distinct from the fixture marker (`AETHER-Phase2-Fixture-`):
+ * fixture storage carries mutation authority through `ActivationScope`, and
+ * the backend refuses a metadata-only launch configured with it.
+ */
+export const METADATA_ONLY_MARKER = 'AETHER-Phase2-MetadataOnly-';
+
+/** The fixture namespace. Present here only so it can be refused. */
+export const FIXTURE_MARKER = 'AETHER-Phase2-Fixture-';
+
+/**
+ * Variables that carry authority or select a different storage universe.
+ *
+ * A metadata-only launch must not inherit any of them. This is checked in the
+ * main process as well as in the backend: the backend check is the authority,
+ * but a launch that reaches it with one of these set has already made a
+ * mistake that is worth failing at the source.
+ */
+export const CONFLICTING_AUTHORITY_ENV = [
+  'AETHER_ACCEPTANCE_MODE',
+  'AETHER_FIXTURE_DB',
+  'AETHER_PHASE3_AUTHORIZATION',
+  'AETHER_GIT_EXECUTABLE',
+  'AETHER_REVIEW_DB',
+  'AETHER_REVIEW_NARRATIVE',
+  'AETHER_REVIEW_DEV_SEED',
+] as const;
+
+export interface LaunchSpecContext {
+  /** True when installed (app.isPackaged); false for a development launch. */
+  packaged: boolean;
+  /** `process.resourcesPath`, used for the packaged backend location. */
+  resourcesPath: string;
+  /** The application root (`app.getAppPath()`). */
+  appRoot: string;
+  /** The per-user application-data directory (`app.getPath('userData')`). */
+  userDataPath: string;
+  platform: NodeJS.Platform;
+  /** The main-process environment. Read, never mutated. */
+  env: Record<string, string | undefined>;
+}
+
+/**
+ * True when the main-process environment asks for a metadata-only launch.
+ *
+ * Presence, not truthiness: the backend treats `AETHER_METADATA_ONLY_LAUNCH=0`
+ * as a request for the safe mode rather than as "off", and this must agree with
+ * it. Two processes disagreeing about whether a launch is metadata-only is
+ * precisely the failure this checkpoint exists to remove.
+ */
+export function metadataOnlyRequested(env: Record<string, string | undefined>): boolean {
+  return METADATA_ONLY_ENV in env;
+}
+
+function metadataOnlyDbPath(env: Record<string, string | undefined>): string {
+  const configured = env.AETHER_APP_DB;
+  if (typeof configured !== 'string' || configured.length === 0) {
+    throw new Error('metadata-only launch requires an explicit absolute application database');
+  }
+  if (!isAbsolute(configured)) {
+    throw new Error('metadata-only application database must be an absolute path');
+  }
+  const absolute = resolve(configured);
+  // Reject the fixture namespace here too. The backend refuses it, but the
+  // launch must not construct a spec it knows will be refused, and the failure
+  // should name the actual mistake.
+  const parts = absolute.split(/[\\/]+/);
+  if (parts.some((part) => part.startsWith(FIXTURE_MARKER))) {
+    throw new Error('metadata-only launch must not use acceptance-fixture storage');
+  }
+  if (!parts.some((part) => part.startsWith(METADATA_ONLY_MARKER))) {
+    throw new Error(
+      'metadata-only application database must live under an ' +
+        `${METADATA_ONLY_MARKER}* campaign root`,
+    );
+  }
+  return absolute;
+}
+
+/**
+ * Build the metadata-only environment.
+ *
+ * Only the marker and the isolated database path are forwarded. The marker is
+ * forwarded as the exact string the operator supplied, so a value the backend
+ * would reject cannot be normalised into one it accepts.
+ */
+function metadataOnlyEnvironment(
+  base: NodeJS.ProcessEnv,
+  env: Record<string, string | undefined>,
+): NodeJS.ProcessEnv {
+  const conflicting = CONFLICTING_AUTHORITY_ENV.filter((name) => {
+    const value = env[name];
+    return typeof value === 'string' && value.length > 0;
+  });
+  if (conflicting.length > 0) {
+    throw new Error(
+      'metadata-only launch refuses authority-bearing configuration: ' +
+        conflicting.slice().sort().join(', '),
+    );
+  }
+  const marker = env[METADATA_ONLY_ENV];
+  if (typeof marker !== 'string' || marker.length === 0) {
+    // `AETHER_METADATA_ONLY_LAUNCH=` with an empty value still requests the
+    // mode (presence semantics), but forwarding an empty value would ask the
+    // backend to interpret something the operator did not mean. Refuse instead
+    // of inventing a value.
+    throw new Error('metadata-only launch marker must not be empty');
+  }
+  return {
+    ...base,
+    [METADATA_ONLY_ENV]: marker,
+    AETHER_APP_DB: metadataOnlyDbPath(env),
+  };
+}
+
+/** Build the sanitized runtime environment (PATH/system variables only). */
+function baseEnvironment(context: LaunchSpecContext, executable: string): NodeJS.ProcessEnv {
+  const runtimeDir = executable.slice(0, Math.max(executable.lastIndexOf('/'), executable.lastIndexOf('\\')));
+  if (context.platform === 'win32') {
+    const systemRoot = context.env.SystemRoot ?? 'C:\\Windows';
+    return {
+      SYSTEMROOT: systemRoot,
+      WINDIR: systemRoot,
+      PATH: `${runtimeDir};${join(systemRoot, 'System32')}`,
+    };
+  }
+  return { PATH: `${runtimeDir}:/usr/bin:/bin`, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' };
+}
+
+/**
+ * Resolve the backend launch specification.
+ *
+ * Throws rather than falling back. Every throw here is a refusal to start the
+ * backend at all, which is the correct response to a launch that cannot be
+ * described honestly.
+ */
+export function resolveBackendLaunchSpec(context: LaunchSpecContext): BackendLaunchSpec {
+  const { packaged, env } = context;
+  const executable = packaged
+    ? join(context.resourcesPath, 'backend', context.platform === 'win32' ? 'python.exe' : 'python')
+    : env.AETHER_DEV_PYTHON;
+  if (!executable || !isAbsolute(executable)) throw new Error('Backend runtime is not configured');
+  const absoluteExecutable = resolve(executable);
+
+  const backendRoot = packaged
+    ? join(context.resourcesPath, 'backend')
+    : resolve(join(context.appRoot, '..', '..', 'backend'));
+
+  const base = baseEnvironment(context, absoluteExecutable);
+  const metadataOnly = metadataOnlyRequested(env);
+
+  // A metadata-only launch is a third mode, not a variant of the other two.
+  // It must not be able to reach fixture activation (which holds mutation
+  // authority) or the ordinary application store (which belongs to the owner).
+  const acceptanceFixture = env.AETHER_ACCEPTANCE_MODE === 'fixture';
+  if (metadataOnly && acceptanceFixture) {
+    throw new Error('metadata-only launch must not also request acceptance-fixture activation');
+  }
+
+  const spec: BackendLaunchSpec = {
+    executable: absoluteExecutable,
+    args: [
+      '-P', '-I', '-B', '-u', '-m',
+      'aether.channel.service',
+    ],
+    // cwd is inert for imports under -P (kept only for deterministic diagnostics).
+    cwd: backendRoot,
+    env: base,
+  };
+
+  if (metadataOnly) {
+    spec.env = metadataOnlyEnvironment(base, env);
+    // No expectedPythonVersion forwarding in this mode: the identity record is
+    // produced by the campaign harness from the interpreter it verified, and a
+    // value inherited from a shell would be a claim, not a measurement.
+    return spec;
+  }
+
+  // --- ordinary / controlled launches (pre-existing behaviour) -------------
+  const fixtureDb = env.AETHER_FIXTURE_DB;
+  if (acceptanceFixture) {
+    if (!fixtureDb || !isAbsolute(fixtureDb) || !fixtureDb.includes(FIXTURE_MARKER)) {
+      throw new Error('acceptance fixture storage is not explicitly configured');
+    }
+    spec.env.AETHER_ACCEPTANCE_MODE = 'fixture';
+    spec.env.AETHER_FIXTURE_DB = resolve(fixtureDb);
+    spec.env.AETHER_APP_DB = resolve(fixtureDb);
+  } else {
+    const appDatabasePath = (!packaged && fixtureDb && isAbsolute(fixtureDb))
+      ? resolve(fixtureDb)
+      : join(context.userDataPath, 'aether', 'tasks.sqlite3');
+    spec.env.AETHER_APP_DB = appDatabasePath;
+  }
+  if (!packaged && !acceptanceFixture) {
+    // Development-only, absolute-path passthroughs for the trusted review
+    // source. The renderer can neither see nor influence them.
+    const db = env.AETHER_REVIEW_DB;
+    if (db && isAbsolute(db)) spec.env.AETHER_REVIEW_DB = db;
+    const narrative = env.AETHER_REVIEW_NARRATIVE;
+    if (narrative && isAbsolute(narrative)) spec.env.AETHER_REVIEW_NARRATIVE = narrative;
+    if (env.AETHER_REVIEW_DEV_SEED === 'synthetic-review') {
+      spec.env.AETHER_REVIEW_DEV_SEED = 'synthetic-review';
+    }
+  }
+  // A01 controlled acceptance: only an explicit owner-set absolute
+  // authorization-artifact path in the main process environment (never
+  // renderer input) selects the dedicated controlled backend entry point.
+  const controlledAuth = !packaged ? env.AETHER_PHASE3_AUTHORIZATION : undefined;
+  const controlled = typeof controlledAuth === 'string' && isAbsolute(controlledAuth);
+  if (controlled) {
+    spec.env.AETHER_PHASE3_AUTHORIZATION = controlledAuth;
+    delete spec.env.AETHER_APP_DB;
+    spec.args = ['-P', '-I', '-B', '-u', '-m', 'aether.channel.controlled_service'];
+    const gitExecutable = env.AETHER_GIT_EXECUTABLE;
+    if (typeof gitExecutable === 'string' && isAbsolute(gitExecutable)) {
+      spec.env.AETHER_GIT_EXECUTABLE = resolve(gitExecutable);
+    }
+  }
+
+  const pythonVersion = env.AETHER_DEV_PYTHON_VERSION;
+  if (!packaged && typeof pythonVersion === 'string' && PYTHON_VERSION.test(pythonVersion)) {
+    spec.expectedPythonVersion = pythonVersion;
+  }
+  return spec;
+}
+
+const PYTHON_VERSION = /^\d+\.\d+\.\d+$/;

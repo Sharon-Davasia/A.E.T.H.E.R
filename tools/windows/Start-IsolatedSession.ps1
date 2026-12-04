@@ -156,8 +156,14 @@ Write-Pass 'source is still the reviewed candidate'
 Write-Banner '2. Isolated storage layout'
 
 $fixtureDb = $layout.Database
-if ($fixtureDb -notlike "*$($script:FixtureMarker)*") {
-    Stop-Campaign -Message "fixture database path lost its marker: $fixtureDb" -Code 20
+# The campaign database must carry the metadata-only marker, and must NOT carry
+# the fixture marker. The second check is not redundant: a path can contain both
+# markers, and fixture storage is what the backend refuses in this mode.
+if ($fixtureDb -notlike "*$($script:MetadataOnlyMarker)*") {
+    Stop-Campaign -Message "campaign database path lost its metadata-only marker: $fixtureDb" -Code 20
+}
+if ($fixtureDb -like "*$($script:FixtureMarker)*") {
+    Stop-Campaign -Message "campaign database path is fixture storage, which carries mutation authority: $fixtureDb" -Code 20
 }
 if (Test-ReparsePointOnPath $layout.Root) {
     Stop-Campaign -Message "campaign root contains a reparse point: $($layout.Root)" -Code 20

@@ -268,6 +268,7 @@ def proposal_host(store: Any, *, gate: threading.Event | None = None,
     host._repository_inspections = {}
     host._authorized_repository_evidence = {}
     host._proposal_operations = {}
+    host._provider_reservations = {}
     host._git_inspection_slots = None
     host._git_inspections_in_flight = set()
 

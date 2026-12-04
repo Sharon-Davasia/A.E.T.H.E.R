@@ -58,6 +58,31 @@ $session = Read-JsonFile $sessionPath
 Write-Observed "electron pid  $($session.electronPid)"
 Write-Observed "started at    $($session.startedAt)"
 
+# --------------------------------------------------------------------------
+# What this script does NOT prove
+# --------------------------------------------------------------------------
+# Identity verification here is a check-then-act sequence over Windows'
+# process APIs, not a kernel-enforced binding:
+#
+#   1. There is no native handle held from launch. .NET's Process object opens
+#      by pid at each use, so between a successful identity check and the
+#      CloseMainWindow()/Kill() call the number can, in principle, be reused.
+#      Holding one Process object across both narrows the window to the object
+#      we already opened; it does not remove it, because the object exposes no
+#      way to prove the kernel pid has not been recycled underneath it.
+#   2. Creation time is a strong correlator (Windows does not reuse a pid while
+#      any handle to the old process is open, and this script holds handles), but
+#      it is not an ownership proof.
+#   3. A process that forks between enumeration and verification can leave a
+#      child that never appears in any snapshot.
+#
+# A genuine fix is a Job Object with KILL_ON_JOB_CLOSE: the kernel then enforces
+# membership and termination, and no pid can be substituted. That is not
+# implemented here and must not be claimed. The practical consequence is that
+# this script may refuse to terminate a process it cannot prove is ours (safe,
+# reported as ownership-unverified) and, in a narrow race, could signal a
+# recycled pid. The first failure mode is the one that occurs.
+# --------------------------------------------------------------------------
 # A pid is not an identity. The session records the identity captured at
 # launch; everything below must re-verify against it before touching a process.
 $rootProcess = $null
@@ -120,8 +145,15 @@ if ($null -eq $rootProcess) {
 else {
     # Re-verify immediately before signalling: the gap between the check above
     # and this call is exactly the window a recycled pid would exploit.
-    $verified = -not $identityKnown -or (
-        Test-ProcessIdentity -Identity $session.electronIdentity -ProcessId ([int]$session.electronPid)
+    #
+    # This used to read `$identityKnown -or (...)`, which let a legacy record
+    # with no identity reach CloseMainWindow(). `$rootProcess` is only non-null
+    # in that case because the else-branch above populated it for reporting, so
+    # the bypass contradicted the branch that had just decided not to act.
+    # Closing a window is a signal: it terminates a running application. No
+    # identity means no proof, and no proof means no signal.
+    $verified = $identityKnown -and (
+        Test-ProcessIdentity -Identity $session.electronIdentity -ProcessId ([int]$session.electronPid) -Process $rootProcess
     )
     if (-not $verified) {
         Write-Observed 'identity changed between inspection and shutdown; refusing to signal'
@@ -225,12 +257,18 @@ if ($survivors.Count -gt 0) {
     foreach ($processId in $survivors) {
         $identity = $recordedIdentities | Where-Object { $_.processId -eq $processId } | Select-Object -First 1
         if ($null -eq $identity) { continue }
-        if (-not (Test-ProcessIdentity -Identity $identity -ProcessId $processId)) {
+        # Resolve the object ONCE, verify that object, and signal that object.
+        # Checking a pid and then signalling by pid leaves a window in which the
+        # number can be reused; holding the object narrows it but does not close
+        # it (see the limitations note at the end of this script).
+        $target = Get-Process -Id $processId -ErrorAction SilentlyContinue
+        if ($null -eq $target) { continue }
+        if (-not (Test-ProcessIdentity -Identity $identity -ProcessId $processId -Process $target)) {
             Write-Observed "pid $processId changed identity before termination; refused"
             $unverified.Add($processId)
             continue
         }
-        Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+        $target.Kill()
         $terminated.Add($processId)
     }
     $gone = Wait-Until -TimeoutSeconds 30 -Condition {

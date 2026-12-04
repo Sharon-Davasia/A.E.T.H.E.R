@@ -461,6 +461,12 @@ class _CodingTransportHost:
             str, tuple[str, str, dict[str, object], float, str, int, str]
         ] = {}
         self._proposal_operations: dict[str, _ProposalOperation] = {}
+        # Provider-work reservations, keyed by operation id. Independent of
+        # `_proposal_operations` because eviction removes the *record*, and a
+        # removed record is not evidence that the worker stopped. An entry is
+        # discarded only when termination (or completion) is positively
+        # established; see `_release_provider_reservation`.
+        self._provider_reservations: dict[str, str] = {}
         self._git_inspection_slots = asyncio.Semaphore(1)
         # Inspections whose thread has not yet finished, held so the event
         # loop cannot collect a pending future before it releases its slot.
@@ -1025,7 +1031,12 @@ class _CodingTransportHost:
             for key, item in tuple(self._proposal_operations.items()):
                 if now - item.created_at >= _PROPOSAL_OPERATION_TTL and (
                     item.task is None or item.task.done()
-                ):
+                # A TTL bounds how long we keep a *record*. It says nothing about
+                # a provider call that is still running: an operation whose
+                # gateway never confirmed termination keeps its reservation, and
+                # dropping the record would remove the only pointer to it. The
+                # record stays until the reservation is released.
+                ) and key not in self._provider_reservations:
                     self._proposal_operations.pop(key, None)
                     # Eviction is not a free deletion: record that the
                     # operation expired still un-collected, and invalidate any
@@ -1058,7 +1069,18 @@ class _CodingTransportHost:
                 or (item.status == "completed" and item.result is not None)
                 for item in self._proposal_operations.values()
             )
-            if active >= _MAX_PROPOSAL_OPERATIONS:
+            # Reservations outlive the records that created them. An operation
+            # whose record was TTL-evicted or capacity-evicted while its
+            # provider call was still running is no longer countable above, but
+            # its worker is still a worker - and a cancelled await does not
+            # terminate it. Count live reservations for ids with no record so
+            # the limit reflects work, not bookkeeping.
+            orphaned = sum(
+                1
+                for operation_id in self._provider_reservations
+                if operation_id not in self._proposal_operations
+            )
+            if active + orphaned >= _MAX_PROPOSAL_OPERATIONS:
                 return {"status": "unavailable", "reason": "proposal_operation_capacity"}
             if len(self._proposal_operations) >= _MAX_RETAINED_PROPOSAL_OPERATIONS:
                 removable = next(
@@ -1067,6 +1089,13 @@ class _CodingTransportHost:
                         for key, item in self._proposal_operations.items()
                         if item.status
                         in {"completed", "cancelled", "cancellation_unconfirmed", "failed"}
+                        # A record may be dropped only when no provider work
+                        # is reserved for it. Evicting the record of an
+                        # unconfirmed cancellation would delete the last
+                        # pointer to a running worker; the reservation keeps
+                        # the slot, so this is a bookkeeping decision, not a
+                        # capacity decision.
+                        and key not in self._provider_reservations
                     ),
                     None,
                 )
@@ -1090,6 +1119,10 @@ class _CodingTransportHost:
                 repository_refs=repository_refs,
             )
             self._proposal_operations[operation_id] = operation
+            # Reserve before the worker exists, so there is no window in which
+            # work is running with no reservation. The reservation outlives the
+            # record: eviction removes bookkeeping, not a running provider call.
+            self._provider_reservations[operation_id] = "admitted"
             operation.task = asyncio.create_task(self._run_proposal_operation(operation))
             return {
                 "status": "accepted",
@@ -1101,6 +1134,40 @@ class _CodingTransportHost:
             return asyncio.run_coroutine_threadsafe(register(), loop).result(timeout=5)
         except Exception:
             return {"status": "unavailable", "reason": "proposal_operation_start_failed"}
+
+    def _release_provider_reservation(self, operation: _ProposalOperation) -> None:
+        """Drop the provider-work reservation, but only on positive evidence.
+
+        A reservation is removed when termination or completion has been
+        *established*, not when the record is removed and not because an await
+        was cancelled. The states that qualify:
+
+        - the operation settled `cancelled` / `failed` / `stale`: the worker
+          task has finished and no model call is outstanding;
+        - the operation completed: the provider is done, even though the
+          operation may still hold a capacity slot until its bytes are fetched.
+
+        Everything else keeps the reservation. In particular
+        ``cancellation_unconfirmed`` means we asked the gateway to stop and it
+        has not confirmed that the underlying computation did - so the worker
+        may still be running, and its reservation must outlive both its record
+        and any eviction of that record.
+
+        Leaking a reservation is the safe direction: it refuses admission
+        rather than admitting work behind a limit that reports itself honoured.
+        """
+
+        status = operation.status
+        if status == "cancellation_unconfirmed":
+            self._provider_reservations[operation.operation_id] = "unconfirmed"
+            return
+        if status in {"queued", "running", "persisted", "cancellation_requested"}:
+            # Reached only if the task ended without settling a terminal
+            # status, which should not happen; keep the reservation rather than
+            # assume the worker stopped.
+            self._provider_reservations[operation.operation_id] = "running"
+            return
+        self._provider_reservations.pop(operation.operation_id, None)
 
     async def _run_proposal_operation(self, operation: _ProposalOperation) -> None:
         assistant: CodingAssistantService | None = None
@@ -1279,6 +1346,11 @@ class _CodingTransportHost:
             operation.repository_refs = ()
             operation.assistant = None
             operation.gateway = None
+            # Reconcile the provider-work reservation. This runs on every exit
+            # path - success, cancellation and failure - and is deliberately
+            # after the authority scrub so a leaked reservation cannot also
+            # mean retained grants.
+            self._release_provider_reservation(operation)
 
     def proposal_operation_status(
         self, *, session_id: str, channel_session_id: str, operation_id: str

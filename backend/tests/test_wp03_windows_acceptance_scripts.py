@@ -265,9 +265,12 @@ def test_stop_treats_forced_termination_as_failure() -> None:
 def test_stop_never_terminates_by_image_name() -> None:
     """Killing by name would destroy unrelated Electron windows."""
     text = read(STOP)
-    assert "Stop-Process -Id" in text
+    # CP15: termination is object-bound (`$target.Kill()`), not pid-bound.
+    # Neither form may be name-bound.
+    assert ".Kill()" in text
     assert "Stop-Process -Name" not in text
     assert "taskkill" not in text.lower()
+    assert "Get-Process -Name" not in text
 
 
 def test_stop_proves_containment_of_the_real_database() -> None:
@@ -493,11 +496,16 @@ def test_shutdown_verifies_identity_before_terminating() -> None:
 
     # No termination may precede the identity check in the survivors block.
     survivors = stop.split("$survivors = New-Object", 1)[1]
-    # Find the guarded loop: every Stop-Process must be inside it.
-    assert survivors.count("Stop-Process -Id") == 1, "exactly one guarded termination site"
-    guarded = survivors.split("Stop-Process -Id")[0]
+    # Exactly one guarded termination site. CP15 replaced `Stop-Process -Id`
+    # with `$target.Kill()` on the verified object, because signalling by pid
+    # re-resolves the number after the check.
+    assert survivors.count(".Kill()") == 1, "exactly one guarded termination site"
+    guarded = survivors.split(".Kill()")[0]
     assert "Test-ProcessIdentity" in guarded, (
-        "Stop-Process must be preceded by an identity revalidation"
+        "termination must be preceded by an identity revalidation"
+    )
+    assert "-Process $target" in guarded, (
+        "the object about to be killed must be the object that was verified"
     )
     assert "changed identity before termination; refused" in survivors
 
@@ -776,4 +784,150 @@ def test_syntax_stage_covers_every_campaign_script() -> None:
         assert required in scripts, (
             f"{required} must live beside the syntax stage so it is parsed; "
             f"found: {sorted(scripts)}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# CP15 part B: no identity, no signal
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_session_without_identity_cannot_close_a_window() -> None:
+    """`-not $identityKnown -or (...)` let an unprovable session be signalled.
+
+    The else-branch above it populated `$rootProcess` *for reporting only*, so
+    the bypass meant the script decided not to act and then acted anyway.
+    CloseMainWindow posts WM_CLOSE, which terminates the application: it is a
+    signal and needs the same proof as Kill().
+    """
+
+    text = STOP.read_text(encoding="utf-8")
+
+    assert "-not $identityKnown" not in text, (
+        "an identity-absent session must not be able to reach CloseMainWindow()"
+    )
+    assert re.search(r"\$verified\s*=\s*\$identityKnown\s*-and", text), (
+        "verification must require a known identity, not treat its absence as a pass"
+    )
+    # The anonymous-function-or-placeholder form would defeat the check above.
+    assert not re.search(r"\$verified\s*=\s*\$identityKnown\s*-or", text)
+    assert not re.search(r"\$verified\s*=\s*\$true", text)
+
+
+def test_every_signal_revalidates_the_actual_process_object() -> None:
+    """A pid check is not a check on the object the signal reaches."""
+
+    text = STOP.read_text(encoding="utf-8")
+
+    # Graceful path: the object is passed to the verifier.
+    assert "-Process $rootProcess" in text, (
+        "the graceful path must verify the exact process object it will signal"
+    )
+
+    # Forced path: resolve once, verify that object, kill that object.
+    terminate = text[text.index("terminating the verified campaign tree"):]
+    assert re.search(r"\$target\s*=\s*Get-Process\s+-Id\s+\$processId", terminate), (
+        "the forced path must resolve the process object before verifying it"
+    )
+    assert "-Process $target" in terminate, (
+        "the forced path must verify the object it is about to kill"
+    )
+    assert "$target.Kill()" in terminate, (
+        "termination must target the verified object, not a re-looked-up pid"
+    )
+    assert "Stop-Process -Id" not in text, (
+        "signalling by pid re-resolves the number after verification"
+    )
+
+
+def test_identity_verification_rejects_a_recycled_pid_object() -> None:
+    """Test-ProcessIdentity must compare the held object's creation time."""
+
+    text = COMMON.read_text(encoding="utf-8")
+    body = text[text.index("function Test-ProcessIdentity"):]
+    body = body[: body.index("\n<#")]
+
+    assert "$Process.StartTime" in body, (
+        "the held object's creation time must be compared to the recorded one"
+    )
+    assert "HasExited" in body, "an exited object must not verify"
+    assert re.search(r"\[int\]\$Process\.Id\s+-ne\s+\$ProcessId", body), (
+        "the object must be the pid it is claimed to be"
+    )
+
+
+def test_missing_identity_is_refused_rather_than_assumed_absent() -> None:
+    """A malformed record must not read as 'nothing to verify'."""
+
+    text = STOP.read_text(encoding="utf-8")
+    assert "session record has no process identity" in text, (
+        "the legacy-record case must still be reported"
+    )
+    assert "'session record predates process-identity capture'" in text
+    assert re.search(r"\$identityKnown\s*=\s*\$null\s+-ne\s+\$session\.PSObject\.Properties\['electronIdentity'\]", text), (
+        "identity presence must be tested on the property, not on a truthy value"
+    )
+
+
+def test_stop_documents_its_native_handle_race_limitations() -> None:
+    """The script must not imply kernel-enforced ownership it does not have."""
+
+    text = STOP.read_text(encoding="utf-8")
+    # Comments are wrapped, so compare against the de-wrapped prose.
+    prose = " ".join(line.lstrip("# ") for line in text.splitlines())
+    assert "KILL_ON_JOB_CLOSE" in prose
+    assert "not implemented" in prose, (
+        "a Job Object is the real fix; claiming it exists would overstate this"
+    )
+    assert re.search(r"recycled pi?d", prose, re.IGNORECASE), (
+        "the pid-reuse window must be stated"
+    )
+    assert "does NOT prove" in prose
+
+
+# ---------------------------------------------------------------------------
+# CP15 D: the runbook must describe the launch that actually exists
+# ---------------------------------------------------------------------------
+
+RUNBOOK = REPO / "docs" / "engineering" / "WP03_WINDOWS_ACCEPTANCE_RUNBOOK.md"
+
+
+def test_runbook_documents_the_metadata_only_contract() -> None:
+    """A runbook naming the fixture namespace describes a launch that would be refused."""
+
+    text = RUNBOOK.read_text(encoding="utf-8")
+    assert "AETHER-Phase2-MetadataOnly-" in text, (
+        "the runbook must name the metadata-only campaign namespace"
+    )
+    assert "AETHER_METADATA_ONLY_LAUNCH" in text
+    assert "AETHER_APP_DB" in text
+
+    # It must state that the campaign is NOT a fixture launch, and why.
+    assert "fixture storage carries mutation authority" in text.lower()
+    for forbidden in (
+        "AETHER_ACCEPTANCE_MODE",
+        "AETHER_FIXTURE_DB",
+        "AETHER_PHASE3_AUTHORIZATION",
+    ):
+        assert forbidden in text, f"the runbook must list {forbidden} as forbidden"
+
+
+def test_runbook_exit_codes_match_the_scripts() -> None:
+    """Every exit code a script can return must appear in the runbook table."""
+
+    text = RUNBOOK.read_text(encoding="utf-8")
+    table = text[text.index("| Code | Meaning |"):]
+    for code in ("22", "23", "24", "25", "26", "30", "33", "34", "35"):
+        assert re.search(rf"\|\s*{code}\s*\|", table), (
+            f"exit code {code} is not documented in the runbook"
+        )
+
+    # And every documented code must be reachable in a script, so the table
+    # cannot accumulate codes that nothing returns.
+    scripts = "\n".join(p.read_text(encoding="utf-8") for p in TOOLS.glob("*.ps1"))
+    for code in (23, 24, 25, 26, 34, 35):
+        assert re.search(
+            rf"\$?exitCode\s*=\s*{code}\b|\bexit\s+{code}\b|\bCode\s+{code}\b", scripts
+        ), (
+            f"exit code {code} is documented but no script returns it"
         )
