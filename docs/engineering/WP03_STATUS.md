@@ -31,7 +31,7 @@ current state.
 
 | Check | Result |
 | --- | --- |
-| Backend pytest (`tests/`) | **1626 passed, 8 skipped** (~86 s) |
+| Backend pytest (`tests/`) | **1631 passed, 8 skipped** (~86 s) |
 | Ruff (`aether`, `tests`) | **All checks passed** |
 | mypy (`aether`) | **no issues found, 163 source files** |
 | Desktop `npm run check` | **passed** — 185 tests, 184 pass, 1 skip, lint, typecheck, electron build |
@@ -253,6 +253,30 @@ with no record at all.
   make the test depend on the host's ACLs. They are replaced by
   campaign-created synthetic canaries; the runner stays `UNAVAILABLE` and the
   runtime pin stays unset.
+
+### The VS Code campaign was never staged
+
+The layout had `vscode-user-data` and `vscode-extensions` directories and no
+script that ever put anything in them. "Prepared" described directories.
+
+`Prepare-VSCodeCampaign.ps1` is now a separate, reviewable stage that the owner
+can run and inspect without anything starting:
+
+- verifies the reviewed `Code.exe` by SHA-256, refuses a reparse point on the
+  path, and refuses an executable inside the owner's `.vscode`;
+- refuses a campaign root inside the user profile, and a reparse point above it;
+- stages the exact canonical `.vsix` (`a652a5c1…`, full hash in the record) into
+  the isolated extension directory and re-hashes the copy;
+- builds a three-file synthetic workspace and records each digest;
+- writes `preparation.json` recording status
+  `PREPARED-NOT-AUTHORIZED-NOT-RUN`, every path and hash, the launch
+  requirements, and a `notProven` list.
+
+That `notProven` list is the point. Preparation proves the artifacts exist and
+are the ones reviewed. It does not prove the extension loads, that pairing
+succeeds, that observation receives metadata, or that the backend accepts the
+workspace — none of which has run. **Status: PREPARED / NOT AUTHORIZED / NOT
+RUN.**
 
 ### Dependency security
 

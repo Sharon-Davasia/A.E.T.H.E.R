@@ -669,3 +669,111 @@ def test_syntax_stage_is_present_and_executes_nothing() -> None:
     # It must be explicit that syntax is not acceptance.
     assert "does not mean" in text.lower() or "NOT that a campaign works" in text
     assert "5.1" in text
+
+
+# ---------------------------------------------------------------------------
+# CP14 part D: the VS Code campaign is staged, not launched
+# ---------------------------------------------------------------------------
+
+PREPARE_VSCODE = TOOLS / "Prepare-VSCodeCampaign.ps1"
+
+
+def test_prepare_vscode_stages_without_launching_or_installing() -> None:
+    """Preparation must be reviewable by the owner without starting anything.
+
+    WP03 CP14 part D requires the campaign to be split into build-only, launch
+    and cleanup stages, so that "prepared" can be inspected before anything
+    executes. A preparation stage that starts Code.exe is not preparation.
+    """
+
+    assert PREPARE_VSCODE.is_file(), "the VS Code preparation stage is missing"
+    text = PREPARE_VSCODE.read_text(encoding="utf-8")
+
+    lowered = text.lower()
+    for launcher in ("start-process", "invoke-expression", "& $vscodeexe",
+                     "& $exe", "code.exe --", "code --"):
+        assert launcher not in lowered, f"preparation stage launches a process: {launcher}"
+
+    # Nothing may be installed into the owner's regular profile.
+    for forbidden in (
+        r"\.vscode\extensions",
+        "code --install-extension",
+        "code-insiders --install-extension",
+    ):
+        assert forbidden not in text, (
+            f"preparation stage references the owner profile: {forbidden}"
+        )
+
+    # It must say, in the record and the output, that this is not verification.
+    assert "PREPARED-NOT-AUTHORIZED-NOT-RUN" in text
+    assert "notProven" in text, "the record must state what preparation does not prove"
+    assert "owner regular VS Code profile" in text
+
+
+def test_prepare_vscode_refuses_a_redirected_or_mismatched_binary() -> None:
+    """An unreviewed or redirected executable must block preparation."""
+
+    text = PREPARE_VSCODE.read_text(encoding="utf-8")
+
+    assert "Test-ReparsePointOnPath -Path $VSCodeExe" in text, (
+        "a reparse point on the executable path makes the recorded hash "
+        "unreliable and must block"
+    )
+    assert re.search(
+        r"if\s*\(\s*\$exeHash\s+-ne\s+\$RecordedVSCodeSha256\.ToLowerInvariant\(\)\s*\)",
+        text,
+    ), "a mismatched reviewed hash must be rejected"
+    assert "exit $exitBlocked" in text
+
+
+def test_prepare_vscode_keeps_the_campaign_out_of_the_user_profile() -> None:
+    """Isolation must not depend on the owner remembering to choose wisely."""
+
+    text = PREPARE_VSCODE.read_text(encoding="utf-8")
+    assert re.search(
+        r"if\s*\(\s*\$campaignFull\.StartsWith\(\s*\$profilePrefix", text
+    ), "the campaign root must be refused when nested inside the user profile"
+    assert "Test-ReparsePointOnPath -Path (Split-Path -Parent $campaignFull)" in text, (
+        "a reparse point above the campaign root must be refused"
+    )
+    assert re.search(
+        r"Test-CanonicalContainment\s+-Parent\s+\(Join-Path\s+\$env:USERPROFILE\s+'\.vscode'\)\s+-Child\s+\$VSCodeExe",
+        text,
+    ), "an executable inside the owner's .vscode must be refused"
+
+
+def test_prepare_vscode_pins_the_canonical_vsix() -> None:
+    """The staged artifact must be the reviewed build, not any build."""
+
+    text = PREPARE_VSCODE.read_text(encoding="utf-8")
+    canonical = "a652a5c16fe2029e46f05d2e7b2a247a7bbe13ff8af4bac2ba45169571f215ad"
+    assert canonical in text, "the canonical VSIX digest must be pinned by the stage"
+    assert re.search(
+        r"if\s*\(\s*\$installedHash\s+-ne\s+\$vsixHash\s*\)", text
+    ), "the copied artifact must be re-hashed and compared to its source"
+
+
+def test_syntax_stage_covers_every_campaign_script() -> None:
+    """A script the syntax stage skips is a script that has never been parsed.
+
+    The stage globs `*.ps1` beside itself, so coverage is implicit. This asserts
+    the implicit property explicitly: every campaign script lives in that
+    directory, and the set is non-trivial.
+    """
+
+    text = (TOOLS / "Test-ScriptSyntax.ps1").read_text(encoding="utf-8")
+    assert re.search(r"-Filter\s+'\*\.ps1'", text), "the stage must glob every .ps1"
+    assert "Get-ChildItem -LiteralPath $Path" in text
+
+    scripts = {p.name for p in TOOLS.glob("*.ps1")}
+    for required in (
+        "Wp03AcceptanceCommon.ps1",
+        "Start-IsolatedSession.ps1",
+        "Stop-IsolatedSession.ps1",
+        "Test-ScriptSyntax.ps1",
+        "Prepare-VSCodeCampaign.ps1",
+    ):
+        assert required in scripts, (
+            f"{required} must live beside the syntax stage so it is parsed; "
+            f"found: {sorted(scripts)}"
+        )

@@ -209,7 +209,7 @@ cd backend
 ./.venv/bin/python -m mypy aether
 ```
 
-At the time of writing: **1626 passed, 8 skipped**; ruff clean; mypy clean over
+At the time of writing: **1631 passed, 8 skipped**; ruff clean; mypy clean over
 163 source files, on CPython 3.11.2, Linux. The desktop check (`npm run check`
 in `apps/desktop`) passes 184 of 185 with one pinned-interpreter skip, and the
 six crash-integration scenarios pass against a real backend child. The VS Code
