@@ -1,6 +1,6 @@
 # WP03 — status
 
-**Checkpoint 15. Decision: incomplete; not accepted for release, production or
+**Checkpoint 16. Decision: incomplete; not accepted for release, production or
 native use.**
 
 Everything below was produced on **Linux with CPython 3.11.2**. The required
@@ -16,7 +16,8 @@ interesting part of a checkpoint, it is stated rather than softened.
 | Preservation checkpoint | `b97ab094f534fb4134a8e712a08d72a058509fcf` (preserved, not rewritten) |
 | CP13 commits | `cbf3ffb`, `dbd09cb`, `289008d`, `f49a884`, `60b746f`, `6c22be5`, `ffb6043` |
 | CP14 commits | `48a2239`, `e30846d`, `8d5816c`, `a41d2c5`, `4e9cc78` |
-| CP15 commits | (+ this update) |
+| CP15 commits | `b3dd790` |
+| CP16 commits | (+ this update) |
 | Claims → evidence | `WP03_CLAIMS_INDEX.md`, machine-checked |
 
 This file replaces both earlier status documents. The checkpoint-11 text that
@@ -32,10 +33,11 @@ current state.
 
 | Check | Result |
 | --- | --- |
-| Backend pytest (`tests/`) | **1650 passed, 8 skipped** (~80 s) |
+| Backend pytest (`tests/`) | **1671 passed, 8 skipped** (~84 s) |
 | Ruff (`aether`, `tests`) | **All checks passed** |
 | mypy (`aether`) | **no issues found, 163 source files** |
-| Desktop `npm run check` | **passed** — 185 tests, 184 pass, 1 skip, lint, typecheck, electron build |
+| Desktop tests | **194 tests, 193 pass, 1 skip** |
+| Desktop ESLint | **clean** (`--max-warnings 0`) |
 | Crash integration (`coding-execution-crash.integration.test.ts`) | **6/6 scenarios** |
 | VS Code extension `npm test` | **8 passed** |
 | `git diff --check` | clean |
@@ -377,16 +379,103 @@ critical Windows injection advisories. `npm audit` reports 0 vulnerabilities.
 The package remains dev-only (`eslint`), and appears nowhere in
 `dist-electron/`. Committed separately.
 
+## 2d. Checkpoint 16 — the campaign could still be talked into its own defeat
+
+Four defects, each found by asking what the code would do if the peer were
+hostile rather than cooperative. None of them are framework bugs; all are this
+project's own gates, checked against their own stated purpose.
+
+### The admission gate was a list of operation names
+
+CP15 gave the metadata-only launch an allowlist. An allowlist of *kind* is
+necessary and not sufficient: `coding.context.authorize` is on it, and the
+same kind asks for metadata (fine) or for the buffer (not fine). The
+difference is in the payload, so the payload is where it is now decided;
+`includeSource` and `includeDiagnostics` are refused independently, a missing
+flag is refused rather than defaulted, and `project.register` is confined to
+`synthetic-workspace` *inside* the campaign root by canonical containment.
+
+Two things the first version of the tests did not catch, and the reason the
+tests changed rather than the claim: a grouped case asking for **both** flags
+passed while a mutation that removed the diagnostics guard alone went
+undetected, so each flag is now asserted on its own; and a traversal literal
+was refused by the *name* check before containment was ever consulted, so the
+containment proof needed an impostor directory - correct name, wrong parent.
+
+### Admission was mistaken for authority
+
+`register_project` granted every registered root `fs.apply_approved_edit`,
+`fs.undo_edit` and `fs.search` regardless of launch mode, so a peer the channel
+had admitted could acquire capabilities the campaign claims the process does
+not have. `LiveBridge` now takes `metadata_only` and constrains the granted
+set.
+
+Writing that, the obvious move - strip `fs.read_file` too - turned out to
+**break observation entirely**: the shared resource layer authorizes
+`fs.read_file` merely to bind an editor URI to a registered root
+(`coding/workspace.py`), so without it the campaign cannot even name the editor
+and fails with `capability_outside_root_scope`. The capability set therefore
+keeps it, with the reason recorded at `METADATA_ONLY_PROJECT_CAPABILITIES`, and
+the test asserts the property that actually matters - that none of the kinds
+which could turn that authorization into a read (`coding.sources.authorize`,
+`coding.repository.inspect`, `coding.goal.start`, `edit.execute`) is admitted.
+The tidier-looking test would have been vacuous.
+
+### Every coding refusal was reported as a protocol error
+
+All eleven `BackendClient` coding calls expected only their success kind. The
+backend answers a refusal with `live.error`, so the *correct* behaviour of the
+backend surfaced in the desktop as `malformed backend protocol frame` - a
+message that is neither true nor actionable, and which would have hidden the
+campaign's own refusals from whoever read the log. Each call now accepts
+`live.error`; removing it from a single call fails the boundary test.
+
+### The sustained-session check could not report what failed
+
+The launcher sampled liveness in a loop and reported the exception text, so a
+session that died on sample 3 and one that died on sample 300 produced the same
+output. `Test-Sustained` now records every sample, the count, and the first
+failure, and reports that rather than the last exception. `Test-ChannelEndpoint`
+replaces a check that had been written against `Invoke-BackendPing`, a function
+that does not exist - it performs a real WebSocket 101 handshake and **does not
+claim authenticated readiness**, because the channel requires a pairing key the
+launcher does not hold. The Electron profile check no longer greps for
+`<userData>/aether`; it asserts canonical containment of the profile and
+ordinary-database separation.
+
+### What this checkpoint does not establish
+
+Nothing above ran on Windows. The 9 PowerShell scripts have **not** been parsed
+on Windows since CP15 changed them (see §3), so all of the launcher work in this
+checkpoint is unverified on its target platform. That is the largest open risk
+here, and it is a re-run of `Test-ScriptSyntax.ps1` away from being either
+confirmed or falsified.
+
 ## 3. Windows acceptance: prepared, not executed
 
 `WP03_WINDOWS_ACCEPTANCE_RUNBOOK.md` is an executable PowerShell 5.1 procedure
 covering artifact capture, isolated sessions, campaign roots and metadata-only
-launch. 49 structural guards hold it together.
+launch. 82 structural guards hold it together
+(`backend/tests/test_wp03_windows_acceptance_scripts.py`), each asserting a
+property of the scripts themselves rather than of a run.
 
-It has **not been run**. There is no Windows host and no `pwsh`. The `.ps1`
-files have never been parsed by a PowerShell engine, so a first run should be
-treated as a shakedown. No sentence anywhere may present a POSIX result as
-Windows evidence, and several suites exist specifically to catch that drift.
+No campaign has been run, and the Arena sandbox has no Windows host and no
+`pwsh`, so nothing here can produce a Windows result.
+
+The **owner** has, however, run the syntax-only stage on Windows against
+candidate `4e9cc78`: Windows PowerShell `5.1.26100.9818`, 9 scripts parsed, 0
+failed, `CampaignExecuted: false`, archive
+`5ED6038A203DA58C4BCC9D28EF8DBDCE29F90C85AE9D3BF3488394550C88226D`. That is a
+real Windows result and is recorded in `WP03_WINDOWS_SYNTAX_EVIDENCE.md`.
+
+It is a narrow one. It proves nine files parsed on 5.1; it proves no stage
+works and no campaign ran. It also **does not cover the current candidate**:
+CP15 changed three of those nine scripts and CP16 changed them again, so the
+syntax status of the current scripts on Windows is *not parsed*. Re-run
+`Test-ScriptSyntax.ps1` before claiming otherwise.
+
+No sentence anywhere may present a POSIX result as Windows evidence, and
+several suites exist specifically to catch that drift.
 
 ---
 

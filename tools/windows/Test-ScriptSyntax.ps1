@@ -7,11 +7,17 @@
     reports syntax errors. It does NOT execute any script, does not build
     anything, does not launch anything and does not touch a campaign root.
 
-    Why this exists: the development host has no PowerShell, so no automated
-    gate has ever parsed these files. The `.ps1` scripts are guarded by
+    Why this exists: the Arena development host has no PowerShell, so no
+    automated gate there parses these files. The `.ps1` scripts are guarded by
     structural tests that read text, which cannot tell whether the text is
-    valid PowerShell. A first real run discovering a parse error would waste
-    the owner's campaign window.
+    valid PowerShell.
+
+    The OWNER has run this stage on Windows: candidate 4e9cc78, Windows
+    PowerShell 5.1.26100.9818, 9 scripts, 0 failed, no campaign executed (see
+    docs/engineering/WP03_WINDOWS_SYNTAX_EVIDENCE.md). That result covers those
+    bytes only. Any script edited since has an unknown parse status until this
+    stage is re-run, which is why the stage must be re-run for each candidate
+    rather than cited once.
 
     This stage proves *syntax*, and nothing else. A clean result does not mean
     the scripts work; it means they can be loaded.

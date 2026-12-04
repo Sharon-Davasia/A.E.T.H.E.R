@@ -221,16 +221,60 @@ METADATA_ONLY_ENV = "AETHER_METADATA_ONLY_LAUNCH"
 #:
 #: The list is deliberately about *observation*: pair, look, invalidate, leave.
 #: It contains no kind that can create, spend or restore authority.
+#:
+#: Every entry here is a kind some dispatch branch actually implements, asserted
+#: by ``test_the_allowlist_names_operations_that_exist``. An earlier revision
+#: listed ``coding.observation.sync``, ``coding.observation.invalidate`` and
+#: ``coding.proposal.operations.cancel`` - none of which exist - while omitting
+#: ``coding.context.sessions`` and ``coding.context.authorize``, which the
+#: desktop client really sends. The campaign could pair and then never observe,
+#: and the list read as though observation were permitted.
+#:
+#: Being on this list is *necessary, not sufficient*: payloads are constrained
+#: by :func:`validate_metadata_only_request`, which is where source and
+#: diagnostics are actually refused.
 METADATA_ONLY_ALLOWED_KINDS = frozenset(
     {
         "demo.ping",  # the authenticated transport itself must still work
         "coding.pairing.create",
         "coding.pairing.cancel",
-        "coding.observation.sync",
-        "coding.observation.invalidate",
-        "coding.proposal.operations.cancel",
+        "coding.context.sessions",
+        "coding.context.authorize",
+        "coding.operation.cancel",
         "recovery.status",
         "project.register",
+    }
+)
+
+#: The only workspace a metadata-only campaign may register: the synthetic
+#: workspace it created. Constrained by name because the campaign root is the
+#: only storage the launcher designated.
+METADATA_ONLY_WORKSPACE_NAME = "synthetic-workspace"
+
+#: Capabilities a metadata-only registration may hold: the smallest set that
+#: still lets the observation flow describe a workspace, and nothing that
+#: searches, edits, undoes, inspects a repository or issues a grant.
+#:
+#: ``fs.read_file`` is present and this is not an oversight. The shared
+#: resource layer binds an active editor URI to a registered root by resolving
+#: the relative path and authorizing ``fs.read_file`` (``coding/workspace.py``);
+#: without it, *naming the editor* inside the root is refused as
+#: ``capability_outside_root_scope`` and the campaign cannot observe anything at
+#: all. That call authorizes a reference; it does not read bytes. Every kind
+#: that could turn it into an actual read is absent from
+#: :data:`METADATA_ONLY_ALLOWED_KINDS` - ``coding.sources.authorize``,
+#: ``coding.repository.inspect``, ``coding.goal.start`` and ``edit.execute`` are
+#: all refused by the channel before the bridge sees them. So the read
+#: capability is reachable only as an authorization check, never as a read.
+#:
+#: Recording this because the tempting "tidy-up" is to delete ``fs.read_file``
+#: for looking like a disclosure; that silently breaks observation instead of
+#: tightening it.
+METADATA_ONLY_PROJECT_CAPABILITIES = frozenset(
+    {
+        "fs.inspect_file",
+        "fs.open_folder",
+        "fs.read_file",
     }
 )
 
@@ -249,6 +293,76 @@ def metadata_only_requested(env: dict[str, str]) -> bool:
 
 class MetadataOnlyLaunchError(RuntimeError):
     """A metadata-only launch was configured in a way that could grant authority."""
+
+
+def _metadata_only_refusal(reason: str) -> MetadataOnlyLaunchError:
+    return MetadataOnlyLaunchError(reason)
+
+
+def validate_metadata_only_request(
+    kind: str, payload: object, *, campaign_root: Path | None
+) -> None:
+    """Constrain a metadata-only request that the kind allowlist admits.
+
+    The allowlist says *which* operations may be attempted. It cannot say
+    whether a particular payload turns an observational operation into a
+    source-disclosing one: ``coding.context.authorize`` is the same kind whether
+    it asks for metadata or for the buffer. So the kind list is necessary and
+    this is the sufficient half.
+
+    Raises :class:`MetadataOnlyLaunchError` - the same type the launch contract
+    uses - so a refused payload is indistinguishable to the caller from a
+    refused launch: one refusal vocabulary, no way to tell which check fired.
+    """
+
+    if kind == "project.register":
+        if not isinstance(payload, dict):
+            raise _metadata_only_refusal("metadata-only project registration must be an object")
+        path = payload.get("path")
+        if not isinstance(path, str) or not path:
+            raise _metadata_only_refusal("metadata-only project registration requires a path")
+        candidate = Path(path)
+        if not candidate.is_absolute():
+            raise _metadata_only_refusal(
+                "metadata-only project registration requires an absolute path"
+            )
+        if campaign_root is None:
+            raise _metadata_only_refusal(
+                "metadata-only project registration has no designated campaign root"
+            )
+        # Canonical containment, not a string prefix: `..` and a trailing
+        # separator are not a range.
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError as exc:
+            raise _metadata_only_refusal(
+                "metadata-only project registration path does not exist"
+            ) from exc
+        if not resolved.is_relative_to(campaign_root.resolve(strict=True)):
+            raise _metadata_only_refusal(
+                "metadata-only project registration must stay inside the campaign root"
+            )
+        if resolved.name != METADATA_ONLY_WORKSPACE_NAME:
+            raise _metadata_only_refusal(
+                "metadata-only project registration must target the synthetic campaign workspace"
+            )
+        return
+
+    if kind == "coding.context.authorize":
+        if not isinstance(payload, dict):
+            raise _metadata_only_refusal("metadata-only context authorization must be an object")
+        # Metadata-only means metadata. A source or diagnostics request is
+        # refused here, before the bridge can acquire any evidence at all, so
+        # the refusal cannot depend on what the bridge would have done next.
+        if payload.get("includeSource") is not False:
+            raise _metadata_only_refusal(
+                "metadata-only context authorization refuses source disclosure"
+            )
+        if payload.get("includeDiagnostics") is not False:
+            raise _metadata_only_refusal(
+                "metadata-only context authorization refuses diagnostics disclosure"
+            )
+
 
 def metadata_only_campaign_root_for(candidate: Path) -> Path | None:
     """Locate the designated metadata-only campaign root of a path, if any."""
@@ -391,6 +505,8 @@ __all__ = [
     "METADATA_ONLY_ALLOWED_KINDS",
     "METADATA_ONLY_ENV",
     "METADATA_ONLY_MARKER",
+    "METADATA_ONLY_PROJECT_CAPABILITIES",
+    "METADATA_ONLY_WORKSPACE_NAME",
     "AcceptanceStorageError",
     "FixtureLayout",
     "MetadataOnlyCampaignLayout",

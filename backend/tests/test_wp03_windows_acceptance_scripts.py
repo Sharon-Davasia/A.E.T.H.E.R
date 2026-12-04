@@ -585,8 +585,14 @@ def test_missing_database_is_failure_not_skip() -> None:
 
 def test_startup_is_sustained_and_listener_ownership_is_verified() -> None:
     launch = read(LAUNCH)
-    assert "startup is sustained" in launch
-    assert "startup did not remain healthy" in launch
+    # CP16: Wait-Until returned on the first true sample, so "sustained" proved
+    # only that readiness happened once. It must now require every sample.
+    assert "Test-Sustained" in launch
+    assert "$sustained.Held" in launch
+    assert "$sustained.Samples" in launch and "$sustained.Failures" in launch
+    assert "startup did not remain healthy" not in launch, (
+        "the replaced Wait-Until wording is back"
+    )
     assert "listener ownership" in launch.lower()
     # The owner must be checked against the campaign tree.
     assert "$ownedPids" in launch
@@ -931,3 +937,151 @@ def test_runbook_exit_codes_match_the_scripts() -> None:
         ), (
             f"exit code {code} is documented but no script returns it"
         )
+
+
+# ---------------------------------------------------------------------------
+# CP16 B: the source contract must follow the authority
+# ---------------------------------------------------------------------------
+
+LAUNCH_SPEC_TS = REPO / "apps" / "desktop" / "electron" / "launch-spec.ts"
+
+
+def test_source_contract_inspects_the_real_resolver() -> None:
+    """The checker must read launch-spec.ts, not the file it used to live in.
+
+    CP15 moved the launch flags and the fixture condition into launch-spec.ts.
+    The checker kept grepping main.ts, where they no longer appear - so it
+    would have failed a correct checkout, or passed one whose resolver was
+    broken with the old text still sitting in main.ts.
+    """
+
+    common = COMMON.read_text(encoding="utf-8")
+    contract = common[common.index("function Assert-SourceContract"):]
+    contract = contract[: contract.index("\nfunction ", 1)]
+
+    assert "launch-spec.ts" in contract, "the contract must inspect the real resolver"
+    assert "launchSpecText" in contract
+    assert "AETHER_METADATA_ONLY_LAUNCH" in contract, (
+        "the contract must assert the metadata-only branch still exists"
+    )
+    # It must require main.ts to DELEGATE, not to contain the flags.
+    assert "launch-spec'" in contract and "-notmatch" in contract
+    assert "delegating to launch-spec.ts" in contract
+    assert "delegating to launch-spec.ts" in contract
+
+
+def test_source_contract_targets_exist_at_the_asserted_paths() -> None:
+    """A checker whose target path is wrong asserts nothing about anything."""
+
+    assert LAUNCH_SPEC_TS.is_file()
+    text = LAUNCH_SPEC_TS.read_text(encoding="utf-8")
+    # Every literal the checker searches for is really there.
+    assert "'-P', '-I', '-B', '-u', '-m'" in text
+    assert "AETHER_ACCEPTANCE_MODE === 'fixture'" in text
+    assert "AETHER_METADATA_ONLY_LAUNCH" in text
+    assert "AETHER-Phase2-MetadataOnly-" in text
+
+    main = (REPO / "apps" / "desktop" / "electron" / "main.ts").read_text(encoding="utf-8")
+    assert "from './launch-spec'" in main
+
+
+def test_prepare_candidate_does_not_require_a_root_lockfile() -> None:
+    """The repository root has no package.json, so it cannot have a lockfile."""
+
+    prepare = PREPARE.read_text(encoding="utf-8")
+
+    assert (REPO / "package-lock.json").exists() is False, (
+        "this test assumes the repository root has no lockfile; update it if that changed"
+    )
+    # The root must not be demanded.
+    assert not re.search(r"Path\s*=\s*'package-lock\.json'" , prepare), (
+        "Prepare-Candidate still requires a root package-lock.json that cannot exist"
+    )
+    # The real lockfiles must be.
+    for real in (
+        "apps\\desktop\\package-lock.json",
+        "apps\\vscode-extension\\package-lock.json",
+        "backend\\uv.lock",
+    ):
+        assert real in prepare, f"Prepare-Candidate does not validate {real}"
+
+
+def test_prepare_candidate_lock_targets_all_exist() -> None:
+    """Every lockfile path the script hashes must exist in this checkout."""
+
+    for path in (
+        REPO / "apps" / "desktop" / "package-lock.json",
+        REPO / "apps" / "vscode-extension" / "package-lock.json",
+        REPO / "backend" / "uv.lock",
+    ):
+        assert path.is_file(), f"{path} is referenced by Prepare-Candidate but missing"
+
+
+# ---------------------------------------------------------------------------
+# CP16 A: owner-side Windows evidence is recorded, and scoped
+# ---------------------------------------------------------------------------
+
+SYNTAX_EVIDENCE = REPO / "docs" / "engineering" / "WP03_WINDOWS_SYNTAX_EVIDENCE.md"
+
+
+def test_owner_windows_syntax_evidence_is_recorded_verbatim() -> None:
+    """The owner's result must be recorded accurately, not paraphrased away."""
+
+    text = SYNTAX_EVIDENCE.read_text(encoding="utf-8")
+    for value in (
+        "4e9cc78a1f709eda3558e6bc0753ce563555c001",
+        "5.1.26100.9818",
+        "2026-12-04T14:35:16.7994343Z",
+        "5ED6038A203DA58C4BCC9D28EF8DBDCE29F90C85AE9D3BF3488394550C88226D",
+        "D:\\AETHER-WP03-Syntax-9ff46fb2a82443ce8d37b22a2b8143fe\\syntax-report.json",
+    ):
+        assert value in text, f"the owner's evidence omits {value}"
+
+    assert "CampaignExecuted: false" in text.replace("`", "")
+    assert "Campaign executed" in text
+
+
+def test_the_owner_result_is_scoped_to_its_candidate() -> None:
+    """A parse result belongs to the bytes parsed, not to the repository."""
+
+    text = SYNTAX_EVIDENCE.read_text(encoding="utf-8")
+
+    # It must say which scripts CP15 changed and that they are not yet re-parsed.
+    for script in (
+        "Start-IsolatedSession.ps1",
+        "Stop-IsolatedSession.ps1",
+        "Wp03AcceptanceCommon.ps1",
+    ):
+        assert script in text
+    assert "NOT PARSED ON\nWINDOWS" in text or "NOT PARSED ON WINDOWS" in text, (
+        "the current candidate's syntax status must be stated explicitly"
+    )
+
+    # And it must not present the result as a campaign result.
+    assert "syntax result and nothing more" in text
+    assert "does not establish" in text.lower()
+
+
+def test_no_document_claims_windows_scripts_were_never_parsed() -> None:
+    """The blanket 'never parsed anywhere' claim is now false."""
+
+    stale = [
+        "have never been parsed by a PowerShell engine",
+        "no automated\ngate has ever parsed these files",
+    ]
+    for path in (REPO / "docs" / "engineering").glob("*.md"):
+        text = path.read_text(encoding="utf-8")
+        for phrase in stale:
+            assert phrase not in text, (
+                f"{path.name} still claims the scripts were never parsed anywhere"
+            )
+
+
+def test_syntax_evidence_states_the_sandbox_cannot_produce_a_result() -> None:
+    """The distinction must be explicit, not implied."""
+
+    text = SYNTAX_EVIDENCE.read_text(encoding="utf-8")
+    assert "Arena sandbox" in text
+    assert "no PowerShell" in text
+    assert "CPython 3.11.2" in text
+    assert "3.12.10" in text

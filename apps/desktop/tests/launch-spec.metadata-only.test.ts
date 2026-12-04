@@ -16,13 +16,30 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import type { BackendLaunchSpec } from '../electron/backend-client';
+
+interface CompanionRpc {
+  readonly sessionId: string | undefined;
+  connect(code: string): Promise<void>;
+  request(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<unknown>;
+  disconnect(): Promise<void>;
+}
+interface CompanionHandler {
+  handle(method: string, params: Record<string, unknown>): Promise<unknown>;
+}
+const require = createRequire(import.meta.url);
+// The real companion client the extension uses, so the wire format under test
+// is the shipped one rather than a reimplementation.
+const { RpcClient } = require('../../vscode-extension/src/rpcClient.ts') as {
+  RpcClient: new (handler: CompanionHandler) => CompanionRpc;
+};
 import {
   FIXTURE_MARKER,
   METADATA_ONLY_ENV,
@@ -263,5 +280,252 @@ test('a metadata-only launch permits observation and refuses mutation', async ()
   } finally {
     await client.stop();
     campaign.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// The complete metadata-only observation workflow (CP16, C)
+// ---------------------------------------------------------------------------
+//
+// CP15 proved readiness and pairing-code creation. It did not prove the
+// workflow the campaign actually needs: pair, list sessions, authorize
+// metadata, observe a change, invalidate, disconnect. Two things blocked it:
+// the allowlist omitted `coding.context.sessions` and
+// `coding.context.authorize`, and it named `coding.observation.sync` /
+// `.invalidate`, which no dispatch branch implements. The campaign could pair
+// and then never observe.
+
+const WORKSPACE_NAME = 'synthetic-workspace';
+
+function workspaceEvidence(
+  sessionId: string,
+  workspaceFolderUri: string,
+  editorUri: string,
+  source: string,
+) {
+  const hash = createHash('sha256').update(source).digest('hex');
+  return {
+    // The session id must be the one the backend issued: the bridge refuses a
+    // context notification that names a different session.
+    session_id: sessionId,
+    // No workspace_id: `WorkspaceContextInbound` forbids client-supplied
+    // workspace identity, so the backend derives it. Sending it is a rejection,
+    // which is the correct behaviour and caught this fixture.
+    active_editor_uri: editorUri,
+    active_resource_id: null,
+    // The registered root, passed explicitly. Deriving it from the editor URI
+    // would be a guess: a file deep in a tree does not name its root.
+    workspace_folders: [workspaceFolderUri],
+    document_version: 1,
+    dirty: false,
+    line_ending: 'lf' as const,
+    encoding: 'utf-8' as const,
+    buffer_sha256: hash,
+    disk_sha256: hash,
+    source_truncated: false,
+    selection_truncated: false,
+    selection: null,
+    diagnostics: [],
+    observed_at: new Date().toISOString(),
+  };
+}
+
+/** The synthetic campaign workspace, laid out the way the launcher creates it. */
+function syntheticCampaign(): { root: string; workspace: string; file: string } {
+  const root = mkdtempSync(join(tmpdir(), `${METADATA_ONLY_MARKER}observe-`));
+  mkdirSync(join(root, 'storage'), { recursive: true, mode: 0o700 });
+  const project = join(root, 'project');
+  const workspace = join(project, WORKSPACE_NAME);
+  mkdirSync(workspace, { recursive: true });
+  const file = join(workspace, 'metadata.txt');
+  writeFileSync(file, 'WP03 synthetic metadata-only workspace.\n', 'utf8');
+  return { root, workspace, file };
+}
+
+function companionFor(workspace: string): {
+  rpc: CompanionRpc;
+  evidence: (uri: string, text: string) => unknown;
+} {
+  let current: unknown = null;
+  const rpc = new RpcClient({
+    async handle(method: string, params: Record<string, unknown>): Promise<unknown> {
+      if (method === 'coding.editor.context') {
+        return { consentToken: params.consentToken, evidence: current };
+      }
+      if (method === 'coding.editor.readback') {
+        return {
+          status: 'closed',
+          workspaceFolders: [pathToFileURL(workspace).href],
+          resourceUri: params.editorUri,
+          documentOpen: false,
+          diskSha256: '0'.repeat(64),
+          observedAt: new Date().toISOString(),
+        };
+      }
+      throw new Error(`unsupported_fixture_rpc:${method}`);
+    },
+  }) as CompanionRpc;
+  return {
+    rpc,
+    evidence: (uri: string, text: string) => {
+      const sessionId = rpc.sessionId;
+      if (!sessionId) throw new Error('companion is not connected');
+      current = workspaceEvidence(sessionId, pathToFileURL(workspace).href, uri, text);
+      return current;
+    },
+  };
+}
+
+test('the complete metadata-only observation workflow', async () => {
+  const campaign = syntheticCampaign();
+  const spec = resolveBackendLaunchSpec(
+    context({ env: { AETHER_DEV_PYTHON: pythonExecutable(), [METADATA_ONLY_ENV]: '1', AETHER_APP_DB: join(campaign.root, 'storage', 'tasks.sqlite3') } }),
+  );
+  const client = clientFor(spec);
+  const companion = companionFor(campaign.workspace);
+  try {
+    const started = await client.start();
+    assert.equal(started.state, 'ready', `backend not ready: ${started.message}`);
+
+    // 1. Register the synthetic workspace. This is the only registration the
+    //    campaign permits; the refusal of every other path is asserted below.
+    const registered = (await client.liveRegisterProject(campaign.workspace, 'campaign')) as Record<string, unknown>;
+    assert.ok(registered.rootId, `registration failed: ${JSON.stringify(registered)}`);
+
+    // 2. Pair. The campaign's whole authorisation story starts here.
+    const pairing = (await client.codingCreatePairing()) as { status?: string; pairingCode?: string };
+    assert.equal(pairing.status, 'ready');
+    assert.match(String(pairing.pairingCode), /^[a-f0-9]{32}$/);
+
+    // 3. Connect the companion and report one metadata observation.
+    await companion.rpc.connect(String(pairing.pairingCode));
+    const evidence = companion.evidence(pathToFileURL(campaign.file).href, 'synthetic');
+    await companion.rpc.request('coding.editor.notify', { event: 'workspace_context', evidence });
+
+    // 4. List sessions: this is the request the allowlist omitted.
+    const listings = (await client.codingContextSessions()) as {
+      status: string;
+      sessions: Array<Record<string, unknown>>;
+    };
+    assert.equal(listings.status, 'ready', `session listing failed: ${JSON.stringify(listings)}`);
+    assert.equal(listings.sessions.length, 1, 'the paired session must be listed');
+    const session = listings.sessions[0]!;
+    const sessionId = String(session.sessionId);
+    // The backend derives the workspace identity; the client never supplies it.
+    assert.ok(session.workspaceId, 'the session must carry a derived workspace id');
+
+    // 5. Authorize METADATA only. This must succeed; CP16's payload constraint
+    //    permits exactly this shape.
+    const grant = (await client.codingAuthorizeContext({
+      sessionId,
+      observationId: String(session.observationId),
+      observationRevision: Number(session.observationRevision),
+      observationDigest: String(session.observationDigest),
+      includeSource: false,
+      includeDiagnostics: false,
+    })) as Record<string, unknown>;
+    assert.equal(grant.status, 'authorized', `metadata authorization failed: ${JSON.stringify(grant)}`);
+
+    // 6. A CHANGED observation must be rejected rather than silently accepted.
+    let staleRefused = false;
+    let staleDetail = '';
+    try {
+      const stale = (await client.codingAuthorizeContext({
+        sessionId,
+        observationId: String(session.observationId),
+        observationRevision: Number(session.observationRevision) + 99,
+        observationDigest: String(session.observationDigest),
+        includeSource: false,
+        includeDiagnostics: false,
+      })) as Record<string, unknown>;
+      staleDetail = JSON.stringify(stale);
+      staleRefused = stale.status !== 'authorized' || stale.reason === 'observation_changed';
+    } catch (error) {
+      staleDetail = (error as Error).message;
+      staleRefused = true;
+    }
+    assert.ok(staleRefused, `a stale observation was authorized: ${staleDetail}`);
+
+    // 7. Disconnect. The session must go away and the backend must stay up.
+    await companion.rpc.disconnect();
+    const afterDisconnect = (await client.codingContextSessions()) as { sessions: Array<unknown> };
+    assert.equal(afterDisconnect.sessions.length, 0, 'disconnect did not end the session');
+    assert.equal(client.status().state, 'ready', 'disconnect must not take the backend down');
+  } finally {
+    await client.stop();
+    rmSync(campaign.root, { recursive: true, force: true });
+  }
+});
+
+test('metadata-only refuses disclosure, unrelated registration and proposals', async () => {
+  const campaign = syntheticCampaign();
+  const spec = resolveBackendLaunchSpec(
+    context({ env: { AETHER_DEV_PYTHON: pythonExecutable(), [METADATA_ONLY_ENV]: '1', AETHER_APP_DB: join(campaign.root, 'storage', 'tasks.sqlite3') } }),
+  );
+  const client = clientFor(spec);
+  const companion = companionFor(campaign.workspace);
+  const outsider = mkdtempSync(join(tmpdir(), 'aether-outsider-'));
+  try {
+    await client.start();
+    await client.liveRegisterProject(campaign.workspace, 'campaign');
+    const pairing = (await client.codingCreatePairing()) as { pairingCode: string };
+    await companion.rpc.connect(pairing.pairingCode);
+    await companion.rpc.request('coding.editor.notify', {
+      event: 'workspace_context',
+      evidence: companion.evidence(pathToFileURL(campaign.file).href, 'synthetic'),
+    });
+    const listings = (await client.codingContextSessions()) as { sessions: Array<Record<string, unknown>> };
+    const session = listings.sessions[0]!;
+    const scope = {
+      sessionId: String(session.sessionId),
+      observationId: String(session.observationId),
+      observationRevision: Number(session.observationRevision),
+      observationDigest: String(session.observationDigest),
+    };
+
+    // Source disclosure: refused BEFORE evidence acquisition, so the error is
+    // the metadata-only refusal rather than a grant that simply never happens.
+    const source = (await client.codingAuthorizeContext({ ...scope, includeSource: true, includeDiagnostics: false })) as Record<string, unknown>;
+    assert.equal(source.reason, 'metadata_only_launch_refused', `source disclosure not refused: ${JSON.stringify(source)}`);
+
+    // Diagnostics disclosure: independently refused.
+    const diagnostics = (await client.codingAuthorizeContext({ ...scope, includeSource: false, includeDiagnostics: true })) as Record<string, unknown>;
+    assert.equal(diagnostics.reason, 'metadata_only_launch_refused', `diagnostics disclosure not refused: ${JSON.stringify(diagnostics)}`);
+
+    // Both flags together.
+    const both = (await client.codingAuthorizeContext({ ...scope, includeSource: true, includeDiagnostics: true })) as Record<string, unknown>;
+    assert.equal(both.reason, 'metadata_only_launch_refused');
+
+    // An unrelated host directory, even a real one.
+    const unrelated = (await client.liveRegisterProject(outsider, 'host')) as Record<string, unknown>;
+    assert.equal(unrelated.reason, 'metadata_only_launch_refused', `unrelated root registered: ${JSON.stringify(unrelated)}`);
+
+    // A sibling of the synthetic workspace inside the campaign, same refusal.
+    mkdirSync(join(campaign.root, 'project', 'other'), { recursive: true });
+    const sibling = (await client.liveRegisterProject(join(campaign.root, 'project', 'other'), 'sibling')) as Record<string, unknown>;
+    assert.equal(sibling.reason, 'metadata_only_launch_refused', `sibling root registered: ${JSON.stringify(sibling)}`);
+
+    // Proposal generation: no model may be started. `codingStartProposal` is
+    // the primitive so the assertion is about the backend's refusal rather
+    // than about a response-shape mismatch in the convenience wrapper.
+    const startProposal = (client as unknown as {
+      codingStartProposal(scope: Record<string, unknown>): Promise<unknown>;
+    }).codingStartProposal({ goal: 'synthetic goal', ...scope });
+    let proposalRefused = false;
+    let proposalDetail = '';
+    try {
+      const outcome = (await startProposal) as Record<string, unknown>;
+      proposalDetail = JSON.stringify(outcome);
+      proposalRefused =
+        outcome.reason === 'metadata_only_launch_refused' || outcome.status === 'unavailable';
+    } catch (error) {
+      proposalDetail = (error as Error).message;
+      proposalRefused = /metadata_only_launch_refused/.test(proposalDetail);
+    }
+    assert.ok(proposalRefused, `proposal was not refused: ${proposalDetail}`);
+  } finally {
+    await client.stop();
+    rmSync(campaign.root, { recursive: true, force: true });
+    rmSync(outsider, { recursive: true, force: true });
   }
 });

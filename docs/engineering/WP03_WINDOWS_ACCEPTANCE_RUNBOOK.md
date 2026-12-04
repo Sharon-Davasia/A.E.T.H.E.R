@@ -13,6 +13,67 @@ retained as the historical specification of the five campaigns.
 
 ---
 
+## 0a. Build-only re-run (no campaign, no launch)
+
+Use this when you need to know whether the candidate **builds and packages on
+Windows** and nothing more. It answers one question - do the dependency,
+typecheck, test and packaging steps succeed on the owner host - and it
+deliberately produces **no** acceptance evidence.
+
+The distinction matters because a build-only run is cheap enough to repeat per
+candidate, whereas a campaign is not, and the two are easy to conflate. A green
+build-only run is **not** a campaign result, **not** a syntax result and **not**
+authorization. It does create a campaign root (the scripts require a real
+layout) and it does package the VSIX, but it does not install it, launch the
+app, or touch the metadata-only workspace.
+
+```powershell
+Set-Location <repo>\tools\windows
+
+# The build-only root must be a *real* metadata-only campaign layout: the
+# scripts refuse a bare directory, because Get-CampaignLayout requires the
+# marker name and an existing project/ + storage/ pair. So create one, then
+# never launch from it.
+.\New-CampaignRoot.ps1 -Parent D:\aether-buildonly -Label buildonly
+# -> prints the root but does NOT return it as an object; copy the path by
+#    hand into $root. Do not capture the script's output: it is decorated
+#    console text, and assigning it silently gives you a string array.
+$root = 'D:\aether-buildonly\AETHER-Phase2-MetadataOnly-buildonly-<timestamp>'  # <- paste
+
+# Stage 1 identity + toolchain, Stage 2 build, Stages 3-4 packaging.
+.\Prepare-Candidate.ps1 -CandidateCommit <40-hex sha> -CampaignRoot $root
+
+# Then read, and compare against what you reviewed:
+Get-Content (Join-Path $root 'evidence\artifacts.json')
+```
+
+Then **stop**. Do not run `Start-IsolatedSession.ps1`, `Stop-IsolatedSession.ps1`
+or `Invoke-MetadataOnlyCampaign.ps1`; those are campaign stages and their output
+would be misread as acceptance evidence. Delete the build-only root afterwards
+so it can never be adopted as a campaign:
+
+```powershell
+Remove-Item -LiteralPath $root -Recurse -Force
+```
+
+(The scripts refuse to reuse a root, so leaving it behind cannot silently
+contaminate a later campaign - but a stale root is still confusing evidence.)
+
+What a build-only run does and does not establish:
+
+| | |
+| --- | --- |
+| Establishes | The candidate's dependency install, typecheck, unit tests and packaging succeed on the owner's Windows host and toolchain |
+| Does **not** establish | Syntax validity of the PowerShell scripts - that is `Test-ScriptSyntax.ps1`, separate and mandatory per candidate |
+| Does **not** establish | Anything about isolation, launch, storage separation, the sustained-session check or the channel endpoint |
+| Does **not** establish | Any acceptance claim; `WP03_STATUS.md` stays "not accepted" either way |
+
+If the build fails, stop and report the failing stage identity from
+`artifacts.json`. A build-only failure is still useful evidence; a build-only
+success is not acceptance.
+
+---
+
 ## 0. Scope and hard limits
 
 In scope: launching the **reviewed candidate** with an **isolated profile**,
@@ -100,13 +161,24 @@ which the backend would have refused — the campaign could not have run.
 | 2 | `Prepare-Candidate.ps1` | reproducible build outputs |
 | 3 | `Prepare-Candidate.ps1` | private VSIX + canonical archive + inventory |
 | 4 | `Prepare-Candidate.ps1` | `evidence\artifacts.json` identity record |
-| 5 | `Start-IsolatedSession.ps1` | isolation refusal checks, layout, launch-time storage baseline |
+| 5 | `Start-IsolatedSession.ps1` | isolation refusal checks, layout, launch-time storage baseline, profile/database separation |
 | 6 | `Start-IsolatedSession.ps1` | isolated launch + `evidence\session.json` |
+| 6a | `Start-IsolatedSession.ps1` | **sustained-session check** - process survives every sample in the window, and a real WebSocket upgrade reaches the channel endpoint |
 | 7 | `Stop-IsolatedSession.ps1` | graceful shutdown |
 | 8 | `Stop-IsolatedSession.ps1` | listener + process cleanup verdict |
 
 `Invoke-MetadataOnlyCampaign.ps1` runs 0→8 with a mandatory human checkpoint
 between preparation and launch.
+
+Stage 6a is worth reading carefully, because it is the stage most likely to be
+oversold. The sustained check samples the process repeatedly and fails on the
+**first** sample that does not survive; the endpoint check performs a real
+WebSocket 101 handshake against the channel listener. It does **not** prove an
+authenticated request succeeds: the extension channel requires a pairing key
+the launcher does not hold, by design. Treat 6a as "the process stayed up and
+the endpoint answered an upgrade", not as "the session is ready".
+
+For a build-only run with none of stages 5-8, see §0a.
 
 ---
 

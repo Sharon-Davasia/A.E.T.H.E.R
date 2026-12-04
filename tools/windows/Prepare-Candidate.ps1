@@ -162,20 +162,41 @@ Write-Pass 'toolchain matches the locked versions'
 # --------------------------------------------------------------------------
 Write-Banner '3. Dependency integrity'
 
+# Lockfiles that actually exist in this repository, and for the modules that
+# actually have dependencies. There is deliberately NO root package-lock.json:
+# the repository root has no package.json, and an earlier revision of this
+# script required one, so preparation failed on a correct checkout. Inventing a
+# root lockfile to satisfy the check would have replaced a broken check with a
+# meaningless file.
 $lockChecks = @(
-    @{ Path = 'package-lock.json'; Module = 'root' },
-    @{ Path = 'apps\desktop\package-lock.json'; Module = 'desktop' },
-    @{ Path = 'apps\vscode-extension\package-lock.json'; Module = 'vscode-extension' }
+    @{ Path = 'apps\desktop\package-lock.json'; Module = 'desktop (npm)' },
+    @{ Path = 'apps\vscode-extension\package-lock.json'; Module = 'vscode-extension (npm)' },
+    @{ Path = 'backend\uv.lock'; Module = 'backend (uv)' }
 )
 foreach ($lock in $lockChecks) {
     $full = Join-Path $repo $lock.Path
     if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
-        Stop-Campaign -Message "$($lock.Path) is missing; dependencies are not locked" -Code 12
+        Stop-Campaign -Message "$($lock.Path) is missing; $($lock.Module) dependencies are not locked" -Code 12
     }
     $digest = Get-Sha256 -Path $full
-    Write-Observed ("{0,-34} {1}" -f $lock.Path, $digest)
+    Write-Observed ("{0,-40} {1}  ({2})" -f $lock.Path, $digest, $lock.Module)
 }
-Write-Pass 'all lockfiles present and hashed'
+
+# A lockfile that disagrees with its package.json is worse than a missing one:
+# it looks like a lock. `npm ci` enforces this for the two npm modules, but the
+# error would arrive during a build; checking here names the module first.
+foreach ($module in @('apps\desktop', 'apps\vscode-extension')) {
+    $manifest = Join-Path $repo (Join-Path $module 'package.json')
+    $lock = Join-Path $repo (Join-Path $module 'package-lock.json')
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+        Stop-Campaign -Message "$module has a lockfile but no package.json" -Code 12
+    }
+    $lockText = [System.IO.File]::ReadAllText($lock, [System.Text.Encoding]::UTF8)
+    if ($lockText -notmatch '"lockfileVersion"') {
+        Stop-Campaign -Message "$module lockfile has no lockfileVersion; it is not an npm lockfile" -Code 12
+    }
+}
+Write-Pass 'all lockfiles present, hashed and structurally valid'
 
 # npm ci (not install) is the only acceptable mode: it refuses a lockfile
 # that disagrees with package.json instead of quietly rewriting it.

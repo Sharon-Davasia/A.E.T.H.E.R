@@ -74,6 +74,7 @@ from aether.channel.app_storage import (
     open_application_store,
     open_fixture_store,
     validate_metadata_only_launch,
+    validate_metadata_only_request,
 )
 from aether.channel.live_bridge import LiveBridge
 from aether.channel.protocol import canonical
@@ -178,6 +179,21 @@ _LIVE_KINDS = {
     "coding.approval.cancel": ("cancel_coding_approvals", "coding.approval.cancelled"),
     "edit.receipt": ("get_receipt", "edit.receipt"),
 }
+
+
+def _metadata_only_payload_admitted(kind: str, payload: object, campaign_root: Path | None) -> bool:
+    """True when this payload stays inside the metadata-only contract.
+
+    ``campaign_root`` is the validated root from the launch contract, passed in
+    rather than read from a module global: a global would be a second source of
+    truth for which directory this process may touch.
+    """
+
+    try:
+        validate_metadata_only_request(kind, payload, campaign_root=campaign_root)
+    except MetadataOnlyLaunchError:
+        return False
+    return True
 
 
 def _hello(session: str, challenge: str, key: bytes) -> dict[str, object]:
@@ -1617,9 +1633,16 @@ def main(env_override: dict[str, str] | None = None) -> int:
     # So the contract is validated first and refuses any configuration that
     # could grant authority, before storage is opened or a composition built.
     metadata_only = metadata_only_requested(env)
+    metadata_only_root: Path | None = None
     if metadata_only:
         try:
             validate_metadata_only_launch(env)
+            # The validated campaign root, resolved once here so the request
+            # gate compares against the same directory the launch contract
+            # approved rather than re-deriving it per request.
+            from aether.channel.app_storage import metadata_only_campaign_root_for
+
+            metadata_only_root = metadata_only_campaign_root_for(Path(env["AETHER_APP_DB"]))
         except MetadataOnlyLaunchError:
             # Refuse startup outright: no hello, never ready. A campaign that
             # could not be proven metadata-only must not run at all.
@@ -1694,7 +1717,7 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 gesture_key=gesture_key,
                 activation_scope=activation_scope,
             )
-            live_bridge = LiveBridge(composition)
+            live_bridge = LiveBridge(composition, metadata_only=metadata_only_root is not None)
             fixture_gateway: ModelGateway | None = None
             if fixture_project_root is not None and env.get("AETHER_CODING_ACCEPTANCE_MODEL") in {
                 "fixed-answer-fixture-v1",
@@ -1748,6 +1771,16 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 # campaign's whole claim is that it *cannot* mutate; that has
                 # to be true of a peer that asks anyway, or it is a claim
                 # about the caller's good manners.
+                response_kind = "live.error"
+                response_payload = _error_payload("metadata_only_launch_refused")
+            elif metadata_only and not _metadata_only_payload_admitted(
+                kind, payload, metadata_only_root
+            ):
+                # Being on the allowlist is necessary, not sufficient. A
+                # context authorization that asks for the buffer is the same
+                # kind as one that asks for metadata; the difference is in the
+                # payload, so that is where it is decided - before the bridge
+                # can acquire anything.
                 response_kind = "live.error"
                 response_payload = _error_payload("metadata_only_launch_refused")
             elif kind == _PING_KIND:

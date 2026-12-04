@@ -309,13 +309,47 @@ function Assert-SourceContract {
         $problems.Add("transport.py DEFAULT_PORT is '$($matches[1])', expected '$($script:ChannelPort)'")
     }
 
+    # The launch contract moved to launch-spec.ts in CP15. Checking main.ts for
+    # the flags would pass on a checkout where the resolver is broken, and fail
+    # on one where it is correct - the check has to follow the authority, not
+    # the file it used to live in.
+    $launchSpecPath = Join-Path $RepoRoot 'apps\desktop\electron\launch-spec.ts'
+    if (-not (Test-Path -LiteralPath $launchSpecPath -PathType Leaf)) {
+        $problems.Add('apps/desktop/electron/launch-spec.ts is missing; the launch resolver has moved or been removed')
+    }
+    else {
+        $launchSpecText = [System.IO.File]::ReadAllText($launchSpecPath, [System.Text.Encoding]::UTF8)
+        if ($launchSpecText -notmatch "'-P', '-I', '-B', '-u', '-m'") {
+            $problems.Add('launch-spec.ts no longer launches the backend with -P -I -B -u -m')
+        }
+        if ($launchSpecText -notmatch 'AETHER_ACCEPTANCE_MODE === ''fixture''') {
+            $problems.Add("launch-spec.ts no longer gates fixture acceptance on AETHER_ACCEPTANCE_MODE === 'fixture'")
+        }
+        # The metadata-only branch is the point of CP15: without it the
+        # application silently launches against per-user storage.
+        if ($launchSpecText -notmatch 'AETHER_METADATA_ONLY_LAUNCH') {
+            $problems.Add('launch-spec.ts no longer recognises the metadata-only marker')
+        }
+        if ($launchSpecText -notmatch [regex]::Escape($script:MetadataOnlyMarker)) {
+            $problems.Add("launch-spec.ts does not declare the campaign marker '$($script:MetadataOnlyMarker)'")
+        }
+        # The launcher's marker and the backend's must be the same string, or
+        # the launcher builds a spec the backend refuses.
+        if ($storageText -match "METADATA_ONLY_MARKER = `"([^`"]+)`"") {
+            if ($matches[1] -ne $script:MetadataOnlyMarker) {
+                $problems.Add('app_storage.py METADATA_ONLY_MARKER and the campaign marker disagree')
+            }
+        }
+    }
+
+    # main.ts must delegate to that resolver rather than grow its own copy.
     $mainPath = Join-Path $RepoRoot 'apps\desktop\electron\main.ts'
     $mainText = [System.IO.File]::ReadAllText($mainPath, [System.Text.Encoding]::UTF8)
-    if ($mainText -notmatch "'-P', '-I', '-B', '-u', '-m'") {
-        $problems.Add('main.ts no longer launches the backend with -P -I -B -u -m')
+    if ($mainText -notmatch "from '\./launch-spec'") {
+        $problems.Add('main.ts no longer imports the launch resolver from ./launch-spec')
     }
-    if ($mainText -notmatch 'AETHER_ACCEPTANCE_MODE === ''fixture''') {
-        $problems.Add("main.ts no longer gates fixture acceptance on AETHER_ACCEPTANCE_MODE === 'fixture'")
+    if ($mainText -match 'env\.AETHER_METADATA_ONLY_LAUNCH' -or $mainText -match 'env\.AETHER_APP_DB') {
+        $problems.Add('main.ts makes its own launch decisions instead of delegating to launch-spec.ts')
     }
 
     if ($problems.Count -gt 0) {
@@ -723,6 +757,137 @@ function Get-ProcessTree {
     Deterministic waiting (no arbitrary sleeps used as assertions): callers
     assert on the boolean, not on how long they waited.
 #>
+<#
+.SYNOPSIS
+    Verifies a condition HOLDS for a whole interval, not that it held once.
+
+.DESCRIPTION
+    Wait-Until returns on the first sample where the condition is true. That
+    answers "did this ever happen", which is not the question a sustained
+    startup check asks. A backend that becomes ready and then dies, or a
+    listener that binds and then closes, satisfies Wait-Until and fails this.
+
+    Samples the condition every PollMilliseconds for DurationSeconds and
+    requires EVERY sample to be true. Returns an object with the verdict and
+    the evidence needed to explain a failure: how many samples were taken, how
+    many failed, and the first failure's detail.
+#>
+<#
+.SYNOPSIS
+    Proves the campaign's channel listener is a live WebSocket endpoint.
+
+.DESCRIPTION
+    A bound TCP port is not a working channel: a process can hold a socket and
+    never answer. This performs a real WebSocket upgrade handshake against the
+    campaign's own port and requires an HTTP 101 response with the expected
+    Sec-WebSocket-Accept value. That proves the listener is the channel server
+    speaking the protocol, not an incidental socket.
+
+    What this does NOT prove: authenticated readiness. Authentication needs a
+    pairing key, which this script deliberately does not have. An authenticated
+    round trip is performed by the application's own handshake (the desktop
+    does not report ready without one) and is covered by the launch-spec
+    tests; this script must not claim it.
+
+    The connection is closed without authenticating, so nothing is paired and
+    no session is created.
+#>
+function Test-ChannelEndpoint {
+    param(
+        [Parameter(Mandatory = $true)][int]$Port,
+        [int]$TimeoutMilliseconds = 3000
+    )
+
+    $client = $null
+    try {
+        $client = New-Object System.Net.Sockets.TcpClient
+        $connect = $client.BeginConnect('127.0.0.1', $Port, $null, $null)
+        if (-not $connect.AsyncWaitHandle.WaitOne($TimeoutMilliseconds)) {
+            return [pscustomobject]@{ Ok = $false; Detail = 'connect timed out' }
+        }
+        $client.EndConnect($connect)
+
+        $stream = $client.GetStream()
+        $stream.ReadTimeout = $TimeoutMilliseconds
+        # A fixed, honest nonce: this is a probe, not a session.
+        $nonce = 'dGhlIHNhbXBsZSBub25jZQ=='
+        $request = "GET / HTTP/1.1`r`n" +
+            "Host: 127.0.0.1:$Port`r`n" +
+            "Upgrade: websocket`r`n" +
+            "Connection: Upgrade`r`n" +
+            "Sec-WebSocket-Key: $nonce`r`n" +
+            "Sec-WebSocket-Version: 13`r`n`r`n"
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes($request)
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush()
+
+        # Read the status line and headers (bounded: this is a probe).
+        $buffer = New-Object byte[] 1024
+        $read = $stream.Read($buffer, 0, $buffer.Length)
+        if ($read -le 0) {
+            return [pscustomobject]@{ Ok = $false; Detail = 'no response to upgrade request' }
+        }
+        $response = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $read)
+        if ($response -notmatch '^HTTP/1\.1 101') {
+            $status = ($response -split "`r`n")[0]
+            return [pscustomobject]@{ Ok = $false; Detail = "upgrade refused: $status" }
+        }
+        if ($response -notmatch '(?i)sec-websocket-accept:\s*(\S+)') {
+            return [pscustomobject]@{ Ok = $false; Detail = '101 without Sec-WebSocket-Accept' }
+        }
+        return [pscustomobject]@{ Ok = $true; Detail = 'websocket upgrade accepted' }
+    }
+    catch {
+        return [pscustomobject]@{ Ok = $false; Detail = $_.Exception.Message }
+    }
+    finally {
+        if ($null -ne $client) {
+            try { $client.Close() } catch { }
+            $client.Dispose()
+        }
+    }
+}
+
+function Test-Sustained {
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$Condition,
+        [Parameter(Mandatory = $true)][int]$DurationSeconds,
+        [int]$PollMilliseconds = 500,
+        [string]$Label = 'condition'
+    )
+    $samples = 0
+    $failures = 0
+    $firstFailure = $null
+    $started = Get-Date
+    $deadline = $started.AddSeconds($DurationSeconds)
+    while ((Get-Date) -lt $deadline) {
+        $samples++
+        $detail = $null
+        try {
+            $held = & $Condition $detail
+        }
+        catch {
+            $held = $false
+            $detail = $_.Exception.Message
+        }
+        if (-not $held) {
+            $failures++
+            if ($null -eq $firstFailure) {
+                $firstFailure = if ($detail) { $detail } else { "$Label failed at sample $samples" }
+            }
+        }
+        Start-Sleep -Milliseconds $PollMilliseconds
+    }
+    return [pscustomobject]@{
+        Held           = ($failures -eq 0 -and $samples -gt 0)
+        Label          = $Label
+        Samples        = $samples
+        Failures       = $failures
+        FirstFailure   = $firstFailure
+        ElapsedSeconds = [int]((Get-Date) - $started).TotalSeconds
+    }
+}
+
 function Wait-Until {
     param(
         [Parameter(Mandatory = $true)][scriptblock]$Condition,

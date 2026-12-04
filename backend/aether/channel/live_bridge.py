@@ -39,6 +39,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from aether.channel.app_storage import METADATA_ONLY_PROJECT_CAPABILITIES
 from aether.core.composition import CompositionUnavailable, TrustedComposition
 from aether.core.edits.executor import EditDenied, EditOutcome, EditRequest
 from aether.core.edits.receipts import ActionReceiptRecord, ReceiptError
@@ -109,8 +110,17 @@ def _uuid_field(value: object, reason: str = "invalid_request") -> UUID:
 class LiveBridge:
     """Serves the live workflow kinds from the trusted composition."""
 
-    def __init__(self, composition: TrustedComposition) -> None:
+    def __init__(self, composition: TrustedComposition, *, metadata_only: bool = False) -> None:
         self._composition = composition
+        # Under a metadata-only launch the bridge must not hand out a
+        # capability that searches, edits, undoes or inspects a repository,
+        # even to a peer the channel has already admitted: the campaign claims
+        # the process *cannot* mutate, and a registration is where it would
+        # acquire the means. The channel's allowlist decides which operations
+        # may be requested; this decides what they may be granted. The retained
+        # capability set, and why it still contains `fs.read_file`, is
+        # documented at METADATA_ONLY_PROJECT_CAPABILITIES.
+        self._metadata_only = metadata_only
         # Exact proposed bytes, held process-locally like preview narratives:
         # losing them on restart forces a safe re-plan, never a guess.
         self._proposed: dict[tuple[str, int], bytes | dict[str, bytes]] = {}
@@ -225,16 +235,20 @@ class LiveBridge:
             root = self._composition.registry.register_root(
                 alias,
                 path,
-                allowed_capabilities=frozenset(
-                    {
-                        "fs.inspect_file",
-                        "fs.read_file",
-                        "fs.search",
-                        "fs.open_folder",
-                        "fs.apply_approved_edit",
-                        "fs.undo_edit",
-                        "coding.inspect.repository",
-                    }
+                allowed_capabilities=(
+                    METADATA_ONLY_PROJECT_CAPABILITIES
+                    if self._metadata_only
+                    else frozenset(
+                        {
+                            "fs.inspect_file",
+                            "fs.read_file",
+                            "fs.search",
+                            "fs.open_folder",
+                            "fs.apply_approved_edit",
+                            "fs.undo_edit",
+                            "coding.inspect.repository",
+                        }
+                    )
                 ),
             )
             recovery = self._composition.reconcile_after_root_registration(root.root_id)

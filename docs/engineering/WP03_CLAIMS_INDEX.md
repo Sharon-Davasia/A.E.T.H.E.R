@@ -143,6 +143,40 @@ Its rows are pinned by `tests/test_phase2_git_review_surface.py::test_refusals_a
 | The runbook describes the launch that actually exists. | `tests/test_wp03_windows_acceptance_scripts.py::test_runbook_documents_the_metadata_only_contract` |
 | Every exit code a script returns is documented, and every documented code is reachable. | `tests/test_wp03_windows_acceptance_scripts.py::test_runbook_exit_codes_match_the_scripts` |
 
+## Part A4 — admission is not authority (CP16)
+
+| Claim | Evidence |
+| --- | --- |
+| A metadata-only launch refuses source disclosure through the real application client, before evidence is acquired. | `apps/desktop/tests/launch-spec.metadata-only.test.ts::metadata-only refuses disclosure, unrelated registration and proposals` |
+| Diagnostics disclosure is refused independently of source disclosure - neither flag can mask the other. | `tests/test_phase2_metadata_only_launch.py::test_metadata_only_refuses_source_and_diagnostics_disclosure` |
+| Registration is confined to `synthetic-workspace` inside the campaign root by canonical containment, not by name or string prefix. | `tests/test_phase2_metadata_only_launch.py::test_metadata_only_registration_is_confined_to_the_synthetic_workspace` |
+| A metadata-only registration grants no capability that searches, edits, undoes or inspects a repository, while the ordinary bridge still grants the full workflow scope. | `tests/test_phase2_metadata_only_launch.py::test_metadata_only_registration_grants_no_source_or_edit_capability` |
+| The complete observation workflow runs end to end on a metadata-only launch: pair, notify, list, authorize metadata, and reach no disclosure. | `apps/desktop/tests/launch-spec.metadata-only.test.ts::the complete metadata-only observation workflow` |
+| A backend refusal of a coding request surfaces as that refusal, not as a malformed protocol frame. | `apps/desktop/tests/launch-spec.metadata-only.test.ts::metadata-only refuses disclosure, unrelated registration and proposals` |
+
+Note on the capability claim: the granted set retains `fs.read_file`, because the
+shared resource layer authorizes it merely to bind an editor URI to a root. The
+claim is therefore about the operations through which that authorization could
+become a read, all of which are absent from `METADATA_ONLY_ALLOWED_KINDS` - and
+the test asserts both halves.
+
+## Part A5 — the launcher reports what it actually observed (CP16)
+
+| Claim | Evidence |
+| --- | --- |
+| Source contract checks follow the resolver that owns the contract (`launch-spec.ts`) and require `main.ts` to delegate to it. | `tests/test_wp03_windows_acceptance_scripts.py::test_source_contract_inspects_the_real_resolver` |
+| Every path the source contract reads exists at the asserted location. | `tests/test_wp03_windows_acceptance_scripts.py::test_source_contract_targets_exist_at_the_asserted_paths` |
+| Preparation no longer requires a lockfile the repository does not have, and every lock target it does verify exists. | `tests/test_wp03_windows_acceptance_scripts.py::test_prepare_candidate_does_not_require_a_root_lockfile` |
+| The sustained-session check samples every interval, and a trace-back report names the first failure rather than the last exception. | `tests/test_wp03_windows_acceptance_scripts.py::test_startup_is_sustained_and_listener_ownership_is_verified` |
+| Profile and database separation is asserted by canonical containment, not by a substring of the user-data path. | `tests/test_wp03_windows_acceptance_scripts.py::test_containment_is_canonical_not_string_prefix` |
+| The owner's Windows syntax result is recorded verbatim and scoped to the candidate it was produced against. | `tests/test_wp03_windows_acceptance_scripts.py::test_owner_windows_syntax_evidence_is_recorded_verbatim` |
+| No document claims the current scripts were never parsed, and none implies the sandbox produced a Windows result. | `tests/test_wp03_windows_acceptance_scripts.py::test_no_document_claims_windows_scripts_were_never_parsed` |
+
+The channel endpoint probe is **not** claimed as authenticated readiness: it
+performs a WebSocket 101 handshake only, because the extension channel requires
+a pairing key the launcher does not hold. See
+[Not claimed](#not-claimed).
+
 ## Part B3 — no identity, no signal (CP15)
 
 | Claim | Evidence |

@@ -21,22 +21,27 @@ test and fail these.
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import struct
 import subprocess
 import sys
 from pathlib import Path
+from uuid import UUID
 
 import pytest
-from stage4_support import NOW  # noqa: F401  (import parity with sibling suites)
+from stage4_support import NOW  # import parity with sibling suites
 
 from aether.channel.app_storage import (
     FIXTURE_MARKER,
     METADATA_ONLY_ALLOWED_KINDS,
     METADATA_ONLY_MARKER,
+    METADATA_ONLY_PROJECT_CAPABILITIES,
+    METADATA_ONLY_WORKSPACE_NAME,
     MetadataOnlyLaunchError,
     metadata_only_requested,
     validate_metadata_only_launch,
+    validate_metadata_only_request,
 )
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
@@ -449,3 +454,216 @@ def test_clean_exit_after_observation(process: MetadataOnlyProcess) -> None:
     process.request("demo.ping", {"text": "synthetic-only"})
     code = process.close()
     assert code == 0, f"metadata-only service exited {code}"
+
+
+# ---------------------------------------------------------------------------
+# CP16 C: the metadata-only observation contract
+# ---------------------------------------------------------------------------
+#
+# CP14's allow-list named `coding.observation.sync` and
+# `coding.observation.invalidate`, which no dispatch branch implements, and it
+# omitted `coding.context.sessions` / `coding.context.authorize`, which the
+# desktop client actually sends. The campaign could pair and then never
+# observe. These tests pin the real requests and their payload constraints.
+
+
+def _authorize_payload(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "sessionId": "a" * 32,
+        "observationId": "b" * 32,
+        "observationRevision": 1,
+        "observationDigest": "c" * 64,
+        "includeSource": False,
+        "includeDiagnostics": False,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_the_allowlist_names_operations_that_exist() -> None:
+    """An allow-list entry for a nonexistent kind is not permission, it is noise."""
+
+    from aether.channel.service import _LIVE_KINDS
+
+    # Three dispatch regions handle kinds: the live mapping, the coding-pipe
+    # branches, and the proposal-operation block. A kind is real if any of them
+    # implements it.
+    dispatch = set(_LIVE_KINDS)
+    service_source = Path(__file__).parents[1].joinpath("aether/channel/service.py").read_text()
+    coding_kinds = set(re.findall(r'(?:elif|if) kind == "([a-z0-9._]+)"', service_source))
+
+    from aether.channel.service import _PING_KIND
+
+    for kind in METADATA_ONLY_ALLOWED_KINDS:
+        assert kind in dispatch or kind in coding_kinds or kind == _PING_KIND, (
+            f"the allowlist contains {kind}, which no dispatch branch implements"
+        )
+
+    # The phantom kinds must be gone.
+    for phantom in ("coding.observation.sync", "coding.observation.invalidate"):
+        assert phantom not in METADATA_ONLY_ALLOWED_KINDS, (
+            f"{phantom} is not a real request kind; listing it grants nothing"
+        )
+
+    # And the kinds the client really sends must be present.
+    for real in ("coding.context.sessions", "coding.context.authorize"):
+        assert real in METADATA_ONLY_ALLOWED_KINDS
+
+
+def test_metadata_only_context_authorization_permits_metadata() -> None:
+    validate_metadata_only_request(
+        "coding.context.authorize", _authorize_payload(), campaign_root=None
+    )
+
+
+def test_metadata_only_refuses_source_and_diagnostics_disclosure() -> None:
+    """Refused before evidence acquisition, not after collection."""
+
+    # Each flag is asserted INDEPENDENTLY. Grouping {"includeSource": True,
+    # "includeDiagnostics": True} into one case would let a mutation that
+    # permits diagnostics alone still fail the test via the source check, and
+    # the diagnostics guard would never be proven to matter.
+    cases: list[dict[str, object]] = [
+        {"includeSource": True},
+        {"includeDiagnostics": True},
+    ]
+    for overrides in cases:
+        payload = _authorize_payload(**overrides)
+        with pytest.raises(MetadataOnlyLaunchError):
+            validate_metadata_only_request("coding.context.authorize", payload, campaign_root=None)
+
+    # A missing flag is not false: absence must not read as "no source".
+    omitted = _authorize_payload()
+    omitted.pop("includeSource")
+    with pytest.raises(MetadataOnlyLaunchError):
+        validate_metadata_only_request("coding.context.authorize", omitted, campaign_root=None)
+    omitted_diag = _authorize_payload()
+    omitted_diag.pop("includeDiagnostics")
+    with pytest.raises(MetadataOnlyLaunchError):
+        validate_metadata_only_request("coding.context.authorize", omitted_diag, campaign_root=None)
+
+
+def test_metadata_only_registration_is_confined_to_the_synthetic_workspace(
+    tmp_path: Path,
+) -> None:
+    """Arbitrary host workspace registration must not be reachable."""
+
+    root = tmp_path / "AETHER-Phase2-MetadataOnly-confine"
+    workspace = root / "project" / METADATA_ONLY_WORKSPACE_NAME
+    workspace.mkdir(parents=True)
+
+    validate_metadata_only_request(
+        "project.register",
+        {"alias": "synthetic", "path": str(workspace)},
+        campaign_root=root,
+    )
+
+    # A sibling inside the campaign root, but not the synthetic workspace.
+    elsewhere = root / "project" / "other-folder"
+    elsewhere.mkdir()
+    with pytest.raises(MetadataOnlyLaunchError):
+        validate_metadata_only_request(
+            "project.register", {"alias": "x", "path": str(elsewhere)}, campaign_root=root
+        )
+
+    # A perfectly real directory outside the campaign root.
+    outside = tmp_path / "owner-home"
+    outside.mkdir()
+    with pytest.raises(MetadataOnlyLaunchError):
+        validate_metadata_only_request(
+            "project.register", {"alias": "x", "path": str(outside)}, campaign_root=root
+        )
+
+    # A directory OUTSIDE the campaign root that carries the exact expected
+    # name. Only canonical containment can refuse this; a name check alone
+    # would accept it, which is why it is asserted separately.
+    impostor = tmp_path / METADATA_ONLY_WORKSPACE_NAME
+    impostor.mkdir()
+    with pytest.raises(MetadataOnlyLaunchError):
+        validate_metadata_only_request(
+            "project.register", {"alias": "x", "path": str(impostor)}, campaign_root=root
+        )
+
+    # Traversal that lexically stays inside but canonically escapes.
+    traversal = root / "project" / METADATA_ONLY_WORKSPACE_NAME / ".." / ".." / ".." / "owner-home"
+    with pytest.raises(MetadataOnlyLaunchError):
+        validate_metadata_only_request(
+            "project.register", {"alias": "x", "path": str(traversal)}, campaign_root=root
+        )
+
+    # No campaign root designated at all: refuse rather than allow.
+    with pytest.raises(MetadataOnlyLaunchError):
+        validate_metadata_only_request(
+            "project.register", {"alias": "x", "path": str(workspace)}, campaign_root=None
+        )
+
+
+def test_metadata_only_registration_grants_no_source_or_edit_capability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Being admitted by the channel must not mean being granted the means.
+
+    The channel's allowlist decides which operations a peer may request. This
+    asserts the second gate: under a metadata-only launch, registering the
+    synthetic workspace must not hand the root a capability that reads source
+    text or applies an edit. Without this, a peer could ask for
+    ``project.resolve`` + ``fs.read_file`` (both on the allowlist) and read the
+    buffer through a capability the root was never entitled to.
+
+    The ordinary bridge is asserted alongside it, because a constraint that is
+    silently on everywhere would break the shipped workflow and would pass a
+    one-sided test.
+    """
+
+    from stage4_support import open_tests_scoped_ledger, stage4_store
+
+    from aether.channel.live_bridge import LiveBridge
+    from aether.core.composition import TrustedComposition
+
+    store = stage4_store(tmp_path, monkeypatch)
+    ledger = open_tests_scoped_ledger(store)
+    composition = TrustedComposition.build(
+        store=store, gesture_key=b"g" * 32, ledger=ledger, clock=lambda: NOW
+    )
+
+    campaign = tmp_path / "AETHER-Phase2-MetadataOnly-caps"
+    workspace = campaign / "project" / METADATA_ONLY_WORKSPACE_NAME
+    workspace.mkdir(parents=True)
+
+    constrained = LiveBridge(composition, metadata_only=True)
+    registered = constrained.register_project({"alias": "synthetic", "path": str(workspace)})
+    root = composition.registry.root_by_id(UUID(str(registered["rootId"])))
+    assert root.allowed_capabilities == METADATA_ONLY_PROJECT_CAPABILITIES
+
+    # Nothing that searches, edits, undoes or inspects a repository.
+    for forbidden in (
+        "fs.apply_approved_edit",
+        "fs.undo_edit",
+        "fs.search",
+        "coding.inspect.repository",
+    ):
+        assert forbidden not in root.allowed_capabilities, forbidden
+
+    # `fs.read_file` IS expected, because the resource layer authorizes it to
+    # bind an editor URI to a root (coding/workspace.py) - that is identity, not
+    # a read. So the property worth asserting is not the absence of the
+    # capability but the absence of every kind through which it could be
+    # exercised. Asserting absence of the capability instead would look
+    # stricter while actually testing nothing: the flow cannot run without it.
+    for denied_kind in (
+        "coding.sources.authorize",
+        "coding.repository.inspect",
+        "coding.goal.start",
+        "edit.execute",
+    ):
+        assert denied_kind not in METADATA_ONLY_ALLOWED_KINDS, denied_kind
+
+    # The ordinary bridge still registers the full workflow scope, so the
+    # constraint is scoped to the metadata-only launch rather than global.
+    ordinary = LiveBridge(composition)
+    plain_dir = tmp_path / "ordinary-workspace"
+    plain_dir.mkdir()
+    plain = ordinary.register_project({"alias": "plain", "path": str(plain_dir)})
+    plain_root = composition.registry.root_by_id(UUID(str(plain["rootId"])))
+    assert "fs.read_file" in plain_root.allowed_capabilities
+    assert "fs.apply_approved_edit" in plain_root.allowed_capabilities

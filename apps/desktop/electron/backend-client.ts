@@ -458,17 +458,17 @@ export class BackendClient {
   /** User-invoked short-lived bootstrap for the private VS Code companion. */
   async codingCreatePairing(): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.pairing.create', {}, ['coding.pairing']);
+    return this.request(session, 'coding.pairing.create', {}, ['coding.pairing', 'live.error']);
   }
 
   async codingCancelPairing(pairingCode: string): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.pairing.cancel', { pairingCode }, ['coding.pairing.cancelled']);
+    return this.request(session, 'coding.pairing.cancel', { pairingCode }, ['coding.pairing.cancelled', 'live.error']);
   }
 
   async codingContextSessions(): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.context.sessions', {}, ['coding.context.sessions']);
+    return this.request(session, 'coding.context.sessions', {}, ['coding.context.sessions', 'live.error']);
   }
 
   async codingAuthorizeContext(scope: {
@@ -480,7 +480,7 @@ export class BackendClient {
     includeDiagnostics: boolean;
   }): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.context.authorize', scope, ['coding.context.authorized'], {
+    return this.request(session, 'coding.context.authorize', scope, ['coding.context.authorized', 'live.error'], {
       timeoutMs: CODING_CONTEXT_TIMEOUT_MS,
       failSessionOnTimeout: false,
     });
@@ -488,12 +488,12 @@ export class BackendClient {
 
   async codingAuthorizeSources(sessionId: string, resourceIds: readonly string[]): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.sources.authorize', { sessionId, resourceIds }, ['coding.sources.authorized']);
+    return this.request(session, 'coding.sources.authorize', { sessionId, resourceIds }, ['coding.sources.authorized', 'live.error']);
   }
 
   async codingInspectRepository(sessionId: string, rootId: string): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.repository.inspect', { sessionId, rootId }, ['coding.repository.inspected'], {
+    return this.request(session, 'coding.repository.inspect', { sessionId, rootId }, ['coding.repository.inspected', 'live.error'], {
       timeoutMs: 30_000,
       failSessionOnTimeout: false,
     });
@@ -501,7 +501,7 @@ export class BackendClient {
 
   async codingAuthorizeRepository(sessionId: string, inspectionRef: string): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.repository.authorize', { sessionId, inspectionRef }, ['coding.repository.authorized']);
+    return this.request(session, 'coding.repository.authorize', { sessionId, inspectionRef }, ['coding.repository.authorized', 'live.error']);
   }
 
   async codingStartProposal(scope: {
@@ -514,7 +514,7 @@ export class BackendClient {
     repositoryRefs?: readonly string[];
   }): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.goal.start', scope, ['coding.operation.started'], {
+    return this.request(session, 'coding.goal.start', scope, ['coding.operation.started', 'live.error'], {
       timeoutMs: 30_000,
       failSessionOnTimeout: false,
     });
@@ -522,17 +522,17 @@ export class BackendClient {
 
   async codingProposalOperationStatus(sessionId: string, operationId: string): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.operation.status', { sessionId, operationId }, ['coding.operation.status']);
+    return this.request(session, 'coding.operation.status', { sessionId, operationId }, ['coding.operation.status', 'live.error']);
   }
 
   async codingCancelProposalOperation(sessionId: string, operationId: string): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.operation.cancel', { sessionId, operationId }, ['coding.operation.cancelled']);
+    return this.request(session, 'coding.operation.cancel', { sessionId, operationId }, ['coding.operation.cancelled', 'live.error']);
   }
 
   async codingProposalOperationResult(sessionId: string, operationId: string): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.operation.result', { sessionId, operationId }, ['coding.operation.result']);
+    return this.request(session, 'coding.operation.result', { sessionId, operationId }, ['coding.operation.result', 'live.error']);
   }
 
   async codingPropose(

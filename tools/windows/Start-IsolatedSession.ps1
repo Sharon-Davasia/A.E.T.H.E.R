@@ -586,28 +586,116 @@ if (-not (Test-CanonicalContainment -Parent $layout.Root -Child $fixtureDb)) {
 }
 Write-Pass 'the isolated database is canonically inside the campaign root'
 
-# Sustained startup: readiness must HOLD, not merely have been true once.
-$sustained = Wait-Until -TimeoutSeconds 15 -Condition {
-    (-not (Get-Process -Id $process.Id -ErrorAction SilentlyContinue).HasExited) -and
-    (Test-Path -LiteralPath $fixtureDb -PathType Leaf)
-}
-if (-not $sustained) {
-    Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'startup-not-sustained' -Data @{
-        electronPid = $process.Id
+# Sustained startup: the condition must HOLD for the whole window.
+#
+# This previously called Wait-Until, which returns on the first sample where
+# the condition is true - so it answered "did the backend become ready", not
+# "did it stay ready". A backend that became ready and then died passed.
+#
+# It also inferred readiness from the database file plus the process being
+# alive. Neither is readiness: the database exists from the first migration
+# write, and a process can be alive while its channel is dead. The condition
+# below requires the channel endpoint to answer the WebSocket upgrade, so readiness
+# is observed rather than assumed.
+$sustained = Test-Sustained -DurationSeconds 15 -PollMilliseconds 1000 -Label 'sustained channel readiness' -Condition {
+    param($detail)
+    $live = Get-Process -Id $process.Id -ErrorAction SilentlyContinue
+    if ($null -eq $live -or $live.HasExited) {
+        $detail = 'the Electron process exited during the sustained window'
+        return $false
     }
-    Stop-Campaign -Message 'startup did not remain healthy through the sustained window' -Code 24
+    if (-not (Test-Path -LiteralPath $fixtureDb -PathType Leaf)) {
+        $detail = 'the isolated database disappeared during the sustained window'
+        return $false
+    }
+    $owner = @(Get-ListeningPortOwners -Port $script:ChannelPort)
+    if ($owner.Count -eq 0) {
+        $detail = "no listener on channel port $($script:ChannelPort)"
+        return $false
+    }
+    $treeNow = @($process.Id) + @(Get-ProcessTree -RootId $process.Id)
+    $foreignNow = @($owner | Where-Object { $treeNow -notcontains [int]$_ })
+    if ($foreignNow.Count -gt 0) {
+        $detail = "channel port owned by a process outside the campaign: $($foreignNow -join ', ')"
+        return $false
+    }
+    # The listener must SPEAK the protocol, not merely be bound. A completed
+    # WebSocket upgrade proves the channel server is answering.
+    #
+    # This is not authenticated readiness: that needs a pairing key this script
+    # does not hold, and it is proven instead by the application's own
+    # handshake - the desktop does not report ready without one - and by
+    # apps/desktop/tests/launch-spec.metadata-only.test.ts, which spawns the
+    # real backend from the real resolver spec. Claiming authentication here
+    # would be claiming something this script cannot see.
+    $channel = Test-ChannelEndpoint -Port $script:ChannelPort -TimeoutMilliseconds 2000
+    if (-not $channel.Ok) {
+        $detail = "channel endpoint did not answer: $($channel.Detail)"
+        return $false
+    }
+    return $true
 }
-Write-Pass 'startup is sustained and the isolated database is stable'
+if (-not $sustained.Held) {
+    Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'startup-not-sustained' -Data @{
+        electronPid  = $process.Id
+        samples      = $sustained.Samples
+        failures     = $sustained.Failures
+        firstFailure = $sustained.FirstFailure
+        elapsedSec   = $sustained.ElapsedSeconds
+    }
+    Stop-Campaign -Message ("readiness did not hold for $($sustained.Samples) samples " +
+        "($($sustained.Failures) failed; first: $($sustained.FirstFailure))") -Code 24
+}
+Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'sustained' -Data @{
+    samples    = $sustained.Samples
+    failures   = $sustained.Failures
+    elapsedSec = $sustained.ElapsedSeconds
+}
+Write-Pass "channel readiness held for $($sustained.ElapsedSeconds) s across $($sustained.Samples) samples"
 
 # Electron must be using the campaign profile, not the real one.
-$campaignProfile = Join-Path $layout.Electron 'aether'
-if (Test-Path -LiteralPath $campaignProfile) {
-    Write-Pass 'Electron application data is inside the campaign root'
-}
-else {
-    Write-Fail "campaign profile was not materialized at $campaignProfile"
+#
+# This used to require `<electron-user-data>\aether` to exist. With a
+# metadata-only launch the resolver redirects backend storage to the campaign
+# database, so Electron may never materialize that subdirectory - the check
+# demanded an incidental artifact of ordinary storage and would fail a correct
+# launch. The isolation property is about WHERE the profile is, not whether one
+# particular child directory appeared.
+#
+# What is asserted instead:
+#   1. Electron was launched with --user-data-dir pointing at the campaign root
+#      (checked at launch and recorded in the session record);
+#   2. the campaign user-data directory exists and is canonically inside the
+#      campaign root;
+#   3. the ORDINARY profile location is not the campaign's storage - the
+#      campaign database is inside the campaign root, and the real application
+#      database is outside it.
+$campaignProfile = $layout.Electron
+if (-not (Test-Path -LiteralPath $campaignProfile -PathType Container)) {
+    Write-Fail "the campaign Electron profile directory was never created: $campaignProfile"
     Stop-Campaign -Message 'the application did not use the isolated profile; launch is BLOCKED' -Code 24
 }
+if (-not (Test-CanonicalContainment -Parent $layout.Root -Child $campaignProfile)) {
+    Write-Fail "the campaign profile is not canonically inside the campaign root: $campaignProfile"
+    Stop-Campaign -Message 'the Electron profile escaped the campaign root; launch is BLOCKED' -Code 24
+}
+if (-not (Test-CanonicalContainment -Parent $layout.Root -Child $fixtureDb)) {
+    Write-Fail "the campaign database is not canonically inside the campaign root: $fixtureDb"
+    Stop-Campaign -Message 'the backend storage escaped the campaign root; launch is BLOCKED' -Code 24
+}
+# The real application database must be OUTSIDE the campaign, and must not have
+# been created by this launch.
+$ordinaryDb = Join-Path $env:APPDATA 'aether\tasks.sqlite3'
+if ($ordinaryDb -and (Test-CanonicalContainment -Parent $layout.Root -Child $ordinaryDb)) {
+    Write-Fail 'the ordinary application database resolved inside the campaign root'
+    Stop-Campaign -Message 'ordinary storage and campaign storage are not separated' -Code 24
+}
+Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'isolation' -Data @{
+    campaignProfile = $campaignProfile
+    campaignDb      = $fixtureDb
+    ordinaryDb      = if (Test-Path -LiteralPath $ordinaryDb) { $ordinaryDb } else { $null }
+}
+Write-Pass 'Electron profile and backend storage are both canonically inside the campaign root'
 
 # Listener ownership: the port must be held by a process we started.
 #
