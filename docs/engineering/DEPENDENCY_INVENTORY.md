@@ -58,3 +58,25 @@ The master spec states the upstream Qwen checkpoint is Apache-2.0. That is not t
 - Runtime receives a generated API key through its child environment, not command-line arguments; no proxy or HF credentials are inherited.
 - No real model, CUDA binary, cloud provider SDK or personal data is included in the sandbox tests.
 - Automated secret scanner remains pending; manual review only.
+
+## Known advisories (WP03 CP13)
+
+`npm audit` in `apps/desktop` reports **one critical** advisory:
+
+| Package | Severity | Reachable from | Shipped? |
+|---|---|---|---|
+| `cross-spawn` 7.0.6 | critical (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh) | `eslint` 10.15.0 | **No** — development-only |
+
+Both advisories are Windows command/argument injection when spawning batch
+files. The package enters the tree only through the linter, so it is absent
+from the built Electron application: `npm run check` produces
+`dist-electron/` from `tsc` and Vite output, and `cross-spawn` is not a
+runtime dependency of either. It also cannot be reached from AETHER's own
+code path, which never spawns a shell for project content.
+
+This is recorded rather than fixed because `npm audit fix` would rewrite the
+lockfile and change a reviewed dev dependency during an acceptance-blocked
+checkpoint. The correct time to take it is a dependency-review change with its
+own verification run. It is **not** a release blocker, and it is also not
+nothing: a Windows developer running the linter is on an affected version of a
+package whose advisory is specifically about Windows.
