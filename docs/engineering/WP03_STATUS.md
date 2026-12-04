@@ -31,7 +31,7 @@ current state.
 
 | Check | Result |
 | --- | --- |
-| Backend pytest (`tests/`) | **1631 passed, 8 skipped** (~86 s) |
+| Backend pytest (`tests/`) | **1634 passed, 8 skipped** (~86 s) |
 | Ruff (`aether`, `tests`) | **All checks passed** |
 | mypy (`aether`) | **no issues found, 163 source files** |
 | Desktop `npm run check` | **passed** — 185 tests, 184 pass, 1 skip, lint, typecheck, electron build |
@@ -243,10 +243,19 @@ with no record at all.
   was false. The inclusion path now refuses with
   `repository_review_surface_unavailable`. A truncated excerpt plus a digest is
   not full review.
-- **Worker capacity.** `cancellation_unconfirmed` did not count against
-  admission, so an unkillable worker could accumulate behind a limit that
-  reported itself as honoured. The slot is now held until termination is
-  positively confirmed. Pinned by a cancellation-resistant worker regression.
+- **Worker capacity.** Two defects, one of them two layers down.
+  `cancellation_unconfirmed` did not count against proposal admission, so an
+  unkillable *operation* stopped reserving a slot while its computation might
+  still be running. Separately, Git inspection held its one slot with
+  `async with semaphore:` around `asyncio.to_thread` - and leaving that block
+  on cancellation releases the semaphore while the thread and its Git
+  subprocess are still alive. The limit read as honoured with work behind it.
+
+  The slot is now acquired explicitly and released by a done-callback on the
+  inspection future, held in a set so the event loop cannot collect a pending
+  future before its callback runs; the await is shielded, so cancelling the
+  waiter does not touch the thread. Both are pinned by regressions that fail
+  when the old form is restored.
 - **AppContainer canaries.** The negative-access table named `%USERPROFILE%`,
   the real `%APPDATA%` database and `%SystemRoot%\System32\config`. Those are
   exactly the locations a reviewer cannot consent to having probed, and they

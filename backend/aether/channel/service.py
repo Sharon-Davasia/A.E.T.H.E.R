@@ -462,6 +462,9 @@ class _CodingTransportHost:
         ] = {}
         self._proposal_operations: dict[str, _ProposalOperation] = {}
         self._git_inspection_slots = asyncio.Semaphore(1)
+        # Inspections whose thread has not yet finished, held so the event
+        # loop cannot collect a pending future before it releases its slot.
+        self._git_inspections_in_flight: set[asyncio.Future[tuple[Any, Any]]] = set()
         self._bridge.add_session_clear_listener(self._cancel_session_proposals)
         self._bridge.add_observation_change_listener(self._cancel_stale_observation_proposals)
         self._thread.start()
@@ -730,10 +733,29 @@ class _CodingTransportHost:
                 max_output_bytes=12_288,
                 max_entries=100,
             )
-            async with self._git_inspection_slots:
-                status, diff = await asyncio.to_thread(
-                    lambda: (inspector.status(), inspector.diff())
-                )
+            # The semaphore guards a thread and a Git subprocess, not a
+            # coroutine. `async with` releases on the way out of the block,
+            # including when the await is cancelled - at which point the thread
+            # is still running and its subprocess is still alive. Cancelling an
+            # await does not terminate its worker, so the slot is held until
+            # the work itself reports completion.
+            await self._git_inspection_slots.acquire()
+            inspection = asyncio.ensure_future(
+                asyncio.to_thread(lambda: (inspector.status(), inspector.diff()))
+            )
+            # Keep a reference: a pending future that nobody holds can be
+            # collected, and its done-callback would then never run.
+            self._git_inspections_in_flight.add(inspection)
+
+            def _release_slot(task: asyncio.Future[tuple[Any, Any]]) -> None:
+                self._git_inspections_in_flight.discard(task)
+                self._git_inspection_slots.release()
+
+            inspection.add_done_callback(_release_slot)
+            # shield(): cancellation propagates to this caller, not to the
+            # thread. The slot is released by the callback above once the
+            # inspection has actually finished.
+            status, diff = await asyncio.shield(inspection)
             if status.executable_sha256 != diff.executable_sha256:
                 raise EvidenceError(
                     "git_executable_changed", "the Git executable changed during inspection"

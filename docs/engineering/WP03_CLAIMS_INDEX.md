@@ -158,7 +158,9 @@ Its rows are pinned by `tests/test_phase2_git_review_surface.py::test_refusals_a
 | --- | --- |
 | The review module is not wired into production, and that is asserted rather than assumed. | `tests/test_phase2_git_review_surface.py::test_review_module_is_not_wired_into_production` |
 | The desktop refuses repository inclusion and no longer presents a bounded excerpt as review. | `tests/test_phase2_git_review_surface.py::test_desktop_refuses_repository_inclusion_with_an_explicit_reason` |
-| An unconfirmed cancellation keeps its capacity slot. | `tests/test_phase2_proposal_operation_lifecycle.py::test_unconfirmed_cancellation_keeps_the_capacity_slot` |
+| An unconfirmed cancellation keeps its proposal capacity slot. | `tests/test_phase2_proposal_operation_lifecycle.py::test_unconfirmed_cancellation_keeps_the_capacity_slot` |
+| A cancelled Git-inspection await does not release the inspection slot while the thread and its subprocess run. | `tests/test_git_inspection_slot_ownership.py::test_slot_is_released_by_the_worker_not_by_the_await` |
+| The production path uses shield plus a done-callback rather than `async with`. | `tests/test_git_inspection_slot_ownership.py::test_production_path_holds_the_slot_until_the_thread_finishes` |
 | Negative-access probes use synthetic canaries only. | `tests/test_wp03_appcontainer_smoke_readiness.py::test_negative_access_probes_no_real_user_or_system_data` |
 
 ## Windows acceptance harness
@@ -209,7 +211,7 @@ cd backend
 ./.venv/bin/python -m mypy aether
 ```
 
-At the time of writing: **1631 passed, 8 skipped**; ruff clean; mypy clean over
+At the time of writing: **1634 passed, 8 skipped**; ruff clean; mypy clean over
 163 source files, on CPython 3.11.2, Linux. The desktop check (`npm run check`
 in `apps/desktop`) passes 184 of 185 with one pinned-interpreter skip, and the
 six crash-integration scenarios pass against a real backend child. The VS Code
