@@ -150,6 +150,7 @@ _PHASE3_KINDS = {
 
 _LIVE_KINDS = {
     "project.register": ("register_project", "project.registered"),
+    "recovery.status": ("recovery_status", "recovery.status"),
     "project.resolve": ("resolve_resource", "project.resolved"),
     "task.create": ("create_task", "task.created"),
     "task.plan": ("plan_task", "task.preview"),

@@ -22,7 +22,7 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, cast
+from typing import IO
 from urllib.parse import unquote, urlparse
 from uuid import UUID
 
@@ -297,7 +297,7 @@ class RepositoryInspector:
             ) from exc
         # Verify the executable before any repository-dependent subprocess.
         self._verify_identity()
-        repo = cast(Path, authorized.canonical_path)
+        repo = authorized.canonical_path
         if not repo.is_dir():
             raise EvidenceError(
                 "repository_unavailable", "the registered Git root is not a directory"

@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, TypeVar, cast
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from aether.core.contracts.resource import DataClass, Provenance, ResourceKind, ResourceRef
@@ -25,16 +25,24 @@ from aether.core.resources.path_safety import (
     relative_parts,
 )
 
+_F = TypeVar("_F", bound=Callable[..., Any])
 
-def _synchronized(method: Callable[..., Any]) -> Callable[..., Any]:
-    """Serialize registry state transitions across the backend and coding loop."""
+
+def _synchronized(method: _F) -> _F:
+    """Serialize registry state transitions across the backend and coding loop.
+
+    Typed with ``TypeVar`` so the decorated method keeps its exact signature.
+    An untyped wrapper erased every return type to ``Any``, which silently
+    defeated the ``ResolvedResource``/``RegisteredRoot`` contracts at call
+    sites and hid real type errors.
+    """
 
     @wraps(method)
     def wrapped(self: ResourceRegistry, *args: Any, **kwargs: Any) -> Any:
         with self._lock:
             return method(self, *args, **kwargs)
 
-    return wrapped
+    return cast(_F, wrapped)
 
 
 class ResourceRegistryError(ValueError):

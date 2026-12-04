@@ -54,6 +54,7 @@ ReconciliationVerdict = Literal[
     "NOT_APPLIED",
     "NEEDS_REVIEW",
     "INCONSISTENT",
+    "DEFERRED",
 ]
 
 _SCHEMA = (
@@ -75,7 +76,11 @@ _SCHEMA = (
         state TEXT NOT NULL,
         detail TEXT NOT NULL DEFAULT '',
         attempted_at TEXT NOT NULL,
-        resolved_at TEXT
+        resolved_at TEXT,
+        root_id TEXT,
+        root_volume_id TEXT,
+        root_device_id INTEGER,
+        root_file_id INTEGER
     )
     """,
     """
@@ -116,6 +121,10 @@ class MutationIntent:
     state: JournalState
     attempted_at: datetime
     resource_version: str | None = None
+    root_id: UUID | None = None
+    root_volume_id: str | None = None
+    root_device_id: int | None = None
+    root_file_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +157,20 @@ class MutationJournal:
                 connection.execute("PRAGMA journal_mode=WAL")
                 for statement in _SCHEMA:
                     connection.execute(statement)
+                columns = {
+                    str(row["name"])
+                    for row in connection.execute("PRAGMA table_info(mutation_intents)")
+                }
+                for name, sql_type in (
+                    ("root_id", "TEXT"),
+                    ("root_volume_id", "TEXT"),
+                    ("root_device_id", "INTEGER"),
+                    ("root_file_id", "INTEGER"),
+                ):
+                    if name not in columns:
+                        connection.execute(
+                            f"ALTER TABLE mutation_intents ADD COLUMN {name} {sql_type}"
+                        )
         except BaseException:
             # W-A3: deterministic constructor cleanup (see ReceiptStore):
             # a partially constructed journal is owned by no one, so its
@@ -183,6 +206,10 @@ class MutationJournal:
         expected_effect_sha256: str,
         consumption_id: UUID | None = None,
         snapshot_id: UUID | None = None,
+        root_id: UUID | None = None,
+        root_volume_id: str | None = None,
+        root_device_id: int | None = None,
+        root_file_id: int | None = None,
         intent_id: UUID | None = None,
         now: datetime | None = None,
     ) -> MutationIntent:
@@ -209,8 +236,8 @@ class MutationJournal:
                 "INSERT INTO mutation_intents (intent_id, consumption_id, task_id, step_id,"
                 " approval_id, capability_id, resource_id, target_path, resource_version,"
                 " pre_sha256, intended_post_sha256, expected_effect_sha256, snapshot_id,"
-                " state, attempted_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'INTENT_RECORDED',?)",
+                " state, attempted_at, root_id, root_volume_id, root_device_id, root_file_id)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'INTENT_RECORDED',?,?,?,?,?)",
                 (
                     str(identity),
                     str(consumption_id) if consumption_id else None,
@@ -226,6 +253,10 @@ class MutationJournal:
                     expected_effect_sha256,
                     str(snapshot_id) if snapshot_id else None,
                     timestamp,
+                    str(root_id) if root_id else None,
+                    root_volume_id,
+                    root_device_id,
+                    root_file_id,
                 ),
             )
             return self._intent(connection, identity)
@@ -310,6 +341,23 @@ class MutationJournal:
             ).fetchall()
         return tuple(_intent_from_row(row) for row in rows)
 
+    def all_intents(self) -> tuple[MutationIntent, ...]:
+        """Return all durable attempts for authorized deferred revalidation."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM mutation_intents ORDER BY attempted_at, intent_id"
+            ).fetchall()
+        return tuple(_intent_from_row(row) for row in rows)
+
+    def intents_for_task(self, task_id: UUID) -> tuple[MutationIntent, ...]:
+        """Return every durable attempt for one task, including settled rows."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM mutation_intents WHERE task_id = ? ORDER BY attempted_at, intent_id",
+                (str(task_id),),
+            ).fetchall()
+        return tuple(_intent_from_row(row) for row in rows)
+
     def get(self, intent_id: UUID) -> MutationIntent:
         with self._lock:
             row = self._connection.execute(
@@ -360,6 +408,10 @@ def _intent_from_row(row: sqlite3.Row) -> MutationIntent:
         state=state,  # type: ignore[arg-type]
         attempted_at=datetime.fromisoformat(str(row["attempted_at"])),
         resource_version=str(row["resource_version"]),
+        root_id=UUID(row["root_id"]) if row["root_id"] else None,
+        root_volume_id=str(row["root_volume_id"]) if row["root_volume_id"] else None,
+        root_device_id=int(row["root_device_id"]) if row["root_device_id"] is not None else None,
+        root_file_id=int(row["root_file_id"]) if row["root_file_id"] is not None else None,
     )
 
 

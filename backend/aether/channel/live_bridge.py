@@ -237,8 +237,60 @@ class LiveBridge:
                     }
                 ),
             )
-            return {"rootId": str(root.root_id), "alias": root.alias}
+            recovery = self._composition.reconcile_after_root_registration(root.root_id)
+            return {
+                "rootId": str(root.root_id),
+                "alias": root.alias,
+                "deferredRecovery": recovery,
+            }
 
+        return self._guarded(run)
+
+    def recovery_status(self, payload: object) -> dict[str, object]:
+        """Return metadata-only recovery state without touching target paths."""
+        def run() -> dict[str, object]:
+            if payload != {}:
+                raise _Refused("invalid_request")
+            composition = self._composition
+            report = composition.startup_reconciliation
+            intents = {
+                intent.intent_id: intent
+                for intent in composition.journal.open_intents()
+            } if composition.journal is not None else {}
+            pending = {
+                str(item.consumption_id): item
+                for item in composition.consumption.pending()
+            } if composition.consumption is not None else {}
+            results: list[dict[str, str]] = []
+            if report is not None:
+                for item in report.needs_review:
+                    task_id = None
+                    if item.intent_id in intents:
+                        task_id = intents[item.intent_id].task_id
+                    elif item.consumption_id is not None:
+                        task_id = getattr(pending.get(str(item.consumption_id)), "task_id", None)
+                    if task_id is not None:
+                        result = {
+                            "taskId": str(task_id),
+                            "status": "recovery_required",
+                            "reasonCode": item.reason_code,
+                        }
+                        if item.intent_id is not None:
+                            result["intentId"] = str(item.intent_id)
+                        results.append(result)
+            represented = {item["taskId"] for item in results}
+            for task_id, _prior_state in composition.store.recovered_task_origins():
+                if str(task_id) not in represented:
+                    results.append({
+                        "taskId": str(task_id),
+                        "status": "recovery_required",
+                        "reasonCode": "recovery_authorization_deferred",
+                    })
+            return {
+                "correlationId": str(uuid4()),
+                "status": "recovery_required" if composition.reconciliation_failed or results else "ready",
+                "results": results,
+            }
         return self._guarded(run)
 
     def resolve_resource(self, payload: object) -> dict[str, object]:

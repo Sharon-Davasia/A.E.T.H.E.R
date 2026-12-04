@@ -34,8 +34,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import os
-import stat
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -52,9 +50,14 @@ from aether.core.contracts.approval import (
 )
 from aether.core.contracts.receipt import RecoveryClass
 from aether.core.edits.executor import EditExecutor
-from aether.core.edits.journal import MutationJournal
-from aether.core.edits.receipts import ReceiptStore
-from aether.core.edits.reconcile import MutationReconciler, ReconciliationReport
+from aether.core.edits.journal import MutationIntent, MutationJournal
+from aether.core.edits.receipts import ActionReceiptRecord, ReceiptStore
+from aether.core.edits.reconcile import (
+    MutationReconciler,
+    ReconciliationReport,
+    RecoveryAuthorizationDeferred,
+    read_bounded_recovery_target,
+)
 from aether.core.fs.executor import FilesystemExecutor
 from aether.core.fs.session import CapabilitySession
 from aether.core.grants.attestation import AuthorizationAttestation
@@ -87,7 +90,11 @@ from aether.core.planning.production_verifier import ProductionAttestationVerifi
 from aether.core.policy.broker import PolicyBroker
 from aether.core.policy.capabilities import CapabilityRegistry
 from aether.core.resources.path_safety import PathSafetyError, reject_reparse_components
-from aether.core.resources.registry import ResourceRegistry, ResourceRegistryError
+from aether.core.resources.registry import (
+    ResolvedResource,
+    ResourceRegistry,
+    ResourceRegistryError,
+)
 from aether.core.vault.undo_vault import UndoVault
 
 GESTURE_AUTHORITY_ID = "electron-main-gesture"
@@ -147,43 +154,60 @@ class CapabilityState:
 
 
 class _RegistryResourceResolver:
-    """Reconciler resource lookup backed by the authoritative registry."""
+    """Resolve historical target assertions only under a current explicit root."""
 
     def __init__(self, registry: ResourceRegistry) -> None:
         self._registry = registry
 
     def path_for(self, resource_id: str) -> Path:
-        return cast(Path, self._registry.resource_by_id(resource_id).canonical_path)
+        return self._registry.resource_by_id(resource_id).canonical_path
 
-
-def _read_recovery_target(path: Path) -> bytes:
-    """Read one bounded regular file at the journaled path without following links."""
-    max_bytes = 4 * 1024 * 1024
-    reject_reparse_components(path)
-    before = path.lstat()
-    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > max_bytes:
-        raise OSError("recovery target type or size is outside policy")
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(path, flags)
-    try:
-        opened = os.fstat(descriptor)
-        identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
-        if identity != (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns):
-            raise OSError("recovery target changed before open")
-        with os.fdopen(descriptor, "rb", closefd=False) as stream:
-            data = stream.read(max_bytes + 1)
-        after = os.fstat(descriptor)
-        final_path = path.lstat()
+    def resolve_intent(self, intent: MutationIntent) -> ResolvedResource:
+        """Revalidate the exact resource and historical root identity, no reads."""
         if (
-            len(data) > max_bytes
-            or identity != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
-            or identity != (final_path.st_dev, final_path.st_ino, final_path.st_size, final_path.st_mtime_ns)
+            intent.target_path is None
+            or intent.root_id is None
+            or intent.root_volume_id is None
+            or intent.root_device_id is None
+            or intent.root_file_id is None
         ):
-            raise OSError("recovery target changed during read")
-        reject_reparse_components(path)
-        return data
-    finally:
-        os.close(descriptor)
+            raise RecoveryAuthorizationDeferred(
+                "protected historical root identity is unavailable"
+            )
+        try:
+            root = self._registry.root_by_id(intent.root_id)
+        except ResourceRegistryError as exc:
+            raise RecoveryAuthorizationDeferred("the historical root is not currently registered") from exc
+        if "fs.read_file" not in root.allowed_capabilities:
+            raise RecoveryAuthorizationDeferred("the registered root does not authorize recovery reads")
+        if (
+            root.volume.volume_id != intent.root_volume_id
+            or root.device_id != intent.root_device_id
+            or root.file_id != intent.root_file_id
+        ):
+            raise RecoveryAuthorizationDeferred("the registered root identity differs from protected evidence")
+        asserted_path = Path(intent.target_path)
+        if not asserted_path.is_absolute():
+            raise RecoveryAuthorizationDeferred("the historical target assertion is not absolute")
+        try:
+            relative = asserted_path.relative_to(root.canonical_root).as_posix()
+            resolved = self._registry.resolve(root.root_id, relative)
+        except (OSError, ValueError, ResourceRegistryError) as exc:
+            raise RecoveryAuthorizationDeferred("the historical target is outside the authorized root") from exc
+        if (
+            resolved.ref.resource_id != intent.resource_id
+            or resolved.canonical_path != asserted_path
+            or resolved.device_id != root.device_id
+        ):
+            raise RecoveryAuthorizationDeferred("the exact historical resource identity did not re-resolve")
+        return resolved
+
+    def read_target(self, intent: MutationIntent) -> bytes:
+        resolved = self.resolve_intent(intent)
+        try:
+            return read_bounded_recovery_target(resolved.canonical_path)
+        except (OSError, PathSafetyError) as exc:
+            raise OSError("authorized recovery target could not be safely read") from exc
 
 
 class TrustedComposition:
@@ -248,6 +272,319 @@ class TrustedComposition:
         self._pending_gesture: SignedGesture | None = None
         self._gesture_lock = threading.Lock()
         self._closed = False
+        self._recovery_lock = threading.RLock()
+
+    def _recovery_resolver(self) -> _RegistryResourceResolver:
+        return _RegistryResourceResolver(self.registry)
+
+    def _verified_recovery_receipt(
+        self, intent: MutationIntent
+    ) -> tuple[ActionReceiptRecord | None, str]:
+        """Prove one exact receipt against all protected and current facts."""
+        if (
+            self.journal is None
+            or self.receipts is None
+            or self.consumption is None
+            or self.vault is None
+            or intent.consumption_id is None
+            or intent.snapshot_id is None
+        ):
+            return None, "recovery_evidence_unavailable"
+        try:
+            task = self.store.get_task(intent.task_id)
+            revision = int(task.plan_revision)
+            plan = self.store.get_plan(intent.task_id, revision)
+            if plan.plan_hash != task.plan_hash:
+                return None, "recovery_plan_hash_mismatch"
+            matches = [step for step in plan.steps if step.step_id == intent.step_id]
+            if len(matches) != 1:
+                return None, "recovery_step_identity_ambiguous"
+            step = matches[0]
+            if (
+                step.capability_id != intent.capability_id
+                or step.capability_id != "fs.apply_approved_edit"
+                or str(step.arguments.get("approval_id")) != str(intent.approval_id)
+                or step.arguments.get("expected_sha256") != intent.resource_version
+                or intent.resource_version != intent.pre_sha256
+                or len(step.resources) != 1
+                or step.resources[0].resource_id != intent.resource_id
+                or step.expected_effect.get("approved_result_digest")
+                != intent.intended_post_sha256
+            ):
+                return None, "recovery_plan_identity_mismatch"
+            arguments_hash, effect_hash = operation_hashes(step)
+            if intent.expected_effect_sha256 != effect_hash:
+                return None, "recovery_effect_hash_mismatch"
+
+            receipts = self.receipts.for_task(str(intent.task_id))
+            related = [
+                record
+                for record in receipts
+                if record.step_id == str(intent.step_id)
+                or record.detail.get("mutation_intent_id") == str(intent.intent_id)
+                or record.detail.get("consumption_id") == str(intent.consumption_id)
+            ]
+            if len(related) != 1:
+                return None, "recovery_receipt_missing_or_ambiguous"
+            receipt = related[0]
+            receipt_checks = (
+                ("id", bool(str(receipt.receipt_id))),
+                ("task", receipt.task_id == str(intent.task_id)),
+                ("verified", receipt.status == "SUCCEEDED" and receipt.verified_at is not None),
+                ("step", receipt.step_id == str(intent.step_id)),
+                ("approval", receipt.approval_id == str(intent.approval_id)),
+                ("capability", receipt.capability_id == intent.capability_id),
+                ("resource", receipt.resource_id == intent.resource_id),
+                ("path", intent.target_path is not None and receipt.attempted_path == Path(intent.target_path).name),
+                ("pre_hash", receipt.pre_sha256 == intent.pre_sha256),
+                ("post_hash", receipt.post_sha256 == intent.intended_post_sha256),
+                ("snapshot", receipt.snapshot_id == str(intent.snapshot_id)),
+                ("intent", receipt.detail.get("mutation_intent_id") == str(intent.intent_id)),
+                ("consumption", receipt.detail.get("consumption_id") == str(intent.consumption_id)),
+                ("plan_revision", receipt.detail.get("plan_revision") == revision),
+                ("plan_hash", receipt.detail.get("plan_hash") == task.plan_hash),
+                ("approved_post", receipt.detail.get("approved_post_sha256") == intent.intended_post_sha256),
+                ("arguments_hash", receipt.detail.get("approved_arguments_sha256") == arguments_hash),
+                ("effect_hash", receipt.detail.get("approved_effect_sha256") == effect_hash),
+            )
+            for field, matches_identity in receipt_checks:
+                if not matches_identity:
+                    return None, f"recovery_receipt_{field}_mismatch"
+
+            spent = self.consumption.authoritative_consumption(intent.consumption_id)
+            if (
+                spent is None
+                or str(getattr(spent, "consumption_id", "")) != str(intent.consumption_id)
+                or str(getattr(spent, "approval_id", "")) != str(intent.approval_id)
+                or str(getattr(spent, "task_id", "")) != str(intent.task_id)
+                or getattr(spent, "plan_revision", None) != revision
+                or getattr(spent, "plan_hash", None) != task.plan_hash
+                or str(getattr(spent, "step_id", "")) != str(intent.step_id)
+                or getattr(spent, "capability_id", None) != intent.capability_id
+                or getattr(spent, "arguments_sha256", None) != arguments_hash
+                or getattr(spent, "expected_effect_sha256", None) != effect_hash
+            ):
+                return None, "recovery_authoritative_consumption_mismatch"
+            local = self.consumption.get_consumption(intent.consumption_id)
+            if (
+                local is None
+                or str(local.consumption_id) != str(intent.consumption_id)
+                or str(local.approval_id) != str(intent.approval_id)
+                or local.state not in {"PENDING", "SUCCEEDED"}
+            ):
+                return None, "recovery_local_consumption_mismatch"
+            pre_image = self.vault.get(intent.snapshot_id)
+            if hashlib.sha256(pre_image).hexdigest() != intent.pre_sha256:
+                return None, "recovery_snapshot_hash_mismatch"
+            observed = self._recovery_resolver().read_target(intent)
+            if hashlib.sha256(observed).hexdigest() != intent.intended_post_sha256:
+                return None, "recovery_observed_post_image_mismatch"
+            return receipt, "recovery_verified"
+        except RecoveryAuthorizationDeferred:
+            return None, "recovery_authorization_deferred"
+        except Exception:
+            return None, "recovery_evidence_unavailable"
+
+    def reconcile_after_root_registration(self, root_id: UUID) -> dict[str, object]:
+        """Run root-dependent recovery only after authenticated registration."""
+        correlation_id = str(uuid4())
+        with self._recovery_lock:
+            try:
+                root = self.registry.root_by_id(root_id)
+            except ResourceRegistryError:
+                return {
+                    "correlationId": correlation_id,
+                    "rootId": str(root_id),
+                    "status": "recovery_required",
+                    "results": [],
+                }
+            if "fs.read_file" not in root.allowed_capabilities:
+                return {
+                    "correlationId": correlation_id,
+                    "rootId": str(root_id),
+                    "status": "recovery_required",
+                    "results": [],
+                }
+            outcomes: list[dict[str, str]] = []
+            if self.journal is not None and self.consumption is not None:
+                for intent in self.journal.all_intents():
+                    if intent.root_id != root_id:
+                        continue
+                    if intent.state not in {"INTENT_RECORDED", "REPLACED_UNVERIFIED", "VERIFIED"}:
+                        continue
+                    receipt, reason = self._verified_recovery_receipt(intent)
+                    if receipt is not None and intent.state in {
+                        "INTENT_RECORDED",
+                        "REPLACED_UNVERIFIED",
+                    }:
+                        try:
+                            local = self.consumption.get_consumption(intent.consumption_id)  # type: ignore[arg-type]
+                            if local is not None and local.state == "PENDING":
+                                self.consumption.resolve(
+                                    intent.consumption_id,  # type: ignore[arg-type]
+                                    state="SUCCEEDED",
+                                    detail="authorized deferred recovery matched exact durable evidence",
+                                )
+                            self.journal.resolve(
+                                intent.intent_id,
+                                state="VERIFIED",
+                                detail="authorized deferred recovery matched exact durable evidence",
+                            )
+                            reason = "recovery_settled"
+                        except Exception:
+                            reason = "recovery_settlement_interrupted"
+                    outcomes.append(
+                        {
+                            "taskId": str(intent.task_id),
+                            "intentId": str(intent.intent_id),
+                            "status": "verified" if reason in {"recovery_verified", "recovery_settled"} else "recovery_required",
+                            "reasonCode": reason,
+                        }
+                    )
+            self._refresh_recovery_state()
+            self._promote_verified_recovered_tasks()
+            # Promotion changes the task state; the report and gate must be
+            # rebuilt from the post-promotion durable facts, not startup cache.
+            self._refresh_recovery_state()
+            # A task is resolved only when *every* recovery record that names it
+            # is settled. One verified intent must never mask an unresolved
+            # pending consumption or open intent on the same task.
+            unresolved_after = {str(task_id) for task_id in self.unresolved_task_ids}
+            for result in outcomes:
+                if result["taskId"] in unresolved_after and result["status"] == "verified":
+                    result["status"] = "recovery_required"
+                    result["reasonCode"] = "recovery_task_unresolved"
+            for task_id in sorted(unresolved_after, key=str):
+                if not any(
+                    item["taskId"] == task_id and item["status"] != "verified"
+                    for item in outcomes
+                ):
+                    outcomes.append({
+                        "taskId": task_id,
+                        "status": "recovery_required",
+                        "reasonCode": "recovery_required",
+                    })
+            unresolved_for_root = [
+                result for result in outcomes if result["status"] != "verified"
+            ]
+            return {
+                "correlationId": correlation_id,
+                "rootId": str(root_id),
+                "status": "ready" if not unresolved_for_root else "recovery_required",
+                "results": outcomes,
+            }
+
+    def _refresh_recovery_state(self) -> None:
+        journal, receipts, consumption, vault = (
+            self.journal,
+            self.receipts,
+            self.consumption,
+            self.vault,
+        )
+        if journal is None or receipts is None or consumption is None or vault is None:
+            self.startup_reconciliation = None
+            self.unresolved_task_ids = frozenset()
+            self.reconciliation_failed = False
+            return
+        try:
+            report = MutationReconciler(
+                journal=journal,
+                receipts=receipts,
+                consumption=consumption,
+                snapshots=vault,
+                resources=self._recovery_resolver(),
+            ).reconcile()
+            intents = {intent.intent_id: intent for intent in journal.open_intents()}
+            pending = {str(item.consumption_id): item for item in consumption.pending()}
+            unresolved: set[UUID] = set()
+            for item in report.needs_review:
+                if item.intent_id in intents:
+                    unresolved.add(intents[item.intent_id].task_id)
+                if item.consumption_id is not None:
+                    local = pending.get(str(item.consumption_id))
+                    task_id = getattr(local, "task_id", None)
+                    if task_id is not None:
+                        unresolved.add(UUID(str(task_id)))
+            unresolved.update(
+                task_id for task_id, _prior_state in self.store.recovered_task_origins()
+            )
+            for receipt in receipts.unresolved():
+                with contextlib.suppress(ValueError):
+                    unresolved.add(UUID(receipt.task_id))
+            self.startup_reconciliation = report
+            self.unresolved_task_ids = frozenset(unresolved)
+            self.reconciliation_failed = False
+        except Exception:
+            self.reconciliation_failed = True
+
+    def _promote_verified_recovered_tasks(self) -> None:
+        if self.journal is None or self.receipts is None or self.reconciliation_failed:
+            return
+        for task_id, prior_state in self.store.recovered_task_origins():
+            if prior_state is not PersistentTaskState.POSTCHECK:
+                continue
+            try:
+                if self.consumption is None or any(
+                    getattr(item, "task_id", None) == task_id
+                    for item in self.consumption.pending()
+                ):
+                    continue
+                if any(intent.task_id == task_id for intent in self.journal.open_intents()):
+                    continue
+                if any(record.task_id == str(task_id) for record in self.receipts.unresolved()):
+                    continue
+                task = self.store.get_task(task_id)
+                plan = self.store.get_plan(task_id, int(task.plan_revision))
+                if not plan.steps:
+                    continue
+                successful: list[ActionReceiptRecord] = []
+                for step in plan.steps:
+                    references = [item for item in step.resources]
+                    if len(references) != 1 or step.capability_id != "fs.apply_approved_edit":
+                        continue
+                    attempts = [
+                        intent
+                        for intent in self.journal.intents_for_task(task_id)
+                        if intent.step_id == step.step_id and intent.state == "VERIFIED"
+                    ]
+                    if len(attempts) != 1:
+                        continue
+                    receipt, reason = self._verified_recovery_receipt(attempts[0])
+                    if receipt is None or reason != "recovery_verified":
+                        continue
+                    successful.append(receipt)
+                if not successful:
+                    continue
+                if len(successful) == len(plan.steps):
+                    target = PersistentTaskState.COMPLETED
+                elif len(successful) < len(plan.steps):
+                    target = PersistentTaskState.PARTIALLY_COMPLETED
+                else:
+                    continue
+                receipt = sorted(successful, key=lambda item: (item.created_at, item.receipt_id.hex))[-1]
+                if receipt.approval_id is None:
+                    continue
+                self.store.advance_execution_state(
+                    task_id,
+                    target,
+                    evidence=ExecutionEvidence(
+                        approval_id=UUID(receipt.approval_id),
+                        receipt_id=receipt.receipt_id,
+                    ),
+                )
+                if target is PersistentTaskState.PARTIALLY_COMPLETED and self.ledger is not None:
+                    for step in plan.steps:
+                        raw = step.arguments.get("approval_id")
+                        if not isinstance(raw, str):
+                            continue
+                        try:
+                            status = self.ledger.status(UUID(raw))
+                            if status.uses_remaining > 0:
+                                self.ledger.revoke(UUID(raw), reason_code="SCOPE_INVALIDATED")
+                        except GrantNotFoundError:
+                            continue
+            except Exception:
+                continue
 
     # ------------------------------------------------------------------
     # Construction
@@ -420,126 +757,9 @@ class TrustedComposition:
                 # forcing that replanning; reconciliation failure blocks
                 # every mutation rather than guessing.
                 try:
-                    # Close only the precise crash window where the executor
-                    # durably wrote a verified receipt but died before resolving
-                    # the matching consumption projection/journal intent. Every
-                    # identity below is cross-checked against the immutable plan,
-                    # authoritative grant spend, intent, snapshot and current
-                    # post-image; a receipt row alone is never sufficient.
-                    for intent in journal.open_intents():
-                        if intent.consumption_id is None or intent.target_path is None:
-                            continue
-                        try:
-                            task = store.get_task(intent.task_id)
-                            plan = store.get_plan(intent.task_id, int(task.plan_revision))
-                            if plan.plan_hash != task.plan_hash:
-                                continue
-                            step = next(
-                                (item for item in plan.steps if item.step_id == intent.step_id),
-                                None,
-                            )
-                            identity_matches = bool(
-                                step is not None
-                                and str(step.arguments.get("approval_id")) == str(intent.approval_id)
-                                and step.capability_id == intent.capability_id
-                                and any(
-                                    ref.resource_id == intent.resource_id for ref in step.resources
-                                )
-                                and step.arguments.get("expected_sha256") == intent.resource_version
-                                and step.expected_effect.get("approved_result_digest")
-                                == intent.intended_post_sha256
-                            )
-                            if not identity_matches:
-                                continue
-                            assert step is not None
-                            expected_arguments_hash, expected_effect_hash = operation_hashes(step)
-                            if intent.expected_effect_sha256 != expected_effect_hash:
-                                continue
-                            candidate_receipts = receipts.for_task(str(intent.task_id))
-                            matching_receipts = [
-                                item
-                                for item in candidate_receipts
-                                if item.status == "SUCCEEDED"
-                                and item.verified_at is not None
-                                and bool(item.receipt_id)
-                                and item.step_id == str(intent.step_id)
-                                and item.approval_id == str(intent.approval_id)
-                                and item.capability_id == intent.capability_id
-                                and item.resource_id == intent.resource_id
-                                and item.pre_sha256 == intent.pre_sha256
-                                and item.post_sha256 == intent.intended_post_sha256
-                                and item.snapshot_id == str(intent.snapshot_id)
-                                and item.detail.get("mutation_intent_id") == str(intent.intent_id)
-                                and item.detail.get("consumption_id") == str(intent.consumption_id)
-                                and item.detail.get("plan_revision") == int(task.plan_revision)
-                                and item.detail.get("plan_hash") == task.plan_hash
-                                and item.detail.get("approved_post_sha256")
-                                == intent.intended_post_sha256
-                            ]
-                            receipt = matching_receipts[0] if matching_receipts else None
-                            if receipt is None:
-                                continue
-                            target_path = Path(intent.target_path)
-                            registered_path = None
-                            for root in registry.known_roots():
-                                try:
-                                    relative_path = target_path.relative_to(root.canonical_root).as_posix()
-                                    candidate = registry.resolve(root.root_id, relative_path)
-                                except (OSError, ValueError, ResourceRegistryError):
-                                    continue
-                                if candidate.ref.resource_id == intent.resource_id:
-                                    registered_path = candidate
-                                    break
-                            if registered_path is None or target_path != registered_path.canonical_path:
-                                continue
-                            reject_reparse_components(target_path)
-                            if target_path.is_symlink() or not target_path.is_file():
-                                continue
-                            post = _read_recovery_target(target_path)
-                            if hashlib.sha256(post).hexdigest() != intent.intended_post_sha256:
-                                continue
-                            if intent.snapshot_id is None:
-                                continue
-                            pre = vault.get(intent.snapshot_id)
-                            if hashlib.sha256(pre).hexdigest() != intent.pre_sha256:
-                                continue
-                            spent = consumption.authoritative_consumption(intent.consumption_id)
-                            if (
-                                spent is None
-                                or getattr(spent, "approval_id", None) != intent.approval_id
-                                or getattr(spent, "task_id", None) != intent.task_id
-                                or getattr(spent, "plan_revision", None) != int(task.plan_revision)
-                                or getattr(spent, "plan_hash", None) != task.plan_hash
-                                or getattr(spent, "step_id", None) != intent.step_id
-                                or getattr(spent, "capability_id", None) != intent.capability_id
-                                or getattr(spent, "consumption_id", None) != intent.consumption_id
-                                or getattr(spent, "arguments_sha256", None) != expected_arguments_hash
-                                or getattr(spent, "expected_effect_sha256", None)
-                                != intent.expected_effect_sha256
-                            ):
-                                continue
-                            local_consumption = consumption.get_consumption(intent.consumption_id)
-                            if (
-                                local_consumption is None
-                                or local_consumption.approval_id != intent.approval_id
-                                or local_consumption.state not in {"PENDING", "SUCCEEDED"}
-                            ):
-                                continue
-                            if local_consumption.state == "PENDING":
-                                consumption.resolve(
-                                    intent.consumption_id,
-                                    state="SUCCEEDED",
-                                    detail="reconciled against exact verified receipt and post-image",
-                                )
-                            journal.resolve(
-                                intent.intent_id,
-                                state="VERIFIED",
-                                detail="reconciled against exact verified receipt and post-image",
-                            )
-                        except Exception:
-                            # Any unavailable, malformed or mismatched fact
-                            # leaves both records open for recovery; never guess.
-                            continue
+                    # Startup is metadata-only. With no explicitly registered
+                    # project root, the resolver reports root-dependent reads
+                    # as deferred; no journal path is opened here.
                     reconciler = MutationReconciler(
                         journal=journal,
                         receipts=receipts,
@@ -560,93 +780,16 @@ class TrustedComposition:
                             task_value = getattr(record, "task_id", None)
                             if task_value is not None:
                                 unresolved.add(UUID(str(task_value)))
+                    # Every interrupted execution remains gated until either
+                    # fresh planning or authorized target reconciliation.
+                    unresolved.update(
+                        task_id for task_id, _prior_state in store.recovered_task_origins()
+                    )
                     for receipt_record in receipts.unresolved():
                         with contextlib.suppress(ValueError):
                             unresolved.add(UUID(receipt_record.task_id))
-                    # A coding plan interrupted in POSTCHECK with one or more
-                    # independently verified success receipts and no open or
-                    # unresolved mutation attempt is known partial completion,
-                    # not an uncertain rollback. Promote it from the startup
-                    # PAUSED gate only after the receipt-gated store re-reads
-                    # its durable grant, consumption and receipt facts.
-                    open_intent_tasks = {intent.task_id for intent in journal.open_intents()}
-                    for task_id, prior_state in store.recovered_task_origins():
-                        if (
-                            prior_state is not PersistentTaskState.POSTCHECK
-                            or task_id in unresolved
-                            or task_id in open_intent_tasks
-                        ):
-                            continue
-                        try:
-                            task = store.get_task(task_id)
-                            plan = store.get_plan(task_id, int(task.plan_revision))
-                            if not any(
-                                "extension_session_id" in step.expected_state for step in plan.steps
-                            ):
-                                continue
-                            steps_by_id = {str(step.step_id): step for step in plan.steps}
-                            successful = tuple(
-                                item
-                                for item in receipts.for_task(str(task_id))
-                                if (
-                                    item.status == "SUCCEEDED"
-                                    and item.verified_at is not None
-                                    and item.post_sha256 is not None
-                                    and item.step_id in steps_by_id
-                                    and item.approval_id
-                                    == steps_by_id[item.step_id].arguments.get("approval_id")
-                                    and item.resource_id
-                                    in {
-                                        reference.resource_id
-                                        for reference in steps_by_id[item.step_id].resources
-                                    }
-                                )
-                            )
-                            successful_steps = {item.step_id for item in successful}
-                            planned_steps = set(steps_by_id)
-                            if not successful_steps or not successful_steps <= planned_steps:
-                                continue
-                            if len(successful_steps) == len(plan.steps):
-                                target = PersistentTaskState.COMPLETED
-                            elif len(successful_steps) < len(plan.steps):
-                                target = PersistentTaskState.PARTIALLY_COMPLETED
-                            else:
-                                continue
-                            receipt = sorted(
-                                successful,
-                                key=lambda item: (item.created_at, item.receipt_id.hex),
-                            )[-1]
-                            if receipt.approval_id is None:
-                                continue
-                            store.advance_execution_state(
-                                task_id,
-                                target,
-                                evidence=ExecutionEvidence(
-                                    approval_id=UUID(receipt.approval_id),
-                                    receipt_id=receipt.receipt_id,
-                                ),
-                            )
-                            if (
-                                target is PersistentTaskState.PARTIALLY_COMPLETED
-                                and ledger is not None
-                            ):
-                                for approval_id in {
-                                    UUID(raw_approval)
-                                    for step in plan.steps
-                                    if isinstance(
-                                        raw_approval := step.arguments.get("approval_id"), str
-                                    )
-                                }:
-                                    try:
-                                        ledger.revoke(
-                                            approval_id, reason_code="SCOPE_INVALIDATED"
-                                        )
-                                    except GrantNotFoundError:
-                                        continue
-                        except Exception:
-                            # A failed proof does not infer a result. The
-                            # original PAUSED state remains recovery-required.
-                            continue
+                    # Success-state promotion is intentionally deferred until
+                    # an explicit root registration allows exact target reads.
                     if ledger is not None:
                         # A restart invalidates every still-unused authorization
                         # for tasks that remain PAUSED, including spends that

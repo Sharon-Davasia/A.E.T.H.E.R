@@ -300,9 +300,15 @@ def test_killed_after_replace_reconciles_unverified_without_replay(tmp_path: Pat
         assert open_intents[0].state == "REPLACED_UNVERIFIED"
 
         class _Resolver:
+            """Explicit current authorization for the exact journaled attempt."""
+
             def path_for(self, resource_id: str) -> Path:
                 del resource_id
-                raise LookupError("intent records its own target path")
+                raise LookupError("a resource id alone does not authorize a read")
+
+            def read_target(self, intent) -> bytes:
+                assert intent.target_path == str(target)
+                return target.read_bytes()
 
         report = MutationReconciler(
             journal=journal,

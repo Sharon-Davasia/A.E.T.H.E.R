@@ -588,6 +588,12 @@ export class BackendClient {
     return this.request(session, 'project.register', { alias, path }, ['project.registered', 'live.error']);
   }
 
+  /** Read metadata-only recovery gates; this never reads project targets. */
+  async liveRecoveryStatus(): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'recovery.status', {}, ['recovery.status', 'live.error']);
+  }
+
   /** FI-02 workflow: resolve one file inside a registered project. */
   async liveResolveResource(rootId: string, relativePath: string): Promise<unknown> {
     const session = this.reviewSession();

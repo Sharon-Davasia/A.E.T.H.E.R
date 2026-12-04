@@ -48,14 +48,28 @@ class _Accepting:
 
 
 class _Resolver:
-    """Fallback resource id -> path, for intents that recorded no path."""
+    """Current authorization for recovery reads, not a historical path map.
+
+    The journaled target path is only an assertion of what was attempted; it is
+    never permission to read that path. This fixture therefore refuses the
+    id-only ``path_for`` fallback and grants reads exclusively through the
+    intent-aware reader, which is where a real deployment revalidates the
+    registered root and exact resource identity.
+    """
 
     def __init__(self, registry) -> None:
         self._registry = registry
+        self.reads: list[str] = []
 
     def path_for(self, resource_id: str) -> Path:
         del resource_id
-        raise LookupError("resource ids do not map back to paths")
+        raise LookupError("a resource id alone does not authorize a recovery read")
+
+    def read_target(self, intent) -> bytes:
+        if intent.target_path is None:
+            raise LookupError("the authorized intent named no target")
+        self.reads.append(str(intent.intent_id))
+        return Path(intent.target_path).read_bytes()
 
 
 def _plan(world, *, proposed: bytes = EDIT):

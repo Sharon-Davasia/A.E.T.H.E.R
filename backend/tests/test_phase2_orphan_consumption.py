@@ -22,7 +22,7 @@ import pytest
 from aether.core.edits.executor import EditExecutor, EditRequest
 from aether.core.edits.journal import MutationJournal
 from aether.core.edits.receipts import ReceiptStore
-from aether.core.edits.reconcile import MutationReconciler
+from aether.core.edits.reconcile import MutationReconciler, RecoveryAuthorizationDeferred
 from aether.core.persistence.sqlite_store import SQLiteTaskStore
 from aether.core.planning.planner import PlanGoal, PlanIntent, Planner
 from aether.core.policy.capabilities import CapabilityRegistry
@@ -46,8 +46,27 @@ class _Accepting:
 
 
 class _Resolver:
+    """Current authorization for recovery reads, not a historical path map.
+
+    A journaled target path is an assertion of what was attempted, never
+    permission to read it. This fixture refuses the id-only ``path_for``
+    fallback and grants reads only through the intent-aware reader, which is
+    where a real deployment revalidates the registered root and exact resource.
+    """
+
+    def __init__(self, *, authorized: bool = True) -> None:
+        self._authorized = authorized
+        self.reads: list[str] = []
+
     def path_for(self, resource_id: str) -> Path:
-        raise LookupError("resource ids do not map back to paths")
+        raise LookupError("a resource id alone does not authorize a read")
+
+    def read_target(self, intent) -> bytes:
+        if not self._authorized:
+            raise RecoveryAuthorizationDeferred("no explicit root registration")
+        assert intent.target_path is not None
+        self.reads.append(str(intent.intent_id))
+        return Path(intent.target_path).read_bytes()
 
 
 @pytest.fixture()

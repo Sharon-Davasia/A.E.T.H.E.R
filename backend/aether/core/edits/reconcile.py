@@ -13,6 +13,8 @@ Verdicts are conservative on purpose. Anything that cannot be proven is
 from __future__ import annotations
 
 import hashlib
+import os
+import stat
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +27,7 @@ from aether.core.edits.journal import (
     Reconciliation,
 )
 from aether.core.edits.receipts import ActionReceiptRecord, ReceiptStore
+from aether.core.resources.path_safety import reject_reparse_components
 
 
 class ConsumptionView(Protocol):
@@ -54,6 +57,50 @@ class ResourceResolver(Protocol):
 
     def path_for(self, resource_id: str) -> Path: ...
 
+    def read_target(self, intent: MutationIntent) -> bytes: ...
+
+
+class RecoveryAuthorizationDeferred(Exception):
+    """A current, explicit resource authorization is required before reading."""
+
+
+def read_bounded_recovery_target(path: Path, *, max_bytes: int = 4 * 1024 * 1024) -> bytes:
+    """Read one authorized regular file without following reparse/link changes."""
+    audit_path = os.environ.get("AETHER_CODING_FIXTURE_RECOVERY_READ_AUDIT")
+    if (
+        audit_path
+        and os.environ.get("AETHER_ACCEPTANCE_MODE") == "fixture"
+        and os.environ.get("AETHER_CODING_ACCEPTANCE_MODEL")
+        in {"fixed-answer-fixture-v1", "delayed-answer-fixture-v1"}
+    ):
+        with Path(audit_path).open("a", encoding="utf-8") as audit:
+            audit.write("authorized-recovery-reader-invoked\n")
+    reject_reparse_components(path)
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > max_bytes:
+        raise OSError("recovery target type or size is outside policy")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        opened = os.fstat(descriptor)
+        identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+        if identity != (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns):
+            raise OSError("recovery target changed before open")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            data = stream.read(max_bytes + 1)
+        after = os.fstat(descriptor)
+        final_path = path.lstat()
+        if (
+            len(data) > max_bytes
+            or identity != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+            or identity != (final_path.st_dev, final_path.st_ino, final_path.st_size, final_path.st_mtime_ns)
+        ):
+            raise OSError("recovery target changed during read")
+        reject_reparse_components(path)
+        return data
+    finally:
+        os.close(descriptor)
+
 
 def sha256_hex(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
@@ -75,7 +122,7 @@ class ReconciliationReport:
         return tuple(
             item
             for item in self.reconciliations
-            if item.verdict in {"NEEDS_REVIEW", "INCONSISTENT", "COMPLETED_UNVERIFIED"}
+            if item.verdict in {"NEEDS_REVIEW", "INCONSISTENT", "COMPLETED_UNVERIFIED", "DEFERRED"}
         )
 
     @property
@@ -109,7 +156,7 @@ class MutationReconciler:
         self._consumption = consumption
         self._snapshots = snapshots
         self._resources = resources
-        self._read_target = read_target or (lambda path: path.read_bytes())
+        self._read_target = read_target
 
     def reconcile(self) -> ReconciliationReport:
         pending = list(self._consumption.pending())
@@ -255,16 +302,28 @@ class MutationReconciler:
             intent.consumption_id is not None and str(intent.consumption_id) in pending_consumptions
         )
 
-        # 1. The file's current identity is the primary fact. The path recorded
-        # with the intent is authoritative: a registry id is a one-way digest,
-        # so a restart cannot map it back to a location on its own.
+        # 1. The journal path is only a historical assertion. A current root
+        # registration and exact resource resolution are the permission to read.
         try:
-            path = (
-                Path(intent.target_path)
-                if intent.target_path
-                else self._resources.path_for(intent.resource_id)
+            resolver_reader = getattr(self._resources, "read_target", None)
+            if callable(resolver_reader):
+                observed = resolver_reader(intent)
+            else:
+                path = self._resources.path_for(intent.resource_id)
+                if intent.target_path is not None and os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(intent.target_path)):
+                    raise RecoveryAuthorizationDeferred("journal target does not match the authorized resource")
+                observed = (
+                    self._read_target(path)
+                    if self._read_target is not None
+                    else read_bounded_recovery_target(path)
+                )
+        except RecoveryAuthorizationDeferred as exc:
+            return Reconciliation(
+                intent_id=intent.intent_id,
+                verdict="DEFERRED",
+                reason_code="reconcile_authorization_deferred",
+                detail=str(exc)[:256] or "explicit root registration is required before target access",
             )
-            observed = self._read_target(path)
         except OSError:
             return Reconciliation(
                 intent_id=intent.intent_id,
@@ -363,23 +422,44 @@ class MutationReconciler:
         )
 
     def _receipt_for(self, intent: MutationIntent) -> ActionReceiptRecord | None:
-        """Find the receipt for this exact attempt, if one was written."""
-
+        """Return one exact attempt receipt; duplicates/conflicts fail closed."""
         try:
-            candidates = self._receipts.for_task(str(intent.task_id))
+            records = self._receipts.for_task(str(intent.task_id))
         except Exception:
             return None
-        for record in candidates:
-            if record.step_id != str(intent.step_id):
-                continue
-            if record.approval_id != str(intent.approval_id):
-                continue
-            if record.resource_id != intent.resource_id:
-                continue
-            if record.pre_sha256 != intent.pre_sha256:
-                continue
-            return record
-        return None
+        related = [
+            record
+            for record in records
+            if record.step_id == str(intent.step_id)
+            or record.detail.get("mutation_intent_id") == str(intent.intent_id)
+            or (
+                intent.consumption_id is not None
+                and record.detail.get("consumption_id") == str(intent.consumption_id)
+            )
+        ]
+        if len(related) != 1:
+            return None
+        record = related[0]
+        if (
+            record.task_id != str(intent.task_id)
+            or record.step_id != str(intent.step_id)
+            or record.approval_id != str(intent.approval_id)
+            or record.capability_id != intent.capability_id
+            or record.resource_id != intent.resource_id
+            # Receipts record only the target's basename (the display name);
+            # the journal records the absolute path. Compare the exact name
+            # the receipt is allowed to carry, never the full path.
+            or intent.target_path is None
+            or record.attempted_path != Path(intent.target_path).name
+            or record.pre_sha256 != intent.pre_sha256
+            or record.snapshot_id != (str(intent.snapshot_id) if intent.snapshot_id else None)
+            or record.detail.get("mutation_intent_id") != str(intent.intent_id)
+            or record.detail.get("consumption_id")
+            != (str(intent.consumption_id) if intent.consumption_id else None)
+        ):
+            return None
+        return record
+
 
 
 __all__ = [

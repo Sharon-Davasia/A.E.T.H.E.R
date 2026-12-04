@@ -36,8 +36,6 @@ const PYTHON = process.env.AETHER_DEV_PYTHON
   ?? resolve(BACKEND_ROOT, process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python');
 const ORIGINAL = 'def answer():\n    return 41\n';
 const SECONDARY_ORIGINAL = 'from answer import answer\n\ndef test_answer():\n    assert answer() == 41\n';
-const POST = 'def answer():\n    return 42\n';
-const SECONDARY_POST = 'from answer import answer\n\ndef test_answer():\n    assert answer() == 42\n';
 const GOAL = 'Update answer.py and its dependent test to expect 42.';
 
 function pythonVersion(): string | undefined {
@@ -88,7 +86,7 @@ function snapshot(python: string, database: string, taskId: string): Record<stri
     'steps = main.execute("SELECT id, args_json, resources_json, effect_json FROM task_steps WHERE task_id = ?", (task,)).fetchall()',
     'spent = main.execute("SELECT COUNT(*) FROM exact_approval_grant_consumptions WHERE task_id = ?", (task,)).fetchone()[0]',
     'grant_states = main.execute("SELECT s.revoked_at, s.uses_remaining FROM exact_approval_grant_state s JOIN exact_approval_grants g USING (approval_id) WHERE g.task_id = ?", (task,)).fetchall()',
-    'receipts = receipt.execute("SELECT resource_id, status, step_id, approval_id, pre_sha256, post_sha256, snapshot_id, detail_json FROM action_receipts WHERE task_id = ? ORDER BY created_at, rowid", (task,)).fetchall()',
+    'receipts = receipt.execute("SELECT receipt_id, resource_id, status, step_id, approval_id, pre_sha256, post_sha256, snapshot_id, detail_json FROM action_receipts WHERE task_id = ? ORDER BY created_at, rowid", (task,)).fetchall()',
     'open_intents = journal.execute("SELECT * FROM mutation_intents WHERE task_id = ? AND state IN (\'INTENT_RECORDED\', \'REPLACED_UNVERIFIED\')", (task,)).fetchall()',
     'authoritative = main.execute("SELECT * FROM exact_approval_grant_consumptions WHERE task_id = ?", (task,)).fetchall()',
     'pending = consumption.execute("SELECT COUNT(*) FROM capability_grant_consumptions WHERE task_id = ? AND state = \'PENDING\'", (task,)).fetchone()[0]',
@@ -148,11 +146,12 @@ async function runCrashCase(phase: 'consumed' | 'replaced' | 'verified', targetN
     AETHER_CODING_FIXTURE_PUBLISH_GATE: publishGate,
     AETHER_CODING_FIXTURE_CRASH_AFTER_PERSIST: crashAfterPersist,
     AETHER_CODING_FIXTURE_EXECUTOR_CRASH: crashMarker,
+    AETHER_CODING_FIXTURE_RECOVERY_READ_AUDIT: join(fixture, 'recovery-target-read.audit'),
   }) });
   let sessionId = '';
-  let documentVersion = 1;
+  const documentVersion = 1;
   let fileOpen = true;
-  let source = ORIGINAL;
+  const source = ORIGINAL;
   const editorUri = pathToFileURL(fileA).href;
   const secondaryUri = pathToFileURL(fileB).href;
   const workspaceUri = pathToFileURL(`${project}/`).href;
@@ -291,22 +290,87 @@ async function runCrashCase(phase: 'consumed' | 'replaced' | 'verified', targetN
       fileA: readFileSync(fileA, 'utf8'),
       fileB: readFileSync(fileB, 'utf8'),
     };
-    const restarted = await client.start();
-    assert.equal(restarted.state, 'ready', restarted.message);
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 150));
+    const restart = await client.start();
+    assert.equal(restart.state, 'ready', restart.message);
+
+    // Startup has no restored project authorization. The report must say
+    // deferred, and the fixture audit proves the shared bounded target reader
+    // was not invoked before explicit root registration.
+    const noRoot = snapshot(PYTHON, db, taskId);
+    assert.equal(noRoot.state, 'PAUSED');
+    assert.equal(noRoot.pending, 1);
+    assert.ok(existsSync(crashMarker) === false);
+    assert.equal(existsSync(join(fixture, 'recovery-target-read.audit')), false,
+      'startup performed no recovery target read without a registered root');
+    const recoveryGate = await client.liveRecoveryStatus() as {
+      status: string;
+      results: Array<{ taskId: string; reasonCode: string }>;
+    };
+    assert.equal(recoveryGate.status, 'recovery_required');
+    assert.ok(recoveryGate.results.some((item) => item.taskId === taskId
+      && (item.reasonCode === 'recovery_authorization_deferred'
+        || item.reasonCode === 'reconcile_authorization_deferred'
+        || item.reasonCode === 'reconcile_consumption_without_intent')),
+    `startup exposes a metadata-only deferred/recovery-required gate: ${JSON.stringify(recoveryGate)}`);
+    assert.equal(readFileSync(fileA, 'utf8'), beforeRecovery.fileA);
+    assert.equal(readFileSync(fileB, 'utf8'), beforeRecovery.fileB);
+    const replayBeforeAuthorization = await client.liveExecuteEdit(taskId, targetStep.stepId) as Record<string, unknown>;
+    assert.equal(replayBeforeAuthorization.reason, 'coding_session_unavailable', JSON.stringify(replayBeforeAuthorization));
+
+    const openBeforeAuthorization = noRoot.open_intents as unknown[];
+    if (phase === 'consumed') assert.equal(openBeforeAuthorization.length, 0);
+    else assert.equal(openBeforeAuthorization.length, 1);
+    if (targetStep === stepB) assert.equal(noRoot.spent, 2);
+    else assert.equal(noRoot.spent, 1);
+    const startupReceipts = noRoot.receipts as Array<[string, string, string]>;
+    const priorVerified = targetStep === stepB ? 1 : 0;
+    assert.equal(startupReceipts.filter(([, , status]) => status === 'SUCCEEDED').length,
+      priorVerified + (phase === 'verified' ? 1 : 0));
+    assert.ok(Array.isArray(noRoot.grant_states));
+    assert.ok((noRoot.grant_states as Array<[string | null, number]>).every(([revoked, remaining]) => remaining === 0 || revoked !== null),
+      'unused authority was revoked at startup while consumed authority remained spent');
+
+    // The same exact root is explicitly re-registered through the workflow's
+    // authenticated project-registration boundary. Its response is the
+    // correlated deferred-recovery completion; no delay/polling is used.
+    const resumedWorkflow = new LiveWorkflow(client);
+    const reRegistered = await resumedWorkflow.registerProject(project, 'crash-fixture');
+    const deferred = reRegistered.deferredRecovery;
+    assert.ok(deferred, 'project registration returns correlated recovery results');
+    assert.equal(deferred.rootId, reRegistered.rootId);
+    assert.match(deferred.correlationId, /^[a-f0-9-]{36}$/);
+    const expectedResolved = phase === 'verified';
+    assert.equal(deferred.status, expectedResolved ? 'ready' : 'recovery_required', JSON.stringify(deferred));
+    assert.equal(existsSync(join(fixture, 'recovery-target-read.audit')),
+      phase !== 'consumed' || targetStep === stepB,
+      'bounded target reads occur only for root-authorized intents');
+
     const recovered = snapshot(PYTHON, db, taskId);
-    assert.equal(readFileSync(fileA, 'utf8'), beforeRecovery.fileA, 'startup did not replay File A');
-    assert.equal(readFileSync(fileB, 'utf8'), beforeRecovery.fileB, 'startup did not replay File B');
-    assert.equal(recovered.spent, targetStep === stepB ? 2 : 1);
-    assert.ok(Array.isArray(recovered.grant_states));
-    assert.ok((recovered.grant_states as Array<[string | null, number]>).every(([revoked, remaining]) => remaining === 0 || revoked !== null), 'all unused authority was revoked after restart');
-    const receipts = recovered.receipts as Array<[string, string]>;
-    const expectedVerified = phase === 'verified' ? 1 : 0;
-    assert.equal(receipts.filter(([, status]) => status === 'SUCCEEDED').length,
-      (targetStep === stepB ? 1 : 0) + expectedVerified);
+    assert.equal(readFileSync(fileA, 'utf8'), beforeRecovery.fileA, 'authorized reconciliation did not replay File A');
+    assert.equal(readFileSync(fileB, 'utf8'), beforeRecovery.fileB, 'authorized reconciliation did not replay File B');
+    assert.equal(recovered.spent, targetStep === stepB ? 2 : 1, 'authoritative spends remain historical');
+    const finalReceipts = recovered.receipts as Array<[string, string, string, string, string, string, string, string, string]>;
+    const expectedVerified = (targetStep === stepB ? 1 : 0) + (phase === 'verified' ? 1 : 0);
+    const verifiedReceipts = finalReceipts.filter(([, , status]) => status === 'SUCCEEDED');
+    assert.equal(verifiedReceipts.length, expectedVerified);
+    assert.equal(new Set(verifiedReceipts.map(([receiptId]) => receiptId)).size, expectedVerified,
+      'each verified attempt has one unique durable receipt identity');
+    for (const [, resource, , step, approval, pre, post, snapshotId, detailJson] of verifiedReceipts) {
+      assert.ok(resource.startsWith('file:'));
+      assert.ok(step);
+      assert.ok(approval);
+      assert.match(pre, /^[a-f0-9]{64}$/);
+      assert.match(post, /^[a-f0-9]{64}$/);
+      assert.ok(snapshotId);
+      const detail = JSON.parse(detailJson) as Record<string, unknown>;
+      assert.equal(detail.plan_revision, 1);
+      assert.equal(typeof detail.plan_hash, 'string');
+      assert.equal(typeof detail.mutation_intent_id, 'string');
+      assert.equal(typeof detail.consumption_id, 'string');
+    }
     if (phase === 'consumed') {
       assert.equal(recovered.pending, 1);
-      assert.equal((recovered.open_intents as unknown[]).length, targetStep === stepB ? 0 : 0);
+      assert.equal((recovered.open_intents as unknown[]).length, 0);
       assert.equal(recovered.state, 'PAUSED');
     } else if (phase === 'replaced') {
       assert.equal(recovered.pending, 1);
@@ -321,6 +385,11 @@ async function runCrashCase(phase: 'consumed' | 'replaced' | 'verified', targetN
       assert.equal((recovered.open_intents as unknown[]).length, 0);
       assert.equal(recovered.state, 'PARTIALLY_COMPLETED');
     }
+    const replayAfterAuthorization = await client.liveExecuteEdit(taskId, targetStep.stepId) as Record<string, unknown>;
+    assert.notEqual(replayAfterAuthorization.status, 'SUCCEEDED', JSON.stringify(replayAfterAuthorization));
+    assert.equal(readFileSync(fileA, 'utf8'), beforeRecovery.fileA);
+    assert.equal(readFileSync(fileB, 'utf8'), beforeRecovery.fileB);
+    assert.ok(interrupted !== undefined);
     await client.ping();
     assert.equal(readFileSync(fileA, 'utf8'), beforeRecovery.fileA);
     assert.equal(readFileSync(fileB, 'utf8'), beforeRecovery.fileB);
@@ -332,18 +401,18 @@ async function runCrashCase(phase: 'consumed' | 'replaced' | 'verified', targetN
   }
 }
 
-test('actual fixture backend-child death and restart at File A and File B mutation boundaries', {
-  skip: VERSION ? false : SKIP_REASON,
-  timeout: 240_000,
-}, async () => {
-  for (const [phase, target] of [
-    ['consumed', 'answer.py'],
-    ['replaced', 'answer.py'],
-    ['verified', 'answer.py'],
-    ['consumed', 'test_answer.py'],
-    ['replaced', 'test_answer.py'],
-    ['verified', 'test_answer.py'],
-  ] as const) {
-    await runCrashCase(phase, target);
-  }
-});
+const crashScenarios = [
+  ['consumed before File A mutation', 'consumed', 'answer.py'],
+  ['replaced before File A verification', 'replaced', 'answer.py'],
+  ['verified File A receipt', 'verified', 'answer.py'],
+  ['consumed before File B mutation', 'consumed', 'test_answer.py'],
+  ['replaced before File B verification', 'replaced', 'test_answer.py'],
+  ['verified File B receipt', 'verified', 'test_answer.py'],
+] as const;
+
+for (const [name, phase, target] of crashScenarios) {
+  test(`real backend-child crash/restart: ${name}`, {
+    skip: VERSION ? false : SKIP_REASON,
+    timeout: 240_000,
+  }, async () => runCrashCase(phase, target));
+}

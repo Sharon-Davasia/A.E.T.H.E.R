@@ -293,9 +293,22 @@ export interface SignedGestureWire {
 /* FI-02: user-operable project workflow types and parsers             */
 /* ------------------------------------------------------------------ */
 
+export interface DeferredRecoveryResult {
+  correlationId: string;
+  rootId: string;
+  status: 'ready' | 'recovery_required';
+  results: Array<{
+    taskId: string;
+    intentId?: string;
+    status: 'verified' | 'recovery_required';
+    reasonCode: string;
+  }>;
+}
+
 export interface RegisteredProject {
   rootId: string;
   alias: string;
+  deferredRecovery?: DeferredRecoveryResult;
 }
 
 export interface ResolvedFile {
@@ -382,7 +395,36 @@ export function parseRegisteredProject(value: unknown): RegisteredProject {
   const record = requireRecord(value, 'project registration');
   const rootId = requireString(record, 'rootId', 'project registration');
   if (!UUID.test(rootId)) throw new Error('project registration rootId is malformed');
-  return { rootId, alias: requireString(record, 'alias', 'project registration') };
+  const alias = requireString(record, 'alias', 'project registration');
+  if (record.deferredRecovery === undefined) return { rootId, alias };
+  const recovery = requireRecord(record.deferredRecovery, 'deferred recovery');
+  const correlationId = requireString(recovery, 'correlationId', 'deferred recovery');
+  const recoveryRootId = requireString(recovery, 'rootId', 'deferred recovery');
+  const status = requireString(recovery, 'status', 'deferred recovery');
+  if (!UUID.test(correlationId) || recoveryRootId !== rootId
+    || (status !== 'ready' && status !== 'recovery_required')
+    || !Array.isArray(recovery.results)) {
+    throw new Error('deferred recovery response is malformed');
+  }
+  const results = recovery.results.map((item) => {
+    const result = requireRecord(item, 'deferred recovery result');
+    const taskId = requireString(result, 'taskId', 'deferred recovery result');
+    const intentId = result.intentId === undefined
+      ? undefined
+      : requireString(result, 'intentId', 'deferred recovery result');
+    const rawStatus = requireString(result, 'status', 'deferred recovery result');
+    const reasonCode = requireString(result, 'reasonCode', 'deferred recovery result');
+    if (!UUID.test(taskId) || (intentId !== undefined && !UUID.test(intentId))
+      || (rawStatus !== 'verified' && rawStatus !== 'recovery_required')
+      || !/^[a-z][a-z0-9_]{0,63}$/.test(reasonCode)) {
+      throw new Error('deferred recovery result is malformed');
+    }
+    // The guard above narrows the only two accepted wire values; keep the
+    // union type explicit so a future third status cannot slip in untyped.
+    const status: 'verified' | 'recovery_required' = rawStatus;
+    return { taskId, ...(intentId === undefined ? {} : { intentId }), status, reasonCode };
+  });
+  return { rootId, alias, deferredRecovery: { correlationId, rootId, status, results } };
 }
 
 export function parseCreatedTask(value: unknown): string {

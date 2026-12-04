@@ -394,26 +394,46 @@ def test_a_journaled_attempt_is_not_reported_twice(world, tmp_path) -> None:
     consumption_id = uuid4()
     plan_for_intent = world["world"]
 
+    intent = MutationIntent(
+        intent_id=uuid4(),
+        consumption_id=consumption_id,
+        task_id=plan_for_intent.task_id,
+        step_id=plan_for_intent.operation.step_id,
+        approval_id=plan_for_intent.approval_id,
+        capability_id=plan_for_intent.operation.capability_id,
+        resource_id="res",
+        target_path=str(tmp_path / "file.txt"),
+        pre_sha256="a" * 64,
+        intended_post_sha256="b" * 64,
+        expected_effect_sha256="c" * 64,
+        snapshot_id=None,
+        state="INTENDED",
+        attempted_at=NOW,
+    )
+
     class _OneIntent:
         def open_intents(self):
-            return (
-                MutationIntent(
-                    intent_id=uuid4(),
-                    consumption_id=consumption_id,
-                    task_id=plan_for_intent.task_id,
-                    step_id=plan_for_intent.operation.step_id,
-                    approval_id=plan_for_intent.approval_id,
-                    capability_id=plan_for_intent.operation.capability_id,
-                    resource_id="res",
-                    target_path=str(tmp_path / "file.txt"),
-                    pre_sha256="a" * 64,
-                    intended_post_sha256="b" * 64,
-                    expected_effect_sha256="c" * 64,
-                    snapshot_id=None,
-                    state="INTENDED",
-                    attempted_at=NOW,
-                ),
-            )
+            return (intent,)
+
+    class _ExplicitRootAuthorization:
+        """A current registration is the only permission to read the target.
+
+        The journaled path is a historical assertion, so ``path_for`` is never
+        allowed to stand in for authorization; only the intent-aware reader is.
+        """
+
+        def __init__(self) -> None:
+            self.reads = 0
+
+        def path_for(self, resource_id):
+            raise AssertionError("a registry id alone must not authorize a read")
+
+        def read_target(self, target_intent):
+            assert target_intent is intent, "only the exact journaled attempt may be read"
+            self.reads += 1
+            return (tmp_path / "file.txt").read_bytes()
+
+    authorization = _ExplicitRootAuthorization()
 
     terms = _terms(plan, consumption_id=consumption_id)
     busy = ConsumptionLedger(
@@ -435,8 +455,9 @@ def test_a_journaled_attempt_is_not_reported_twice(world, tmp_path) -> None:
             receipts=object(),
             consumption=projection,
             snapshots=object(),
-            resources=object(),
+            resources=authorization,
         ).reconcile()
+        assert authorization.reads == 1, "the target was read exactly once, under authorization"
         # Exactly one verdict for this use. An intent verdict identifies itself by
         # intent_id; only an orphan projection verdict carries consumption_id. The
         # attempt must not add a second, duplicate complaint on top.
