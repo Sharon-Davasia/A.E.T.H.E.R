@@ -35,6 +35,8 @@
       31  a listener survived cleanup
       32  the real application database changed
       33  no session record (nothing to stop)
+      34  cleanup uncertain: a live process could not be proven campaign-owned
+      35  ownership unverified: the recorded process failed identity revalidation
 #>
 [CmdletBinding()]
 param(
@@ -56,17 +58,56 @@ $session = Read-JsonFile $sessionPath
 Write-Observed "electron pid  $($session.electronPid)"
 Write-Observed "started at    $($session.startedAt)"
 
-$rootProcess = Get-Process -Id $session.electronPid -ErrorAction SilentlyContinue
+# A pid is not an identity. The session records the identity captured at
+# launch; everything below must re-verify against it before touching a process.
+$rootProcess = $null
+$identityKnown = $null -ne $session.PSObject.Properties['electronIdentity'] -and
+    $null -ne $session.electronIdentity
 # Initialised up front: the containment verdict below is computed from it and
 # a strict-mode read of an unset variable would abort the script.
 $gracefulFailed = $false
+$identityRefusals = New-Object System.Collections.Generic.List[string]
+
+if ($identityKnown -and (Test-ProcessIdentity -Identity $session.electronIdentity -ProcessId ([int]$session.electronPid))) {
+    $rootProcess = Get-Process -Id $session.electronPid -ErrorAction SilentlyContinue
+}
+elseif ($identityKnown) {
+    # The recorded pid is no longer the process we started (or is gone). We
+    # refuse rather than act: terminating on a recycled pid would kill an
+    # unrelated application.
+    Write-Observed 'the recorded root pid no longer matches the recorded identity; refusing to signal it'
+    $identityRefusals.Add("root pid $($session.electronPid) failed identity revalidation")
+}
+else {
+    # Older session records predate identity capture. Refuse to terminate
+    # anything: we can still report, but "we cannot prove this is ours" must
+    # never become "kill it anyway".
+    Write-Observed 'session record has no process identity; no termination will be attempted'
+    $identityRefusals.Add('session record predates process-identity capture')
+    $rootProcess = Get-Process -Id $session.electronPid -ErrorAction SilentlyContinue
+}
 
 # --------------------------------------------------------------------------
-# 0. Baseline for containment: hash the real database before we touch anything
+# 0. Baseline for containment: the identity record written at LAUNCH
 # --------------------------------------------------------------------------
-$realDb = Join-Path $env:APPDATA 'aether\tasks.sqlite3'
+# Defect closed here: this used to hash the real database at shutdown time, so
+# the "before" value was taken *after* the campaign. It is now read from the
+# launch contract, and a missing baseline is a FAIL rather than a pass.
+$realDb = $null
 $realDbBefore = $null
-if (Test-Path -LiteralPath $realDb) { $realDbBefore = Get-Sha256 -Path $realDb }
+$launchContract = $null
+$contractPath = Join-Path $layout.Evidence 'launch-contract.json'
+if (Test-Path -LiteralPath $contractPath -PathType Leaf) {
+    $launchContract = Read-JsonFile $contractPath
+    if ($null -ne $launchContract.PSObject.Properties['storageBaseline']) {
+        $realDb = [string]$launchContract.storageBaseline.applicationDatabase
+        $realDbBefore = [string]$launchContract.storageBaseline.databaseSha256
+        if ([string]::IsNullOrWhiteSpace($realDbBefore)) { $realDbBefore = $null }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($realDb)) {
+    Write-Fail 'launch contract recorded no storage baseline; containment cannot be evaluated'
+}
 
 # --------------------------------------------------------------------------
 # 1. Normal shutdown
@@ -74,35 +115,44 @@ if (Test-Path -LiteralPath $realDb) { $realDbBefore = Get-Sha256 -Path $realDb }
 Write-Banner '1. Normal shutdown'
 
 if ($null -eq $rootProcess) {
-    Write-Skip 'the Electron process already exited on its own'
+    Write-Skip 'the recorded Electron process is already gone'
 }
 else {
-    # CloseMainWindow posts WM_CLOSE: the application's own window-all-closed
-    # -> app.quit() path runs, exercising before-quit and backend.stop().
-    Write-Step 'requesting graceful window close (WM_CLOSE)'
-    $closed = $rootProcess.CloseMainWindow()
-    if (-not $closed) {
-        Write-Observed 'CloseMainWindow returned false (window may be hidden); falling back to process-level quit'
-        # `/quit` is not implemented by the application; do not invent a
-        # signal. Record the inability to go graceful rather than guessing.
-    }
-
-    $exited = Wait-Until -TimeoutSeconds $GracefulTimeoutSeconds -Condition {
-        (Get-Process -Id $session.electronPid -ErrorAction SilentlyContinue) -eq $null
-    }
-    if ($exited) {
-        Write-Pass 'Electron exited through its own shutdown path'
-        Write-Evidence -CampaignRoot $layout.Root -Stage 'shutdown' -Status 'graceful' -Data @{
-            pid = $session.electronPid
-        }
+    # Re-verify immediately before signalling: the gap between the check above
+    # and this call is exactly the window a recycled pid would exploit.
+    $verified = -not $identityKnown -or (
+        Test-ProcessIdentity -Identity $session.electronIdentity -ProcessId ([int]$session.electronPid)
+    )
+    if (-not $verified) {
+        Write-Observed 'identity changed between inspection and shutdown; refusing to signal'
+        $identityRefusals.Add('root identity changed immediately before shutdown')
     }
     else {
-        Write-Fail 'graceful shutdown did not complete within the deadline'
-        Write-Evidence -CampaignRoot $layout.Root -Stage 'shutdown' -Status 'timeout' -Data @{
-            pid        = $session.electronPid
-            timeoutSec = $GracefulTimeoutSeconds
+        # CloseMainWindow posts WM_CLOSE: the application's own window-all-closed
+        # -> app.quit() path runs, exercising before-quit and backend.stop().
+        Write-Step 'requesting graceful window close (WM_CLOSE)'
+        $closed = $rootProcess.CloseMainWindow()
+        if (-not $closed) {
+            Write-Observed 'CloseMainWindow returned false (window may be hidden); falling back to process-level quit'
         }
-        $gracefulFailed = $true
+
+        $exited = Wait-Until -TimeoutSeconds $GracefulTimeoutSeconds -Condition {
+            (Get-Process -Id $session.electronPid -ErrorAction SilentlyContinue) -eq $null
+        }
+        if ($exited) {
+            Write-Pass 'Electron exited through its own shutdown path'
+            Write-Evidence -CampaignRoot $layout.Root -Stage 'shutdown' -Status 'graceful' -Data @{
+                pid = $session.electronPid
+            }
+        }
+        else {
+            Write-Fail 'graceful shutdown did not complete within the deadline'
+            Write-Evidence -CampaignRoot $layout.Root -Stage 'shutdown' -Status 'timeout' -Data @{
+                pid        = $session.electronPid
+                timeoutSec = $GracefulTimeoutSeconds
+            }
+            $gracefulFailed = $true
+        }
     }
 }
 
@@ -111,37 +161,90 @@ else {
 # --------------------------------------------------------------------------
 Write-Banner '2. Surviving processes'
 
-$survivors = @()
-foreach ($processId in @($session.processTree)) {
-    $survivor = Get-Process -Id $processId -ErrorAction SilentlyContinue
-    if ($null -ne $survivor) { $survivors += $processId }
+# Re-enumerate the tree NOW rather than trusting the launch-time list: the
+# backend child and any renderer helpers may have been created after the
+# snapshot, and a descendant that outlived its parent is precisely the thing a
+# launch-time snapshot cannot see. Descendants of an exited parent are not
+# discoverable by ParentProcessId, so recorded identities are also re-checked.
+$reachable = New-Object System.Collections.Generic.List[int]
+if ($null -ne $rootProcess) {
+    $reachable.Add([int]$rootProcess.Id)
+    foreach ($childId in @(Get-ProcessTree -RootId ([int]$rootProcess.Id))) {
+        $reachable.Add([int]$childId)
+    }
+}
+$recorded = @($session.processTree | ForEach-Object { [int]$_ })
+$recordedIdentities = @()
+if ($null -ne $session.PSObject.Properties['processIdentities']) {
+    $recordedIdentities = @($session.processIdentities)
 }
 
-if ($survivors.Count -eq 0) {
+$survivors = New-Object System.Collections.Generic.List[int]
+$unverified = New-Object System.Collections.Generic.List[int]
+$candidates = New-Object System.Collections.Generic.List[int]
+foreach ($processId in ($reachable + $recorded)) {
+    if (-not $candidates.Contains($processId)) { $candidates.Add($processId) }
+}
+
+foreach ($processId in $candidates) {
+    if ($null -eq (Get-Process -Id $processId -ErrorAction SilentlyContinue)) { continue }
+
+    $identity = $recordedIdentities | Where-Object { $_.processId -eq $processId } | Select-Object -First 1
+    if ($null -ne $identity) {
+        if (Test-ProcessIdentity -Identity $identity -ProcessId $processId) {
+            $survivors.Add($processId)
+        }
+        else {
+            # The id is live but it is NOT the process we recorded. Refuse.
+            $unverified.Add($processId)
+        }
+    }
+    else {
+        # A descendant discovered now with no captured identity: it is inside
+        # our tree, but we cannot prove the tuple. Refuse to kill it and record
+        # the uncertainty; do not guess.
+        $unverified.Add($processId)
+    }
+}
+
+if ($survivors.Count -eq 0 -and $unverified.Count -eq 0) {
     Write-Pass 'no process from the campaign tree survives'
 }
-else {
-    Write-Fail "processes survived shutdown: $($survivors -join ', ')"
+if ($survivors.Count -gt 0) {
+    Write-Fail "processes survived shutdown: $((@($survivors) -join ', '))"
     foreach ($processId in $survivors) {
-        Write-Observed ("pid {0}  {1}" -f $processId, (Get-Process -Id $processId).ProcessName)
+        Write-Observed (("pid {0}  {1}" -f $processId, (Get-Process -Id $processId).ProcessName))
     }
     $gracefulFailed = $true
 
-    # Bounded, explicit cleanup: terminate only the recorded tree, never by
-    # image name (which would kill unrelated Electron instances).
-    Write-Step 'terminating the recorded campaign tree'
+    # Bounded, explicit cleanup: terminate only processes whose identity was
+    # verified immediately before the request. Never by image name, which would
+    # kill unrelated Electron or VS Code instances.
+    Write-Step 'terminating the verified campaign tree'
+    $terminated = New-Object System.Collections.Generic.List[int]
     foreach ($processId in $survivors) {
+        $identity = $recordedIdentities | Where-Object { $_.processId -eq $processId } | Select-Object -First 1
+        if ($null -eq $identity) { continue }
+        if (-not (Test-ProcessIdentity -Identity $identity -ProcessId $processId)) {
+            Write-Observed "pid $processId changed identity before termination; refused"
+            $unverified.Add($processId)
+            continue
+        }
         Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+        $terminated.Add($processId)
     }
     $gone = Wait-Until -TimeoutSeconds 30 -Condition {
         $remaining = 0
-        foreach ($processId in $survivors) {
+        foreach ($processId in $terminated) {
             if ($null -ne (Get-Process -Id $processId -ErrorAction SilentlyContinue)) { $remaining++ }
         }
         return ($remaining -eq 0)
     }
-    if ($gone) { Write-Observed 'forced termination completed' }
-    else { Write-Fail 'some processes could not be terminated' }
+    if ($gone -and $terminated.Count -gt 0) { Write-Observed 'verified forced termination completed' }
+    elseif (-not $gone) { Write-Fail 'some verified processes could not be terminated' }
+}
+if ($unverified.Count -gt 0) {
+    Write-Fail "processes could not be proven campaign-owned; left untouched: $((@($unverified) -join ', '))"
 }
 
 # --------------------------------------------------------------------------
@@ -174,30 +277,54 @@ if (Test-Path -LiteralPath $contractPath) {
 # --------------------------------------------------------------------------
 Write-Banner '4. Data containment'
 
-$realDbAfter = $null
-if (Test-Path -LiteralPath $realDb) { $realDbAfter = Get-Sha256 -Path $realDb }
 $containmentOk = $true
-if ($null -eq $realDbBefore -and $null -eq $realDbAfter) {
-    Write-Pass 'the real per-user application database does not exist (nothing was created)'
-}
-elseif ($realDbBefore -eq $realDbAfter) {
-    Write-Pass 'the real per-user application database is unchanged'
-}
-else {
-    Write-Fail 'the real per-user application database changed during the campaign'
-    Write-Observed "before  $realDbBefore"
-    Write-Observed "after   $realDbAfter"
+if ([string]::IsNullOrWhiteSpace($realDb)) {
+    Write-Fail 'no launch-time storage baseline; containment is UNVERIFIED'
     $containmentOk = $false
 }
+else {
+    # Compare against the baseline captured BEFORE launch, including the
+    # sidecars the store keeps beside the database. A shutdown-time baseline
+    # would compare the campaign against itself and always pass.
+    $after = Get-StorageFingerprint -Path $realDb
+    $beforeFiles = @($launchContract.storageBaseline.sidecarFingerprints)
+    $mismatches = New-Object System.Collections.Generic.List[string]
+    foreach ($member in @($beforeFiles)) {
+        if ([string]::IsNullOrWhiteSpace([string]$member)) { continue }
+        $afterMember = $after.files | Where-Object { $_.path -eq $member.path } | Select-Object -First 1
+        if ($null -eq $afterMember) {
+            if ($member.present) { $mismatches.Add("$($member.path) disappeared") }
+            continue
+        }
+        if ($member.present -ne $afterMember.present) { $mismatches.Add("$($member.path) presence changed") }
+        elseif ($member.present -and $member.sha256 -ne $afterMember.sha256) {
+            $mismatches.Add("$($member.path) content changed")
+        }
+    }
+    if ($mismatches.Count -eq 0) {
+        Write-Pass "the application storage baseline is unchanged ($((@($beforeFiles)).Count) file(s))"
+    }
+    else {
+        Write-Fail 'the application storage baseline changed during the campaign'
+        foreach ($item in $mismatches) { Write-Observed $item }
+        $containmentOk = $false
+    }
+    Write-Observed "baseline path  $realDb"
+    Write-Observed "after sha256   $((@($after.files | Where-Object { $_.path -eq $realDb }))[0].sha256)"
+}
 
-# The fixture database must live inside the campaign and nowhere else.
-if (Test-Path -LiteralPath $session.fixtureDb) {
-    $fixtureInfo = Get-Item -LiteralPath $session.fixtureDb
-    Write-Observed "fixture db  $($fixtureInfo.FullName) ($($fixtureInfo.Length) bytes)"
-    if (Test-Path -LiteralPath $fixtureInfo.FullName) {
-        $insideRoot = $fixtureInfo.FullName.StartsWith($layout.Root, [System.StringComparison]::OrdinalIgnoreCase)
-        if ($insideRoot) { Write-Pass 'the backend database is inside the campaign root' }
-        else { Write-Fail 'the backend database escaped the campaign root'; $containmentOk = $false }
+# The isolated database must live inside the campaign, decided by canonical
+# containment. A case-insensitive string prefix accepted "C:\campaign\x"
+# inside "C:\campaign2", and it accepted reparse-point escapes entirely.
+$isolatedDb = $null
+if ($null -ne $session.PSObject.Properties['fixtureDb']) { $isolatedDb = [string]$session.fixtureDb }
+if (-not [string]::IsNullOrWhiteSpace($isolatedDb) -and (Test-Path -LiteralPath $isolatedDb)) {
+    $inside = Test-CanonicalContainment -Parent $layout.Root -Child $isolatedDb
+    Write-Observed "isolated db  $isolatedDb"
+    if ($inside) { Write-Pass 'the backend database is canonically inside the campaign root' }
+    else {
+        Write-Fail 'the backend database is NOT canonically inside the campaign root'
+        $containmentOk = $false
     }
 }
 
@@ -220,9 +347,20 @@ if (-not $containmentOk) {
     $status = 'containment-breach'
     $exitCode = 32
 }
+if ($unverified.Count -gt 0) {
+    $status = 'cleanup-uncertain'
+    $exitCode = 34
+}
+if ($identityRefusals.Count -gt 0 -and $status -eq 'clean') {
+    # Nothing needed terminating, but identity could not be asserted.
+    $status = 'ownership-unverified'
+    $exitCode = 35
+}
 
 Write-Evidence -CampaignRoot $layout.Root -Stage 'stop' -Status $status -Data @{
     survivors       = @($survivors)
+    unverified      = @($unverified)
+    identityRefusals = @($identityRefusals)
     portOwnersAfter = @($owners)
     realDbBefore    = [string]$realDbBefore
     realDbAfter     = [string]$realDbAfter

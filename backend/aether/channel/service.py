@@ -66,10 +66,14 @@ from uuid import UUID
 from aether.channel import protocol
 from aether.channel.app_storage import (
     ACCEPTANCE_MODE_ENV,
+    METADATA_ONLY_ALLOWED_KINDS,
     AcceptanceStorageError,
+    MetadataOnlyLaunchError,
     fixture_layout,
+    metadata_only_requested,
     open_application_store,
     open_fixture_store,
+    validate_metadata_only_launch,
 )
 from aether.channel.live_bridge import LiveBridge
 from aether.channel.protocol import canonical
@@ -1497,9 +1501,24 @@ def main(env_override: dict[str, str] | None = None) -> int:
     # (no hello is emitted, the backend never becomes ready) instead of
     # falling back to the real application database, and a development
     # review seed cannot redirect the launch.
+    # A metadata-only campaign must have *no* mutation authority. Absence of
+    # fixture variables is not evidence of that: a launch can inherit them.
+    # So the contract is validated first and refuses any configuration that
+    # could grant authority, before storage is opened or a composition built.
+    metadata_only = metadata_only_requested(env)
+    if metadata_only:
+        try:
+            validate_metadata_only_launch(env)
+        except MetadataOnlyLaunchError:
+            # Refuse startup outright: no hello, never ready. A campaign that
+            # could not be proven metadata-only must not run at all.
+            return 4
     app_store: SQLiteTaskStore | None
     fixture_project_root: Path | None = None
-    if env.get(ACCEPTANCE_MODE_ENV) == "fixture":
+    if metadata_only:
+        app_store = open_application_store(env)
+        bridge = None
+    elif env.get(ACCEPTANCE_MODE_ENV) == "fixture":
         try:
             # Canonical fixture layout is validated BEFORE storage is
             # opened or Activation B is enabled; an invalid layout
@@ -1613,11 +1632,18 @@ def main(env_override: dict[str, str] | None = None) -> int:
             kind = str(request["kind"])
             payload: Any = request["payload"]
 
-            if kind == _PING_KIND:
+            if metadata_only and kind not in METADATA_ONLY_ALLOWED_KINDS:
+                # Backend-side refusal, not an operator instruction. The
+                # campaign's whole claim is that it *cannot* mutate; that has
+                # to be true of a peer that asks anyway, or it is a claim
+                # about the caller's good manners.
+                response_kind = "live.error"
+                response_payload = _error_payload("metadata_only_launch_refused")
+            elif kind == _PING_KIND:
                 if payload != {"text": "synthetic-only"}:
                     raise ValueError("unsupported synthetic channel message")
                 response_kind = "demo.pong"
-                response_payload: dict[str, object] = {"text": "synthetic-only"}
+                response_payload = {"text": "synthetic-only"}
             elif kind == _GET_PREVIEW_KIND:
                 if bridge is None:
                     response_payload = {"status": "unavailable", "reason": "review_unavailable"}

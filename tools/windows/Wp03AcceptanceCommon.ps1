@@ -431,6 +431,215 @@ function Get-ListeningPortOwners {
 
 <#
 .SYNOPSIS
+    SHA-256 of a UTF-8 string, used to digest a whole manifest in one value.
+#>
+function Get-StringSha256 {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+        return ([System.BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLowerInvariant()
+    }
+    finally {
+        $sha.Dispose()
+    }
+}
+
+<#
+.SYNOPSIS
+    Canonical containment test: is $Child inside $Parent?
+
+.DESCRIPTION
+    Compares resolved absolute paths with a separator-aware prefix and an
+    ordinal-ignore-case comparison, after resolving both sides. String prefix
+    matching is not containment: "C:\campaign\x" is a prefix-match for
+    "C:\campaign2", and neither approach follows a reparse point.
+
+    Refuses symlinked/junctioned children outright rather than resolving
+    through them, because "the path I was given" and "the file I would touch"
+    must not be allowed to differ.
+#>
+function Test-CanonicalContainment {
+    param(
+        [Parameter(Mandatory = $true)][string]$Parent,
+        [Parameter(Mandatory = $true)][string]$Child
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Parent) -or [string]::IsNullOrWhiteSpace($Child)) { return $false }
+    if (-not [System.IO.Path]::IsPathRooted($Parent) -or -not [System.IO.Path]::IsPathRooted($Child)) { return $false }
+
+    try {
+        $parentFull = [System.IO.Path]::GetFullPath($Parent).TrimEnd([char[]]@('\', '/'))
+        $childItem = Get-Item -LiteralPath $Child -Force -ErrorAction Stop
+        if (($childItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        $childFull = [System.IO.Path]::GetFullPath($Child)
+    }
+    catch {
+        return $false
+    }
+
+    if ($childFull.Length -le $parentFull.Length) { return $false }
+    if (-not $childFull.StartsWith($parentFull, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    $boundary = $childFull.Substring($parentFull.Length, 1)
+    return ($boundary -eq [System.IO.Path]::DirectorySeparatorChar -or $boundary -eq [System.IO.Path]::AltDirectorySeparatorChar -or $boundary -eq '/')
+}
+
+<#
+.SYNOPSIS
+    Fingerprints a storage location and the SQLite sidecars beside it.
+
+.DESCRIPTION
+    A database is not one file. A rollback journal, a WAL and a write-ahead
+    shared-memory file can all carry state, and a campaign that "did not change
+    the database" while leaving a -wal behind has still touched the location.
+
+    Returns presence and SHA-256 for the database, its journal/WAL/SHM siblings,
+    and their -journal companions, so a before/after comparison covers the
+    actual on-disk footprint.
+#>
+function Get-StorageFingerprint {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $candidates.Add($Path)
+    foreach ($suffix in @('-journal', '-wal', '-shm')) {
+        $candidates.Add("$Path$suffix")
+    }
+    # A WAL-mode database can also have its journal beside the -wal.
+    $candidates.Add("$Path-wal-journal")
+
+    $files = New-Object System.Collections.Generic.List[object]
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $files.Add([ordered]@{
+                path    = $candidate
+                present = $true
+                sha256  = (Get-Sha256 -Path $candidate)
+                bytes   = (Get-Item -LiteralPath $candidate).Length
+            })
+        }
+        else {
+            $files.Add([ordered]@{
+                path    = $candidate
+                present = $false
+                sha256  = $null
+                bytes   = $null
+            })
+        }
+    }
+    return [ordered]@{
+        path  = $Path
+        files = $files.ToArray()
+    }
+}
+
+<#
+.SYNOPSIS
+    Captures the durable identity of one process, not merely its numeric id.
+
+.DESCRIPTION
+    A Windows pid is reusable. Terminating "pid 4321" after recording it is a
+    guess that the process still occupying that id is the one we started.
+    This was the actual defect in Stop-IsolatedSession: it recorded pids at
+    launch and trusted them at shutdown.
+
+    The recorded identity is the tuple Windows itself uses to distinguish
+    process instances:
+
+      * ProcessId              - numeric id (volatile)
+      * CreationDate           - instance boundary, ticks (seconds resolution)
+      * ParentProcessId        - lineage at capture time
+      * ExecutablePath         - resolved image path
+      * ExecutableSha256       - the image bytes actually on disk
+
+    Verification requires ALL of them to match. A mismatch is not "probably
+    still ours": it is a different process and must be refused.
+
+.PARAMETER ProcessId
+    The numeric process id to capture.
+#>
+function Get-ProcessIdentity {
+    param([Parameter(Mandatory = $true)][int]$ProcessId)
+
+    $row = Get-CimInstance -ClassName Win32_Process `
+        -Filter "ProcessId = $ProcessId" -ErrorAction SilentlyContinue
+    if ($null -eq $row) { return $null }
+
+    $path = [string]$row.ExecutablePath
+    $digest = $null
+    if (-not [string]::IsNullOrWhiteSpace($path) -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+        $digest = Get-Sha256 -Path $path
+    }
+
+    # CreationDate is a DateTime from CIM. Persist it as ticks so the
+    # comparison is exact and culture-independent across recordings.
+    $created = $row.CreationDate
+    $createdTicks = $null
+    if ($null -ne $created) {
+        try { $createdTicks = ([datetime]$created).ToUniversalTime().Ticks } catch { $createdTicks = $null }
+    }
+
+    return [ordered]@{
+        processId       = [int]$row.ProcessId
+        parentProcessId = [int]$row.ParentProcessId
+        creationTicks   = $createdTicks
+        executablePath  = $path
+        executableSha256 = $digest
+    }
+}
+
+<#
+.SYNOPSIS
+    Returns $true only when a live process still matches a recorded identity.
+
+.DESCRIPTION
+    Fails closed: if any recorded field is missing, or the live process lacks a
+    comparable value, the answer is $false. Treating "could not verify" as
+    "verified" is the failure mode this function exists to prevent.
+#>
+function Test-ProcessIdentity {
+    param(
+        [Parameter(Mandatory = $true)]$Identity,
+        [Parameter(Mandatory = $true)][int]$ProcessId
+    )
+
+    if ($Identity.processId -ne $ProcessId) { return $false }
+    $live = Get-ProcessIdentity -ProcessId $ProcessId
+    if ($null -eq $live) { return $false }
+
+    if ($null -eq $Identity.creationTicks -or $null -eq $live.creationTicks) { return $false }
+    if ($Identity.creationTicks -ne $live.creationTicks) { return $false }
+    if ([string]$Identity.executablePath -ne [string]$live.executablePath) { return $false }
+    if ([string]::IsNullOrWhiteSpace([string]$Identity.executableSha256)) { return $false }
+    if ([string]$Identity.executableSha256 -ne [string]$live.executableSha256) { return $false }
+    return $true
+}
+
+<#
+.SYNOPSIS
+    Captures identities for a process tree rooted at one owned process.
+
+.DESCRIPTION
+    Descendants created AFTER launch are not in any snapshot, so this is a
+    point-in-time record, not a claim of completeness. Callers must re-enumerate
+    before acting (see Get-ProcessTree) rather than trusting this list alone.
+#>
+function Get-OwnedProcessSet {
+    param([Parameter(Mandatory = $true)][int]$RootId)
+
+    $identities = New-Object System.Collections.Generic.List[object]
+    $root = Get-ProcessIdentity -ProcessId $RootId
+    if ($null -ne $root) { $identities.Add($root) }
+    foreach ($childId in @(Get-ProcessTree -RootId $RootId)) {
+        $identity = Get-ProcessIdentity -ProcessId $childId
+        if ($null -ne $identity) { $identities.Add($identity) }
+    }
+    return $identities.ToArray()
+}
+
+<#
+.SYNOPSIS
     Returns descendant process ids of a root process (own children only).
 #>
 function Get-ProcessTree {

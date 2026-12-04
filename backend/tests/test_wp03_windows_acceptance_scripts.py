@@ -163,18 +163,43 @@ def test_launch_refuses_every_authority_source() -> None:
 
 
 def test_launch_never_sets_authority_variables() -> None:
-    """The campaign must be incapable of granting authority it must not have."""
+    """The campaign must be incapable of granting authority it must not have.
+
+    This test previously *required* ``AETHER_ACCEPTANCE_MODE=fixture`` and
+    ``AETHER_FIXTURE_DB`` in the launch environment. That expectation was part
+    of the defect it was meant to catch: the backend reads the fixture mode as
+    fixture activation, which sets ``mutation_enabled=True`` and enables grant
+    issuance and edit execution. A guard can be perfectly consistent with the
+    bug it is guarding.
+
+    The corrected contract is the opposite: the launch sets the metadata-only
+    marker plus an isolated application database, and every fixture/Phase 3
+    variable is asserted *absent*.
+    """
     text = read(LAUNCH)
-    # Everything assigned into the launch environment must be an isolation
-    # variable; a stray AETHER_PHASE3_AUTHORIZATION here would activate
-    # native providers and defeat the whole procedure.
     assignments = set(re.findall(r"'((?:AETHER|SYSTEMROOT|PATH)[A-Z0-9_]*)'\s*=", text))
     assert assignments == {
-        "AETHER_ACCEPTANCE_MODE",
-        "AETHER_FIXTURE_DB",
+        "AETHER_METADATA_ONLY_LAUNCH",
+        "AETHER_APP_DB",
         "AETHER_DEV_PYTHON",
         "AETHER_DEV_PYTHON_VERSION",
     }, f"unexpected launch environment assignment: {sorted(assignments)}"
+
+    for forbidden in (
+        "AETHER_ACCEPTANCE_MODE",
+        "AETHER_FIXTURE_DB",
+        "AETHER_PHASE3_AUTHORIZATION",
+        "AETHER_PHASE3_SIMULATED",
+        "_CONTROLLED_ENTRY",
+        "AETHER_CODING_ACCEPTANCE_MODEL",
+        "AETHER_MODEL_ROOT",
+    ):
+        assert not re.search(rf"'\s*{forbidden}'\s*=", text) and not re.search(
+            rf"'{forbidden}'\s*=", text
+        ), (
+            f"the launch assigns {forbidden}; a metadata-only campaign must not "
+            "carry fixture activation, Phase 3 authorization or model configuration"
+        )
 
 
 def test_launch_requires_explicit_owner_acknowledgement() -> None:
@@ -246,9 +271,35 @@ def test_stop_never_terminates_by_image_name() -> None:
 
 
 def test_stop_proves_containment_of_the_real_database() -> None:
-    text = read(STOP)
-    assert "tasks.sqlite3" in text
-    assert "containment" in text.lower()
+    """Containment must compare against a LAUNCH-time baseline.
+
+    The earlier version of this test asserted only that the words
+    "tasks.sqlite3" and "containment" appeared. The script did contain both
+    while hashing the real database at shutdown time - so the "before" value
+    was taken after the campaign, and the comparison could never fail.
+    """
+
+    stop = read(STOP)
+    launch = read(LAUNCH)
+
+    # The baseline is captured at launch and persisted in the launch contract.
+    assert "Get-StorageFingerprint" in launch
+    assert "storageBaseline" in launch
+    assert "storageBaseline" in stop, "shutdown must read the launch-time baseline"
+
+    # The sidecars are part of the footprint.
+    assert "-wal" in stop or "-wal" in read(COMMON)
+    assert "sidecarFingerprints" in stop or "files" in stop
+
+    # A missing baseline is a FAIL, never a silent pass.
+    assert "no launch-time storage baseline" in stop
+    assert "containment is UNVERIFIED" in stop
+
+    # A shutdown-time hash may not be used to establish the baseline.
+    assert "realDbBefore = Get-Sha256" not in stop, (
+        "shutdown-time hashing of the real database would make containment "
+        "campaign-against-itself"
+    )
 
 
 def test_scripts_never_escalate_or_change_security_settings() -> None:
@@ -409,3 +460,212 @@ def test_runbook_states_the_campaign_is_not_authorized() -> None:
     upper = text.upper()
     assert "NOT AUTHORIZED" in upper
     assert "NOT RUN" in upper
+
+
+# ---------------------------------------------------------------------------
+# CP14 part B: process ownership and cleanup
+# ---------------------------------------------------------------------------
+
+
+def test_process_identity_is_creation_bound_not_pid_bound() -> None:
+    """A pid is reusable; the recorded identity must bind the instance too."""
+
+    common = read(COMMON)
+    for required in (
+        "function Get-ProcessIdentity",
+        "function Test-ProcessIdentity",
+        "creationTicks",
+        "executableSha256",
+        "parentProcessId",
+    ):
+        assert required in common, f"process identity lacks {required}"
+
+    # Verification must compare every field and fail closed.
+    identity_fn = common.split("function Test-ProcessIdentity", 1)[1].split("\nfunction ", 1)[0]
+    for field in ("creationTicks", "executablePath", "executableSha256"):
+        assert field in identity_fn, f"Test-ProcessIdentity does not compare {field}"
+    assert "return $false" in identity_fn
+
+
+def test_shutdown_verifies_identity_before_terminating() -> None:
+    stop = read(STOP)
+    assert "Test-ProcessIdentity" in stop
+
+    # No termination may precede the identity check in the survivors block.
+    survivors = stop.split("$survivors = New-Object", 1)[1]
+    # Find the guarded loop: every Stop-Process must be inside it.
+    assert survivors.count("Stop-Process -Id") == 1, "exactly one guarded termination site"
+    guarded = survivors.split("Stop-Process -Id")[0]
+    assert "Test-ProcessIdentity" in guarded, (
+        "Stop-Process must be preceded by an identity revalidation"
+    )
+    assert "changed identity before termination; refused" in survivors
+
+    # The check must be a real conditional, not an `if ($false)` stub left in
+    # place of one. Mutation M1 during CP14 proved the weaker assertion above
+    # still passed after the condition was disabled, so the form is asserted.
+    # Anchor on the TERMINATION loop specifically: the survivors list is also
+    # iterated once for reporting, and anchoring there would test the wrong one.
+    terminator = survivors.split("terminating the verified campaign tree", 1)[1]
+    terminator = terminator.split("Stop-Process -Id")[0]
+    assert re.search(
+        r"if\s*\(\s*-not\s+\(\s*Test-ProcessIdentity", terminator
+    ), "termination must be guarded by `if (-not (Test-ProcessIdentity ...))`"
+    assert "if ($false)" not in terminator
+    assert "${false}" not in terminator
+
+
+def test_shutdown_never_terminates_by_name_or_stale_pid_list() -> None:
+    for script in (LAUNCH, STOP, COMMON):
+        text = read(script)
+        for forbidden in (
+            "Get-Process -Name",
+            "Stop-Process -Name",
+            "taskkill",
+            "Get-Process electron |",
+            "Get-Process Code",
+        ):
+            assert forbidden not in text, f"{script} terminates by name: {forbidden}"
+
+    stop = read(STOP)
+    assert "refusing to signal it" in stop or "no termination will be attempted" in stop
+    assert "could not be proven campaign-owned; left untouched" in stop
+    assert "cleanup-uncertain" in stop
+    assert "ownership-unverified" in stop
+
+
+def test_descendants_are_reenumerated_at_shutdown() -> None:
+    """A launch-time snapshot cannot see a child created later."""
+
+    stop = read(STOP)
+    assert "Get-ProcessTree -RootId" in stop, (
+        "shutdown must re-enumerate the live tree, not trust the launch snapshot"
+    )
+    assert "Re-enumerate the tree NOW" in stop
+    assert "recordedIdentities" in stop
+
+
+def test_ownership_evidence_is_recorded_immediately_after_launch() -> None:
+    """A later startup failure must not strand an untracked process."""
+
+    launch = read(LAUNCH)
+    # The session record write must come before the verification banner.
+    session_index = launch.index("$sessionRecord | ConvertTo-Json")
+    verify_index = launch.index("Write-Banner '6. Isolation verification'")
+    assert session_index < verify_index, (
+        "ownership evidence must be persisted before any startup verification "
+        "that could abort the script"
+    )
+    assert "Get-ProcessIdentity -ProcessId $process.Id" in launch
+    assert "refusing to continue" in launch
+
+
+# ---------------------------------------------------------------------------
+# CP14 part C: truthful launch verification
+# ---------------------------------------------------------------------------
+
+
+def test_missing_database_is_failure_not_skip() -> None:
+    launch = read(LAUNCH)
+    assert "Write-Skip 'fixture database not created yet" not in launch, (
+        "a missing candidate database must not downgrade to SKIP"
+    )
+    assert "Write-Skip 'the backend database did not appear" not in launch
+    assert "the backend database did not appear at" in launch
+    assert "the launch is BLOCKED" in launch
+
+
+def test_startup_is_sustained_and_listener_ownership_is_verified() -> None:
+    launch = read(LAUNCH)
+    assert "startup is sustained" in launch
+    assert "startup did not remain healthy" in launch
+    assert "listener ownership" in launch.lower()
+    # The owner must be checked against the campaign tree.
+    assert "$ownedPids" in launch
+    assert "a foreign process owns the channel port" in launch or "outside the campaign" in launch
+
+
+def test_workspace_hashes_are_verified_after_launch() -> None:
+    launch = read(LAUNCH)
+    assert "$workspaceHashes" in launch
+    assert "synthetic workspace hashes are unchanged" in launch
+    assert "hashes drifted" in launch
+
+
+def test_containment_is_canonical_not_string_prefix() -> None:
+    common = read(COMMON)
+    fn = common.split("function Test-CanonicalContainment", 1)[1].split("\nfunction ", 1)[0]
+    assert "OrdinalIgnoreCase" in fn
+    assert "DirectorySeparatorChar" in fn or "AltDirectorySeparatorChar" in fn
+    assert "ReparsePoint" in fn, "containment must refuse reparse points"
+    assert "GetFullPath" in fn
+
+    # A bare StartsWith on the raw strings is the defect.
+    for script in (LAUNCH, STOP):
+        text = read(script)
+        assert ".StartsWith($layout.Root" not in text, (
+            f"{script} still uses a raw string prefix as containment"
+        )
+
+
+def test_clean_checkout_is_revalidated_immediately_before_launch() -> None:
+    launch = read(LAUNCH)
+    assert "git -C $repo status --porcelain" in launch
+    assert "no longer the reviewed candidate" in launch
+    assert "checkout HEAD" in launch
+
+    # It must happen before the process is started.
+    status_index = launch.index("git -C $repo status --porcelain")
+    start_index = launch.index("$process = Start-Process")
+    assert status_index < start_index, "checkout revalidation must precede launch"
+
+
+def test_artifact_identity_is_complete_and_honest() -> None:
+    launch = read(LAUNCH)
+    for required in (
+        "wp03-artifact-identity/2",
+        "backendTree",
+        "desktopSources",
+        "lockfiles",
+        "electronPackage",
+    ):
+        assert required in launch, f"artifact identity omits {required}"
+
+    # Explicit non-claims must be present: abbreviated digests and
+    # "JS file hashes prove the app" are the two defects being closed.
+    assert "does NOT establish" in launch or "does not establish" in launch
+    assert "does not establish the identity of the running process image set" in launch
+    assert "does NOT establish the identity of" in launch
+
+
+def test_no_abbreviated_example_digests_are_presented_as_identity() -> None:
+    """Example digests with ellipses must never appear as recorded evidence."""
+
+    for script in (LAUNCH, STOP):
+        text = read(script)
+        for match in re.finditer(r"sha256[^\n]{0,40}?([0-9a-f]{6,})\s*(\.\.\.|…)", text, re.I):
+            raise AssertionError(
+                f"{script} presents an abbreviated digest as evidence: {match.group(0)!r}"
+            )
+
+
+# ---------------------------------------------------------------------------
+# CP14 part G: syntax-only validation stage
+# ---------------------------------------------------------------------------
+
+
+def test_syntax_stage_is_present_and_executes_nothing() -> None:
+    syntax = TOOLS / "Test-ScriptSyntax.ps1"
+    assert syntax.is_file(), "the PowerShell 5.1 syntax-only stage is missing"
+    text = syntax.read_text(encoding="utf-8")
+
+    # It must parse, never run.
+    assert "ParseFile" in text
+    assert "Start-Process" not in text
+    assert "Invoke-Expression" not in text
+    assert "& " not in text.replace("&&", ""), "the syntax stage must not invoke a script"
+    assert "AcknowledgeNotAuthorized" not in text, "the syntax stage must not be a campaign launcher"
+
+    # It must be explicit that syntax is not acceptance.
+    assert "does not mean" in text.lower() or "NOT that a campaign works" in text
+    assert "5.1" in text

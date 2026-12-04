@@ -208,6 +208,77 @@ def open_fixture_store(env: dict[str, str]) -> SQLiteTaskStore:
         raise AcceptanceStorageError("fixture storage could not be opened") from exc
 
 
+METADATA_ONLY_ENV = "AETHER_METADATA_ONLY_LAUNCH"
+
+#: Operations a metadata-only launch may still attempt. Everything not listed
+#: here is refused by the backend, not by convention.
+#:
+#: The list is deliberately about *observation*: pair, look, invalidate, leave.
+#: It contains no kind that can create, spend or restore authority.
+METADATA_ONLY_ALLOWED_KINDS = frozenset(
+    {
+        "demo.ping",  # the authenticated transport itself must still work
+        "coding.pairing.create",
+        "coding.pairing.cancel",
+        "coding.observation.sync",
+        "coding.observation.invalidate",
+        "coding.proposal.operations.cancel",
+        "recovery.status",
+        "project.register",
+    }
+)
+
+
+def metadata_only_requested(env: dict[str, str]) -> bool:
+    """True when this process was launched as a metadata-only campaign.
+
+    Presence is what counts, not a truthy value: ``AETHER_METADATA_ONLY_LAUNCH=0``
+    must not read as "off". An operator who sets the variable has asked for the
+    *safer* mode, so the only honest interpretations are "requested" or "an
+    invalid configuration we refuse".
+    """
+
+    return METADATA_ONLY_ENV in env
+
+
+class MetadataOnlyLaunchError(RuntimeError):
+    """A metadata-only launch was configured in a way that could grant authority."""
+
+
+def validate_metadata_only_launch(env: dict[str, str]) -> None:
+    """Refuse any configuration that contradicts metadata-only operation.
+
+    Absence of authority must be *constructed absent*, not inferred from a
+    variable nobody set. This function turns "we did not set the fixture
+    variables" into an explicit, testable refusal, because a launch that
+    quietly inherited them would silently acquire fixture mutation authority.
+    """
+
+    conflicting = [
+        name
+        for name in (ACCEPTANCE_MODE_ENV, FIXTURE_DB_ENV, "_CONTROLLED_ENTRY")
+        if env.get(name)
+    ]
+    if conflicting:
+        raise MetadataOnlyLaunchError(
+            "metadata-only launch refuses fixture/controlled-activation configuration: "
+            + ", ".join(sorted(conflicting))
+        )
+    raw = env.get(APP_DB_ENV)
+    if not raw:
+        raise MetadataOnlyLaunchError(
+            "metadata-only launch requires an explicit isolated application database"
+        )
+    if not Path(raw).is_absolute():
+        raise MetadataOnlyLaunchError(
+            "metadata-only application database must be an absolute isolated path"
+        )
+    if fixture_root_for(Path(raw)) is not None:
+        raise MetadataOnlyLaunchError(
+            "metadata-only launch must not use acceptance-fixture storage"
+        )
+
+
 def open_application_store(env: dict[str, str]) -> SQLiteTaskStore | None:
     """Open the supported application store, or fail closed to None."""
 
@@ -227,10 +298,15 @@ __all__ = [
     "ACCEPTANCE_MODE_ENV",
     "APP_DB_ENV",
     "FIXTURE_DB_ENV",
+    "METADATA_ONLY_ALLOWED_KINDS",
+    "METADATA_ONLY_ENV",
     "AcceptanceStorageError",
     "FixtureLayout",
+    "MetadataOnlyLaunchError",
     "fixture_layout",
     "fixture_root_for",
+    "metadata_only_requested",
     "open_application_store",
     "open_fixture_store",
+    "validate_metadata_only_launch",
 ]

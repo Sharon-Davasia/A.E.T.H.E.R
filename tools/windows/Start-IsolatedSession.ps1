@@ -219,6 +219,14 @@ foreach ($file in $workspaceFiles) {
 Write-Observed "workspace files  $($workspaceFiles.Count) (metadata only)"
 Write-Pass 'synthetic workspace contains no executable artifacts'
 
+# Hash the synthetic workspace so drift can be detected after launch. An
+# observation-only campaign has no reason to modify it; if it does, either the
+# application wrote when it should not have, or something else reached in.
+$workspaceHashes = [ordered]@{}
+foreach ($file in $workspaceFiles) {
+    $workspaceHashes[$file.FullName] = Get-Sha256 -Path $file.FullName
+}
+
 # --------------------------------------------------------------------------
 # 4. Compose the isolated environment
 # --------------------------------------------------------------------------
@@ -235,14 +243,58 @@ if (-not [System.IO.Path]::IsPathRooted($pythonExe)) {
 Write-Observed "electron   $electronExe"
 Write-Observed "python     $pythonExe"
 
-# Electron main derives the backend database from AETHER_FIXTURE_DB under
-# acceptance mode. The variables below are an explicit allowlist: nothing
-# from the ambient environment is inherited except what the OS needs.
+# Revalidate the source checkout IMMEDIATELY before launch, not only at prepare
+# time. Preparation can be hours old: a file edited between prepare and launch
+# would make every hash in the identity record describe something that is no
+# longer what runs.
+$repoStatus = & git -C $repo status --porcelain 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Stop-Campaign -Message 'git status failed; the checkout state is unknown' -Code 26
+}
+$dirty = @($repoStatus | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+if ($dirty.Count -gt 0) {
+    Write-Fail 'the working tree changed since preparation:'
+    foreach ($line in $dirty) { Write-Observed ([string]$line) }
+    Stop-Campaign -Message 'launch refused: the candidate source is no longer the reviewed candidate' -Code 26
+}
+$headCommit = (& git -C $repo rev-parse HEAD 2>&1).Trim()
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($headCommit)) {
+    Stop-Campaign -Message 'could not resolve the checkout HEAD' -Code 26
+}
+if ($headCommit -ne $CandidateCommit) {
+    Stop-Campaign -Message "checkout HEAD $headCommit is not the recorded candidate $CandidateCommit" -Code 26
+}
+Write-Pass "source checkout is clean at the recorded candidate $($headCommit.Substring(0, 12))"
+
+# A metadata-only campaign must carry NO mutation authority.
+#
+# This previously set AETHER_ACCEPTANCE_MODE=fixture, which the backend reads
+# as *fixture activation*: acceptance storage plus an ActivationScope, i.e.
+# mutation_enabled=True with fixture grant issuance and edit execution
+# available. Phase 3 being disabled does not disable Phase 2 mutation, so a
+# campaign documented as observation-only ran with authorizing capability.
+#
+# The corrected launch uses the ordinary non-fixture path with an explicit
+# isolated database, and additionally marks itself metadata-only so the backend
+# refuses every non-observational request by construction and refuses to start
+# at all if fixture configuration is present.
 $launchEnvironment = @{
-    'AETHER_ACCEPTANCE_MODE'      = 'fixture'
-    'AETHER_FIXTURE_DB'           = $fixtureDb
+    'AETHER_METADATA_ONLY_LAUNCH' = '1'
+    'AETHER_APP_DB'               = $fixtureDb
     'AETHER_DEV_PYTHON'           = $pythonExe
     'AETHER_DEV_PYTHON_VERSION'   = $script:ExpectedPythonVersion
+}
+
+# Capture the ORDINARY application storage baseline BEFORE launch and persist
+# it. Defect closed here: Stop-IsolatedSession used to hash the real database at
+# shutdown time, so the comparison was campaign-against-itself and could not
+# fail. The location is derived from source (main.ts resolves it under APPDATA),
+# not guessed, and the sidecars are included.
+$ordinaryAppDb = Join-Path $env:APPDATA 'aether\tasks.sqlite3'
+$storageBaseline = Get-StorageFingerprint -Path $ordinaryAppDb
+Write-Observed "storage baseline $ordinaryAppDb"
+foreach ($member in @($storageBaseline.files)) {
+    Write-Observed ("  {0,-12} present={1}" -f (Split-Path -Leaf $member.path), $member.present)
 }
 
 # Persist the launch contract for the report and for Stop-IsolatedSession.
@@ -261,13 +313,23 @@ $contract = [ordered]@{
     workspace       = $workspace
     channelPort     = $script:ChannelPort
     disabled        = [ordered]@{
+        # Model acquisition and inference: absent, and the backend's coding
+        # transport is never given a gateway on this path.
         models          = @('AETHER_MODEL_ROOT', 'AETHER_MODEL_MANIFEST', 'AETHER_LLAMA_SERVER',
             'AETHER_CODING_ACCEPTANCE_MODEL')
-        mutations       = @('AETHER_PHASE3_AUTHORIZATION')
-        runner          = @('AETHER_PHASE3_AUTHORIZATION', 'AETHER_PHASE3_SIMULATED')
+        # Phase 2 mutation: the fixture activation mode is what used to grant
+        # it, so its absence is asserted explicitly rather than assumed.
+        mutations       = @('AETHER_ACCEPTANCE_MODE', 'AETHER_FIXTURE_DB',
+            'AETHER_CODING_ACCEPTANCE_MODEL')
+        # Phase 3 and the restricted runner stay off.
+        runner          = @('AETHER_PHASE3_AUTHORIZATION', 'AETHER_PHASE3_SIMULATED',
+            '_CONTROLLED_ENTRY')
         developmentSeed = @('AETHER_REVIEW_DB', 'AETHER_REVIEW_NARRATIVE', 'AETHER_REVIEW_DEV_SEED')
     }
+    metadataOnly    = $true
+    enforcedBy      = 'backend request gate: non-observational kinds answer live.error reason=metadata_only_launch_refused'
     portBeforeLaunch = @(Get-ListeningPortOwners -Port $script:ChannelPort)
+    storageBaseline = $storageBaseline
 }
 $contractPath = Join-Path $layout.Evidence 'launch-contract.json'
 $contract | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $contractPath -Encoding UTF8
@@ -285,6 +347,132 @@ if ($preOwners.Count -gt 0) {
         "$($preOwners -join ', '); stop them before starting the campaign") -Code 20
 }
 Write-Pass "channel port $($script:ChannelPort) is free before launch"
+
+# --------------------------------------------------------------------------
+# 4b. Complete artifact identity
+# --------------------------------------------------------------------------
+# Defect closed here: the identity record previously carried abbreviated
+# example digests, and hashing a few JavaScript files was described as
+# establishing "the identity of the application". Neither is true. What is
+# recorded below is what can actually be hashed, scoped to exactly what it
+# proves - plus an explicit statement of what it does NOT prove.
+Write-Banner '4b. Artifact identity'
+
+function Get-FileIdentity {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return [ordered]@{ path = $Path; present = $false; sha256 = $null; bytes = $null }
+    }
+    $item = Get-Item -LiteralPath $Path
+    return [ordered]@{
+        path   = $item.FullName
+        present = $true
+        sha256 = Get-Sha256 -Path $item.FullName
+        bytes  = $item.Length
+    }
+}
+
+# Electron: the executable that is actually started, plus its package metadata.
+$electronIdentity = Get-FileIdentity -Path $electronExe
+$electronPackageJson = Join-Path (Split-Path -Parent (Split-Path -Parent $electronExe)) 'package.json'
+
+# Backend: the interpreter, and every module file under aether/. A hash of the
+# interpreter is not a hash of the program it runs, so the package tree is
+# hashed too - all of it, not a selected sample.
+$backendRoot = Join-Path $repo 'backend\aether'
+if (-not (Test-Path -LiteralPath $backendRoot -PathType Container)) {
+    Stop-Campaign -Message "backend package directory is missing: $backendRoot" -Code 11
+}
+$backendModules = @(Get-ChildItem -LiteralPath $backendRoot -Recurse -File -Filter '*.py' | Sort-Object FullName)
+if ($backendModules.Count -eq 0) {
+    Stop-Campaign -Message 'no backend modules were found to hash' -Code 11
+}
+$backendHashes = [ordered]@{}
+foreach ($module in $backendModules) {
+    $relative = $module.FullName.Substring($backendRoot.Length).TrimStart('\')
+    $backendHashes[$relative] = Get-Sha256 -Path $module.FullName
+}
+# One digest over the whole set, order-independent, so the record has a single
+# comparable value without hiding the per-file detail.
+$backendManifest = ($backendHashes.GetEnumerator() | Sort-Object Key |
+    ForEach-Object { "$($_.Key) $($_.Value)" }) -join "`n"
+$backendTreeSha256 = Get-StringSha256 -Text $backendManifest
+
+# Desktop application code (main + preload + renderer sources) - the files that
+# would have to change for the launched application to behave differently.
+$desktopSources = @()
+foreach ($pattern in @('apps\desktop\electron\*.ts', 'apps\desktop\electron\*.js',
+        'apps\desktop\src\*.ts', 'apps\desktop\src\*.tsx', 'apps\desktop\src\**\*.ts',
+        'apps\desktop\src\**\*.tsx')) {
+    $desktopSources += @(Get-ChildItem -Path (Join-Path $repo $pattern) -File -ErrorAction SilentlyContinue)
+}
+$desktopHashes = [ordered]@{}
+foreach ($file in ($desktopSources | Sort-Object FullName -Unique)) {
+    $desktopHashes[$file.FullName.Substring($repo.Length).TrimStart('\')] = Get-Sha256 -Path $file.FullName
+}
+
+# Required dependencies: the lockfiles that pin the installed tree.
+$lockfiles = [ordered]@{}
+foreach ($spec in @(
+        @{ Name = 'desktop'; Path = 'apps\desktop\package-lock.json' },
+        @{ Name = 'extension'; Path = 'apps\vscode-extension\package-lock.json' },
+        @{ Name = 'backend'; Path = 'backend\uv.lock' })) {
+    $lockfiles[$spec.Name] = Get-FileIdentity -Path (Join-Path $repo $spec.Path)
+}
+
+# VS Code extension: the canonical VSIX and its inventory, when prepared.
+$vsixDir = Join-Path $repo 'apps\vscode-extension'
+$vsixCanonical = Get-FileIdentity -Path (Join-Path $vsixDir 'aether-private-companion-0.1.0.canonical.vsix')
+$vsixInventoryPath = Join-Path $vsixDir 'aether-private-companion-0.1.0.inventory.json'
+$vsixInventory = Get-FileIdentity -Path $vsixInventoryPath
+if (-not $vsixCanonical.present -or -not $vsixInventory.present) {
+    Stop-Campaign -Message ('the canonical VSIX or its inventory is missing; run Prepare-Candidate.ps1 ' +
+        'and do not substitute a differently built package') -Code 11
+}
+
+$artifactIdentity = [ordered]@{
+    schema          = 'wp03-artifact-identity/2'
+    capturedAt      = (Get-Date).ToUniversalTime().ToString('o')
+    candidateCommit = $CandidateCommit
+    checkoutHead    = $headCommit
+    electron        = $electronIdentity
+    electronPackage = Get-FileIdentity -Path $electronPackageJson
+    python          = Get-FileIdentity -Path $pythonExe
+    backendTree     = [ordered]@{
+        root       = $backendRoot
+        fileCount  = $backendModules.Count
+        treeSha256 = $backendTreeSha256
+        files      = $backendHashes
+    }
+    desktopSources  = [ordered]@{
+        fileCount = $desktopHashes.Count
+        files     = $desktopHashes
+    }
+    lockfiles       = $lockfiles
+    vsix            = [ordered]@{
+        canonical = $vsixCanonical
+        inventory = $vsixInventory
+    }
+    scope           = @(
+        'Hashes describe the files listed above, byte-for-byte, at capture time.'
+        'The Electron executable hash is the launcher image only: Electron loads '
+        'its own compiled resources and the OS resolves DLLs at run time, so the '
+        'hash does not establish the identity of the running process image set.'
+        'Hashing JavaScript/TypeScript sources does NOT establish the identity of '
+        'the built application: dist/ output and bundled assets are separate '
+        'artifacts. Rebuild reproducibility is established by the artifact '
+        'identity test, not by these hashes.'
+        'The backend tree hash covers Python sources only; the interpreter hash '
+        'is recorded separately and neither implies the other.'
+    )
+}
+$artifactPath = Join-Path $layout.Evidence 'artifact-identity.json'
+$artifactIdentity | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $artifactPath -Encoding UTF8
+Write-Observed "electron sha256    $($electronIdentity.sha256)"
+Write-Observed "backend tree       $backendTreeSha256 ($($backendModules.Count) files)"
+Write-Observed "desktop sources    $($desktopHashes.Count) files"
+Write-Observed "canonical vsix     $($vsixCanonical.sha256)"
+Write-Pass "artifact identity written to $artifactPath"
 
 # --------------------------------------------------------------------------
 # 5. Launch
@@ -316,14 +504,48 @@ finally {
 
 Write-Observed "electron pid  $($process.Id)"
 
+# Ownership evidence is recorded IMMEDIATELY, before any later startup check can
+# fail. A failure after launch used to leave a running process with no session
+# record, so nothing could ever identify or clean it up.
+$electronIdentity = Get-ProcessIdentity -ProcessId $process.Id
+if ($null -eq $electronIdentity) {
+    Stop-Campaign -Message 'the launched Electron process has no durable identity; refusing to continue' -Code 23
+}
+if ([string]::IsNullOrWhiteSpace([string]$electronIdentity.executableSha256)) {
+    Stop-Campaign -Message 'the launched Electron executable could not be hashed; ownership cannot be proven' -Code 23
+}
+
+# Descendants created after this snapshot are handled at shutdown by
+# re-enumeration plus identity revalidation, never by trusting this list.
+$processIdentities = @(Get-OwnedProcessSet -RootId $process.Id)
+$initialTree = @($processIdentities | ForEach-Object { [int]$_.processId })
+
+$sessionRecord = [ordered]@{
+    schema             = 'wp03-session/2'
+    campaign           = $script:CampaignSchema
+    candidateCommit    = $CandidateCommit
+    startedAt          = (Get-Date).ToUniversalTime().ToString('o')
+    electronPid        = [int]$process.Id
+    electronIdentity   = $electronIdentity
+    processIdentities  = $processIdentities
+    processTree        = $initialTree
+    fixtureDb          = $fixtureDb
+    workspace          = $workspace
+    channelPort        = $script:ChannelPort
+}
+$sessionPath = Join-Path $layout.Evidence 'session.json'
+$sessionRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $sessionPath -Encoding UTF8
+Write-Pass "session ownership recorded for $($initialTree.Count) process(es)"
+
 # --------------------------------------------------------------------------
 # 6. Verify the launch is isolated and alive
 # --------------------------------------------------------------------------
 Write-Banner '6. Isolation verification'
 
 if (-not (Wait-Until -Condition { -not $process.HasExited } -TimeoutSeconds 20)) {
-    Stop-Campaign -Message ('Electron exited immediately; run with AETHER_ACCEPTANCE_MODE=fixture ' +
-        'requires an absolute AETHER_FIXTURE_DB whose path contains the fixture marker') -Code 22
+    Stop-Campaign -Message ('Electron exited immediately; the metadata-only launch requires an ' +
+        'absolute isolated AETHER_APP_DB inside the campaign fixture root, and refuses to start ' +
+        'if any fixture-activation variable (AETHER_ACCEPTANCE_MODE/AETHER_FIXTURE_DB) is present') -Code 22
 }
 Write-Pass 'Electron process is alive'
 
@@ -331,19 +553,45 @@ Write-Pass 'Electron process is alive'
 $tree = @($process.Id) + @(Get-ProcessTree -RootId $process.Id)
 Write-Observed "process tree  $($tree -join ', ')"
 
-# A private campaign must not open the real application database: assert the
-# backend database file appeared inside the fixture storage and nowhere else.
-$dbAppeared = Wait-Until -TimeoutSeconds 60 -Condition {
+# A missing candidate database is FAIL, not SKIP.
+#
+# This used to emit a SKIP and continue to a success exit when the database had
+# not appeared, so an integration that never started could be reported as a
+# passing launch. "Not observed yet" and "did not happen" are different claims.
+$dbDeadline = 90
+$dbAppeared = Wait-Until -TimeoutSeconds $dbDeadline -Condition {
     (Test-Path -LiteralPath $fixtureDb -PathType Leaf)
 }
 if (-not $dbAppeared) {
-    Write-Skip 'fixture database not created yet (backend may still be starting)'
+    Write-Fail "the backend database did not appear at $fixtureDb within $dbDeadline s"
+    Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'backend-not-ready' -Data @{
+        electronPid = $process.Id
+        isolatedDb  = $fixtureDb
+    }
+    Stop-Campaign -Message 'backend readiness was never established; the launch is BLOCKED' -Code 24
 }
-else {
-    $dbInfo = Get-Item -LiteralPath $fixtureDb
-    Write-Observed "fixture db    $($dbInfo.Length) bytes"
-    Write-Pass 'backend database was created inside the isolated fixture storage'
+$dbInfo = Get-Item -LiteralPath $fixtureDb
+Write-Observed "isolated db  $($dbInfo.Length) bytes"
+Write-Pass 'backend database was created inside the isolated storage'
+
+# Canonical containment: decided by resolved paths, not string prefixes.
+if (-not (Test-CanonicalContainment -Parent $layout.Root -Child $fixtureDb)) {
+    Stop-Campaign -Message "the isolated database is not canonically inside the campaign root: $fixtureDb" -Code 24
 }
+Write-Pass 'the isolated database is canonically inside the campaign root'
+
+# Sustained startup: readiness must HOLD, not merely have been true once.
+$sustained = Wait-Until -TimeoutSeconds 15 -Condition {
+    (-not (Get-Process -Id $process.Id -ErrorAction SilentlyContinue).HasExited) -and
+    (Test-Path -LiteralPath $fixtureDb -PathType Leaf)
+}
+if (-not $sustained) {
+    Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'startup-not-sustained' -Data @{
+        electronPid = $process.Id
+    }
+    Stop-Campaign -Message 'startup did not remain healthy through the sustained window' -Code 24
+}
+Write-Pass 'startup is sustained and the isolated database is stable'
 
 # Electron must be using the campaign profile, not the real one.
 $campaignProfile = Join-Path $layout.Electron 'aether'
@@ -351,28 +599,48 @@ if (Test-Path -LiteralPath $campaignProfile) {
     Write-Pass 'Electron application data is inside the campaign root'
 }
 else {
-    Write-Observed "campaign profile not yet materialized at $campaignProfile"
+    Write-Fail "campaign profile was not materialized at $campaignProfile"
+    Stop-Campaign -Message 'the application did not use the isolated profile; launch is BLOCKED' -Code 24
 }
 
-# Record the session for the observation and cleanup stages.
-$session = [ordered]@{
-    schema       = 'wp03-session/1'
-    campaign     = $script:CampaignSchema
-    electronPid  = $process.Id
-    startedAt    = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    processTree  = $tree
-    channelPort  = $script:ChannelPort
-    portOwners   = @(Get-ListeningPortOwners -Port $script:ChannelPort)
-    fixtureDb    = $fixtureDb
-    campaignRoot = $layout.Root
+# Listener ownership: the port must be held by a process we started.
+#
+# A free-port precheck is not enough: if the campaign never binds, "a listener
+# exists" and "our listener exists" would be the same observation. This asserts
+# the owner is inside our own tree.
+$listenerOwners = @(Get-ListeningPortOwners -Port $script:ChannelPort)
+$ownedPids = @($process.Id) + @(Get-ProcessTree -RootId $process.Id)
+$foreign = @($listenerOwners | Where-Object { $ownedPids -notcontains [int]$_ })
+if ($listenerOwners.Count -eq 0) {
+    Write-Fail "no listener on channel port $($script:ChannelPort); backend readiness is unproven"
+    Stop-Campaign -Message 'listener ownership could not be established' -Code 24
 }
-$sessionPath = Join-Path $layout.Evidence 'session.json'
-$session | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $sessionPath -Encoding UTF8
+if ($foreign.Count -gt 0) {
+    Write-Fail "channel port $($script:ChannelPort) is owned by process(es) outside the campaign: $($foreign -join ', ')"
+    Stop-Campaign -Message 'a foreign process owns the channel port; isolation is not established' -Code 24
+}
+Write-Pass "channel port $($script:ChannelPort) is owned by the campaign tree"
+
+# Synthetic workspace must be untouched: the campaign observes, it does not edit.
+$workspaceDrift = @()
+foreach ($expected in @($workspaceHashes.GetEnumerator())) {
+    if (-not (Test-Path -LiteralPath $expected.Key -PathType Leaf)) {
+        $workspaceDrift += "missing:$($expected.Key)"
+        continue
+    }
+    if ((Get-Sha256 -Path $expected.Key) -ne $expected.Value) { $workspaceDrift += $expected.Key }
+}
+if ($workspaceDrift.Count -gt 0) {
+    Write-Fail "the synthetic workspace changed during launch: $($workspaceDrift -join ', ')"
+    Stop-Campaign -Message 'synthetic workspace hashes drifted; the campaign is not observation-only' -Code 25
+}
+Write-Pass 'synthetic workspace hashes are unchanged'
 
 Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'running' -Data @{
-    electronPid = $process.Id
-    tree        = $tree
-    portOwners  = $session.portOwners
+    electronPid    = $process.Id
+    tree           = $ownedPids
+    listenerOwners = $listenerOwners
+    isolatedDb     = $fixtureDb
 }
 
 Write-Banner 'Isolated session is running'
