@@ -56,6 +56,7 @@ import secrets
 import sys
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -108,6 +109,17 @@ class _ProposalOperation:
     cancel_requested: bool = False
     created_at: float = field(default_factory=time.monotonic)
     result_delivered: bool = False
+    # True once the persisted proposal was invalidated (cancelled, refused or
+    # failed). Guards against double-invalidating and makes "settled" a fact
+    # rather than an inference from status strings. Deliberately *not* set on
+    # success: a delivered proposal can still be invalidated afterwards.
+    asset_scrubbed: bool = False
+    # True once the operation no longer holds any source/repository authority.
+    authority_released: bool = False
+    # Minimal durable-settlement handle: cancels the persisted proposal
+    # without retaining the assistant's registry/clock graph for the whole
+    # retention window.
+    invalidator: Callable[..., None] | None = None
 
 
 _MAX_PROPOSAL_OPERATIONS = 2
@@ -833,6 +845,90 @@ class _CodingTransportHost:
             result.append(row[2])
         return tuple(result)
 
+    def _observation_is_current(self, operation: _ProposalOperation) -> bool:
+        """True when the paired observation still matches the proposal's.
+
+        Re-asks the bridge for the same observation identity; a changed
+        document version, dirty flag, URI or workspace makes the proposal
+        stale. Any failure (transport gone, session unpaired, observation
+        evicted) is treated as stale: freshness must be proven, never assumed.
+        """
+
+        transport = self._transport
+        if transport is None:
+            return False
+        try:
+            session = transport.session(operation.owner_session_id)
+            self._bridge.context_for_proposal(
+                session,
+                observation_id=operation.observation_id,
+                observation_revision=operation.observation_revision,
+                observation_digest=operation.observation_digest,
+            )
+            return True
+        except Exception:
+            return False
+
+    def _invalidate_delivered_proposal(self, operation: _ProposalOperation) -> bool:
+        """Invalidate a proposal whose bytes were already delivered.
+
+        A cancel or disconnect that arrives after the result was taken can no
+        longer stop anything in flight; what it must still do is make sure the
+        persisted proposal cannot be approved afterwards. The proposal is
+        cancelled through the assistant, any retained post-image bytes are
+        dropped, and the operation is marked settled so a repeated request is
+        a no-op.
+        """
+
+        if operation.asset_scrubbed:
+            return False
+        task_id = operation.task_id
+        invalidator = operation.invalidator
+        if invalidator is not None and task_id is not None:
+            with contextlib.suppress(Exception):
+                invalidator(
+                    UUID(task_id),
+                    reason="coding_proposal_cancelled_after_delivery",
+                    operation_id=operation.operation_id,
+                )
+        # The observation's source evidence must not survive invalidation: a
+        # later operation must re-establish fresh consent, not reuse this one.
+        with contextlib.suppress(Exception):
+            self._bridge.scrub_proposal_evidence(
+                operation.owner_session_id, operation.observation_id
+            )
+        operation.result = None
+        operation.asset_scrubbed = True
+        # The proposal no longer exists in any usable form; the status must
+        # say so rather than keep advertising a published result.
+        operation.status = "cancelled_after_delivery"
+        return True
+
+    def _settle_operation_assets(self, operation: _ProposalOperation, *, reason: str) -> None:
+        """Drop every credential/source artefact an operation was holding.
+
+        Called from *all* terminal paths, including success. Source-context
+        grants are one-use, so an unconsumed one must be discarded; consumed
+        repository evidence is already removed by the consumer, but a failed
+        or stale operation may still hold an unused reference. Scrubbing is
+        idempotent.
+        """
+
+        del reason  # retained for call-site readability / evidence hooks
+        self._bridge.discard_source_contexts(
+            operation.owner_session_id, operation.source_refs
+        )
+        for ref in operation.repository_refs:
+            self._authorized_repository_evidence.pop(ref, None)
+        # Evidence and plan bytes are gone whatever the outcome was.
+        self._bridge.scrub_proposal_evidence(
+            operation.owner_session_id, operation.observation_id
+        )
+        operation.goal = ""
+        operation.source_refs = ()
+        operation.repository_refs = ()
+        operation.result = None
+
     def _cancel_session_proposals(self, session_id: str) -> None:
         """Invalidate all in-flight proposal authority when its paired session ends."""
         self._repository_inspections = {
@@ -844,7 +940,15 @@ class _CodingTransportHost:
             if row[0] != session_id
         }
         for operation in tuple(self._proposal_operations.values()):
-            if operation.owner_session_id != session_id or operation.status not in {
+            if operation.owner_session_id != session_id:
+                continue
+            if operation.status == "completed":
+                # A published proposal whose bytes the client never collected
+                # must not survive the death of the session that requested it.
+                if not operation.result_delivered or operation.result is not None:
+                    self._invalidate_delivered_proposal(operation)
+                continue
+            if operation.status not in {
                 "queued",
                 "running",
                 "persisted",
@@ -879,8 +983,12 @@ class _CodingTransportHost:
             if (
                 operation.owner_session_id != session_id
                 or operation.observation_id != stale_observation_id
-                or operation.status not in {"queued", "running", "persisted"}
             ):
+                continue
+            if operation.status == "completed":
+                self._invalidate_delivered_proposal(operation)
+                continue
+            if operation.status not in {"queued", "running", "persisted"}:
                 continue
             operation.cancel_requested = True
             operation.status = "cancellation_requested"
@@ -918,8 +1026,18 @@ class _CodingTransportHost:
                     item.task is None or item.task.done()
                 ):
                     self._proposal_operations.pop(key, None)
+                    # Eviction is not a free deletion: record that the
+                    # operation expired still un-collected, and invalidate any
+                    # proposal it left behind so it cannot be approved later.
+                    with contextlib.suppress(Exception):
+                        self._invalidate_delivered_proposal(item)
+            # A completed-but-undelivered operation still holds result bytes
+            # the client has not fetched, so it counts against admission
+            # capacity exactly like a queued one. Only operations whose result
+            # was taken (or that never produced one) free the slot.
             active = sum(
                 item.status in {"queued", "running", "persisted", "cancellation_requested"}
+                or (item.status == "completed" and item.result is not None)
                 for item in self._proposal_operations.values()
             )
             if active >= _MAX_PROPOSAL_OPERATIONS:
@@ -936,7 +1054,10 @@ class _CodingTransportHost:
                 )
                 if removable is None:
                     return {"status": "unavailable", "reason": "proposal_operation_capacity"}
-                self._proposal_operations.pop(removable, None)
+                evicted = self._proposal_operations.pop(removable, None)
+                if evicted is not None:
+                    with contextlib.suppress(Exception):
+                        self._invalidate_delivered_proposal(evicted)
             operation_id = secrets.token_hex(16)
             operation = _ProposalOperation(
                 operation_id=operation_id,
@@ -983,20 +1104,7 @@ class _CodingTransportHost:
             )
 
             def context_is_current() -> bool:
-                transport = self._transport
-                if transport is None:
-                    return False
-                try:
-                    current_session = transport.session(operation.owner_session_id)
-                    self._bridge.context_for_proposal(
-                        current_session,
-                        observation_id=operation.observation_id,
-                        observation_revision=operation.observation_revision,
-                        observation_digest=operation.observation_digest,
-                    )
-                    return True
-                except Exception:
-                    return False
+                return self._observation_is_current(operation)
 
             gateway = await self._model_runtime.gateway()
             operation.gateway = gateway
@@ -1008,6 +1116,7 @@ class _CodingTransportHost:
                 clock=self._composition.clock,
             )
             operation.assistant = assistant
+            operation.invalidator = assistant.cancel_proposal
             source_refs = operation.source_refs
             repository_refs = operation.repository_refs
             additional_sources = (
@@ -1086,6 +1195,20 @@ class _CodingTransportHost:
                 post_images,
             )
             operation.status = "completed"
+            # Durable settlement: the proposal is recorded as published so an
+            # operation that is later cancelled/evicted still has a durable
+            # trace of what it produced. Best-effort by design - a missing
+            # event must never turn a published proposal into a failure.
+            with contextlib.suppress(Exception):
+                self._composition.store.record_observation_event(
+                    task_id,
+                    "CODING_PROPOSAL_OPERATION_SETTLED",
+                    values={
+                        "operation_id": operation.operation_id,
+                        "outcome": "SUCCEEDED",
+                    },
+                    now=self._composition.clock(),
+                )
         except asyncio.CancelledError:
             if assistant is not None and operation.task_id is not None:
                 assistant.cancel_proposal(
@@ -1119,15 +1242,17 @@ class _CodingTransportHost:
             ).casefold()[:64]
             operation.status = "failed"
         finally:
-            # Drop goal/source refs and repository evidence references when the
-            # operation settles; the bridge's one-use grants are separately
-            # scrubbed if they had not yet been consumed.
-            if operation.status in {"cancelled", "cancellation_unconfirmed", "failed"}:
-                self._bridge.discard_source_contexts(
-                    operation.owner_session_id, operation.source_refs
-                )
-                for ref in operation.repository_refs:
-                    self._authorized_repository_evidence.pop(ref, None)
+            # Every terminal path scrubs the operation's authority and
+            # evidence. On success the post-image bytes stay with the operation
+            # (the client still has to fetch them) but the source/repository
+            # grants are one-use and must not linger.
+            operation.authority_released = True
+            self._bridge.discard_source_contexts(
+                operation.owner_session_id, operation.source_refs
+            )
+            for ref in operation.repository_refs:
+                self._authorized_repository_evidence.pop(ref, None)
+            if operation.status in {"cancelled", "cancellation_unconfirmed", "failed", "stale"}:
                 self._bridge.scrub_proposal_evidence(
                     operation.owner_session_id, operation.observation_id
                 )
@@ -1182,7 +1307,19 @@ class _CodingTransportHost:
                 or operation.owner_channel_session_id != channel_session_id
             ):
                 return {"status": "unavailable", "reason": "proposal_operation_not_found"}
-            if operation.status in {"completed", "failed", "cancelled", "cancellation_unconfirmed"}:
+            if operation.status == "completed":
+                # The proposal is published. Whether or not the client already
+                # fetched the bytes, a cancel must still invalidate the
+                # *persisted proposal* so it can never be approved later.
+                invalidated = self._invalidate_delivered_proposal(operation)
+                return {
+                    "status": "cancelled_after_delivery",
+                    "operationId": operation_id,
+                    "proposalInvalidated": invalidated,
+                }
+            if operation.status in {"failed", "cancelled", "cancellation_unconfirmed"}:
+                return {"status": operation.status, "operationId": operation_id}
+            if operation.status == "completed":
                 return {"status": operation.status, "operationId": operation_id}
             prior_status = operation.status
             operation.cancel_requested = True
@@ -1240,7 +1377,34 @@ class _CodingTransportHost:
                 or operation.owner_channel_session_id != channel_session_id
             ):
                 return {"status": "unavailable", "reason": "proposal_operation_not_found"}
+            # Verify the observation is STILL current at retrieval time,
+            # not only when the proposal was published: the editor may have
+            # moved on while the result sat waiting. A stale observation
+            # invalidates the proposal and withholds its bytes.
+            stale_at_retrieval = (
+                operation.status == "completed"
+                and operation.result is not None
+                and not self._observation_is_current(operation)
+            )
+            if stale_at_retrieval:
+                self._invalidate_delivered_proposal(operation)
+                operation.status = "stale"
+                operation.reason = "coding_context_stale"
+                return {
+                    "status": "unavailable",
+                    "reason": "coding_context_stale",
+                    "operationId": operation_id,
+                }
             if operation.status != "completed" or operation.result is None:
+                if operation.result_delivered:
+                    # The result was already handed over once. Never return
+                    # it again: a retried read must not duplicate proposal
+                    # bytes that were already acted on.
+                    return {
+                        "status": "delivered",
+                        "operationId": operation_id,
+                        "reason": "proposal_result_already_delivered",
+                    }
                 return {"status": operation.status, "operationId": operation_id}
             operation.result_delivered = True
             result = operation.result

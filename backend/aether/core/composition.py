@@ -74,7 +74,7 @@ from aether.core.persistence.models import (
     PlanStep,
     TaskPlan,
 )
-from aether.core.persistence.sqlite_store import SQLiteTaskStore
+from aether.core.persistence.sqlite_store import SQLiteTaskStore, StoredTask
 from aether.core.planning.authorizing_gesture import (
     GestureBinding,
     GestureNonceRegister,
@@ -269,6 +269,10 @@ class TrustedComposition:
         self.startup_reconciliation = startup_reconciliation
         self.unresolved_task_ids = unresolved_task_ids
         self.reconciliation_failed = reconciliation_failed
+        # Metadata-only record of recovered tasks that stayed
+        # recovery-required because their evidence was not provable.
+        # Populated by startup promotion; never consulted for authorization.
+        self.recovery_promotion_refusals: dict[str, list[str]] = {}
         self._pending_gesture: SignedGesture | None = None
         self._gesture_lock = threading.Lock()
         self._closed = False
@@ -518,8 +522,18 @@ class TrustedComposition:
             self.reconciliation_failed = True
 
     def _promote_verified_recovered_tasks(self) -> None:
+        """Settle only fully proven recovered tasks; never guess.
+
+        A task is promoted when the exact persisted plan's every step is shown
+        applied by a verified receipt over the same intent, consumption and
+        approval. Any weaker evidence leaves the task recovery-required and
+        records the refusal reason for reporting; no grant, receipt or journal
+        row is created, consumed, revoked or removed here.
+        """
+
         if self.journal is None or self.receipts is None or self.reconciliation_failed:
             return
+        promotion_refusals: dict[str, list[str]] = {}
         for task_id, prior_state in self.store.recovered_task_origins():
             if prior_state is not PersistentTaskState.POSTCHECK:
                 continue
@@ -538,27 +552,73 @@ class TrustedComposition:
                 if not plan.steps:
                     continue
                 successful: list[ActionReceiptRecord] = []
+                # Promotion is only sound when *every* step of the exact plan
+                # is proven applied. A step whose history is absent,
+                # duplicated, contradictory or unverifiable is NOT the same as
+                # a step that was never executed: today only the absent case
+                # can occur (the bridge plans exactly one edit step and an
+                # edit is only recorded once the swap happened), so treating
+                # "not proven" as "not executed" would silently settle a
+                # single-step task as completed. "Unproven" must therefore
+                # abort promotion for the whole task, keeping the task
+                # recovery-required and the consumed grant untouched.
+                reasons: set[str] = set()
+                unpromotable = False
                 for step in plan.steps:
                     references = [item for item in step.resources]
                     if len(references) != 1 or step.capability_id != "fs.apply_approved_edit":
-                        continue
+                        unpromotable = True
+                        reasons.add("recovery_step_unsupported")
+                        break
                     attempts = [
                         intent
                         for intent in self.journal.intents_for_task(task_id)
-                        if intent.step_id == step.step_id and intent.state == "VERIFIED"
+                        if intent.step_id == step.step_id
                     ]
-                    if len(attempts) != 1:
+                    if not attempts:
+                        # Genuinely never executed: the journal keeps the
+                        # attempt row before the mutation window opens, so a
+                        # missing row is positive evidence of no attempt.
+                        # Promotion of the partially executed plan is still
+                        # possible once the other steps are proven.
                         continue
+                    if len(attempts) != 1:
+                        # More than one durable attempt for one step: there is
+                        # no principled way to choose which one is the plan's
+                        # outcome, so the whole task stays recovery-required.
+                        unpromotable = True
+                        reasons.add("recovery_step_attempt_ambiguous")
+                        break
+                    if attempts[0].state != "VERIFIED":
+                        # A settled historical attempt (FAILED / ABANDONED /
+                        # REPLACED_UNVERIFIED) is contradictory evidence, not
+                        # an unexecuted step.
+                        unpromotable = True
+                        reasons.add("recovery_step_history_contradictory")
+                        break
                     receipt, reason = self._verified_recovery_receipt(attempts[0])
                     if receipt is None or reason != "recovery_verified":
-                        continue
+                        unpromotable = True
+                        reasons.add(reason)
+                        break
                     successful.append(receipt)
-                if not successful:
+                if unpromotable or not successful:
+                    if unpromotable:
+                        # Durable, metadata-only record of *why* the task stays
+                        # recovery-required; nothing is settled or replayed.
+                        promotion_refusals[str(task_id)] = sorted(reasons)
                     continue
                 if len(successful) == len(plan.steps):
                     target = PersistentTaskState.COMPLETED
                 elif len(successful) < len(plan.steps):
                     target = PersistentTaskState.PARTIALLY_COMPLETED
+                    # Only reachable for a plan the bridge cannot currently
+                    # build (it emits exactly one step). Partial promotion is
+                    # "the whole approved revision was applied"; any other
+                    # combination is not a settled plan.
+                    if not self._is_complete_approved_revision(task, plan.steps, successful):
+                        promotion_refusals[str(task_id)] = ["recovery_partial_revision_incomplete"]
+                        continue
                 else:
                     continue
                 receipt = sorted(successful, key=lambda item: (item.created_at, item.receipt_id.hex))[-1]
@@ -585,6 +645,48 @@ class TrustedComposition:
                             continue
             except Exception:
                 continue
+        self.recovery_promotion_refusals = promotion_refusals
+
+    def _is_complete_approved_revision(
+        self,
+        task: StoredTask,
+        steps: tuple[PlanStep, ...],
+        successful: list[ActionReceiptRecord],
+    ) -> bool:
+        """True only when the proven receipts are the whole approved revision.
+
+        ``PARTIALLY_COMPLETED`` must mean "the approved revision, in full, but
+        not the whole task". Today the bridge emits exactly one edit step per
+        revision, so a partial promotion can only be justified when every step
+        of *this* revision was proven applied and no verified attempt exists
+        for the task outside this revision. Anything else is contradictory
+        evidence and must not settle the task.
+        """
+
+        if self.journal is None or self.receipts is None:
+            return False
+        revision = int(task.plan_revision)
+        if len(successful) != len(steps) or not successful:
+            return False
+        plan_step_ids = {str(step.step_id) for step in steps}
+        proven_ids = {str(receipt.receipt_id) for receipt in successful}
+        if len(proven_ids) != len(successful):
+            return False
+        for intent in self.journal.intents_for_task(UUID(str(task.task_id))):
+            if intent.state != "VERIFIED":
+                continue
+            if str(intent.step_id) in plan_step_ids:
+                continue
+            # An attempt outside this exact revision was also verified: the
+            # historical record contradicts "this revision is the whole
+            # applied work".
+            return False
+        for record in self.receipts.for_task(str(task.task_id)):
+            if record.status != "SUCCEEDED" or str(record.receipt_id) in proven_ids:
+                continue
+            if record.detail.get("plan_revision") not in (None, revision):
+                return False
+        return True
 
     # ------------------------------------------------------------------
     # Construction

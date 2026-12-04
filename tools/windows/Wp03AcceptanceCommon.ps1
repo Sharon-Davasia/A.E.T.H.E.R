@@ -1,0 +1,483 @@
+<#
+.SYNOPSIS
+    Shared helpers for the WP03 Windows metadata-only acceptance campaign.
+
+.DESCRIPTION
+    Windows PowerShell 5.1 only (no PowerShell 7 features, no admin rights,
+    no security-setting changes). Dot-source from the campaign scripts:
+
+        . "$PSScriptRoot\Wp03AcceptanceCommon.ps1"
+
+    Everything in this file is deliberately boring: it never downloads,
+    never elevates, never installs, and never deletes outside a directory
+    it created itself under the operator-supplied campaign root.
+
+.NOTES
+    STATUS OF THE CAMPAIGN THAT USES THIS FILE
+    The campaign is PREPARED, NOT AUTHORIZED, NOT RUN. Nothing here has been
+    executed on Windows. The scripts are guarded so that an operator must
+    explicitly authorize each stage and record artifact identities first.
+#>
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+# --------------------------------------------------------------------------
+# Constants that mirror the repository's own authority. Each is asserted
+# against the checked-out source by Assert-SourceContract, so a drift in the
+# repository fails the campaign instead of silently passing.
+# --------------------------------------------------------------------------
+
+# apps/desktop/package.json -> engines.node / packageManager
+$script:ExpectedNodeVersion = '22.22.3'
+# apps/desktop/package.json -> packageManager "npm@10.9.8"
+$script:ExpectedNpmVersion = '10.9.8'
+# apps/desktop/package.json -> devDependencies.electron
+$script:ExpectedElectronVersion = '44.11.5'
+# apps/desktop/electron/backend-client.ts -> default expectedPythonVersion
+# (also the pinned interpreter for the acceptance procedure: CPython 3.12.10)
+$script:ExpectedPythonVersion = '3.12.10'
+# apps/vscode-extension/package.json -> engines.vscode
+$script:ExpectedVSCodeEngine = '^1.95.0'
+# backend/aether/channel/app_storage.py -> FIXTURE_MARKER
+$script:FixtureMarker = 'AETHER-Phase2-Fixture-'
+# backend/aether/coding/transport.py -> DEFAULT_PORT
+$script:ChannelPort = 47652
+# Leave the fixture database alone for a fixed beat so a crashed previous run
+# cannot be mistaken for a live one.
+$script:CampaignSchema = 'wp03-campaign/1'
+
+# --------------------------------------------------------------------------
+# Output helpers
+# --------------------------------------------------------------------------
+
+function Write-Banner {
+    param([Parameter(Mandatory = $true)][string]$Text)
+    Write-Host ''
+    Write-Host ('=' * 78) -ForegroundColor DarkGray
+    Write-Host $Text -ForegroundColor Cyan
+    Write-Host ('=' * 78) -ForegroundColor DarkGray
+}
+
+function Write-Step {
+    param([Parameter(Mandatory = $true)][string]$Text)
+    Write-Host "  -> $Text" -ForegroundColor Gray
+}
+
+function Write-Observed {
+    param([Parameter(Mandatory = $true)][string]$Text)
+    Write-Host "     $Text" -ForegroundColor DarkGray
+}
+
+function Write-Pass {
+    param([Parameter(Mandatory = $true)][string]$Text)
+    Write-Host "  [PASS] $Text" -ForegroundColor Green
+}
+
+function Write-Fail {
+    param([Parameter(Mandatory = $true)][string]$Text)
+    Write-Host "  [FAIL] $Text" -ForegroundColor Red
+}
+
+function Write-Skip {
+    param([Parameter(Mandatory = $true)][string]$Text)
+    Write-Host "  [SKIP] $Text" -ForegroundColor Yellow
+}
+
+<#
+.SYNOPSIS
+    Fails the current script with a specific exit code and a clear message.
+
+.DESCRIPTION
+    The campaign uses distinct exit codes so an operator (or a wrapper) can
+    tell a contract violation from an environment problem without reading
+    prose. Codes are documented in WP03_WINDOWS_ACCEPTANCE_RUNBOOK.md.
+#>
+function Stop-Campaign {
+    param(
+        [Parameter(Mandatory = $true)][string]$Message,
+        [Parameter(Mandatory = $true)][int]$Code
+    )
+    Write-Host ''
+    Write-Fail $Message
+    Write-Host "  campaign stopped with exit code $Code" -ForegroundColor Red
+    exit $Code
+}
+
+<#
+.SYNOPSIS
+    Runs a native command, asserting a zero exit code.
+
+.DESCRIPTION
+    Returns the combined stdout/stderr text so callers can parse version
+    output. On failure the captured output is included in the exception: a
+    silent failure here would let the campaign claim a check it never ran.
+#>
+function Invoke-Checked {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @(),
+        [string]$WorkingDirectory = (Get-Location).Path,
+        [switch]$AllowStderr
+    )
+    $previous = $ErrorActionPreference
+    # Windows PowerShell 5.1 turns redirected native stderr into terminating
+    # errors when ErrorActionPreference is 'Stop'. Capture instead of trap.
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $FilePath @Arguments 2>&1 | ForEach-Object { $_.ToString() }
+        $exit = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previous
+    }
+    $text = ($output -join [Environment]::NewLine)
+    if ($exit -ne 0) {
+        throw "command failed (exit $exit): $FilePath $($Arguments -join ' ')`n$text"
+    }
+    if ($AllowStderr -and $text -match '(?im)^\s*(error|warning)\b') {
+        Write-Observed "stderr/stdout note from $FilePath"
+    }
+    return $text
+}
+
+function Test-CommandAvailable {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    return ($null -ne (Get-Command -Name $Name -ErrorAction SilentlyContinue))
+}
+
+<#
+.SYNOPSIS
+    Locates the repository root from this script's location.
+
+.DESCRIPTION
+    The tools live in <repo>\tools\windows, so the root is two levels up.
+    Asserting the expected files exist prevents running the campaign from an
+    unrelated directory (e.g. a partially copied folder).
+#>
+function Get-RepoRoot {
+    param([Parameter(Mandatory = $true)][string]$ScriptRoot)
+    $root = Split-Path -Parent (Split-Path -Parent $ScriptRoot)
+    foreach ($required in @(
+            'apps\desktop\package.json',
+            'backend\pyproject.toml',
+            'apps\vscode-extension\package.json',
+            'docs\engineering\WP03_WINDOWS_ACCEPTANCE.md')) {
+        $probe = Join-Path $root $required
+        if (-not (Test-Path -LiteralPath $probe -PathType Leaf)) {
+            throw "not a A.E.T.H.E.R checkout: missing $required (looked in $root)"
+        }
+    }
+    return (Resolve-Path -LiteralPath $root).Path
+}
+
+<#
+.SYNOPSIS
+    Reads a JSON file with .NET Framework facilities (PS 5.1, no jq).
+
+.DESCRIPTION
+    Uses ConvertFrom-Json only; the file is read as UTF-8 text so a BOM or a
+    non-ASCII author name cannot corrupt version parsing.
+#>
+function Read-JsonFile {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $text = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $Path).Path, [System.Text.Encoding]::UTF8)
+    return ($text | ConvertFrom-Json)
+}
+
+<#
+.SYNOPSIS
+    SHA-256 of a file as lower-case hex (PS 5.1: Get-FileHash exists).
+#>
+function Get-Sha256 {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+    if ($item.PSIsContainer) { throw "Get-Sha256 expects a file: $Path" }
+    return (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+<#
+.SYNOPSIS
+    Writes an evidence record next to the campaign root and to a durable log.
+
+.DESCRIPTION
+    Every stage appends one JSON object per line (JSONL). The format is
+    intentionally append-only and machine-readable so the final report can be
+    generated without re-running the campaign.
+#>
+function Write-Evidence {
+    param(
+        [Parameter(Mandatory = $true)][string]$CampaignRoot,
+        [Parameter(Mandatory = $true)][string]$Stage,
+        [Parameter(Mandatory = $true)][string]$Status,
+        [hashtable]$Data = @{}
+    )
+    $record = [ordered]@{
+        schema    = $script:CampaignSchema
+        stage     = $Stage
+        status    = $Status
+        timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        data      = $Data
+    }
+    $line = ($record | ConvertTo-Json -Depth 8 -Compress)
+    $evidenceDir = Join-Path $CampaignRoot 'evidence'
+    if (-not (Test-Path -LiteralPath $evidenceDir)) {
+        New-Item -ItemType Directory -Path $evidenceDir -Force | Out-Null
+    }
+    Add-Content -LiteralPath (Join-Path $evidenceDir 'campaign.jsonl') -Value $line -Encoding UTF8
+}
+
+<#
+.SYNOPSIS
+    Asserts that the checked-out source still matches the contract the
+    campaign was written against.
+
+.DESCRIPTION
+    The acceptance procedure is only meaningful for the exact reviewed
+    source. If a version, port, marker or flag changed, the campaign stops
+    instead of proceeding against assumptions baked into these scripts.
+#>
+function Assert-SourceContract {
+    param([Parameter(Mandatory = $true)][string]$RepoRoot)
+
+    $problems = New-Object System.Collections.Generic.List[string]
+
+    $desktop = Read-JsonFile (Join-Path $RepoRoot 'apps\desktop\package.json')
+    if ($desktop.engines.node -ne $script:ExpectedNodeVersion) {
+        $problems.Add("apps/desktop engines.node is '$($desktop.engines.node)', expected '$($script:ExpectedNodeVersion)'")
+    }
+    if ($desktop.packageManager -ne "npm@$($script:ExpectedNpmVersion)") {
+        $problems.Add("apps/desktop packageManager is '$($desktop.packageManager)', expected 'npm@$($script:ExpectedNpmVersion)'")
+    }
+    if ($desktop.devDependencies.electron -ne $script:ExpectedElectronVersion) {
+        $problems.Add("apps/desktop electron is '$($desktop.devDependencies.electron)', expected '$($script:ExpectedElectronVersion)'")
+    }
+
+    $extension = Read-JsonFile (Join-Path $RepoRoot 'apps\vscode-extension\package.json')
+    if ($extension.engines.vscode -ne $script:ExpectedVSCodeEngine) {
+        $problems.Add("extension engines.vscode is '$($extension.engines.vscode)', expected '$($script:ExpectedVSCodeEngine)'")
+    }
+
+    $backendClient = Join-Path $RepoRoot 'apps\desktop\electron\backend-client.ts'
+    $backendText = [System.IO.File]::ReadAllText($backendClient, [System.Text.Encoding]::UTF8)
+    if ($backendText -notmatch "expectedPythonVersion \?\? '([0-9]+\.[0-9]+\.[0-9]+)'") {
+        $problems.Add('backend-client.ts no longer declares a default expected Python version')
+    }
+    elseif ($matches[1] -ne $script:ExpectedPythonVersion) {
+        $problems.Add("backend-client.ts default Python is '$($matches[1])', expected '$($script:ExpectedPythonVersion)'")
+    }
+
+    $storagePath = Join-Path $RepoRoot 'backend\aether\channel\app_storage.py'
+    $storageText = [System.IO.File]::ReadAllText($storagePath, [System.Text.Encoding]::UTF8)
+    if ($storageText -notmatch "FIXTURE_MARKER = `"([^`"]+)`"") {
+        $problems.Add('app_storage.py no longer declares FIXTURE_MARKER')
+    }
+    elseif ($matches[1] -ne $script:FixtureMarker) {
+        $problems.Add("app_storage.py FIXTURE_MARKER is '$($matches[1])', expected '$($script:FixtureMarker)'")
+    }
+    if ($storageText -notmatch 'AETHER_ACCEPTANCE_MODE' -or $storageText -notmatch 'AETHER_FIXTURE_DB') {
+        $problems.Add('app_storage.py no longer reads the acceptance-mode / fixture-db environment variables')
+    }
+
+    $transportPath = Join-Path $RepoRoot 'backend\aether\coding\transport.py'
+    $transportText = [System.IO.File]::ReadAllText($transportPath, [System.Text.Encoding]::UTF8)
+    if ($transportText -notmatch "DEFAULT_PORT = (\d+)") {
+        $problems.Add('transport.py no longer declares DEFAULT_PORT')
+    }
+    elseif ([int]$matches[1] -ne $script:ChannelPort) {
+        $problems.Add("transport.py DEFAULT_PORT is '$($matches[1])', expected '$($script:ChannelPort)'")
+    }
+
+    $mainPath = Join-Path $RepoRoot 'apps\desktop\electron\main.ts'
+    $mainText = [System.IO.File]::ReadAllText($mainPath, [System.Text.Encoding]::UTF8)
+    if ($mainText -notmatch "'-P', '-I', '-B', '-u', '-m'") {
+        $problems.Add('main.ts no longer launches the backend with -P -I -B -u -m')
+    }
+    if ($mainText -notmatch 'AETHER_ACCEPTANCE_MODE === ''fixture''') {
+        $problems.Add("main.ts no longer gates fixture acceptance on AETHER_ACCEPTANCE_MODE === 'fixture'")
+    }
+
+    if ($problems.Count -gt 0) {
+        $detail = ($problems | ForEach-Object { "    - $_" }) -join [Environment]::NewLine
+        throw "the checked-out source no longer matches the reviewed contract:`n$detail"
+    }
+}
+
+<#
+.SYNOPSIS
+    Creates a fresh campaign root and returns its absolute path.
+
+.DESCRIPTION
+    The root is named ``AETHER-Phase2-Fixture-<label>-<utc>`` so the backend's
+    own fixture validation accepts the layout, and it is created *only* if it
+    does not already exist: an existing directory means an earlier campaign
+    may have left state behind and must not be reused.
+#>
+function New-CampaignRoot {
+    param(
+        [Parameter(Mandatory = $true)][string]$Parent,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    if (-not [System.IO.Path]::IsPathRooted($Parent)) {
+        throw "campaign parent must be an absolute path: $Parent"
+    }
+    if (-not (Test-Path -LiteralPath $Parent -PathType Container)) {
+        throw "campaign parent does not exist: $Parent (create it explicitly; the campaign does not create parents)"
+    }
+    $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+    $name = "$($script:FixtureMarker)$Label-$stamp"
+    $root = Join-Path $Parent $name
+    if (Test-Path -LiteralPath $root) {
+        throw "campaign root already exists: $root (refusing to reuse state)"
+    }
+    New-Item -ItemType Directory -Path $root -Force | Out-Null
+    foreach ($child in @('project', 'storage', 'evidence')) {
+        New-Item -ItemType Directory -Path (Join-Path $root $child) -Force | Out-Null
+    }
+    return (Resolve-Path -LiteralPath $root).Path
+}
+
+<#
+.SYNOPSIS
+    Returns the three canonical paths of a campaign root, asserting layout.
+
+.DESCRIPTION
+    Mirrors backend/aether/channel/app_storage.py fixture_layout(): the
+    database must be ``<root>\storage\tasks.sqlite3`` and the mutable project
+    must be ``<root>\project``. Both are asserted to exist so a typo cannot
+    produce a layout the backend would refuse for a *different* reason.
+#>
+function Get-CampaignLayout {
+    param([Parameter(Mandatory = $true)][string]$CampaignRoot)
+    $root = (Resolve-Path -LiteralPath $CampaignRoot).Path
+    if ((Split-Path -Leaf $root) -notlike "$($script:FixtureMarker)*") {
+        throw "campaign root is not named with the fixture marker: $root"
+    }
+    $project = Join-Path $root 'project'
+    $storage = Join-Path $root 'storage'
+    foreach ($dir in @($project, $storage)) {
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+            throw "campaign layout is incomplete: $dir is missing"
+        }
+    }
+    return [pscustomobject]@{
+        Root       = $root
+        Project    = (Resolve-Path -LiteralPath $project).Path
+        Storage    = (Resolve-Path -LiteralPath $storage).Path
+        Database   = Join-Path $storage 'tasks.sqlite3'
+        Evidence   = Join-Path $root 'evidence'
+        Electron   = Join-Path $root 'electron-user-data'
+        VSCodeData = Join-Path $root 'vscode-user-data'
+        VSCodeExt  = Join-Path $root 'vscode-extensions'
+    }
+}
+
+<#
+.SYNOPSIS
+    True when any component of a path is a reparse point (junction/symlink).
+
+.DESCRIPTION
+    The acceptance procedure must not follow a redirect into user storage.
+    This is a *reporting* check for the operator: the authoritative check is
+    the backend's own fixture_layout() validation at startup.
+#>
+function Test-ReparsePointOnPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $current = $full
+    while ($true) {
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+        if ($null -ne $item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            return $true
+        }
+        $parent = Split-Path -Parent $current
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $current) { break }
+        $current = $parent
+    }
+    return $false
+}
+
+<#
+.SYNOPSIS
+    Lists the TCP listeners owned by a process tree, then by port.
+
+.DESCRIPTION
+    Cleanup evidence for the campaign: the Electron tree must be gone and the
+    single fixed channel port must no longer be listening. Uses
+    Get-NetTCPConnection (present on Windows 8+/Server 2012+, no admin
+    rights required for a per-user process) with a netstat fallback for
+    environments where the cmdlet is unavailable.
+#>
+function Get-ListeningPortOwners {
+    param([Parameter(Mandatory = $true)][int]$Port)
+    $owners = @()
+    if (Test-CommandAvailable 'Get-NetTCPConnection') {
+        $connections = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+        if ($null -ne $connections) {
+            foreach ($connection in $connections) { $owners += [int]$connection.OwningProcess }
+        }
+    }
+    else {
+        $lines = & netstat.exe -ano -p tcp 2>$null
+        foreach ($line in $lines) {
+            $fields = ($line -split '\s+') | Where-Object { $_ -ne '' }
+            if ($fields.Count -ge 5 -and $fields[1] -match ":$Port$" -and $fields[3] -eq 'LISTENING') {
+                $owners += [int]$fields[4]
+            }
+        }
+    }
+    return ($owners | Sort-Object -Unique)
+}
+
+<#
+.SYNOPSIS
+    Returns descendant process ids of a root process (own children only).
+#>
+function Get-ProcessTree {
+    param([Parameter(Mandatory = $true)][int]$RootId)
+    $all = Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue
+    if ($null -eq $all) { return @() }
+    $children = @{}
+    foreach ($process in $all) {
+        $parent = [int]$process.ParentProcessId
+        if (-not $children.ContainsKey($parent)) { $children[$parent] = New-Object System.Collections.Generic.List[int] }
+        $children[$parent].Add([int]$process.ProcessId)
+    }
+    $result = New-Object System.Collections.Generic.List[int]
+    $queue = New-Object System.Collections.Generic.Queue[int]
+    $queue.Enqueue($RootId)
+    while ($queue.Count -gt 0) {
+        $current = $queue.Dequeue()
+        if ($children.ContainsKey($current)) {
+            foreach ($child in $children[$current]) {
+                if (-not $result.Contains($child)) {
+                    $result.Add($child)
+                    $queue.Enqueue($child)
+                }
+            }
+        }
+    }
+    return $result.ToArray()
+}
+
+<#
+.SYNOPSIS
+    Waits for a condition with a deadline; returns $true when satisfied.
+
+.DESCRIPTION
+    Deterministic waiting (no arbitrary sleeps used as assertions): callers
+    assert on the boolean, not on how long they waited.
+#>
+function Wait-Until {
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$Condition,
+        [int]$TimeoutSeconds = 30,
+        [int]$PollMilliseconds = 250
+    )
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if (& $Condition) { return $true }
+        Start-Sleep -Milliseconds $PollMilliseconds
+    }
+    return [bool](& $Condition)
+}
