@@ -17,7 +17,7 @@ interesting part of a checkpoint, it is stated rather than softened.
 | CP13 commits | `cbf3ffb`, `dbd09cb`, `289008d`, `f49a884`, `60b746f`, `6c22be5`, `ffb6043` |
 | CP14 commits | `48a2239`, `e30846d`, `8d5816c`, `a41d2c5`, `4e9cc78` |
 | CP15 commits | `b3dd790` |
-| CP16 commits | (+ this update) |
+| CP16 commits | `6f9327e` |
 | Claims → evidence | `WP03_CLAIMS_INDEX.md`, machine-checked |
 
 This file replaces both earlier status documents. The checkpoint-11 text that
