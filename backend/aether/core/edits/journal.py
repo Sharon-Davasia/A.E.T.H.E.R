@@ -115,6 +115,7 @@ class MutationIntent:
     snapshot_id: UUID | None
     state: JournalState
     attempted_at: datetime
+    resource_version: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,6 +359,7 @@ def _intent_from_row(row: sqlite3.Row) -> MutationIntent:
         snapshot_id=UUID(row["snapshot_id"]) if row["snapshot_id"] else None,
         state=state,  # type: ignore[arg-type]
         attempted_at=datetime.fromisoformat(str(row["attempted_at"])),
+        resource_version=str(row["resource_version"]),
     )
 
 

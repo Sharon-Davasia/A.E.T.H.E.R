@@ -91,6 +91,7 @@ class DurableReceiptFacts(BaseModel):
     resource_id: str
     post_sha256: str | None
     verified: bool
+    detail: dict[str, object] = Field(default_factory=dict)
 
 
 class ExecutionEvidence(BaseModel):

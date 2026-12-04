@@ -69,8 +69,11 @@ JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x00000100
 JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 SE_FILE_OBJECT = 1
+OWNER_SECURITY_INFORMATION = 0x00000001
 DACL_SECURITY_INFORMATION = 0x00000004
 PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+DELETE = 0x00010000
+FILE_DELETE_CHILD = 0x00000040
 GRANT_ACCESS = 1
 SUB_CONTAINERS_AND_OBJECTS_INHERIT = 0x00000003
 TRUSTEE_IS_SID = 0
@@ -487,6 +490,38 @@ class _WindowsApi:
             wintypes.LPVOID,
         ]
         a.SetNamedSecurityInfoW.restype = wintypes.DWORD
+        a.GetNamedSecurityInfoW.argtypes = [
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.LPVOID),
+            ctypes.POINTER(wintypes.LPVOID),
+            ctypes.POINTER(wintypes.LPVOID),
+            ctypes.POINTER(wintypes.LPVOID),
+            ctypes.POINTER(wintypes.LPVOID),
+        ]
+        a.GetNamedSecurityInfoW.restype = wintypes.DWORD
+        a.GetEffectiveRightsFromAclW.argtypes = [
+            wintypes.LPVOID,
+            ctypes.POINTER(_TRUSTEEW),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        a.GetEffectiveRightsFromAclW.restype = wintypes.DWORD
+        a.IsValidSecurityDescriptor.argtypes = [wintypes.LPVOID]
+        a.IsValidSecurityDescriptor.restype = wintypes.BOOL
+        a.GetSecurityDescriptorOwner.argtypes = [
+            wintypes.LPVOID,
+            ctypes.POINTER(wintypes.LPVOID),
+            ctypes.POINTER(wintypes.BOOL),
+        ]
+        a.GetSecurityDescriptorOwner.restype = wintypes.BOOL
+        a.GetSecurityDescriptorDacl.argtypes = [
+            wintypes.LPVOID,
+            ctypes.POINTER(wintypes.BOOL),
+            ctypes.POINTER(wintypes.LPVOID),
+            ctypes.POINTER(wintypes.BOOL),
+        ]
+        a.GetSecurityDescriptorDacl.restype = wintypes.BOOL
         k.LocalFree.argtypes = [wintypes.HANDLE]
         k.LocalFree.restype = wintypes.HANDLE
         k.GetCurrentProcess.restype = wintypes.HANDLE
@@ -736,6 +771,7 @@ class _WindowsApi:
             for index, trustee_sid in enumerate((user_sid, system_sid)):
                 entries[index].grfAccessPermissions = (
                     FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE
+                    | DELETE | FILE_DELETE_CHILD
                 )
                 entries[index].grfAccessMode = GRANT_ACCESS
                 entries[index].grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT
@@ -754,20 +790,114 @@ class _WindowsApi:
                 error = self.advapi.SetNamedSecurityInfoW(
                     str(path),
                     SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    None,
+                    OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                    user_sid,
                     None,
                     acl,
                     None,
                 )
                 if error != 0:
                     raise NativeCandidateError("secure_scratch_root_failed", int(error))
+                self._verify_acl_readback(
+                    path,
+                    owner_sid=user_sid,
+                    worker_sid=None,
+                    expected_worker=0,
+                    require_host_delete=True,
+                )
             finally:
                 self.kernel.LocalFree(acl)
         finally:
             self.kernel.LocalFree(user_sid)
             self.kernel.LocalFree(user_text)
             self.kernel.LocalFree(system_sid)
+
+    def _verify_acl_readback(
+        self,
+        path: Path,
+        *,
+        owner_sid: object,
+        worker_sid: object | None,
+        expected_worker: int,
+        require_host_delete: bool,
+    ) -> None:
+        """Independently read the installed owner/DACL and effective rights."""
+        owner = wintypes.LPVOID()
+        dacl = wintypes.LPVOID()
+        descriptor = wintypes.LPVOID()
+        try:
+            error = self.advapi.GetNamedSecurityInfoW(
+                str(path),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                ctypes.byref(owner),
+                None,
+                ctypes.byref(dacl),
+                None,
+                ctypes.byref(descriptor),
+            )
+            if error != 0 or not descriptor.value:
+                raise NativeCandidateError("acl_readback_failed", int(error))
+            if not self.advapi.IsValidSecurityDescriptor(descriptor):
+                raise NativeCandidateError("acl_descriptor_invalid")
+            owner_present = wintypes.BOOL()
+            self._check(
+                self.advapi.GetSecurityDescriptorOwner(
+                    descriptor, ctypes.byref(owner), ctypes.byref(owner_present)
+                ),
+                "acl_owner_readback_failed",
+            )
+            if not owner_present.value or not owner.value or not self.advapi.EqualSid(owner, owner_sid):
+                raise NativeCandidateError("acl_owner_mismatch")
+            dacl_present = wintypes.BOOL()
+            dacl_defaulted = wintypes.BOOL()
+            dacl_ptr = wintypes.LPVOID()
+            self._check(
+                self.advapi.GetSecurityDescriptorDacl(
+                    descriptor,
+                    ctypes.byref(dacl_present),
+                    ctypes.byref(dacl_ptr),
+                    ctypes.byref(dacl_defaulted),
+                ),
+                "acl_dacl_readback_failed",
+            )
+            if not dacl_present.value or not dacl_ptr.value:
+                raise NativeCandidateError("acl_null_dacl_refused")
+
+            def effective(sid_value: object, trustee_type: int) -> int:
+                rights = wintypes.DWORD()
+                trustee = _TRUSTEEW(
+                    None,
+                    0,
+                    TRUSTEE_IS_SID,
+                    trustee_type,
+                    ctypes.cast(_void_ptr(sid_value), wintypes.LPWSTR),
+                )
+                result = self.advapi.GetEffectiveRightsFromAclW(
+                    dacl_ptr, ctypes.byref(trustee), ctypes.byref(rights)
+                )
+                if result != 0:
+                    raise NativeCandidateError("acl_effective_access_readback_failed", int(result))
+                return int(rights.value)
+
+            if require_host_delete:
+                user_sid, user_text = self._current_user_sid()
+                try:
+                    host_rights = effective(user_sid, TRUSTEE_IS_USER)
+                finally:
+                    self.kernel.LocalFree(user_sid)
+                    self.kernel.LocalFree(user_text)
+                if host_rights & (DELETE | FILE_DELETE_CHILD) != (DELETE | FILE_DELETE_CHILD):
+                    raise NativeCandidateError("host_delete_rights_missing")
+            if worker_sid is not None:
+                worker_rights = effective(worker_sid, TRUSTEE_IS_GROUP)
+                if worker_rights != expected_worker:
+                    raise NativeCandidateError("worker_effective_access_mismatch")
+        finally:
+            if descriptor.value:
+                self.kernel.LocalFree(descriptor)
 
     def apply_acl(self, path: Path, sid: object, permissions: int, *, recursive: bool) -> None:
         _reject_reparse(path)
@@ -794,8 +924,10 @@ class _WindowsApi:
         entries = (_EXPLICIT_ACCESSW * 3)()
         sid_values = (user_sid, system_sid, sid)
         perm_values = (
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE
+            | DELETE | FILE_DELETE_CHILD,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE
+            | DELETE | FILE_DELETE_CHILD,
             permissions,
         )
         try:
@@ -820,14 +952,23 @@ class _WindowsApi:
                 error = self.advapi.SetNamedSecurityInfoW(
                     str(path),
                     SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    None,
+                    OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                    user_sid,
                     None,
                     acl,
                     None,
                 )
                 if error != 0:
                     raise NativeCandidateError("apply_explicit_acl_failed", int(error))
+                self._verify_acl_readback(
+                    path,
+                    owner_sid=user_sid,
+                    worker_sid=sid,
+                    expected_worker=permissions,
+                    require_host_delete=True,
+                )
             finally:
                 self.kernel.LocalFree(acl)
         finally:

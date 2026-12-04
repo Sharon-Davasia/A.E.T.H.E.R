@@ -1241,8 +1241,6 @@ class _CodingTransportHost:
                 return {"status": "unavailable", "reason": "proposal_operation_not_found"}
             if operation.status != "completed" or operation.result is None:
                 return {"status": operation.status, "operationId": operation_id}
-            if operation.result_delivered:
-                return {"status": "unavailable", "reason": "proposal_result_already_delivered"}
             operation.result_delivered = True
             result = operation.result
             operation.result = None

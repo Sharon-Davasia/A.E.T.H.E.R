@@ -30,11 +30,13 @@ import base64
 import binascii
 import hashlib
 import json
+import os
 import re
 from collections.abc import Callable
 from dataclasses import fields as fields_of
 from dataclasses import is_dataclass
 from datetime import datetime
+from pathlib import Path
 from uuid import UUID, uuid4
 
 from aether.core.composition import CompositionUnavailable, TrustedComposition
@@ -741,9 +743,10 @@ class LiveBridge:
             progress = {"consumed": False, "verified": False}
 
             def checkpoint(phase: str) -> None:
-                # Invoked by the executor at the real checkpoints: the grant
-                # use is durably spent (pre-mutation), then the durable
-                # verified receipt exists. Failures propagate and abort.
+                # Invoked by the executor at real durable checkpoints. The
+                # hard-exit hook is fixture-only and lets the integration kill
+                # this backend child after actual grant/journal/file/receipt
+                # operations, not after synthetic database fabrication.
                 if phase == "consumed":
                     progress["consumed"] = True
                     store.advance_execution_state(
@@ -754,6 +757,24 @@ class LiveBridge:
                     store.advance_execution_state(
                         task_id, PersistentTaskState.POSTCHECK, evidence=evidence
                     )
+                crash_marker = os.environ.get("AETHER_CODING_FIXTURE_EXECUTOR_CRASH")
+                if (
+                    crash_marker
+                    and os.environ.get("AETHER_ACCEPTANCE_MODE") == "fixture"
+                    and os.environ.get("AETHER_CODING_ACCEPTANCE_MODEL")
+                    in {"fixed-answer-fixture-v1", "delayed-answer-fixture-v1"}
+                ):
+                    try:
+                        marker = json.loads(Path(crash_marker).read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        marker = None
+                    if (
+                        isinstance(marker, dict)
+                        and marker.get("phase") == phase
+                        and marker.get("resourceId") == step.resources[0].resource_id
+                    ):
+                        Path(crash_marker).unlink(missing_ok=True)
+                        os._exit(87)
 
             try:
                 if step.capability_id == "fs.apply_approved_edit":

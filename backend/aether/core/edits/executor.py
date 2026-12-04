@@ -719,6 +719,13 @@ class EditExecutor:
             warnings,
             undo_of,
             verified_at=self._clock(),
+            detail={
+                "mutation_intent_id": str(context.journal_id),
+                "consumption_id": str(context.consumption_id),
+                "plan_revision": request.plan_revision,
+                "plan_hash": request.plan_hash,
+                "approved_post_sha256": intended_sha256,
+            },
         )
         # FI-04 verified checkpoint: the durable verified receipt now
         # exists; only bookkeeping resolution remains.
@@ -1090,6 +1097,7 @@ class EditExecutor:
         warnings: list[str],
         undo_of: str | None,
         verified_at: datetime | None = None,
+        detail: dict[str, object] | None = None,
     ) -> ActionReceiptRecord:
         receipt = ActionReceiptRecord(
             receipt_id=_receipt_id(),
@@ -1105,7 +1113,7 @@ class EditExecutor:
             post_sha256=post_sha256,
             snapshot_id=str(snapshot_id),
             warnings=tuple(warnings),
-            detail={"undo_of": undo_of} if undo_of else {},
+            detail={**(detail or {}), **({"undo_of": undo_of} if undo_of else {})},
             created_at=self._clock(),
             verified_at=verified_at,
         )

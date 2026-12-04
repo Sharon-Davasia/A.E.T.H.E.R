@@ -208,6 +208,7 @@ class ReceiptStore:
             resource_id=record.resource_id,
             post_sha256=record.post_sha256,
             verified=record.verified_at is not None,
+            detail=record.detail,
         )
 
     def for_task(self, task_id: str) -> tuple[ActionReceiptRecord, ...]:

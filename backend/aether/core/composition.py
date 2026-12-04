@@ -33,6 +33,9 @@ logged, or exposed beyond this object.
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import os
+import stat
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -84,7 +87,7 @@ from aether.core.planning.production_verifier import ProductionAttestationVerifi
 from aether.core.policy.broker import PolicyBroker
 from aether.core.policy.capabilities import CapabilityRegistry
 from aether.core.resources.path_safety import PathSafetyError, reject_reparse_components
-from aether.core.resources.registry import ResourceRegistry
+from aether.core.resources.registry import ResourceRegistry, ResourceRegistryError
 from aether.core.vault.undo_vault import UndoVault
 
 GESTURE_AUTHORITY_ID = "electron-main-gesture"
@@ -151,6 +154,36 @@ class _RegistryResourceResolver:
 
     def path_for(self, resource_id: str) -> Path:
         return cast(Path, self._registry.resource_by_id(resource_id).canonical_path)
+
+
+def _read_recovery_target(path: Path) -> bytes:
+    """Read one bounded regular file at the journaled path without following links."""
+    max_bytes = 4 * 1024 * 1024
+    reject_reparse_components(path)
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > max_bytes:
+        raise OSError("recovery target type or size is outside policy")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        opened = os.fstat(descriptor)
+        identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+        if identity != (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns):
+            raise OSError("recovery target changed before open")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            data = stream.read(max_bytes + 1)
+        after = os.fstat(descriptor)
+        final_path = path.lstat()
+        if (
+            len(data) > max_bytes
+            or identity != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+            or identity != (final_path.st_dev, final_path.st_ino, final_path.st_size, final_path.st_mtime_ns)
+        ):
+            raise OSError("recovery target changed during read")
+        reject_reparse_components(path)
+        return data
+    finally:
+        os.close(descriptor)
 
 
 class TrustedComposition:
@@ -387,6 +420,126 @@ class TrustedComposition:
                 # forcing that replanning; reconciliation failure blocks
                 # every mutation rather than guessing.
                 try:
+                    # Close only the precise crash window where the executor
+                    # durably wrote a verified receipt but died before resolving
+                    # the matching consumption projection/journal intent. Every
+                    # identity below is cross-checked against the immutable plan,
+                    # authoritative grant spend, intent, snapshot and current
+                    # post-image; a receipt row alone is never sufficient.
+                    for intent in journal.open_intents():
+                        if intent.consumption_id is None or intent.target_path is None:
+                            continue
+                        try:
+                            task = store.get_task(intent.task_id)
+                            plan = store.get_plan(intent.task_id, int(task.plan_revision))
+                            if plan.plan_hash != task.plan_hash:
+                                continue
+                            step = next(
+                                (item for item in plan.steps if item.step_id == intent.step_id),
+                                None,
+                            )
+                            identity_matches = bool(
+                                step is not None
+                                and str(step.arguments.get("approval_id")) == str(intent.approval_id)
+                                and step.capability_id == intent.capability_id
+                                and any(
+                                    ref.resource_id == intent.resource_id for ref in step.resources
+                                )
+                                and step.arguments.get("expected_sha256") == intent.resource_version
+                                and step.expected_effect.get("approved_result_digest")
+                                == intent.intended_post_sha256
+                            )
+                            if not identity_matches:
+                                continue
+                            assert step is not None
+                            expected_arguments_hash, expected_effect_hash = operation_hashes(step)
+                            if intent.expected_effect_sha256 != expected_effect_hash:
+                                continue
+                            candidate_receipts = receipts.for_task(str(intent.task_id))
+                            matching_receipts = [
+                                item
+                                for item in candidate_receipts
+                                if item.status == "SUCCEEDED"
+                                and item.verified_at is not None
+                                and bool(item.receipt_id)
+                                and item.step_id == str(intent.step_id)
+                                and item.approval_id == str(intent.approval_id)
+                                and item.capability_id == intent.capability_id
+                                and item.resource_id == intent.resource_id
+                                and item.pre_sha256 == intent.pre_sha256
+                                and item.post_sha256 == intent.intended_post_sha256
+                                and item.snapshot_id == str(intent.snapshot_id)
+                                and item.detail.get("mutation_intent_id") == str(intent.intent_id)
+                                and item.detail.get("consumption_id") == str(intent.consumption_id)
+                                and item.detail.get("plan_revision") == int(task.plan_revision)
+                                and item.detail.get("plan_hash") == task.plan_hash
+                                and item.detail.get("approved_post_sha256")
+                                == intent.intended_post_sha256
+                            ]
+                            receipt = matching_receipts[0] if matching_receipts else None
+                            if receipt is None:
+                                continue
+                            target_path = Path(intent.target_path)
+                            registered_path = None
+                            for root in registry.known_roots():
+                                try:
+                                    relative_path = target_path.relative_to(root.canonical_root).as_posix()
+                                    candidate = registry.resolve(root.root_id, relative_path)
+                                except (OSError, ValueError, ResourceRegistryError):
+                                    continue
+                                if candidate.ref.resource_id == intent.resource_id:
+                                    registered_path = candidate
+                                    break
+                            if registered_path is None or target_path != registered_path.canonical_path:
+                                continue
+                            reject_reparse_components(target_path)
+                            if target_path.is_symlink() or not target_path.is_file():
+                                continue
+                            post = _read_recovery_target(target_path)
+                            if hashlib.sha256(post).hexdigest() != intent.intended_post_sha256:
+                                continue
+                            if intent.snapshot_id is None:
+                                continue
+                            pre = vault.get(intent.snapshot_id)
+                            if hashlib.sha256(pre).hexdigest() != intent.pre_sha256:
+                                continue
+                            spent = consumption.authoritative_consumption(intent.consumption_id)
+                            if (
+                                spent is None
+                                or getattr(spent, "approval_id", None) != intent.approval_id
+                                or getattr(spent, "task_id", None) != intent.task_id
+                                or getattr(spent, "plan_revision", None) != int(task.plan_revision)
+                                or getattr(spent, "plan_hash", None) != task.plan_hash
+                                or getattr(spent, "step_id", None) != intent.step_id
+                                or getattr(spent, "capability_id", None) != intent.capability_id
+                                or getattr(spent, "consumption_id", None) != intent.consumption_id
+                                or getattr(spent, "arguments_sha256", None) != expected_arguments_hash
+                                or getattr(spent, "expected_effect_sha256", None)
+                                != intent.expected_effect_sha256
+                            ):
+                                continue
+                            local_consumption = consumption.get_consumption(intent.consumption_id)
+                            if (
+                                local_consumption is None
+                                or local_consumption.approval_id != intent.approval_id
+                                or local_consumption.state not in {"PENDING", "SUCCEEDED"}
+                            ):
+                                continue
+                            if local_consumption.state == "PENDING":
+                                consumption.resolve(
+                                    intent.consumption_id,
+                                    state="SUCCEEDED",
+                                    detail="reconciled against exact verified receipt and post-image",
+                                )
+                            journal.resolve(
+                                intent.intent_id,
+                                state="VERIFIED",
+                                detail="reconciled against exact verified receipt and post-image",
+                            )
+                        except Exception:
+                            # Any unavailable, malformed or mismatched fact
+                            # leaves both records open for recovery; never guess.
+                            continue
                     reconciler = MutationReconciler(
                         journal=journal,
                         receipts=receipts,
@@ -477,21 +630,48 @@ class TrustedComposition:
                                 target is PersistentTaskState.PARTIALLY_COMPLETED
                                 and ledger is not None
                             ):
-                                for step in plan.steps:
-                                    raw_approval = step.arguments.get("approval_id")
-                                    if not isinstance(raw_approval, str):
-                                        continue
-                                    approval_id = UUID(raw_approval)
-                                    if ledger.list_consumptions(approval_id):
-                                        continue
+                                for approval_id in {
+                                    UUID(raw_approval)
+                                    for step in plan.steps
+                                    if isinstance(
+                                        raw_approval := step.arguments.get("approval_id"), str
+                                    )
+                                }:
                                     try:
-                                        ledger.revoke(approval_id, reason_code="SCOPE_INVALIDATED")
+                                        ledger.revoke(
+                                            approval_id, reason_code="SCOPE_INVALIDATED"
+                                        )
                                     except GrantNotFoundError:
                                         continue
                         except Exception:
                             # A failed proof does not infer a result. The
                             # original PAUSED state remains recovery-required.
                             continue
+                    if ledger is not None:
+                        # A restart invalidates every still-unused authorization
+                        # for tasks that remain PAUSED, including spends that
+                        # stopped before a journal intent was written. A prior
+                        # consumption never grants authority to replay a later
+                        # operation in the same plan.
+                        paused_rows = store._connection.execute(
+                            "SELECT id FROM tasks WHERE state = ?", (PersistentTaskState.PAUSED.value,)
+                        ).fetchall()
+                        for paused_row in paused_rows:
+                            task_id = UUID(str(paused_row["id"]))
+                            grant_rows = store._connection.execute(
+                                "SELECT approval_id FROM exact_approval_grants WHERE task_id = ?",
+                                (str(task_id),),
+                            ).fetchall()
+                            for grant_row in grant_rows:
+                                approval_id = UUID(str(grant_row["approval_id"]))
+                                try:
+                                    status = ledger.status(approval_id)
+                                    if status.uses_remaining > 0:
+                                        ledger.revoke(
+                                            approval_id, reason_code="SCOPE_INVALIDATED"
+                                        )
+                                except GrantNotFoundError:
+                                    continue
                 except Exception:
                     reconciliation_failed = True
                     startup_reconciliation = None
