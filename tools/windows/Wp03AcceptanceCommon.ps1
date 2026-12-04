@@ -50,6 +50,13 @@ $script:FixtureMarker = 'AETHER-Phase2-Fixture-'
 # create AETHER-Phase2-Fixture-* roots while the backend refused exactly those
 # paths - a contradiction that made the campaign unrunnable as written.
 $script:MetadataOnlyMarker = 'AETHER-Phase2-MetadataOnly-'
+# The one workspace the backend will register under a metadata-only launch.
+# backend/aether/channel/app_storage.py -> METADATA_ONLY_WORKSPACE_RELATIVE.
+# Every script builds the workspace from this, so a launcher cannot create one
+# directory while the backend expects another. Checked by
+# test_wp03_windows_acceptance_scripts.py against the Python constant.
+$script:CampaignWorkspaceName = 'synthetic-workspace'
+$script:CampaignWorkspaceRelative = 'project\synthetic-workspace'
 # backend/aether/coding/transport.py -> DEFAULT_PORT
 $script:ChannelPort = 47652
 # Leave the fixture database alone for a fixed beat so a crashed previous run
@@ -821,21 +828,64 @@ function Test-ChannelEndpoint {
         $stream.Write($bytes, 0, $bytes.Length)
         $stream.Flush()
 
-        # Read the status line and headers (bounded: this is a probe).
+        # Read until the blank line that ends the header block. A single
+        # `Read` is not enough: TCP may deliver the status line and the headers
+        # in separate segments, so a one-shot read can see "HTTP/1.1 101" and
+        # then decide the accept header is missing. The bound is deliberate -
+        # this is a probe, not a client - and a response larger than it is a
+        # refusal, not a pass.
+        $limit = 8192
+        $chunks = New-Object System.Collections.Generic.List[byte]
         $buffer = New-Object byte[] 1024
-        $read = $stream.Read($buffer, 0, $buffer.Length)
-        if ($read -le 0) {
+        $complete = $false
+        while ($chunks.Count -lt $limit) {
+            $read = $stream.Read($buffer, 0, $buffer.Length)
+            if ($read -le 0) { break }
+            for ($i = 0; $i -lt $read; $i++) { $chunks.Add($buffer[$i]) }
+            # Header terminator is CRLF CRLF; tolerate a bare LF terminator too
+            # rather than hanging on a server that is merely lenient.
+            $text = [System.Text.Encoding]::ASCII.GetString($chunks.ToArray())
+            if ($text -match "`r`n`r`n" -or $text -match "(?<!`r)`n`n") {
+                $complete = $true
+                break
+            }
+        }
+        if ($chunks.Count -eq 0) {
             return [pscustomobject]@{ Ok = $false; Detail = 'no response to upgrade request' }
         }
-        $response = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $read)
+        if (-not $complete) {
+            return [pscustomobject]@{ Ok = $false; Detail = 'response headers never terminated within the probe bound' }
+        }
+        $response = [System.Text.Encoding]::ASCII.GetString($chunks.ToArray())
         if ($response -notmatch '^HTTP/1\.1 101') {
             $status = ($response -split "`r`n")[0]
             return [pscustomobject]@{ Ok = $false; Detail = "upgrade refused: $status" }
         }
-        if ($response -notmatch '(?i)sec-websocket-accept:\s*(\S+)') {
+        $acceptMatch = [regex]::Match($response, '(?im)^sec-websocket-accept:\s*(\S+)')
+        if (-not $acceptMatch.Success) {
             return [pscustomobject]@{ Ok = $false; Detail = '101 without Sec-WebSocket-Accept' }
         }
-        return [pscustomobject]@{ Ok = $true; Detail = 'websocket upgrade accepted' }
+        # RFC 6455 4.2.2: the accept value is base64(SHA-1(key + GUID)). A 101
+        # with any other value is not evidence that the WebSocket layer
+        # answered - it is evidence that something returned 101. Checking the
+        # value is what makes this transport evidence rather than a status-code
+        # coincidence.
+        $guid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+        $sha1 = [System.Security.Cryptography.SHA1]::Create()
+        try {
+            $expectedBytes = $sha1.ComputeHash(
+                [System.Text.Encoding]::ASCII.GetBytes($nonce + $guid)
+            )
+        }
+        finally {
+            $sha1.Dispose()
+        }
+        $expected = [Convert]::ToBase64String($expectedBytes)
+        $observed = $acceptMatch.Groups[1].Value.Trim()
+        if ($observed -ne $expected) {
+            return [pscustomobject]@{ Ok = $false; Detail = "Sec-WebSocket-Accept mismatch (expected $expected, got $observed)" }
+        }
+        return [pscustomobject]@{ Ok = $true; Detail = 'websocket upgrade accepted with a valid Sec-WebSocket-Accept' }
     }
     catch {
         return [pscustomobject]@{ Ok = $false; Detail = $_.Exception.Message }
@@ -862,9 +912,24 @@ function Test-Sustained {
     $deadline = $started.AddSeconds($DurationSeconds)
     while ((Get-Date) -lt $deadline) {
         $samples++
+        $held = $false
         $detail = $null
         try {
-            $held = & $Condition $detail
+            # The condition reports its reason by returning or assigning a
+            # SHARED object, not by writing to a parameter. PowerShell passes
+            # `$null` by value, so the previous `& $Condition $detail` form
+            # could never carry a reason back: every failing sample reported the
+            # generic "failed at sample N" even when the condition knew exactly
+            # what was wrong. A hashtable is a reference, so writes are visible.
+            $state = @{ Detail = $null }
+            $result = & $Condition $state
+            if ($result -is [bool]) { $held = $result }
+            elseif ($result -is [hashtable] -and $result.ContainsKey('Held')) {
+                $held = [bool]$result.Held
+                if ($result.ContainsKey('Detail')) { $detail = $result.Detail }
+            }
+            else { $held = [bool]$result }
+            if (-not $detail -and $state.ContainsKey('Detail')) { $detail = $state.Detail }
         }
         catch {
             $held = $false
@@ -873,6 +938,8 @@ function Test-Sustained {
         if (-not $held) {
             $failures++
             if ($null -eq $firstFailure) {
+                # The sample's own reason when it gave one; only fall back to
+                # the generic form when the condition genuinely said nothing.
                 $firstFailure = if ($detail) { $detail } else { "$Label failed at sample $samples" }
             }
         }

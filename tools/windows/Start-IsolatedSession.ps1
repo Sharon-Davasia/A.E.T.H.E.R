@@ -198,9 +198,24 @@ else {
 # --------------------------------------------------------------------------
 Write-Banner '3. Synthetic metadata-only workspace'
 
-$workspace = Join-Path $layout.Project 'workspace'
+# The backend accepts exactly one workspace path: <root>\project\synthetic-workspace
+# (METADATA_ONLY_WORKSPACE_RELATIVE in app_storage.py). This script must build
+# that path and not a sibling: `project\workspace` would register nowhere and
+# fail only at launch time, on the owner's host. The name is checked against the
+# constant by test_wp03_windows_acceptance_scripts.py so the two cannot drift.
+$workspace = Join-Path $layout.Project $script:CampaignWorkspaceName
 if (-not (Test-Path -LiteralPath $workspace)) {
     New-Item -ItemType Directory -Path $workspace -Force | Out-Null
+}
+# A directory is not enough: the resolved path must be the designated one, and
+# it must be a real directory rather than a reparse point aimed elsewhere.
+$resolvedWorkspace = (Resolve-Path -LiteralPath $workspace).Path
+if ($resolvedWorkspace -ne (Join-Path $layout.Project $script:CampaignWorkspaceName)) {
+    Stop-Campaign -Message "synthetic workspace resolved outside the designated campaign path: $resolvedWorkspace" -Code 25
+}
+$workspaceItem = Get-Item -LiteralPath $workspace -Force
+if ($workspaceItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+    Stop-Campaign -Message "synthetic workspace is a reparse point, not a real directory: $workspace" -Code 25
 }
 # Metadata only: text files with no execution semantics, no dependencies, no
 # build system, no credentials. CRLF is written explicitly so a line-ending
@@ -597,26 +612,29 @@ Write-Pass 'the isolated database is canonically inside the campaign root'
 # write, and a process can be alive while its channel is dead. The condition
 # below requires the channel endpoint to answer the WebSocket upgrade, so readiness
 # is observed rather than assumed.
+# The condition reports its reason through the shared $state hashtable. Writing
+# to a parameter would be lost: PowerShell binds by value, so the caller would
+# only ever see the generic "failed at sample N".
 $sustained = Test-Sustained -DurationSeconds 15 -PollMilliseconds 1000 -Label 'sustained channel readiness' -Condition {
-    param($detail)
+    param($state)
     $live = Get-Process -Id $process.Id -ErrorAction SilentlyContinue
     if ($null -eq $live -or $live.HasExited) {
-        $detail = 'the Electron process exited during the sustained window'
+        $state.Detail = 'the Electron process exited during the sustained window'
         return $false
     }
     if (-not (Test-Path -LiteralPath $fixtureDb -PathType Leaf)) {
-        $detail = 'the isolated database disappeared during the sustained window'
+        $state.Detail = 'the isolated database disappeared during the sustained window'
         return $false
     }
     $owner = @(Get-ListeningPortOwners -Port $script:ChannelPort)
     if ($owner.Count -eq 0) {
-        $detail = "no listener on channel port $($script:ChannelPort)"
+        $state.Detail = "no listener on channel port $($script:ChannelPort)"
         return $false
     }
     $treeNow = @($process.Id) + @(Get-ProcessTree -RootId $process.Id)
     $foreignNow = @($owner | Where-Object { $treeNow -notcontains [int]$_ })
     if ($foreignNow.Count -gt 0) {
-        $detail = "channel port owned by a process outside the campaign: $($foreignNow -join ', ')"
+        $state.Detail = "channel port owned by a process outside the campaign: $($foreignNow -join ', ')"
         return $false
     }
     # The listener must SPEAK the protocol, not merely be bound. A completed
@@ -630,7 +648,7 @@ $sustained = Test-Sustained -DurationSeconds 15 -PollMilliseconds 1000 -Label 's
     # would be claiming something this script cannot see.
     $channel = Test-ChannelEndpoint -Port $script:ChannelPort -TimeoutMilliseconds 2000
     if (-not $channel.Ok) {
-        $detail = "channel endpoint did not answer: $($channel.Detail)"
+        $state.Detail = "channel endpoint did not answer: $($channel.Detail)"
         return $false
     }
     return $true

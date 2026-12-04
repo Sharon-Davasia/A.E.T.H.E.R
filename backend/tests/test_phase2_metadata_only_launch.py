@@ -20,6 +20,7 @@ test and fail these.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import secrets
@@ -584,6 +585,37 @@ def test_metadata_only_registration_is_confined_to_the_synthetic_workspace(
             "project.register", {"alias": "x", "path": str(impostor)}, campaign_root=root
         )
 
+    # A nested substitution: the exact expected basename, inside the campaign
+    # root, at a path the campaign never designated. Name- and containment-
+    # only checks both accept this, so it is the case that distinguishes "a
+    # directory called synthetic-workspace" from "the campaign workspace".
+    nested = root / "project" / "decoy" / METADATA_ONLY_WORKSPACE_NAME
+    nested.mkdir(parents=True)
+    with pytest.raises(MetadataOnlyLaunchError):
+        validate_metadata_only_request(
+            "project.register", {"alias": "x", "path": str(nested)}, campaign_root=root
+        )
+
+    # A reparse point (symlink/junction) at the designated path, aimed outside
+    # the campaign root. `resolve(strict=True)` follows it, so containment is
+    # decided against the target rather than the name. Skipped rather than
+    # silently passed where the platform cannot create links.
+    link_root = tmp_path / "AETHER-Phase2-MetadataOnly-link"
+    (link_root / "project").mkdir(parents=True)
+    outside_target = tmp_path / "outside-target"
+    outside_target.mkdir()
+    link = link_root / "project" / METADATA_ONLY_WORKSPACE_NAME
+    try:
+        link.symlink_to(outside_target, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        with pytest.raises(MetadataOnlyLaunchError):
+            validate_metadata_only_request(
+                "project.register", {"alias": "x", "path": str(link)}, campaign_root=link_root
+            )
+        link.unlink()
+
     # Traversal that lexically stays inside but canonically escapes.
     traversal = root / "project" / METADATA_ONLY_WORKSPACE_NAME / ".." / ".." / ".." / "owner-home"
     with pytest.raises(MetadataOnlyLaunchError):
@@ -667,3 +699,128 @@ def test_metadata_only_registration_grants_no_source_or_edit_capability(
     plain_root = composition.registry.root_by_id(UUID(str(plain["rootId"])))
     assert "fs.read_file" in plain_root.allowed_capabilities
     assert "fs.apply_approved_edit" in plain_root.allowed_capabilities
+
+def test_metadata_only_registration_cannot_cause_a_target_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Registration must not start reconciliation, even when evidence exists.
+
+    The retained ``fs.read_file`` capability is needed to bind a resource
+    identity, and reconciliation uses the same capability to read a historical
+    *target file* to prove its post-image. So "the capability is only used for
+    identity" is a claim about call sites, not about capabilities, and it has
+    to be tested as one.
+
+    This plants genuine historical mutation intent - the same rows a real
+    interrupted edit would leave - points it at a real file inside the
+    synthetic workspace with the exact digests reconciliation checks, and then
+    registers that workspace under a metadata-only bridge. If reconciliation
+    ran, the read would succeed: the digests match, so nothing would fail
+    closed on a mismatch. The assertion is therefore that the file is never
+    opened, not merely that the outcome is unhelpful.
+    """
+
+    from stage4_support import open_tests_scoped_ledger, stage4_store
+
+    from aether.channel.live_bridge import LiveBridge
+    from aether.core.composition import TrustedComposition
+
+    store = stage4_store(tmp_path, monkeypatch)
+    ledger = open_tests_scoped_ledger(store)
+    composition = TrustedComposition.build(
+        store=store, gesture_key=b"g" * 32, ledger=ledger, clock=lambda: NOW
+    )
+
+    campaign = tmp_path / "AETHER-Phase2-MetadataOnly-recovery"
+    workspace = campaign / "project" / METADATA_ONLY_WORKSPACE_NAME
+    workspace.mkdir(parents=True)
+    target = workspace / "historical-target.txt"
+    original = b"parent image\n"
+    intended = b"child image\n"
+    target.write_bytes(intended)
+
+    # A real journal row, with digests that AGREE with what is on disk. This is
+    # the strongest form of the evidence: reconciliation would verify it rather
+    # than reject it, so a passing test cannot be explained by a mismatch.
+    journal = composition.journal
+    assert journal is not None, "the fixture must provide a mutation journal"
+    journal.begin(
+        task_id=UUID(int=1),
+        step_id=UUID(int=2),
+        approval_id=UUID(int=3),
+        capability_id="fs.apply_approved_edit",
+        resource_id="resource:historical",
+        target_path=target,
+        resource_version=hashlib.sha256(original).hexdigest(),
+        pre_sha256=hashlib.sha256(original).hexdigest(),
+        intended_post_sha256=hashlib.sha256(intended).hexdigest(),
+        expected_effect_sha256="0" * 64,
+        consumption_id=UUID(int=4),
+        snapshot_id=UUID(int=5),
+        root_id=UUID(int=6),
+        now=NOW,
+    )
+    assert journal.all_intents(), "the planted intent must be durable"
+
+    # The composition reports itself as carrying inherited mutation state.
+    fresh, detail = composition.recovery_is_fresh()
+    assert fresh is False, "a journal with intents is not fresh"
+    assert detail.startswith("inherited_mutation_intents:"), detail
+
+    # Any read of the target is now observable.
+    reads: list[object] = []
+
+    def _spy_read_target(intent: object) -> bytes:
+        reads.append(intent)
+        return target.read_bytes()
+
+    monkeypatch.setattr(
+        # Deliberately reaching into the composition: the probe must observe the
+        # real resolver, not a wrapper that could differ from it.
+        type(composition._recovery_resolver()),
+        "read_target",
+        lambda _self, intent: _spy_read_target(intent),
+    )
+
+    bridge = LiveBridge(composition, metadata_only=True)
+    registered = bridge.register_project({"alias": "synthetic", "path": str(workspace)})
+
+    # Asserted BEFORE the shape of the response: if the guard is removed the
+    # read happens, and that is the finding - not that a dict lacks a key.
+    assert reads == [], "metadata-only registration read a recovery target"
+
+    recovery = registered["deferredRecovery"]
+    assert isinstance(recovery, dict)
+    assert recovery["reconciliation"] == "not_attempted_metadata_only"
+    assert recovery["status"] == "recovery_required"
+    assert recovery["fresh"] is False
+
+    # The same state, registered through the ORDINARY bridge, still reconciles.
+    # Without this half the test would pass on a composition that never
+    # reconciles anything, which is not the property being claimed.
+    ordinary_workspace = tmp_path / "ordinary-recovery"
+    ordinary_workspace.mkdir()
+    ordinary_target = ordinary_workspace / "historical-target.txt"
+    ordinary_target.write_bytes(intended)
+    journal.begin(
+        task_id=UUID(int=11),
+        step_id=UUID(int=12),
+        approval_id=UUID(int=13),
+        capability_id="fs.apply_approved_edit",
+        resource_id="resource:ordinary",
+        target_path=ordinary_target,
+        resource_version=hashlib.sha256(original).hexdigest(),
+        pre_sha256=hashlib.sha256(original).hexdigest(),
+        intended_post_sha256=hashlib.sha256(intended).hexdigest(),
+        expected_effect_sha256="0" * 64,
+        consumption_id=UUID(int=14),
+        snapshot_id=UUID(int=15),
+        root_id=UUID(int=16),
+        now=NOW,
+    )
+    ordinary = LiveBridge(composition)
+    ordinary.register_project({"alias": "ordinary", "path": str(ordinary_workspace)})
+    assert reads != [], (
+        "the ordinary bridge must still attempt reconciliation - otherwise "
+        "this test proves nothing about the metadata-only guard"
+    )

@@ -177,6 +177,43 @@ performs a WebSocket 101 handshake only, because the extension channel requires
 a pairing key the launcher does not hold. See
 [Not claimed](#not-claimed).
 
+## Part A6 — registration cannot become a read (CP17)
+
+| Claim | Evidence |
+| --- | --- |
+| Metadata-only registration never initiates mutation reconciliation, even with valid historical evidence whose digests agree with the target on disk. | `tests/test_phase2_metadata_only_launch.py::test_metadata_only_registration_cannot_cause_a_target_read` |
+| The ordinary bridge, given the same state, still reconciles - so the guard is scoped, not global. | `tests/test_phase2_metadata_only_launch.py::test_metadata_only_registration_cannot_cause_a_target_read` |
+
+The capability set is unchanged from CP16 and deliberately retains
+`fs.read_file`; this claim is about *when it can be reached*, not about the set.
+
+## Part A7 — one designated workspace (CP17)
+
+| Claim | Evidence |
+| --- | --- |
+| Registration accepts only the designated `<root>/project/synthetic-workspace`, not any same-named directory inside the root. | `tests/test_phase2_metadata_only_launch.py::test_metadata_only_registration_is_confined_to_the_synthetic_workspace` |
+| A reparse point at the designated path is resolved and refused when it escapes the campaign root. | `tests/test_phase2_metadata_only_launch.py::test_metadata_only_registration_is_confined_to_the_synthetic_workspace` |
+| The launcher's workspace constant equals the backend's, for both `Start-IsolatedSession.ps1` and `Prepare-VSCodeCampaign.ps1`. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_campaign_workspace_contract_matches_the_backend` |
+| Both scripts resolve and inspect the workspace rather than only creating it. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_campaign_workspace_is_checked_not_merely_created` |
+
+## Part A8 — preparation, dependencies and tests are three stages (CP17)
+
+| Claim | Evidence |
+| --- | --- |
+| `Prepare-Candidate.ps1` runs no `pytest`, no `uv sync`, no `uv run` and no npm test target. | `tests/test_wp03_windows_acceptance_scripts.py::test_preparation_and_verification_are_separate_stages` |
+| Verification installs with `--locked`, requires CPython 3.12.10 exactly, and stops rather than substituting an interpreter. | `tests/test_wp03_windows_acceptance_scripts.py::test_verification_never_substitutes_the_pinned_interpreter` |
+| Verification runs in a detached worktree and requires it clean, so the result names the commit it describes. | `tests/test_wp03_windows_acceptance_scripts.py::test_verification_uses_a_detached_worktree` |
+| Verification keeps its worktree and evidence instead of deleting them, and the runbook says so. | `tests/test_wp03_windows_acceptance_scripts.py::test_verification_preserves_rather_than_deletes_its_evidence` |
+| The runbook separates the four stages and states that preparation does not run tests. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_runbook_separates_the_four_stages` |
+
+## Part A9 — the launcher reports what failed (CP17)
+
+| Claim | Evidence |
+| --- | --- |
+| A failing sustained sample records its own reason; the by-value parameter form that could never carry one is gone. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_failing_sample_records_its_actual_reason` |
+| The endpoint probe validates `Sec-WebSocket-Accept` against the RFC 6455 derivation and tolerates fragmented headers. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_endpoint_probe_validates_the_accept_value` |
+| The probe remains unauthenticated transport evidence and fabricates no authentication. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_endpoint_probe_stays_unauthenticated_transport_evidence` |
+
 ## Part B3 — no identity, no signal (CP15)
 
 | Claim | Evidence |

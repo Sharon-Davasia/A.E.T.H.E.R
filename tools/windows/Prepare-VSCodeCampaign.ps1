@@ -185,9 +185,18 @@ foreach ($dir in @($layout.VSCodeData, $layout.VSCodeExt)) {
 # Small, deterministic, and containing no owner content. The campaign observes
 # this workspace only.
 
-$synthetic = Join-Path $layout.Project 'synthetic-workspace'
+# Shared with Start-IsolatedSession.ps1 and with the backend constant, so all
+# three paths designate the same directory rather than three similar ones.
+$synthetic = Join-Path $layout.Project $script:CampaignWorkspaceName
 if (-not (Test-Path -LiteralPath $synthetic -PathType Container)) {
     New-Item -ItemType Directory -Path $synthetic -Force | Out-Null
+}
+$resolvedSynthetic = (Resolve-Path -LiteralPath $synthetic).Path
+if ($resolvedSynthetic -ne (Join-Path $layout.Project $script:CampaignWorkspaceName)) {
+    throw "synthetic workspace resolved outside the designated campaign path: $resolvedSynthetic"
+}
+if ((Get-Item -LiteralPath $synthetic -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+    throw "synthetic workspace is a reparse point, not a real directory: $synthetic"
 }
 $files = @{
     'README.md' = "# Synthetic acceptance workspace`n`nCreated by WP03 CP14-D. Not owner content.`n"

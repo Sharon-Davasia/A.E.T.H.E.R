@@ -389,9 +389,56 @@ class TrustedComposition:
         except Exception:
             return None, "recovery_evidence_unavailable"
 
-    def reconcile_after_root_registration(self, root_id: UUID) -> dict[str, object]:
-        """Run root-dependent recovery only after authenticated registration."""
+    def recovery_is_fresh(self) -> tuple[bool, str]:
+        """True when no historical mutation state could drive a recovery read.
+
+        A metadata-only campaign claims the process cannot mutate. That claim
+        is about capability, not intent: reconciliation reads the *target file*
+        to confirm a historical post-image, and the retained ``fs.read_file``
+        capability (kept only to bind a resource identity) is enough to do it.
+        So the campaign must not merely avoid reconciliation - it must be
+        impossible to start one from inherited state.
+
+        "Fresh" means the journal holds no mutation intents at all. A campaign
+        database created by ``New-CampaignRoot.ps1`` has none. One copied from
+        a previous run, restored from a backup, or otherwise inherited can.
+        The check is deliberately about intents rather than about the
+        reconciliation report: the report is what a run *found*, while the
+        journal is what a run *could act on*.
+        """
+
+        if self.journal is None:
+            # No journal: there is no mutation history to reconcile, and no
+            # gateway through which one could be fabricated.
+            return True, "no_mutation_journal"
+        intents = self.journal.all_intents()
+        if intents:
+            return False, f"inherited_mutation_intents:{len(intents)}"
+        return True, "no_mutation_intents"
+
+    def reconcile_after_root_registration(
+        self, root_id: UUID, *, require_fresh: bool = False
+    ) -> dict[str, object]:
+        """Run root-dependent recovery only after authenticated registration.
+
+        ``require_fresh`` is the metadata-only guard. It refuses to begin
+        reconciliation at all when inherited mutation intents exist, rather
+        than letting the per-intent evidence checks decide: those checks are
+        thorough, but "the checks happened to fail" is not the claim being made.
+        The claim is that no recovery read was ever attempted.
+        """
         correlation_id = str(uuid4())
+        if require_fresh:
+            fresh, detail = self.recovery_is_fresh()
+            if not fresh:
+                return {
+                    "correlationId": correlation_id,
+                    "rootId": str(root_id),
+                    "status": "recovery_required",
+                    "reason": "inherited_mutation_state",
+                    "detail": detail,
+                    "results": [],
+                }
         with self._recovery_lock:
             try:
                 root = self.registry.root_by_id(root_id)

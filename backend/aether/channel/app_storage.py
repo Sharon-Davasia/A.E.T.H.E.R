@@ -247,9 +247,20 @@ METADATA_ONLY_ALLOWED_KINDS = frozenset(
 )
 
 #: The only workspace a metadata-only campaign may register: the synthetic
-#: workspace it created. Constrained by name because the campaign root is the
-#: only storage the launcher designated.
+#: workspace the launcher created.
 METADATA_ONLY_WORKSPACE_NAME = "synthetic-workspace"
+
+#: Where that workspace lives, relative to the campaign root. The name alone is
+#: not enough: any directory called ``synthetic-workspace`` anywhere inside the
+#: root would satisfy it, including a nested substitution such as
+#: ``project/decoy/synthetic-workspace``. The campaign designates exactly one
+#: path, so exactly one path is accepted - ``<root>/project/synthetic-workspace``.
+#:
+#: The launcher scripts must agree with this constant. They are checked against
+#: it by ``test_wp03_windows_acceptance_scripts.py``, because a launcher that
+#: builds ``project/workspace`` and a backend that accepts ``project/
+#: synthetic-workspace`` would fail only at launch time, on the owner's host.
+METADATA_ONLY_WORKSPACE_RELATIVE = ("project", METADATA_ONLY_WORKSPACE_NAME)
 
 #: Capabilities a metadata-only registration may hold: the smallest set that
 #: still lets the observation flow describe a workspace, and nothing that
@@ -338,13 +349,23 @@ def validate_metadata_only_request(
             raise _metadata_only_refusal(
                 "metadata-only project registration path does not exist"
             ) from exc
-        if not resolved.is_relative_to(campaign_root.resolve(strict=True)):
+        canonical_root = campaign_root.resolve(strict=True)
+        if not resolved.is_relative_to(canonical_root):
             raise _metadata_only_refusal(
                 "metadata-only project registration must stay inside the campaign root"
             )
-        if resolved.name != METADATA_ONLY_WORKSPACE_NAME:
+        # The exact designated workspace, not merely a matching basename
+        # somewhere inside the root. `resolve(strict=True)` above has already
+        # dereferenced the candidate, so a reparse point anywhere on the path
+        # is resolved to its target and then compared: a junction named
+        # `synthetic-workspace` pointing outside the campaign cannot pass.
+        designated = canonical_root.joinpath(*METADATA_ONLY_WORKSPACE_RELATIVE).resolve(
+            strict=True
+        )
+        if resolved != designated:
             raise _metadata_only_refusal(
-                "metadata-only project registration must target the synthetic campaign workspace"
+                "metadata-only project registration must target the designated "
+                f"campaign workspace ({'/'.join(METADATA_ONLY_WORKSPACE_RELATIVE)})"
             )
         return
 
@@ -507,6 +528,7 @@ __all__ = [
     "METADATA_ONLY_MARKER",
     "METADATA_ONLY_PROJECT_CAPABILITIES",
     "METADATA_ONLY_WORKSPACE_NAME",
+    "METADATA_ONLY_WORKSPACE_RELATIVE",
     "AcceptanceStorageError",
     "FixtureLayout",
     "MetadataOnlyCampaignLayout",

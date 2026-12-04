@@ -1717,6 +1717,19 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 gesture_key=gesture_key,
                 activation_scope=activation_scope,
             )
+            # A metadata-only campaign requires a fresh database: no
+            # inherited recovery records. Reconciliation reads the target
+            # file to prove a historical post-image, so a database carrying
+            # mutation intents would give the campaign a way to read through
+            # the capability retained for identity binding. Refuse to become
+            # ready rather than rely on the bridge to decline later.
+            if metadata_only_root is not None:
+                fresh, _freshness_detail = composition.recovery_is_fresh()
+                if not fresh:
+                    _emit_bounded(
+                        _error_payload("metadata_only_inherited_recovery_state")
+                    )
+                    return 4
             live_bridge = LiveBridge(composition, metadata_only=metadata_only_root is not None)
             fixture_gateway: ModelGateway | None = None
             if fixture_project_root is not None and env.get("AETHER_CODING_ACCEPTANCE_MODEL") in {

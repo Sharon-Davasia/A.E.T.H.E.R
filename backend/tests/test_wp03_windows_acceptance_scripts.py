@@ -41,6 +41,8 @@ LAUNCH = TOOLS / "Start-IsolatedSession.ps1"
 STOP = TOOLS / "Stop-IsolatedSession.ps1"
 ROOT = TOOLS / "New-CampaignRoot.ps1"
 DRIVER = TOOLS / "Invoke-MetadataOnlyCampaign.ps1"
+VSCODE = TOOLS / "Prepare-VSCodeCampaign.ps1"
+VERIFY = TOOLS / "Test-CandidateVerification.ps1"
 
 CAMPAIGN_SCRIPTS = (COMMON, PREPARE, LAUNCH, STOP, ROOT, DRIVER)
 
@@ -1028,17 +1030,30 @@ def test_owner_windows_syntax_evidence_is_recorded_verbatim() -> None:
     """The owner's result must be recorded accurately, not paraphrased away."""
 
     text = SYNTAX_EVIDENCE.read_text(encoding="utf-8")
+    # Both owner-observed passes, verbatim. A transcribed digest with one
+    # character changed is worse than a missing one: it looks checkable.
     for value in (
+        # CP14
         "4e9cc78a1f709eda3558e6bc0753ce563555c001",
-        "5.1.26100.9818",
         "2026-12-04T14:35:16.7994343Z",
         "5ED6038A203DA58C4BCC9D28EF8DBDCE29F90C85AE9D3BF3488394550C88226D",
         "D:\\AETHER-WP03-Syntax-9ff46fb2a82443ce8d37b22a2b8143fe\\syntax-report.json",
+        # CP15
+        "b3dd790c50a73ae052b545aeec9049131cf41779",
+        "2026-12-04T15:08:55.1443334Z",
+        "E9D61D96B0035E6A658C4A6C3D1452F6F5F735DAA1B928A1AFFBC8778BAEB7FF",
+        "D:\\AETHER-WP03-Syntax-92bf815d311c4f80865ce09a8867d67e\\syntax-report.json",
+        # Shared host facts
+        "5.1.26100.9818",
     ):
         assert value in text, f"the owner's evidence omits {value}"
 
     assert "CampaignExecuted: false" in text.replace("`", "")
     assert "Campaign executed" in text
+
+    # Both results are labelled with the checkpoint they belong to.
+    assert "Checkpoint 14" in text
+    assert "Checkpoint 15" in text
 
 
 def test_the_owner_result_is_scoped_to_its_candidate() -> None:
@@ -1046,16 +1061,17 @@ def test_the_owner_result_is_scoped_to_its_candidate() -> None:
 
     text = SYNTAX_EVIDENCE.read_text(encoding="utf-8")
 
-    # It must say which scripts CP15 changed and that they are not yet re-parsed.
-    for script in (
-        "Start-IsolatedSession.ps1",
-        "Stop-IsolatedSession.ps1",
-        "Wp03AcceptanceCommon.ps1",
-    ):
-        assert script in text
+    # The coverage table must scope each pass to its candidate, and the current
+    # candidate must be named as uncovered. A pass for CP15 recorded as covering
+    # "the scripts" would be the same overclaim in the other direction.
     assert "NOT PARSED ON\nWINDOWS" in text or "NOT PARSED ON WINDOWS" in text, (
         "the current candidate's syntax status must be stated explicitly"
     )
+    assert "`4e9cc78`" in text and "`b3dd790`" in text
+
+    # CP15 has now been parsed: the document must not still say it has not.
+    assert "CP15 has not been parsed" not in text
+    assert "not yet**" not in text
 
     # And it must not present the result as a campaign result.
     assert "syntax result and nothing more" in text
@@ -1085,3 +1101,209 @@ def test_syntax_evidence_states_the_sandbox_cannot_produce_a_result() -> None:
     assert "no PowerShell" in text
     assert "CPython 3.11.2" in text
     assert "3.12.10" in text
+
+
+def test_the_campaign_workspace_contract_matches_the_backend() -> None:
+    """Three paths designate the workspace; they must designate the same one.
+
+    The backend accepts exactly `<root>/project/synthetic-workspace`. The
+    launcher created `<root>/project/workspace`, which no backend check would
+    accept - a mismatch that fails only at launch time, on the owner's host,
+    where it is most expensive. This compares the PowerShell constant against
+    the Python constant so the two cannot drift apart silently.
+    """
+
+    from aether.channel.app_storage import (
+        METADATA_ONLY_WORKSPACE_NAME,
+        METADATA_ONLY_WORKSPACE_RELATIVE,
+    )
+
+    common = read(COMMON)
+    assert (
+        f"$script:CampaignWorkspaceName = '{METADATA_ONLY_WORKSPACE_NAME}'" in common
+    ), "the launcher's workspace name must equal the backend's"
+    relative = "\\".join(METADATA_ONLY_WORKSPACE_RELATIVE)
+    assert (
+        f"$script:CampaignWorkspaceRelative = '{relative}'" in common
+    ), "the launcher's workspace path must equal the backend's"
+
+    # Both scripts must build from the shared constant, not a literal.
+    for script, path in ((LAUNCH, "launcher"), (VSCODE, "VS Code preparation")):
+        text = read(script)
+        assert "$script:CampaignWorkspaceName" in text, (
+            f"the {path} must use the shared workspace constant"
+        )
+        for stale in ("Join-Path $layout.Project 'workspace'",
+                      "Join-Path $layout.Project 'synthetic-workspace'"):
+            assert stale not in text, f"the {path} still hard-codes {stale!r}"
+
+
+def test_the_campaign_workspace_is_checked_not_merely_created() -> None:
+    """Creating the right directory is not the same as proving it is the right one."""
+
+    for script, label in ((LAUNCH, "launcher"), (VSCODE, "VS Code preparation")):
+        text = read(script)
+        assert "ReparsePoint" in text, (
+            f"the {label} must reject a reparse point at the workspace path"
+        )
+        assert "Resolve-Path -LiteralPath $workspace" in text or (
+            "Resolve-Path -LiteralPath $synthetic" in text
+        ), f"the {label} must resolve the workspace before using it"
+
+
+def test_preparation_and_verification_are_separate_stages() -> None:
+    """Prepare-Candidate builds. It does not install backend deps or run tests.
+
+    The runbook used to describe preparation as establishing that "unit tests
+    succeed", which preparation never did. This pins the split: a script that
+    quietly grew a pytest invocation would make the runbook's stage 1 claim
+    true by accident and its stage 3 evidence misleading.
+    """
+
+    prepare = read(PREPARE)
+    for command in ("pytest", "uv sync", "uv run", "npm test", "npm run test"):
+        assert command not in prepare, (
+            f"Prepare-Candidate.ps1 must not run {command!r}: it is stage 1, and "
+            "stage 3 has its own script and evidence"
+        )
+    # It does what it claims.
+    assert "npm ci" in prepare
+    assert "artifact:verify" in prepare
+
+    verify = read(VERIFY)
+    assert "uv sync" in verify and "--locked" in verify
+    assert "pytest" in verify
+
+
+def test_verification_never_substitutes_the_pinned_interpreter() -> None:
+    """A silent fallback would make every later claim wrong and invisible."""
+
+    text = read(VERIFY)
+    # The exact version is a parameter with the pinned default, and the script
+    # compares the interpreter's real version against it string-for-string.
+    assert "$PythonVersion = '3.12.10'" in text
+    assert "reportedVersion -ne $PythonVersion" in text
+    # It must stop rather than pick something else.
+    assert "rather than substituting" in text or "rather than substituting another interpreter" in text
+    assert "python', 'find'" in text or "'python', 'find'" in text
+
+
+def test_verification_uses_a_detached_worktree() -> None:
+    """Verification in the owner's tree would test uncommitted edits."""
+
+    text = read(VERIFY)
+    assert "'--detach'" in text
+    assert "'worktree', 'add'" in text
+    assert "worktree is dirty" in text
+    # And the package under test must come from that worktree.
+    assert "outside the candidate worktree" in text
+
+
+def test_verification_preserves_rather_than_deletes_its_evidence() -> None:
+    """Recursive deletion of the preparation root destroys what it produced."""
+
+    text = read(VERIFY)
+    assert "Worktree kept for inspection" in text
+    assert "Remove-Item -Recurse" not in text
+
+    runbook = read(RUNBOOK)
+    assert "Keep the preparation root" in runbook
+    # The old instruction to delete the build-only root is gone.
+    assert "Remove-Item -LiteralPath $root -Recurse -Force" not in runbook
+
+
+def test_the_runbook_separates_the_four_stages() -> None:
+    """Four stages, four commands, four kinds of evidence."""
+
+    runbook = read(RUNBOOK)
+    for stage in (
+        "Source and artifact preparation",
+        "Candidate-local locked dependencies",
+        "Pinned test verification",
+        "Native application acceptance",
+    ):
+        assert stage in runbook, f"the runbook must name the {stage!r} stage"
+
+    # The corrected claim: preparation does not establish that tests pass.
+    # Markup is stripped because the emphasis is formatting, not content.
+    plain = runbook.replace("*", "")
+    assert "does not install the" in plain
+    assert "does not run `pytest`" in plain
+    # And the old overstatement must not survive in any form.
+    assert "dependency install, typecheck, unit tests and packaging succeed" not in runbook
+
+
+def test_the_failing_sample_records_its_actual_reason() -> None:
+    """A generic "failed at sample N" hides the one thing worth knowing.
+
+    PowerShell binds parameters by value, so the previous
+    `& $Condition $detail` could never carry a reason back out of the
+    condition: `$detail` was `$null` in the caller no matter what the sample
+    set. The condition now writes into a shared hashtable.
+    """
+
+    common = read(COMMON)
+    function = common[common.index("function Test-Sustained"):]
+    function = function[: function.index("\nfunction ", 1)]
+
+    # A shared, reference-typed carrier - not a by-value parameter.
+    assert "$state = @{ Detail = $null }" in function
+    assert "& $Condition $state" in function
+    # Checked against executable lines only: the comment explaining the old
+    # bug necessarily quotes the old form, and a test that tripped over its own
+    # documentation would push the explanation out of the file.
+    executable = "\n".join(
+        line for line in function.splitlines() if not line.strip().startswith("#")
+    )
+    assert "& $Condition $detail" not in executable, (
+        "the by-value parameter form cannot propagate the reason"
+    )
+    # And the first failure still prefers the sample's own detail.
+    assert "if ($detail) { $detail }" in function
+
+    # The launcher must write to the carrier rather than to a lost parameter.
+    launch = read(LAUNCH)
+    sustained = launch[launch.index("Test-Sustained"):]
+    sustained = sustained[: sustained.index("if (-not $sustained.Held)")]
+    assert "$state.Detail" in sustained
+    assert not re.search(r"^\s*\$detail = ", sustained, re.MULTILINE), (
+        "the launcher still assigns a by-value parameter"
+    )
+
+
+def test_the_endpoint_probe_validates_the_accept_value() -> None:
+    """A 101 alone is a status code, not evidence the WebSocket layer answered."""
+
+    common = read(COMMON)
+    probe = common[common.index("function Test-ChannelEndpoint"):]
+    probe = probe[: probe.index("\nfunction ", 1)]
+
+    # RFC 6455 §4.2.2 accept derivation.
+    assert "258EAFA5-E914-47DA-95CA-C5AB0DC85B11" in probe
+    assert "ToBase64String" in probe
+    assert "$observed -ne $expected" in probe, "the accept VALUE must be compared"
+
+    # Fragmented headers: read until the header block terminates.
+    assert "response headers never terminated" in probe
+    assert "chunk" in probe.lower()
+    # The probe bound must be explicit rather than unbounded.
+    assert "$limit = 8192" in probe
+
+
+def test_the_endpoint_probe_stays_unauthenticated_transport_evidence() -> None:
+    """HTTP 101 must never be reported as authenticated readiness."""
+
+    for text in (read(COMMON), read(LAUNCH)):
+        lowered = text.lower()
+        # The prohibition is stated where it could be violated.
+        assert "not authenticated readiness" in lowered or (
+            "must not claim" in lowered
+        ), "the probe must state that it is not authenticated readiness"
+
+    probe = read(COMMON)
+    probe = probe[probe.index("function Test-ChannelEndpoint"):]
+    probe = probe[: probe.index("\nfunction ", 1)]
+    for forbidden in ("pairingCode", "pairing_key", "sessionKey", "authorized = $true"):
+        assert forbidden not in probe, (
+            f"the endpoint probe must not fabricate authentication ({forbidden})"
+        )

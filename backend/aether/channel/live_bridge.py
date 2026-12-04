@@ -251,7 +251,28 @@ class LiveBridge:
                     )
                 ),
             )
-            recovery = self._composition.reconcile_after_root_registration(root.root_id)
+            # Under a metadata-only launch, registration must not initiate
+            # mutation reconciliation at all. Reconciliation proves a
+            # historical post-image by reading the target file, and the
+            # retained `fs.read_file` capability (see
+            # METADATA_ONLY_PROJECT_CAPABILITIES) would permit exactly that
+            # read. `require_fresh` refuses to start when inherited intents
+            # exist; on a fresh campaign database there is nothing to reconcile
+            # and no read is attempted. The ordinary bridge keeps the full
+            # authorized deferred-recovery lifecycle.
+            if self._metadata_only:
+                fresh, detail = self._composition.recovery_is_fresh()
+                recovery: dict[str, object] = {
+                    "correlationId": str(uuid4()),
+                    "rootId": str(root.root_id),
+                    "status": "observation_only" if fresh else "recovery_required",
+                    "reconciliation": "not_attempted_metadata_only",
+                    "fresh": fresh,
+                    "detail": detail,
+                    "results": [],
+                }
+            else:
+                recovery = self._composition.reconcile_after_root_registration(root.root_id)
             return {
                 "rootId": str(root.root_id),
                 "alias": root.alias,

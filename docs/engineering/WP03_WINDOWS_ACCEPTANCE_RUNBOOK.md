@@ -13,73 +13,125 @@ retained as the historical specification of the five campaigns.
 
 ---
 
-## 0a. Build-only re-run (no campaign, no launch)
+## 0a. Preparation is not verification
 
-Use this when you need to know whether the candidate **builds and packages on
-Windows** and nothing more. It answers one question - do the dependency,
-typecheck, test and packaging steps succeed on the owner host - and it
-deliberately produces **no** acceptance evidence.
+Four separate things are easy to say in one sentence and must not be. Each is
+its own command, produces its own evidence record, and establishes its own
+result. Nothing in the list implies the next item.
 
-The distinction matters because a build-only run is cheap enough to repeat per
-candidate, whereas a campaign is not, and the two are easy to conflate. A green
-build-only run is **not** a campaign result, **not** a syntax result and **not**
-authorization. It does create a campaign root (the scripts require a real
-layout) and it does package the VSIX, but it does not install it, launch the
-app, or touch the metadata-only workspace.
+| # | Stage | Command | Establishes | Does **not** establish |
+| --- | --- | --- | --- | --- |
+| 1 | Source and artifact preparation | `Prepare-Candidate.ps1` | `npm ci`, desktop/extension builds, VSIX packaging on this host | That any test ran, or that the backend's dependencies install |
+| 2 | Candidate-local locked dependencies | `Test-CandidateVerification.ps1` §1-5 | The candidate's own `uv.lock` installs under CPython 3.12.10 into a candidate-local environment, with recorded provenance | That any test passed |
+| 3 | Pinned test verification | `Test-CandidateVerification.ps1` §6 | The backend suite passes on that interpreter with those exact distributions | Anything native, or anything about the Windows application |
+| 4 | Native application acceptance | the campaign stages (`Start-IsolatedSession.ps1` and later) | Isolation, launch, storage separation, sustained session, cleanup | - and it is **not authorized**; see §0 |
+
+`Prepare-Candidate.ps1` performs **stage 1 only**. It does *not* install the
+backend's dependencies, does not run `pytest`, does not run desktop tests and
+does not run extension unit tests. An earlier revision of this section said it
+established that "unit tests succeed on the owner's host". That was false and
+is corrected here.
+
+### Stage 1 - source and artifact preparation
 
 ```powershell
 Set-Location <repo>\tools\windows
 
-# The build-only root must be a *real* metadata-only campaign layout: the
+# The preparation root must be a real metadata-only campaign layout: the
 # scripts refuse a bare directory, because Get-CampaignLayout requires the
-# marker name and an existing project/ + storage/ pair. So create one, then
-# never launch from it.
+# marker name and an existing project/ + storage/ pair. Create one, then never
+# launch from it.
 .\New-CampaignRoot.ps1 -Parent D:\aether-buildonly -Label buildonly
 # -> prints the root but does NOT return it as an object; copy the path by
 #    hand into $root. Do not capture the script's output: it is decorated
 #    console text, and assigning it silently gives you a string array.
 $root = 'D:\aether-buildonly\AETHER-Phase2-MetadataOnly-buildonly-<timestamp>'  # <- paste
 
-# Stage 1 identity + toolchain, Stage 2 build, Stages 3-4 packaging.
 .\Prepare-Candidate.ps1 -CandidateCommit <40-hex sha> -CampaignRoot $root
-
-# Then read, and compare against what you reviewed:
 Get-Content (Join-Path $root 'evidence\artifacts.json')
 ```
 
-Then **stop**. Do not run `Start-IsolatedSession.ps1`, `Stop-IsolatedSession.ps1`
-or `Invoke-MetadataOnlyCampaign.ps1`; those are campaign stages and their output
-would be misread as acceptance evidence. Delete the build-only root afterwards
-so it can never be adopted as a campaign:
+No application launch occurs during preparation. **Keep the preparation root.**
+Do not delete it recursively after the run: `artifacts.json`, the canonical VSIX
+and the inventory are the evidence, and a deleted root cannot be reviewed. If
+the root must eventually be removed, archive `evidence/` and the canonical
+artifact first.
+
+**Some tests spawn synthetic backend children.** Specifically, the backend
+suites that exercise the channel start a real `python -m aether.channel...`
+child process against a throwaway database to prove transport behaviour
+(`test_phase2_metadata_only_launch.py` and the live-workflow suites). Those
+children are the candidate's own code, run with `-P -I`, bound to loopback, and
+are not the Windows application. They are covered by stage 3, not stage 1.
+Stage 1 spawns no such child; it only builds.
+
+### Stage 2 and 3 - locked dependencies and pinned tests
+
+This runs in an **isolated detached worktree** at the candidate commit, so the
+owner's working tree, index and editable backend installation are untouched.
 
 ```powershell
-Remove-Item -LiteralPath $root -Recurse -Force
+Set-Location <repo>\tools\windows
+
+.\Test-CandidateVerification.ps1 `
+    -CandidateCommit <40-hex sha> `
+    -WorktreeRoot D:\aether-verify\wt-<candidate-prefix>
 ```
 
-(The scripts refuse to reuse a root, so leaving it behind cannot silently
-contaminate a later campaign - but a stale root is still confusing evidence.)
+It requires, and stops rather than substituting:
 
-What a build-only run does and does not establish:
+- **CPython 3.12.10 exactly.** If `uv python find 3.12.10` cannot supply it, the
+  script stops. It does not fall back to 3.12, to the newest interpreter, or to
+  the host's existing one - a substituted interpreter would make every later
+  claim wrong in a way no output would reveal.
+- **The candidate's own `uv.lock`.** Installation is `uv sync --locked`, which
+  refuses to resolve or update anything. A dependency that no longer satisfies
+  the lock is an error, not an upgrade.
+- **Unchanged lock.** The lock digest is taken before and after installation
+  and compared. `uv.lock` is part of the candidate and may legitimately differ
+  from the parent baseline - but it must not change *because of this run*.
+- **Provenance.** The environment's distributions, their digest, the
+  interpreter path and the resolved `aether` package location are recorded.
+  `aether` must resolve *inside the worktree*: an editable install of another
+  checkout would test code the result does not name.
+
+The evidence file is `candidate-verification-<sha12>.json` beside the worktree.
+The worktree is deliberately kept for inspection; remove it only after the
+evidence has been archived.
+
+### Stage 4 - native application acceptance
+
+Not authorized. See §0 and `WP03_STATUS.md`. Nothing above substitutes for it,
+and no stage above may be reported as a Windows acceptance result.
+
+### What the stages do not establish
 
 | | |
 | --- | --- |
-| Establishes | The candidate's dependency install, typecheck, unit tests and packaging succeed on the owner's Windows host and toolchain |
-| Does **not** establish | Syntax validity of the PowerShell scripts - that is `Test-ScriptSyntax.ps1`, separate and mandatory per candidate |
-| Does **not** establish | Anything about isolation, launch, storage separation, the sustained-session check or the channel endpoint |
-| Does **not** establish | Any acceptance claim; `WP03_STATUS.md` stays "not accepted" either way |
+| Stage 1 | Proves the build packages; nothing about tests |
+| Stage 2 | Proves dependencies install; nothing about behaviour |
+| Stage 3 | Proves the backend suite passes on 3.11/3.12.10 as run; nothing native, nothing about the Electron app |
+| Any stage | Says nothing about the PowerShell scripts' syntax - that is `Test-ScriptSyntax.ps1`, separate and mandatory per candidate |
 
-If the build fails, stop and report the failing stage identity from
-`artifacts.json`. A build-only failure is still useful evidence; a build-only
-success is not acceptance.
+If a stage fails, stop and report the failing stage identity. A failure is
+useful evidence; a green stage 1-3 is not acceptance.
 
 ---
 
 ## 0. Scope and hard limits
 
 In scope: launching the **reviewed candidate** with an **isolated profile**,
-an **isolated backend database**, **models/mutations/runner disabled**, against
-a **synthetic metadata-only workspace**, then shutting it down and verifying
+an **isolated backend database**, **no model, no mutation authority and no
+runner**, against the **designated synthetic metadata-only workspace**
+(`<root>\project\synthetic-workspace`), then shutting it down and verifying
 cleanup.
+
+"Disabled" is the wrong word and used to appear here. Nothing in this campaign
+is a setting that could be re-enabled: mutation authority is *absent* - the
+registered root holds only the metadata capability set, the fixture activation
+scope is not present, and the launch contract refuses any environment that
+could grant authority. A switch implies a switch that can be flipped; an
+absence does not.
 
 Out of scope, permanently, for this campaign:
 
@@ -93,7 +145,7 @@ Out of scope, permanently, for this campaign:
 | Creating, approving or mutating a real task | The campaign observes, it does not act |
 | Reusing an existing campaign root | Stale state would be indistinguishable from live state |
 
-The scripts enforce these by refusal, not by documentation alone:
+The scripts enforce these by refusal, not by documentation alone.
 `Start-IsolatedSession.ps1` stops if *any* of
 `AETHER_PHASE3_AUTHORIZATION`, `AETHER_GIT_EXECUTABLE`,
 `AETHER_CODING_ACCEPTANCE_MODEL`, `AETHER_PHASE3_SIMULATED`,
@@ -226,8 +278,8 @@ exactly one supporting observation:
 | Isolated Electron data | Process started with `--user-data-dir=<root>\electron-user-data` |
 | Isolated backend DB | `<root>\storage\tasks.sqlite3` exists inside the root; the real `%APPDATA%\aether\tasks.sqlite3` hash is unchanged before/after |
 | Models disabled | No `AETHER_MODEL_*` in the launch environment; the shell must not have them either |
-| Mutations/runner disabled | `AETHER_PHASE3_AUTHORIZATION` and `AETHER_PHASE3_SIMULATED` absent |
-| Synthetic workspace | Only non-executable files under `<root>\project\workspace` |
+| Mutation authority absent | No `AETHER_PHASE3_AUTHORIZATION`, no `AETHER_PHASE3_SIMULATED`, no `AETHER_CODING_ACCEPTANCE_MODEL`, and the registered root holds only the metadata capability set - authority is absent, not switched off |
+| Synthetic workspace | The designated `<root>\project\synthetic-workspace`, resolved and not a reparse point, holding only non-executable files |
 | Listener lifecycle | `127.0.0.1:47652` free before launch, owned by the campaign tree while running, free after |
 | Normal shutdown | `CloseMainWindow()` and the tree exits within the deadline; a forced kill is recorded as failure |
 | Cleanup | No recorded pid survives; port has no owner |
@@ -244,8 +296,22 @@ timestamps and emits a per-entry content inventory.
 
 - `artifact:canonicalize` → `*.canonical.vsix`, `*.inventory.json`, `*.canonical.sha256`
 - `artifact:verify` → re-derives the inventory and compares to the recorded one
-- Three consecutive builds produce the same canonical digest
-  (`46a5c54e…` for the current content) and the same inventory digest.
+- Three consecutive builds produce the same canonical digest and the same
+  inventory digest.
+
+Recorded identities for the current extension content - full values, because an
+abbreviated digest cannot be checked and tends to drift silently:
+
+| Identity | Value |
+| --- | --- |
+| Canonical VSIX SHA-256 | `a652a5c16fe2029e46f05d2e7b2a247a7bbe13ff8af4bac2ba45169571f215ad` |
+| Inventory SHA-256 (`inventorySha256`) | `509e5292a8ceb594accfb824fb8ac2869337365edef4396b8d00dc46d867cebc` |
+| File count | 30 |
+
+These are pinned by `apps/vscode-extension/test/artifact-identity.test.ts` and
+must be re-derived, not copied, if the extension content changes. A mismatch is
+a difference in content or in the canonicalizer - investigate rather than
+overwrite the value.
 
 Record the **canonical** digest. The raw digest is recorded too, but it is
 expected to differ between builds and is not an identity.

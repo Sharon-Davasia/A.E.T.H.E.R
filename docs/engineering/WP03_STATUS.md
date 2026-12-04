@@ -1,6 +1,6 @@
 # WP03 — status
 
-**Checkpoint 16. Decision: incomplete; not accepted for release, production or
+**Checkpoint 17. Decision: incomplete; not accepted for release, production or
 native use.**
 
 Everything below was produced on **Linux with CPython 3.11.2**. The required
@@ -18,6 +18,7 @@ interesting part of a checkpoint, it is stated rather than softened.
 | CP14 commits | `48a2239`, `e30846d`, `8d5816c`, `a41d2c5`, `4e9cc78` |
 | CP15 commits | `b3dd790` |
 | CP16 commits | `6f9327e` |
+| CP17 commits | (+ this update) |
 | Claims → evidence | `WP03_CLAIMS_INDEX.md`, machine-checked |
 
 This file replaces both earlier status documents. The checkpoint-11 text that
@@ -33,7 +34,7 @@ current state.
 
 | Check | Result |
 | --- | --- |
-| Backend pytest (`tests/`) | **1671 passed, 8 skipped** (~84 s) |
+| Backend pytest (`tests/`) | **1682 passed, 10 skipped** (~83 s) |
 | Ruff (`aether`, `tests`) | **All checks passed** |
 | mypy (`aether`) | **no issues found, 163 source files** |
 | Desktop tests | **194 tests, 193 pass, 1 skip** |
@@ -45,9 +46,12 @@ current state.
 The single desktop skip is the pinned-3.12.10 prerequisite, and it is the
 honest one: the check does not pretend to have run it.
 
-The 8 skips are unchanged and all environmental: optional real-model
-integration (1), Windows junction/reparse (3), native Windows ACL (2), Windows
-access-denial semantics (1), optional wheel packaging (1).
+The 10 skips are environmental: optional real-model integration (1), Windows
+junction/reparse (3), native Windows ACL (2), Windows access-denial semantics
+(1), optional wheel packaging (1), cross-language interop awaiting a compiled
+extension (1), and packaged VSIX artifacts absent from this checkout (1). The
+last two appear only when those artifacts have not been built here; neither is
+a gap in the code.
 
 There is no randomness-relaxed rerun. The concurrent-receipt failure from
 checkpoint 12 is now a deterministic barrier test, not a flake to be rerun away.
@@ -451,28 +455,124 @@ checkpoint is unverified on its target platform. That is the largest open risk
 here, and it is a re-run of `Test-ScriptSyntax.ps1` away from being either
 confirmed or falsified.
 
+## 2e. Checkpoint 17 — the last reads, and which candidate the evidence covers
+
+Checkpoint 16 closed four gates. This one closes two that survived it, and
+corrects a set of documents that had drifted from the code.
+
+### The retained capability was still reachable through registration
+
+CP16 kept `fs.read_file` in the metadata-only capability set because the
+resource layer authorizes it merely to bind an editor URI to a root. That was
+correct and is unchanged. What CP16 missed is that the *same* capability gates
+`reconcile_after_root_registration`, which proves a historical post-image by
+reading the target file (`_recovery_resolver().read_target(intent)`). A
+campaign database carrying inherited mutation intents therefore had a path to a
+real read, through registration, using a capability retained for identity.
+
+Registration now never initiates reconciliation under a metadata-only launch,
+and startup refuses to become ready when the journal holds any mutation intent
+at all. The regression plants genuine journal rows whose digests *agree* with a
+real file on disk - so a passing result cannot be explained by the evidence
+failing closed - and asserts the file is never opened, while the ordinary
+bridge with the same state still reconciles. Removing the guard fails that test
+on the read assertion, not on a shape mismatch.
+
+### Three paths designated the workspace; two of them were wrong
+
+The backend accepts exactly `<root>/project/synthetic-workspace`.
+`Start-IsolatedSession.ps1` created `<root>/project/workspace`, which no
+backend check would accept - a mismatch that fails only at launch, on the
+owner's host. The name is now a single shared constant, checked against the
+Python constant so the two cannot drift, and the acceptance path requires the
+*designated* directory rather than any directory with a matching basename.
+
+The distinction is not pedantry: a basename check accepts
+`project/decoy/synthetic-workspace`. The original test suite proved this by
+passing a mutation that reverted the exact-path check to a basename check -
+every existing case was refused by an earlier guard. The nested-substitution
+case was added, and the mutation now fails.
+
+### Preparation was described as verification
+
+The runbook said a build-only run established that "dependency install,
+typecheck, unit tests and packaging succeed". `Prepare-Candidate.ps1` performs
+`npm ci`, two builds and VSIX packaging. It does not install backend
+dependencies, run pytest, run desktop tests or run extension unit tests. The
+runbook now separates four stages with four commands and four evidence records,
+and a test fails if preparation grows a test invocation.
+
+`Test-CandidateVerification.ps1` is new: a detached worktree at the candidate,
+`uv sync --locked` into a candidate-local environment, CPython 3.12.10 required
+exactly, and recorded provenance including the resolved `aether` package path.
+The owner's editable backend installation is not used or modified.
+
+This sandbox produced an unplanned demonstration of why `--locked` matters.
+Rebuilding the environment with plain `pip install` resolved `fastapi 0.165.1`
+and `opentelemetry-api 1.46.0` against a lock that pins `0.163.1` and `1.45.2`.
+Eighteen unrelated tests failed, because FastAPI's telemetry module calls
+OpenTelemetry's `get_logger` with three positional arguments and the newer API
+does not accept them. Nothing in this repository changed. `uv sync --locked`
+refuses that resolution instead of performing it.
+
+### The probe and the report
+
+The sustained condition could never carry its reason: PowerShell binds
+`& $Condition $detail` by value, so every failure reported the generic "failed
+at sample N" while the condition knew exactly what was wrong. Conditions now
+write into a shared hashtable.
+
+The WebSocket probe checked only that a 101 arrived. It now compares
+`Sec-WebSocket-Accept` against `base64(SHA-1(key + GUID))` and reads until the
+header block terminates, because a single `Read` can split the status line from
+the headers. It remains explicitly **unauthenticated transport evidence**: the
+channel needs a pairing key the launcher does not hold.
+
+### Both owner syntax passes recorded; neither covers the current bytes
+
+Two real Windows results now exist - CP14 at `4e9cc78` and CP15 at `b3dd790`,
+both 9/9 parsed, both `CampaignExecuted: false`. The previous document said
+CP15 had not been parsed; it has been since, and that sentence is corrected.
+
+**The current scripts are still NOT PARSED ON WINDOWS**, and CP17 edits three
+of them again. This remains the largest open risk, and no amount of local
+structural testing substitutes for it.
+
+Two further document corrections: the syntax evidence described an owner
+campaign as "authorized" - no application campaign has been authorized - and
+the runbook carried an abbreviated VSIX digest (`46a5c54e…`) plus a
+"mutations/runner disabled" framing. The digest is now the full canonical value
+and inventory identity; the framing now says authority is *absent*, not
+switched off.
+
 ## 3. Windows acceptance: prepared, not executed
 
 `WP03_WINDOWS_ACCEPTANCE_RUNBOOK.md` is an executable PowerShell 5.1 procedure
 covering artifact capture, isolated sessions, campaign roots and metadata-only
-launch. 82 structural guards hold it together
+launch. 92 structural guards hold it together
 (`backend/tests/test_wp03_windows_acceptance_scripts.py`), each asserting a
 property of the scripts themselves rather than of a run.
 
-No campaign has been run, and the Arena sandbox has no Windows host and no
-`pwsh`, so nothing here can produce a Windows result.
+No campaign has been run and none is authorized. The Arena sandbox has no
+Windows host and no `pwsh`, so nothing here can produce a Windows result.
 
-The **owner** has, however, run the syntax-only stage on Windows against
-candidate `4e9cc78`: Windows PowerShell `5.1.26100.9818`, 9 scripts parsed, 0
-failed, `CampaignExecuted: false`, archive
-`5ED6038A203DA58C4BCC9D28EF8DBDCE29F90C85AE9D3BF3488394550C88226D`. That is a
-real Windows result and is recorded in `WP03_WINDOWS_SYNTAX_EVIDENCE.md`.
+The **owner** has run the syntax-only stage twice on Windows, both under
+Windows PowerShell `5.1.26100.9818`, both 9 scripts parsed with 0 failures and
+`CampaignExecuted: false`:
 
-It is a narrow one. It proves nine files parsed on 5.1; it proves no stage
-works and no campaign ran. It also **does not cover the current candidate**:
-CP15 changed three of those nine scripts and CP16 changed them again, so the
-syntax status of the current scripts on Windows is *not parsed*. Re-run
-`Test-ScriptSyntax.ps1` before claiming otherwise.
+| Candidate | Checkpoint | Archive SHA-256 |
+| --- | --- | --- |
+| `4e9cc78` | CP14 | `5ED6038A203DA58C4BCC9D28EF8DBDCE29F90C85AE9D3BF3488394550C88226D` |
+| `b3dd790` | CP15 | `E9D61D96B0035E6A658C4A6C3D1452F6F5F735DAA1B928A1AFFBC8778BAEB7FF` |
+
+Both are real Windows results, recorded verbatim in
+`WP03_WINDOWS_SYNTAX_EVIDENCE.md`. They are narrow ones: they prove nine files
+parsed on 5.1, that no stage works and that no campaign ran.
+
+Together they **do not cover the current candidate**. CP16 and CP17 both edit
+three of the nine scripts, so the syntax status of the current scripts on
+Windows is *not parsed*. Re-run `Test-ScriptSyntax.ps1` before claiming
+otherwise. This is the largest open risk in the Windows preparation work.
 
 No sentence anywhere may present a POSIX result as Windows evidence, and
 several suites exist specifically to catch that drift.
