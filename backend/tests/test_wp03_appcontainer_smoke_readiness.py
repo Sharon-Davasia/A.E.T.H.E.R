@@ -109,9 +109,11 @@ def test_no_procedure_launches_the_embeddable_runtime() -> None:
         "IsProcessInJob",
         "TerminateJobObject",
         "output file",
-        "%USERPROFILE%",
-        "%APPDATA%\\aether\\tasks.sqlite3",
-        "%SystemRoot%\\System32\\config",
+        "canary-user-documents",
+        "canary-app-database",
+        "canary-outside-workspace",
+        "canary-another-profile",
+        "canary-system-like",
         "127.0.0.1:47652",
         "inherits the AppContainer token",
         "Wall-clock timeout",
@@ -221,3 +223,39 @@ def test_job_limits_remain_distinct() -> None:
     assert "JOB_OBJECT_LIMIT_PROCESS_TIME" in source or "ProcessTimeLimit" in source
     # A wall-clock-only job limit would not bound CPU.
     assert "PerJobUserTimeLimit" in source or "PerProcessUserTimeLimit" in source
+
+
+def test_negative_access_probes_no_real_user_or_system_data() -> None:
+    """WP03 CP14: negative tests must use synthetic canaries, not real paths.
+
+    An earlier revision told the operator to attempt access to
+    %USERPROFILE%, %APPDATA%\\aether\\tasks.sqlite3 and %SystemRoot%\\System32\\config.
+    Even a "denied" result means the worker opened against the owner's real
+    data, and on a host whose ACLs happen to allow it, the campaign would
+    succeed in reading it. The test must not depend on the host's ACLs.
+    """
+
+    text = _doc()
+
+    # The negative-access section must name only campaign-created canaries.
+    section = text.split("### 2.5", 1)[1].split("### 2.6", 1)[0]
+    for forbidden in ("| `%USERPROFILE%`", "| `%APPDATA%", "| `%SystemRoot%"):
+        assert forbidden not in section, (
+            f"the negative-access table still probes a real path: {forbidden}"
+        )
+    for canary in (
+        "canary-user-documents",
+        "canary-app-database",
+        "canary-outside-workspace",
+        "canary-another-profile",
+        "canary-system-like",
+    ):
+        assert canary in section, f"missing synthetic canary: {canary}"
+
+    # A canary that was not created must block, not silently pass.
+    assert "BLOCKED" in section
+
+    # The runner stays unavailable and the pin unset.
+    lowered = text.lower()
+    assert "unavailable" in lowered
+    assert "not configured" in lowered or "not pinned" in lowered or "unset" in lowered

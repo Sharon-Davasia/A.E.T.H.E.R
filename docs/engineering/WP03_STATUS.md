@@ -1,6 +1,6 @@
 # WP03 — status
 
-**Checkpoint 13. Decision: incomplete; not accepted for release, production or
+**Checkpoint 14. Decision: incomplete; not accepted for release, production or
 native use.**
 
 Everything below was produced on **Linux with CPython 3.11.2**. The required
@@ -14,7 +14,8 @@ interesting part of a checkpoint, it is stated rather than softened.
 | Branch | `arena/fe75dbf4-a-e-t-h-e-r` |
 | Main baseline | `891deb53b1a0c7815d00a51b91fbcc17f551789a` |
 | Preservation checkpoint | `b97ab094f534fb4134a8e712a08d72a058509fcf` (preserved, not rewritten) |
-| CP13 commits | `cbf3ffb`, `dbd09cb`, `289008d`, `f49a884`, `60b746f` (+ this consolidation) |
+| CP13 commits | `cbf3ffb`, `dbd09cb`, `289008d`, `f49a884`, `60b746f`, `6c22be5`, `ffb6043` |
+| CP14 commits | `48a2239`, `e30846d` (+ this update) |
 | Claims → evidence | `WP03_CLAIMS_INDEX.md`, machine-checked |
 
 This file replaces both earlier status documents. The checkpoint-11 text that
@@ -30,7 +31,7 @@ current state.
 
 | Check | Result |
 | --- | --- |
-| Backend pytest (`tests/`) | **1572 passed, 8 skipped** (~72 s) |
+| Backend pytest (`tests/`) | **1626 passed, 8 skipped** (~86 s) |
 | Ruff (`aether`, `tests`) | **All checks passed** |
 | mypy (`aether`) | **no issues found, 163 source files** |
 | Desktop `npm run check` | **passed** — 185 tests, 184 pass, 1 skip, lint, typecheck, electron build |
@@ -74,7 +75,10 @@ reverted; the table in `WP03_CLAIMS_INDEX.md` carries the node IDs.
 ### A — Artifact and VSIX identity
 
 The packaged extension is byte-reproducible. Canonical VSIX SHA-256
-`a652a5c1…f215ad`, inventory digest `509e5292…67cebc`, 30 files, pinned by
+`a652a5c16fe2029e46f05d2e7b2a247a7bbe13ff8af4bac2ba45169571f215ad`
+(the raw `.vsix` differs run to run because `vsce` stamps
+archive entries with the packaging clock, so the canonical form is what is
+pinned), `inventorySha256` `509e5292a8ceb594accfb824fb8ac2869337365edef4396b8d00dc46d867cebc`, 30 files, pinned by
 `apps/vscode-extension/test/artifact-identity.test.ts`. A rebuilt artifact that
 differs in any byte is rejected rather than treated as equivalent.
 
@@ -170,6 +174,92 @@ The first mechanical check found eleven invented node IDs in my own draft. That
 is the argument for the check, not an embarrassment to hide.
 
 ---
+
+## 2b. Checkpoint 14 — the launch contract was unsafe
+
+Two P0 defects were found by independent review, and both were real.
+
+### The campaign had mutation authority it claimed not to have
+
+`Start-IsolatedSession.ps1` set `AETHER_ACCEPTANCE_MODE=fixture`. The backend
+reads that variable as *fixture activation*: acceptance-fixture storage plus an
+`ActivationScope`, which sets `mutation_enabled=True` and enables
+production-trusted grant issuance and edit execution. The campaign was
+documented as metadata-only. Its own "disabled" list named only Phase 3, and
+Phase 3 being off does not turn Phase 2 mutation off.
+
+The launch now uses the ordinary non-fixture path with an explicit isolated
+database and a metadata-only marker. The backend validates that contract before
+opening storage and refuses to start (exit 4) if any fixture or
+controlled-activation variable is present — absence of a variable is not
+evidence, because a launch can inherit one. Every non-observational request is
+refused in the backend with `metadata_only_launch_refused`; pairing, metadata
+observation, invalidation and disconnect still work.
+
+34 process-boundary tests spawn the real service and attempt each forbidden
+operation. Disabling the request gate fails 20 of them.
+
+One of those tests had to be fixed before it was worth anything: it exited 2
+because the child interpreter was a bare system Python, which looked identical
+to a clean refusal. It now resolves an interpreter that can actually import the
+backend and asserts on the refusal payload.
+
+### Pids were trusted as identities
+
+`Stop-IsolatedSession.ps1` recorded pids at launch and terminated them at
+shutdown. A pid is reusable, so that is a bet that whatever occupies the number
+is ours. Processes are now bound to (pid, creation ticks, parent, executable
+path, executable SHA-256), verified immediately before any signal, and the tree
+is re-enumerated at shutdown so descendants created after the launch snapshot
+are seen. Anything unprovable is left running and reported as
+`cleanup-uncertain` (34) or `ownership-unverified` (35). No image-name killing.
+
+Ownership evidence is now written immediately after launch, before any startup
+check that could abort — previously such a failure stranded a running process
+with no record at all.
+
+### Launch verification said less than it appeared to
+
+- The real-database baseline was hashed at **shutdown**, so containment compared
+  the campaign against itself and could never fail. It is captured before
+  launch, persisted, and compared including SQLite sidecars.
+- A missing candidate database was SKIP-then-success; it is now FAIL/BLOCKED.
+- Readiness must be sustained; listener ownership is checked against the
+  campaign tree; synthetic workspace hashes are verified unchanged.
+- Containment is canonical path comparison with reparse refusal, not
+  `StartsWith`.
+- The checkout is revalidated clean at the recorded commit immediately before
+  launch.
+- Artifact identity records real hashes for the Electron image, package
+  metadata, interpreter, every backend module, desktop sources, lockfiles and
+  the canonical VSIX — and states in the record itself what those hashes do
+  **not** prove.
+
+### Overstated closures corrected
+
+- **Git review.** `main.ts` still showed a native message box with bounded text
+  and asked the user to authorise inclusion. `aether/coding/review.py` is
+  imported by **no production path**, so citing it as an implemented control
+  was false. The inclusion path now refuses with
+  `repository_review_surface_unavailable`. A truncated excerpt plus a digest is
+  not full review.
+- **Worker capacity.** `cancellation_unconfirmed` did not count against
+  admission, so an unkillable worker could accumulate behind a limit that
+  reported itself as honoured. The slot is now held until termination is
+  positively confirmed. Pinned by a cancellation-resistant worker regression.
+- **AppContainer canaries.** The negative-access table named `%USERPROFILE%`,
+  the real `%APPDATA%` database and `%SystemRoot%\System32\config`. Those are
+  exactly the locations a reviewer cannot consent to having probed, and they
+  make the test depend on the host's ACLs. They are replaced by
+  campaign-created synthetic canaries; the runner stays `UNAVAILABLE` and the
+  runtime pin stays unset.
+
+### Dependency security
+
+`cross-spawn` 7.0.6 → 7.1.0 via a `package.json` `overrides` entry, fixing two
+critical Windows injection advisories. `npm audit` reports 0 vulnerabilities.
+The package remains dev-only (`eslint`), and appears nowhere in
+`dist-electron/`. Committed separately.
 
 ## 3. Windows acceptance: prepared, not executed
 

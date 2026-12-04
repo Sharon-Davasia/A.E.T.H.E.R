@@ -16,6 +16,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).parents[2]
 STATUS = REPO / "docs" / "engineering" / "WP03_STATUS.md"
 ROOT_STATUS = REPO / "WP03_STATUS.md"
@@ -131,3 +133,47 @@ def test_archived_status_records_are_reachable() -> None:
         REPO / "docs" / "wp03" / "WP03_STATUS_checkpoint10_archive.md",
     ):
         assert path.is_file(), f"status references a missing archive: {path}"
+
+
+def test_no_abbreviated_digests_in_status_or_claims() -> None:
+    """A digest with an ellipsis is not an identity.
+
+    CP14 part G required correcting "stale canonical VSIX example digests". The
+    values were real but shortened for readability, which is how a digest stops
+    being checkable: nobody can compare `a652a5c1...f215ad` to a file.
+    """
+
+    for path in (STATUS, REPO / "docs" / "engineering" / "WP03_CLAIMS_INDEX.md"):
+        text = path.read_text(encoding="utf-8")
+        for match in re.finditer(r"\b[0-9a-f]{6,}\s*(?:\.\.\.|…)\s*[0-9a-f]{4,}\b", text):
+            raise AssertionError(
+                f"{path.name} presents an abbreviated digest: {match.group(0)!r}. "
+                "Record the full 64-hex value."
+            )
+
+
+def test_recorded_artifact_digests_match_the_actual_files() -> None:
+    """The canonical VSIX digest in the docs must match the built artifact."""
+
+    import hashlib
+
+    extension = REPO / "apps" / "vscode-extension"
+    canonical = extension / "aether-private-companion-0.1.0.canonical.vsix"
+    inventory = extension / "aether-private-companion-0.1.0.inventory.json"
+    if not canonical.is_file() or not inventory.is_file():
+        pytest.skip("packaged VSIX artifacts are not present in this checkout")
+
+    actual_canonical = hashlib.sha256(canonical.read_bytes()).hexdigest()
+    status = _status()
+    assert actual_canonical in status, (
+        "the canonical VSIX digest recorded in the status document does not "
+        f"match the built artifact ({actual_canonical})"
+    )
+
+    import json
+
+    recorded_inventory = json.loads(inventory.read_text(encoding="utf-8"))["inventorySha256"]
+    assert recorded_inventory in status, (
+        "the inventorySha256 recorded in the status document does not match "
+        f"the built inventory ({recorded_inventory})"
+    )

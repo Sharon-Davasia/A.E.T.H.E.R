@@ -1014,8 +1014,25 @@ class _CodingTransportHost:
             # the client has not fetched, so it counts against admission
             # capacity exactly like a queued one. Only operations whose result
             # was taken (or that never produced one) free the slot.
+            # `cancellation_unconfirmed` counts too.
+            #
+            # Cancelling an await does not terminate the worker it is awaiting:
+            # we have requested cancellation and the gateway has not confirmed
+            # that the underlying computation stopped. Freeing the slot on
+            # "cancellation requested" would let an unkillable worker accumulate
+            # behind a capacity limit that reports itself as honoured. The slot
+            # is released only when the operation reaches a state that
+            # positively means nothing is still computing: confirmed-cancelled,
+            # failed, stale, or a completed result already taken.
             active = sum(
-                item.status in {"queued", "running", "persisted", "cancellation_requested"}
+                item.status
+                in {
+                    "queued",
+                    "running",
+                    "persisted",
+                    "cancellation_requested",
+                    "cancellation_unconfirmed",
+                }
                 or (item.status == "completed" and item.result is not None)
                 for item in self._proposal_operations.values()
             )

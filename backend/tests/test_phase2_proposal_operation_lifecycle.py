@@ -316,3 +316,48 @@ def test_database_records_the_published_settlement(store: SQLiteTaskStore) -> No
         recorded = {row[0] for row in rows}
         assert "CODING_PROPOSAL_OPERATION_PERSISTED" in recorded
         assert "CODING_PROPOSAL_OPERATION_SETTLED" in recorded
+
+
+# ---------------------------------------------------------------------------
+# 7. A cancelled await does not free a worker slot (WP03 CP14, part F)
+# ---------------------------------------------------------------------------
+
+
+def test_unconfirmed_cancellation_keeps_the_capacity_slot(store) -> None:
+    """Cancelling an await does not terminate the worker it awaits.
+
+    The capacity counter used to omit `cancellation_unconfirmed`, so an
+    operation whose gateway never confirmed termination stopped counting
+    against admission while its underlying computation might still be running.
+    Two such operations would leave the limit "honoured" with an unbounded
+    number of workers behind it.
+
+    The slot is released only when an operation reaches a state that
+    positively means nothing is computing.
+    """
+
+    gate = threading.Event()
+    gate.set()
+    with proposal_host(store, gate=gate, confirms_cancellation=False) as fixture:
+        first = str(fixture.start()["operationId"])
+        _wait_for(fixture, first, {"running"})
+        first_cancel = fixture.cancel(first)
+        assert first_cancel["gatewayCancellationConfirmed"] is not True, first_cancel
+        # The operation settled as unconfirmed, not cancelled.
+        status = _wait_for(fixture, first, {"cancellation_unconfirmed", "cancelled"})
+        assert status["status"] == "cancellation_unconfirmed", status
+
+        second = str(fixture.start()["operationId"])
+        _wait_for(fixture, second, {"running"})
+        second_cancel = fixture.cancel(second)
+        assert second_cancel["gatewayCancellationConfirmed"] is not True, second_cancel
+        _wait_for(fixture, second, {"cancellation_unconfirmed"})
+
+        # Both workers may still be computing, so both slots stay reserved.
+        refused = fixture.start()
+        assert refused["status"] == "unavailable", (
+            "an unconfirmed cancellation must not free an admission slot: "
+            f"got {refused}"
+        )
+        assert refused["reason"] == "proposal_operation_capacity", refused
+    gate.clear()

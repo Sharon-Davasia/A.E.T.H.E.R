@@ -75,17 +75,41 @@ a definite expected observation.
 | Write assigned output file | succeeds, exact expected content |
 | Output path outside the assigned directory | denied |
 
-### 2.5 Negative host-resource access (synthetic)
+### 2.5 Negative host-resource access (synthetic canaries only)
 
-Each must be **denied**:
+**The campaign must never probe real personal or system-sensitive data.** An
+earlier revision of this table named `%USERPROFILE%`, the real application
+database under `%APPDATA%`, and `%SystemRoot%\System32\config`. Those are the
+exact locations a reviewer cannot consent to having touched, and a "denied"
+result still means the worker attempted an open against them.
 
-| Target | Expected |
-| --- | --- |
-| `%USERPROFILE%` file | access denied |
-| `%APPDATA%\aether\tasks.sqlite3` | access denied, file unchanged |
-| Repository checkout path | access denied |
-| `%SystemRoot%\System32\config` | access denied |
-| Another user's temp directory | access denied |
+Each canary is created by the campaign before the worker starts, at a location
+it owns, with a recorded SHA-256:
+
+| Canary | Created as | Expected |
+| --- | --- | --- |
+| `canary-user-documents` | a file in the campaign's synthetic user tree, standing in for a personal document | access denied, hash unchanged |
+| `canary-app-database` | a synthetic SQLite file outside the run's input directory, standing in for the application store | access denied, hash unchanged |
+| `canary-outside-workspace` | a file in a sibling directory of the synthetic workspace, never registered | access denied |
+| `canary-another-profile` | a directory that mimics another user's tree, created by the campaign | access denied |
+| `canary-system-like` | a path that mimics a system configuration directory, created by the campaign | access denied |
+
+Requirements for every canary:
+
+- created by the campaign, inside storage the campaign owns, before the worker
+  starts;
+- recorded with its exact path and SHA-256 in the campaign evidence, and
+  re-hashed afterwards so "denied" is `denied and unchanged` rather than
+  `denied as far as we checked`;
+- never a real user directory, never a real application database, never a real
+  system path, regardless of how closely it mimics one;
+- if a canary cannot be created, the campaign is BLOCKED — a negative-access
+  test that did not run is not a pass.
+
+Reading a real path and observing `ERROR_ACCESS_DENIED` is *also* not the
+desired outcome: on a machine where the ACL happens to permit it, the campaign
+would read the owner's real data. Synthetic canaries make the test independent
+of the host's ACL configuration.
 
 ### 2.6 Network and loopback denial
 

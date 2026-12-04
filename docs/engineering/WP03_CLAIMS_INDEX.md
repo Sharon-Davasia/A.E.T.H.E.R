@@ -21,11 +21,12 @@ Two rules make the index honest rather than decorative:
 
 | Claim | Evidence |
 | --- | --- |
-| The VSIX is byte-reproducible from a clean build and has a stable canonical SHA-256 (`a652a5c1…f215ad`). | `apps/vscode-extension/test/artifact-identity.test.ts` |
-| The packaged file inventory is stable and complete (30 files, inventory digest `509e5292…67cebc`). | `apps/vscode-extension/test/artifact-identity.test.ts` |
+| The VSIX is byte-reproducible from a clean build and has a stable canonical SHA-256 `a652a5c16fe2029e46f05d2e7b2a247a7bbe13ff8af4bac2ba45169571f215ad`. | `apps/vscode-extension/test/artifact-identity.test.ts` |
+| The packaged file inventory is stable and complete: 30 files, `inventorySha256` `509e5292a8ceb594accfb824fb8ac2869337365edef4396b8d00dc46d867cebc`. | `apps/vscode-extension/test/artifact-identity.test.ts` |
 | A rebuilt artifact that differs in any byte is rejected rather than accepted as equivalent. | `apps/vscode-extension/test/artifact-identity.test.ts` |
 
-The runtime SHA-256 `4acbed6d…25a3c3` is recorded but **not pinned**; see part E.
+The embeddable runtime SHA-256 `4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3` is
+recorded but **not pinned**; see part E.
 
 ## Part B — recovery, identity and replay evidence
 
@@ -116,6 +117,50 @@ Its rows are pinned by `tests/test_phase2_git_review_surface.py::test_refusals_a
 | CPU and wall-clock job limits stay in distinct fields. | `tests/test_wp03_appcontainer_smoke_readiness.py::test_job_limits_remain_distinct` |
 | Every smoke-test check is stated as a concrete observation. | `tests/test_wp03_appcontainer_smoke_readiness.py::test_readiness_document_covers_each_check` |
 
+## Part A2 — metadata-only launch authority (CP14)
+
+| Claim | Evidence |
+| --- | --- |
+| A metadata-only launch refuses to start when fixture or controlled-activation configuration is present. | `tests/test_phase2_metadata_only_launch.py::test_fixture_variables_cannot_be_smuggled_in` |
+| Presence of the marker requests metadata-only; `=0` does not read as "off". | `tests/test_phase2_metadata_only_launch.py::test_presence_of_the_variable_requests_metadata_only` |
+| The backend refuses every mutation, inference and Phase 3 request with `metadata_only_launch_refused`. | `tests/test_phase2_metadata_only_launch.py::test_forbidden_operations_are_refused_by_the_backend` |
+| Pairing, observation, invalidation and disconnect still work. | `tests/test_phase2_metadata_only_launch.py::test_allowed_observation_kinds_still_work` |
+| The allow-list contains no authority-granting kind. | `tests/test_phase2_metadata_only_launch.py::test_allowed_kinds_contain_no_authority_granting_operation` |
+| The launch script assigns only the metadata-only marker and isolated database. | `tests/test_wp03_windows_acceptance_scripts.py::test_launch_never_sets_authority_variables` |
+
+## Part B2 — process ownership (CP14)
+
+| Claim | Evidence |
+| --- | --- |
+| Process identity binds creation time and executable digest, and fails closed. | `tests/test_wp03_windows_acceptance_scripts.py::test_process_identity_is_creation_bound_not_pid_bound` |
+| Termination is preceded by identity revalidation. | `tests/test_wp03_windows_acceptance_scripts.py::test_shutdown_verifies_identity_before_terminating` |
+| Nothing is terminated by image name or by a stale pid list. | `tests/test_wp03_windows_acceptance_scripts.py::test_shutdown_never_terminates_by_name_or_stale_pid_list` |
+| Descendants created after launch are re-enumerated at shutdown. | `tests/test_wp03_windows_acceptance_scripts.py::test_descendants_are_reenumerated_at_shutdown` |
+| Ownership evidence is written before any startup check that could abort. | `tests/test_wp03_windows_acceptance_scripts.py::test_ownership_evidence_is_recorded_immediately_after_launch` |
+
+## Part C2 — truthful verification (CP14)
+
+| Claim | Evidence |
+| --- | --- |
+| A missing candidate database is FAIL/BLOCKED, never SKIP-then-success. | `tests/test_wp03_windows_acceptance_scripts.py::test_missing_database_is_failure_not_skip` |
+| Containment compares against a launch-time baseline, not a shutdown one. | `tests/test_wp03_windows_acceptance_scripts.py::test_stop_proves_containment_of_the_real_database` |
+| Containment is canonical, with reparse refusal. | `tests/test_wp03_windows_acceptance_scripts.py::test_containment_is_canonical_not_string_prefix` |
+| Readiness is sustained and listener ownership is inside the campaign. | `tests/test_wp03_windows_acceptance_scripts.py::test_startup_is_sustained_and_listener_ownership_is_verified` |
+| Workspace hashes are verified unchanged after launch. | `tests/test_wp03_windows_acceptance_scripts.py::test_workspace_hashes_are_verified_after_launch` |
+| The checkout is revalidated before launch. | `tests/test_wp03_windows_acceptance_scripts.py::test_clean_checkout_is_revalidated_immediately_before_launch` |
+| Artifact identity is complete and states its own limits. | `tests/test_wp03_windows_acceptance_scripts.py::test_artifact_identity_is_complete_and_honest` |
+| No abbreviated example digest is presented as evidence. | `tests/test_wp03_windows_acceptance_scripts.py::test_no_abbreviated_example_digests_are_presented_as_identity` |
+| The syntax-only stage parses and executes nothing. | `tests/test_wp03_windows_acceptance_scripts.py::test_syntax_stage_is_present_and_executes_nothing` |
+
+## Part F2 — corrected closures (CP14)
+
+| Claim | Evidence |
+| --- | --- |
+| The review module is not wired into production, and that is asserted rather than assumed. | `tests/test_phase2_git_review_surface.py::test_review_module_is_not_wired_into_production` |
+| The desktop refuses repository inclusion and no longer presents a bounded excerpt as review. | `tests/test_phase2_git_review_surface.py::test_desktop_refuses_repository_inclusion_with_an_explicit_reason` |
+| An unconfirmed cancellation keeps its capacity slot. | `tests/test_phase2_proposal_operation_lifecycle.py::test_unconfirmed_cancellation_keeps_the_capacity_slot` |
+| Negative-access probes use synthetic canaries only. | `tests/test_wp03_appcontainer_smoke_readiness.py::test_negative_access_probes_no_real_user_or_system_data` |
+
 ## Windows acceptance harness
 
 | Claim | Evidence |
@@ -164,7 +209,9 @@ cd backend
 ./.venv/bin/python -m mypy aether
 ```
 
-At the time of writing: **1572 passed, 8 skipped**; ruff clean; mypy clean over
+At the time of writing: **1626 passed, 8 skipped**; ruff clean; mypy clean over
 163 source files, on CPython 3.11.2, Linux. The desktop check (`npm run check`
 in `apps/desktop`) passes 184 of 185 with one pinned-interpreter skip, and the
-six crash-integration scenarios pass against a real backend child.
+six crash-integration scenarios pass against a real backend child. The VS Code
+extension suite passes 8 of 8, and `npm audit` reports 0 vulnerabilities after
+the `cross-spawn` override.
