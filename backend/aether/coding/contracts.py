@@ -288,11 +288,50 @@ class DiagnosticEvidence(BaseModel):
 
 
 class GitFileEvidence(BaseModel):
+    """Complete-content evidence for human review of one changed file.
+
+    Checkpoint 13 replaced a truncated message-box preview with this record.
+    The earlier shape carried a ``diff_excerpt`` capped at 8,192 characters
+    with no indication that anything had been cut, so a reviewer could approve
+    a change while looking at a prefix of it. This record never pretends to be
+    complete when it is not:
+
+    * ``content_digest`` is the SHA-256 of the *entire* reviewed payload, so an
+      authorized proposal-context payload can be bound to exactly these bytes
+      even when the inline copy had to be shortened;
+    * ``content_bytes`` is the true size of the reviewed payload;
+    * ``truncated`` states plainly whether ``diff_excerpt`` is the whole
+      payload or only its head.
+
+    A payload larger than the inline bound is delivered through the review
+    surface (see ``aether.coding.review``), not silently shortened here.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     path: str = Field(min_length=1, max_length=512)
     status: str = Field(min_length=1, max_length=64)
     diff_excerpt: str = Field(default="", max_length=8_192)
+    content_digest: str = Field(default="", max_length=64)
+    content_bytes: int = Field(default=0, ge=0, le=64 * 1024 * 1024)
+    truncated: bool = False
+
+    @field_validator("content_digest")
+    @classmethod
+    def _digest_shape(cls, value: str) -> str:
+        if value and not _HEX_SHA256.fullmatch(value):
+            raise ValueError("content_digest must be a SHA-256 hex digest or empty")
+        return value.lower()
+
+    @model_validator(mode="after")
+    def _truncation_is_consistent(self) -> GitFileEvidence:
+        if self.truncated and not self.content_digest:
+            raise ValueError("a truncated excerpt must still carry the full-content digest")
+        if not self.truncated and self.content_digest and self.content_bytes < len(
+            self.diff_excerpt
+        ):
+            raise ValueError("content_bytes cannot be smaller than the inline excerpt")
+        return self
 
 
 class WorkspaceContextEvidence(BaseModel):

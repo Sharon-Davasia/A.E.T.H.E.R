@@ -42,6 +42,12 @@ _MAX_GIT_ENTRIES = 500
 _SECRET_NAME = re.compile(
     r"(?:^|[._-])(?:env|key|secret|token|credential|password)(?:[._-]|$)", re.I
 )
+#: Well-known private-material names that carry no separator for the pattern
+#: above to key on (SSH keys, PKCS#12 bundles, age/GPG secret keys, keystores).
+_SECRET_PREFIXES = ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "key-", "secring")
+_SECRET_SUFFIXES = (".kdbx", ".jks", ".keystore", ".ppk", ".agekey", ".gpg")
+#: Directories that only ever hold credentials or signing material.
+_SECRET_DIRECTORIES = frozenset({".ssh", ".gnupg", ".aws", ".azure", ".config/gcloud"})
 
 
 class EvidenceError(Exception):
@@ -214,6 +220,16 @@ def is_protected_relative(relative: str) -> bool:
     if any(_SECRET_NAME.search(part) for part in parts):
         return True
     if any(part.casefold().startswith(".env") for part in parts):
+        return True
+    # Private key / keystore material named without a separator the pattern
+    # above can key on. Failing closed here matters more than completeness:
+    # a false positive only hides one file from review, a false negative
+    # discloses a credential.
+    if any(part.casefold().startswith(_SECRET_PREFIXES) for part in parts):
+        return True
+    if any(part.casefold().endswith(_SECRET_SUFFIXES) for part in parts):
+        return True
+    if any(part.casefold() in _SECRET_DIRECTORIES for part in parts):
         return True
     return Path(relative).suffix.casefold() in {".pem", ".p12", ".pfx", ".key", ".kdbx"}
 
