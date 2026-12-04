@@ -904,31 +904,6 @@ class _CodingTransportHost:
         operation.status = "cancelled_after_delivery"
         return True
 
-    def _settle_operation_assets(self, operation: _ProposalOperation, *, reason: str) -> None:
-        """Drop every credential/source artefact an operation was holding.
-
-        Called from *all* terminal paths, including success. Source-context
-        grants are one-use, so an unconsumed one must be discarded; consumed
-        repository evidence is already removed by the consumer, but a failed
-        or stale operation may still hold an unused reference. Scrubbing is
-        idempotent.
-        """
-
-        del reason  # retained for call-site readability / evidence hooks
-        self._bridge.discard_source_contexts(
-            operation.owner_session_id, operation.source_refs
-        )
-        for ref in operation.repository_refs:
-            self._authorized_repository_evidence.pop(ref, None)
-        # Evidence and plan bytes are gone whatever the outcome was.
-        self._bridge.scrub_proposal_evidence(
-            operation.owner_session_id, operation.observation_id
-        )
-        operation.goal = ""
-        operation.source_refs = ()
-        operation.repository_refs = ()
-        operation.result = None
-
     def _cancel_session_proposals(self, session_id: str) -> None:
         """Invalidate all in-flight proposal authority when its paired session ends."""
         self._repository_inspections = {

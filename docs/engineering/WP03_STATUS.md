@@ -1,42 +1,204 @@
-# WP03 Checkpoint 11 — current status
+# WP03 — status
 
-**Decision: incomplete; not accepted for release or native use.** This checkpoint adds an authenticated Electron/backend proposal-operation protocol, bounded admission and operation IDs, a cancellable synthetic delayed gateway, cancellation/publication gates, durable operation/cancellation metadata, and a post-persistence backend-child crash check. The result is supplemental Linux evidence only. Required CPython 3.12.10 is not installed; the development interpreter is CPython 3.11.2. No Windows campaign was authorized or run. Ordinary production coding mutation and project-code execution remain unavailable. The runner remains `UNAVAILABLE`; no cloud/RSI fallback or Phase 3 effect is enabled.
+**Checkpoint 13. Decision: incomplete; not accepted for release, production or
+native use.**
 
-## Checkpoint 11 implementation and evidence
+Everything below was produced on **Linux with CPython 3.11.2**. The required
+pinned interpreter is **CPython 3.12.10**, which is not installed here, and no
+Windows host or `pwsh` is available. There is therefore no Windows result in
+this document, and no pinned-interpreter acceptance. Where a limitation is the
+interesting part of a checkpoint, it is stated rather than softened.
 
-- Electron requests backend-issued proposal operation IDs, polls correlated status/result, and sends authenticated cancellation bound to the VS Code owner session and channel session. A delayed fixture gateway is enabled only in the canonical fixture launch. It proves cancellation before inference, during actual `await`-based synthetic inference, and after persistence/before publication; it verifies gateway cancellation only for the fixture gateway, not Qwen or another provider. The test also proves a later independently consented proposal succeeds and cancellation after completion is too late.
-- Operation persistence and cancellation events include the same opaque operation ID; persistence binds plan revision/hash. The test verifies cancellation after persistence leaves a `CANCELLED`, non-authorizable task and that the operation result is not published. A fixture-only hard child exit after durable proposal persistence and before publication is followed by restart; the task remains `PAUSED`, a restart-recovery event is durable, no grant exists, and the protected fixture bytes remain unchanged. This is a proposal-publication crash case, **not** a File A/File B executor/journal crash campaign.
-- SQLite recovery now exposes prior paused-task origins and permits receipt-gated `PAUSED` promotion. Startup reconciliation only attempts a coding task promoted from `POSTCHECK` when verified success receipts exist and no open intent or unresolved mutation is present; the transition re-reads grant/consumption/receipt evidence. This path is not yet proven by a dedicated test that exercises partial per-file execution and restart; do not treat it as accepted crash recovery.
-- The authenticated `coding.goal.start` admission call has a 30-second bounded request deadline that does not retire the authenticated channel on timeout. A lifecycle test delays admission and context responses beyond the ordinary IPC timeout and checks the operation-status/result sequence. Admission stays asynchronous and capacity-bounded in the backend.
-- Git inspection remains a bounded, fixed-argument, local-only collector with fail-closed policy, and its focused tests pass. This checkpoint has not completed the complete hostile-config, external-object-store, protected-path disclosure, containment, worker termination and end-user exact-inclusion review matrix; Git-backed coding inclusion remains unavailable/not accepted.
+| | |
+| --- | --- |
+| Branch | `arena/fe75dbf4-a-e-t-h-e-r` |
+| Main baseline | `891deb53b1a0c7815d00a51b91fbcc17f551789a` |
+| Preservation checkpoint | `b97ab094f534fb4134a8e712a08d72a058509fcf` (preserved, not rewritten) |
+| CP13 commits | `cbf3ffb`, `dbd09cb`, `289008d`, `f49a884` (+ this consolidation) |
+| Claims → evidence | `WP03_CLAIMS_INDEX.md`, machine-checked |
 
-## Current Linux verification (2026-12-03; supplemental, not pinned acceptance)
+This file replaces both earlier status documents. The checkpoint-11 text that
+lived here is superseded; the checkpoint-12 technical record is retained
+verbatim at `docs/wp03/WP03_STATUS_checkpoint12_archive.md`, and the
+checkpoint-10 snapshot at `docs/wp03/WP03_STATUS_checkpoint10_archive.md`. The
+root `WP03_STATUS.md` is removed so there is exactly one place to read the
+current state.
 
-| Check | Result | Notes |
-|---|---:|---|
-| Backend full suite: `backend/.venv/bin/python -m pytest backend/tests -o addopts='' -q -ra` | exit 0; 1,380 passed, 8 skipped, 0 failures | CPython 3.11.2. Skips: optional real-model integration (1), Windows junction/reparse tests (3), native Windows ACL tests (2), Windows access-denial semantics (1), optional wheel packaging (1). 1,388 tests collected. One Starlette/httpx deprecation warning. |
-| Focused backend mypy | exit 0; 7 source files clean | `composition.py`, persistence models/store, channel service, coding assistant/bridge/workspace. |
-| Repo-wide backend mypy: `backend/.venv/bin/python -m mypy aether` | exit 1; 6 errors in 4 untouched modules | `core/resources/registry.py` (2), `core/fs/executor.py` (2), `core/edits/executor.py` (1), `core/apps/composition.py` (1). This remains repository typing debt; the changed backend source set passes focused mypy. |
-| Focused Git inspection tests | exit 0; 5 passed | `backend/tests/coding/test_git_inspection.py` and the coding test directory. |
-| Desktop `npm run check` with `AETHER_DEV_PYTHON` and venv `PATH` set | exit 0 | ESLint, TypeScript, renderer build, Node tests, Python child tests and Electron build passed. Node: 179 total, 178 passed, 1 skipped (`required pinned CPython 3.12.10 acceptance prerequisite`; required 3.12.10 unavailable). Python child: 8 passed, 0 skipped. The supplemental integration used CPython 3.11.2. |
-| Desktop supplemental coding integration | included in the check above; passed | Exercises authenticated fixture proposal, cancellation phases, operation/event correlation and post-persistence backend-child crash/restart. No real model or native Electron dialog claim. |
-| VS Code extension `npm test` | exit 0; 5 passed, 0 skipped | TypeScript compile and tests passed. |
-| Protected fixture SHA-256 | unchanged | `backend/tests/fixtures/coding/line_endings/crlf_no_final_newline.py`: `8a9294a311aa6391a4469a89d024b5656eff378c0d8eab285504f5008950fbf3`. |
+---
 
-The dedicated CPython 3.12.10 acceptance prerequisite is the sole Node-suite skip in the configured full desktop check. The earlier default-environment desktop run also skipped two Python child tests because it did not set `AETHER_DEV_PYTHON`; rerunning with the backend virtual environment resolved both. No test result here establishes pinned-interpreter acceptance, a real Qwen run, Windows behavior, native approval UX or provider cancellation.
+## 1. Verification (supplemental interpreter)
 
-## Blocking acceptance and safety limits
+| Check | Result |
+| --- | --- |
+| Backend pytest (`tests/`) | **1559 passed, 8 skipped** (~70 s) |
+| Ruff (`aether`, `tests`) | **All checks passed** |
+| mypy (`aether`) | **no issues found, 163 source files** |
+| `git diff --check` | clean |
 
-1. **Actual execution-boundary crash/recovery is outstanding.** Add disposable-storage backend-child termination at the real journal/executor boundaries for File A receipt then before File B; POSTCHECK reconciliation; after File B grant consumption; after mutation/before verified receipt; and after receipt/before response. Persist and assert operation, exact plan revision/hash, resource, grant, receipt and attempt identities. Reconcile independently of Electron. Never auto-replay; preserve verified File A evidence and keep uncertain File B `UNVERIFIED`/recovery-required until authoritative evidence resolves it. Undo only with authoritative evidence and separately approved authorization. Current proposal-persistence crash does not satisfy these cases.
-2. **Recovery promotion needs dedicated tests.** Exercise a partial coding plan with verified receipt(s) and a restarted backend, plus uncertain/open-intent and malformed/conflicting evidence controls. Demonstrate that POSTCHECK becomes `PARTIALLY_COMPLETED` only when the durable grant/consumption/receipt proof matches, unused authority is revoked, and uncertain attempts remain paused/recovery-required.
-3. **Runtime/model boundary remains synthetic.** The fixture gateway can report its own cancellation acknowledgement; it is not evidence that an arbitrary provider or Qwen3.5-4B stops. Confirmed versus requested remains explicitly distinguished. No real local model, prompt/provider behavior or offline acceptance is claimed.
-4. **Git review/security is not fully closed.** Complete the bounded repository policy threat matrix, independent trusted Git/runtime identity, unsafe local config/includes/attributes/filters/diff/textconv/submodule/worktree/alternates/promisor rejection, reparse/symlink handling, rename/copy/protected-path disclosure controls, exact reviewed-evidence digest binding, evidence expiration on every invalidation and subprocess ownership/termination/overflow/deadline/cleanup tests. No generic shell, arbitrary Git RPC, remotes or network.
-5. **Native Windows candidate procedure and acceptance remain blocked.** No Windows campaign is authorized or performed. A candidate-specific, read-only Electron/VS Code procedure is in `WP03_CHECKPOINT11_WINDOWS_READONLY.md`; it is guarded and must be bound to the final committed candidate and artifact hashes before an owner chooses to run it. Host-only deletion, ACL/effective-ACL readback, token/Job, denial and crash-cleanup gates remain untouched. AppContainer/project runner stays `UNAVAILABLE` and unpinned.
-6. **Production/UI pathways remain closed.** Synthetic fixture uses fake VS Code RPC and an injected confirmation callback, not actual native Electron approval UX. No ordinary workspace mutation, unisolated project execution, multi-resource grant/execution, cloud/RSI fallback or Phase 3 native effect is authorized.
-7. **Supplemental implementation candidate is committed; acceptance remains incomplete.** Checkpoint 11 implementation commit: `db32dd9fa37b25ac1ce83ab07f94ce10eb11d27b`, parent `fc69827725f03af812dd749ff38397f8532506e6`. This is not an acceptance/release candidate. The implementation commit was pushed normally and `git ls-remote` verified remote implementation SHA `db32dd9fa37b25ac1ce83ab07f94ce10eb11d27b` on `arena/fe75dbf4-a-e-t-h-e-r`; no Windows campaign is authorized. This status-only follow-up does not change implementation code; its own branch-tip SHA will be recorded in the final report after push.
+The 8 skips are unchanged and all environmental: optional real-model
+integration (1), Windows junction/reparse (3), native Windows ACL (2), Windows
+access-denial semantics (1), optional wheel packaging (1).
 
-## Host facts and reporting constraints
+There is no randomness-relaxed rerun. The concurrent-receipt failure from
+checkpoint 12 is now a deterministic barrier test, not a flake to be rerun away.
 
-Owner-reported host: Windows 11 Home Single Language x64, build 26300; Acer Nitro AN5P16-73G2; Core i7-14650HX; RTX 4050 6 GB; 15.73 GB RAM; PowerShell 5.1.26100.9818; Python 3.12.10 AMD64; non-elevated and not in Administrators; 34/34 initial native exports; no DLL load errors. Hypervisor presence was reported, so negative VM processor flags are inconclusive. Treat these as owner-reported facts, not independently observed facts. Do not repeat generic discovery, assume Pro/VM/admin rights, change BIOS/boot/VBS/Memory Integrity, or run an unauthorized campaign.
+---
 
-Historical status snapshots, including Checkpoint 10 text superseded by this consolidated report, are retained at `docs/wp03/WP03_STATUS_checkpoint10_archive.md`.
+## 2. What checkpoint 13 closed
+
+Six parts. Each "closed" claim names a test that fails if the behaviour is
+reverted; the table in `WP03_CLAIMS_INDEX.md` carries the node IDs.
+
+### A — Artifact and VSIX identity
+
+The packaged extension is byte-reproducible. Canonical VSIX SHA-256
+`a652a5c1…f215ad`, inventory digest `509e5292…67cebc`, 30 files, pinned by
+`apps/vscode-extension/test/artifact-identity.test.ts`. A rebuilt artifact that
+differs in any byte is rejected rather than treated as equivalent.
+
+### B — Recovery, identity and replay evidence
+
+- **B(i)** Partial-plan promotion requires agreeing grant, consumption and
+  receipt evidence; uncertain or open-intent work stays recovery-required;
+  conflicting evidence is refused rather than arbitrated. 7 tests.
+- **B(ii)** Replay is refused on a fresh authenticated session, after a crash
+  *following* consumption, and after root re-registration. Root registration
+  grants identity authority for recovery reads and nothing else. 6 tests.
+- **B(iii)** `ReceiptStore.close()` races were real: one SQLite connection
+  shared across threads with no lock. Close now waits for in-flight writes,
+  post-close writes report `receipt_store_closed`, and eight concurrent writers
+  all land. 4 tests.
+- **B(iv)** `WP03_WINDOWS_IDENTITY_REVIEW.md` states four reasons the POSIX
+  result does not transfer and recommends a handle-based design — as a
+  recommendation, explicitly not implemented. 9 guard tests, including a
+  forbidden-claim scan.
+
+### C — Proposal-operation lifecycle
+
+Capacity, cancellation, delivery and cleanup are closed as one contract:
+
+- A result is delivered **once**; a second take reports
+  `proposal_result_already_delivered`.
+- Observation freshness is re-checked **at retrieval**, not only at inference,
+  so a result that went stale while queued is withheld as
+  `coding_context_stale`.
+- Cancelling a completed-but-undelivered operation settles as
+  `cancelled_after_delivery` and scrubs the evidence; cancel after actual
+  delivery still invalidates the proposal, and a repeated cancel is idempotent.
+- Disconnect, stale-observation listeners, TTL expiry and capacity eviction all
+  invalidate undelivered completed proposals and release source authority.
+- Capacity is bounded (2 concurrent, 32 retained, 300 s TTL) and refusal is
+  reported as `proposal_operation_capacity`, never a silent drop.
+
+14 tests. Mutation proof: reverting take-once plus retrieval freshness fails
+three of them.
+
+### D — Git review completeness and threat matrix
+
+The review surface previously showed a silently truncated excerpt, so a
+reviewer could approve a change while reading a prefix of it. That is a
+consent defect, not a formatting one.
+
+- `GitFileEvidence` now carries `content_digest` (SHA-256 of the whole
+  reviewed payload), `content_bytes` and `truncated`. The contract refuses a
+  truncated record with no digest, a malformed digest, or a byte count smaller
+  than the excerpt it claims to contain.
+- `aether/coding/review.py` builds those records: protected paths refused,
+  binary payloads flagged as binary rather than mangled, payloads above 64 MiB
+  refused rather than partly read, and `bind_context()` refuses a context
+  payload that does not match the reviewed digest.
+- `is_protected_relative` now also refuses private-key material the older
+  separator heuristic missed — `id_rsa`, `id_ed25519`, `.ssh/`, `.gnupg/`,
+  `.aws/` and keystore suffixes. Failing closed hides one file from review;
+  failing open discloses a credential.
+- `WP03_GIT_THREAT_MATRIX.md` records each threat with the mechanism that
+  answers it, and — the part most likely to be discovered the hard way by an
+  operator — the legitimate configurations the policy deliberately refuses:
+  submodules, worktrees, alternates, `.gitattributes`, filters, textconv, merge
+  drivers, partial clone, symlinks, hooks.
+
+35 tests. The public Git surface remains exactly `status()` and `diff()`, both
+argument-free: no generic shell, no arbitrary Git RPC, no remotes, no network.
+
+### E — AppContainer smoke-test readiness
+
+Not a run. `WP03_APPCONTAINER_SMOKE_PREP.md` states the fixed-payload procedure
+as concrete observations — token identity, capability set, job containment,
+positive and negative I/O against synthetic paths, loopback denial seen by a
+host listener, child-token inheritance, timeout termination, host-only cleanup,
+crash reconciliation.
+
+The preserved checkpoint-12 ACL work is now pinned structurally. A mutation
+test showed the first version of these guards could not fail: deleting a grant
+still matched the constant definitions elsewhere in the file. Both mutations
+(drop the grant, weaken the readback) now fail the suite.
+
+28 tests. The document records the runtime archive as **not downloaded, not
+executed, not pinned**, and separates the embeddable candidate interpreter from
+the pinned dev interpreter.
+
+### F — Claims and evidence index
+
+`WP03_CLAIMS_INDEX.md` pairs each claim with the pytest node IDs that would fail
+if it were reverted, and `test_wp03_claims_index.py` checks the index against
+the test tree. A renamed or deleted test fails the suite instead of leaving a
+citation pointing at nothing. The index also has a **Not claimed** section.
+
+The first mechanical check found eleven invented node IDs in my own draft. That
+is the argument for the check, not an embarrassment to hide.
+
+---
+
+## 3. Windows acceptance: prepared, not executed
+
+`WP03_WINDOWS_ACCEPTANCE_RUNBOOK.md` is an executable PowerShell 5.1 procedure
+covering artifact capture, isolated sessions, campaign roots and metadata-only
+launch. 49 structural guards hold it together.
+
+It has **not been run**. There is no Windows host and no `pwsh`. The `.ps1`
+files have never been parsed by a PowerShell engine, so a first run should be
+treated as a shakedown. No sentence anywhere may present a POSIX result as
+Windows evidence, and several suites exist specifically to catch that drift.
+
+---
+
+## 4. Blocking limitations
+
+1. **No pinned-interpreter acceptance.** 3.12.10 is not installed here. All
+   numbers are 3.11.2.
+2. **No Windows result.** Runbook prepared only; native ACL behaviour, reparse
+   handling and AppContainer effect are untested.
+3. **AppContainer runner `UNAVAILABLE`.** No profile, ACL, process or campaign
+   has been created. The capability probe checks exports, not isolation.
+4. **Real model/provider boundary unproven.** The fixture gateway's
+   cancellation acknowledgement is not evidence that Qwen3.5-4B or any other
+   provider stops. Confirmed and requested remain distinguished.
+5. **Native approval UX unproven.** The fixture uses an injected confirmation
+   callback, not a real dialog.
+6. **Production mutation closed.** No ordinary workspace mutation, unisolated
+   project execution, multi-resource grant/execution, cloud/RSI fallback or
+   Phase 3 native effect is authorized.
+7. **Git backing still unavailable for coding inclusion.** The policy is now
+   defensible and the review evidence honest, but trusted-external-binary
+   identity is unsolved: until an independently trusted Git executable and
+   runtime identity exist, ordinary Git inspection remains fail-closed.
+
+---
+
+## 5. Host facts (owner-reported, not independently observed)
+
+Windows 11 Home Single Language x64, build 26300; Acer Nitro AN5P16-73G2;
+Core i7-14650HX; RTX 4050 6 GB; 15.73 GB RAM; PowerShell 5.1.26100.9818;
+Python 3.12.10 AMD64; non-elevated, not in Administrators; 34/34 native exports
+with no DLL load errors. Hypervisor presence was reported, so negative VM
+processor flags are inconclusive. These are reported facts, not observations
+made by this workspace. Do not repeat generic discovery, assume Pro or admin
+rights, change BIOS/boot/VBS/Memory Integrity, or run an unauthorized campaign.
+
+---
+
+## 6. What this document does not authorize
+
+No merge, ordinary production mutation, unisolated project execution,
+AppContainer activation, Phase 3 native effect, automatic cloud/RSI fallback, or
+Windows campaign is claimed or authorized by this status.

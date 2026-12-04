@@ -656,17 +656,27 @@ class TrustedComposition:
         """True only when the proven receipts are the whole approved revision.
 
         ``PARTIALLY_COMPLETED`` must mean "the approved revision, in full, but
-        not the whole task". Today the bridge emits exactly one edit step per
-        revision, so a partial promotion can only be justified when every step
-        of *this* revision was proven applied and no verified attempt exists
-        for the task outside this revision. Anything else is contradictory
-        evidence and must not settle the task.
+        not the whole task". Since a multi-step approved task may be part-way
+        through *one* revision, that means: every step that was executed in
+        this revision finished at the revision's current hash, no step is
+        unproven or contradictory (the caller refuses those separately), and
+        no verified attempt exists for the task outside this revision.
+        Anything else is contradictory evidence and must not settle the task.
         """
 
         if self.journal is None or self.receipts is None:
             return False
         revision = int(task.plan_revision)
-        if len(successful) != len(steps) or not successful:
+        if not successful:
+            return False
+        proven_steps = {str(receipt.step_id) for receipt in successful}
+        if not proven_steps <= {str(step.step_id) for step in steps}:
+            # A receipt for a step outside this revision: not this revision.
+            return False
+        if any(
+            receipt.detail.get("plan_revision") not in (None, revision)
+            for receipt in successful
+        ):
             return False
         plan_step_ids = {str(step.step_id) for step in steps}
         proven_ids = {str(receipt.receipt_id) for receipt in successful}

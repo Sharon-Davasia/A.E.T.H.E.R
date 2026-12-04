@@ -833,10 +833,22 @@ test('supplemental development-interpreter coding flow: authenticated proposal, 
       await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
     }
     assert.equal(successfulStatus.status, 'completed', JSON.stringify(successfulStatus));
-    const lateCancel = await client.codingCancelProposalOperation(sessionId, successfulId) as Record<string, unknown>;
-    assert.equal(lateCancel.status, 'completed');
     const successfulResult = await client.codingProposalOperationResult(sessionId, successfulId) as Record<string, unknown>;
-    assert.equal(successfulResult.status, 'ready');
+    assert.equal(successfulResult.status, 'ready', JSON.stringify(successfulResult));
+    assert.equal(successfulResult.taskId, successfulStatus.taskId,
+      'the completed operation delivers its own proposal bytes exactly once');
+
+    // A late cancel must still be possible, because the *persisted proposal*
+    // must never remain approvable after the client withdraws it. What a late
+    // cancel must not do is rewrite the bytes already delivered: the result
+    // above was taken first and must stay exactly as observed.
+    const lateCancel = await client.codingCancelProposalOperation(sessionId, successfulId) as Record<string, unknown>;
+    assert.equal(lateCancel.status, 'cancelled_after_delivery', JSON.stringify(lateCancel));
+    assert.equal(lateCancel.proposalInvalidated, true);
+    const afterLateCancel = await client.codingProposalOperationResult(sessionId, successfulId) as Record<string, unknown>;
+    assert.equal(afterLateCancel.status, 'delivered', JSON.stringify(afterLateCancel));
+    assert.equal(afterLateCancel.reason, 'proposal_result_already_delivered',
+      'bytes already delivered are never handed out a second time');
 
     // Kill the real backend child immediately after its proposal plan and
     // operation identity have committed, before publication/receipt delivery.
