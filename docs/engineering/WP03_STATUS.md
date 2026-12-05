@@ -50,11 +50,16 @@ results above are focused regressions: none is a full-suite run, none carries to
 a different candidate, and the `2a4246f` failure is not retroactively marked as
 passed — it is superseded by a separate result on later bytes.
 
-**No full Windows suite has completed.** One was started on `9da906a` and
-interrupted by the owner. The recovered log records **1402 outcomes** (1361
-passed, 12 failed, 29 skipped) before the `KeyboardInterrupt`, against an
-expected collection of 1730 — so 328 outcomes are unknown, and no completion or
-success is claimed.
+**A full Windows suite has now completed once, at `d86ebb3`, and it did not
+pass.** 1751 collected, **1715 passed, 1 failed, 35 skipped**, 0 errors, 209.70 s,
+complete execution with no interruption. The single failure was
+`test_retention_does_not_expire_a_snapshot_a_receipt_references`, caused by a
+real-clock assumption in the test rather than a vault defect (§2.16f of the
+evidence document). `FullBackendPassed` and `AcceptanceGranted` are both false.
+
+An earlier run at `9da906a` was interrupted after 1402 outcomes (1361 passed, 12
+failed, 29 skipped) against a collection of 1730; its 29 skips came from an
+incomplete suite and are not a baseline for the 35 measured on a complete run.
 
 The 12 failures are recorded in §2.16 of the evidence document. All twelve now
 have confirmed tracebacks. **Ten are corrected** in this tree — child environment

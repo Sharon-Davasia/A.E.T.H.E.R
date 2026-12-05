@@ -722,6 +722,80 @@ availability — the guard this section is about. It was restored with fuller
 coverage, and the suite count is unchanged at 1751, which is what exposed the
 loss: a deletion would have shown as a drop.
 
+### 2.16e Complete Windows backend run at `d86ebb3` — 1 failure, not acceptance
+
+The full Windows backend suite ran to completion for the first time.
+
+| Field | Value |
+| --- | --- |
+| Candidate | `d86ebb38a3aabcabc7d636a5f9765c1688398a93` |
+| Collection | 1751 |
+| Passed | **1715** |
+| Failed | **1** |
+| Skipped | **35** |
+| Errors | 3 warnings, 0 errors |
+| Duration | 209.70 s |
+| Complete execution | **yes**, no interruption |
+| Lockfiles / fixture tree | verified before and after |
+| `FullBackendPassed` | **false** |
+| `AcceptanceGranted` | **false** |
+
+The focused suite was clean: **90 collected, 84 passed, 6 skipped, 0 failed**,
+8.06 s, with every mandatory regression passing — including the secret-filtering
+production correction and its deterministic fixture on Windows.
+
+**This is not full Windows success.** 1715 + 1 + 35 = 1751, so the accounting is
+complete, but one node failed and acceptance was not granted.
+
+The 35 skips are higher than the 29 seen on the interrupted run at `9da906a`, for
+the reasons already recorded: the earlier total came from an **incomplete** suite
+and so was never a baseline. The delta is accounted for by tests that now run to
+their platform gates rather than being cut short, plus the two Windows-only
+refusal regressions added since. The 35 are to be reviewed individually; none was
+cleared by changing Windows configuration, elevating privileges or relaxing a
+mechanism.
+
+### 2.16f The failing node: a real-clock assumption, not a retention defect
+
+`tests/test_phase2_vault_key_protection.py::test_retention_does_not_expire_a_snapshot_a_receipt_references`
+asserted at line 618, with `expired == ()`.
+
+**The production semantics are correct and unchanged.** `put` records
+`created_at_ms = int(clock() * 1000)`; `cleanup_expired` computes
+`cutoff_ms = int((clock() - retention_seconds) * 1000)` and expires a record only
+when `created_at_ms < cutoff_ms` **and** `receipt_id is None`. With
+`retention_seconds=0` and the real clock, both writes and the sweep can land in
+the same millisecond, and a strict `<` then correctly expires nothing.
+
+The original test therefore depended on how long its own two `put` calls took. It
+passed on a slower host and failed on a faster one. That is a test defect, not a
+vault defect — and it is **not** a claim that the original cutoff was measured.
+
+**Confirmed deterministically**, with the existing injectable clock and no
+sleeps. A fixed clock at 1000.0 s gives both records `created_at_ms == 1000000`
+and cutoff `1000000`, reproducing `()` exactly; advancing to 1001.0 s expires
+only the unreferenced record, leaves the receipt-linked bytes readable and its
+record present, and removes the unreferenced record from the index.
+
+The test now asserts the same-millisecond boundary and the post-boundary
+behaviour separately, so it states the strict inequality instead of hoping to
+cross it. The expiration inequality, the receipt protection and all vault
+production code are unchanged.
+
+**Mutations, both caught:**
+- removing `receipt_id is None` (the recovery-evidence protection) fails;
+- relaxing `<` to `<=` fails.
+
+**Audit of neighbouring retention tests.** Only two tests set
+`retention_seconds`, and both used the real clock. The second —
+`test_cleanup_cannot_discard_a_snapshot_created_concurrently` — passed, but its
+"already-expired" premise was unproven: in the same millisecond the record never
+expires, so its absence would have reflected age rather than a correct sweep. It
+now advances the injected clock past the boundary too, and was verified to fail
+when cleanup stops removing expired records. `test_maintenance_errors_stay_fail_closed`
+reads `cleanup_expired` but asserts a corruption error, not expiry, and has no
+timing dependency. `test_phase3_world_state` passes an explicit `now=`.
+
 ### 2.17 What will not be done to reduce the Windows skip count
 
 The run recorded **29 skips**, against 9 on Linux. The difference is expected:
