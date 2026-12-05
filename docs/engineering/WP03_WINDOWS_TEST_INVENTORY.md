@@ -1,165 +1,196 @@
 # WP03 — Windows backend test inventory
 
-Prepared for the next full-suite campaign. This document describes **what the
-backend suite contains and what it needs**. It is not a result: no Windows run
-is recorded here, and nothing below authorizes one.
+Prepared for the pinned full-suite campaign on the existing isolated Windows
+worktree. This document describes **what the backend suite contains and what it
+needs**. It is not a result: no full Windows run is recorded here, and nothing
+below authorizes one.
 
-The numbers were derived from the collected suite in the supplementary
-interpreter (CPython 3.11.2, Linux), by mapping the JUnit XML back to test
-modules. The Windows counts will differ, and the differences are predictable —
-they are named in §3.
+**Suite size at the current candidate: 1706 tests across 118 modules.**
+Reconciled exactly: **1697 passed + 9 skipped = 1706**.
 
-**Suite size: 1691 tests across 118 modules.**
+Counts are generated from the final candidate's own JUnit XML and collection
+output. They are not carried forward.
+
+> **What this document previously got wrong.** An earlier revision reported 1691
+> tests and claimed the suite spawned no native subprocess other than Python
+> children. Both were wrong, for different reasons, and the corrections are
+> recorded rather than quietly overwritten:
+>
+> - 1691 was a stale snapshot taken before the correction commits added their
+>   own regressions. The suite grew to 1706.
+> - `fs_support.make_junction` runs `cmd /c mklink /J`, and
+>   `test_phase2b_stage3_corrections.py` runs `icacls.exe` to apply and then
+>   remove a deny ACE. Both are real operating-system subprocesses. The earlier
+>   claim was produced by grepping for Windows *API names*, which cannot see a
+>   tool being executed by name. §1.4 is the result of auditing execution paths
+>   instead.
 
 ---
 
 ## 1. Categories
 
-Modules overlap. A Windows-native ACL test that also spawns a child process
-appears in both rows; the totals therefore do not sum to 1691.
+The reviewer asked for six categories, distinguished by **what each test
+actually executes**, not by what it mentions. Modules overlap where a test both
+spawns a child and uses a junction; the counts therefore do not sum to 1703.
 
-| Category | Tests | Modules |
-| --- | ---: | ---: |
-| Synthetic (pure in-process, no child, no native Windows) | 1254 | 92 |
-| Backend-child integration (real `subprocess`, real interpreter) | 238 | 12 |
-| Windows-native ACL / junction / reparse | 169 | 9 |
-| Optional real-model | 30 | 5 |
-| Native process / window / hook creation | **0** | 0 |
+| # | Category | Tests | Modules |
+| ---: | --- | ---: | ---: |
+| 1 | Pure synthetic, in-process | 1259 | 94 |
+| 2 | Real backend and other *Python* subprocesses | 219 | 8 |
+| 3 | Git, Node and OS utility subprocesses (`git`, `node`, `hatchling`) | 29 | 2 |
+| 4 | Real Windows ACL and junction operations on disposable fixtures | 122 | 7 |
+| 5 | Actual native desktop / window / hook operations | **0** | 0 |
+| 6 | Optional real-model, and AppContainer activation | 77 | 7 |
 
-### 1.1 Native process, window and hook creation: zero, and why
+### 1.1 Category 1 — pure synthetic (1259 across 94 modules)
 
-`tests/test_phase3_n3_input_safety.py` is the only module that names Windows
-window and hook APIs, and it does not call them. It builds
-`SimpleNamespace(SetWindowsHookExW=..., SetWinEventHook=...)` stand-ins and
-asserts the configured ABI signatures on those stand-ins — pointer-sized
-`HHOOK`/`HWND` results, `LRESULT` as `c_ssize_t`, and so on. No hook is
-installed, no window is created, no message pump runs.
+In-process tests: storage, migrations, policy, planning, receipts, resource
+registry, script-content assertions, and the WP03 evidence documents. No child
+process, no Windows call, no filesystem operation outside `tmp_path`.
 
-A grep for `ctypes.windll` / `SetWindowsHookExW` / `CreateWindow` across
-`tests/` finds exactly those lines, all inside that module's
-`SimpleNamespace` construction and its assertions about it.
+### 1.2 Category 2 — real Python subprocesses (219 across 8 modules)
 
-**This is worth stating explicitly**, because "the suite is safe to run on an
-interactive desktop" is otherwise an assumption. On Windows the same module
-still installs nothing; it configures stand-ins. There is no test in the suite
-that creates a native process other than a Python child interpreter, and none
-that touches the desktop.
-
-### 1.2 Synthetic (1254 across 92 modules)
-
-Ordinary in-process tests: storage, migrations, policy, planning, receipts,
-resource registry, script-content assertions, and the WP03 evidence documents.
-No child process, no Windows-specific calls. These are the tests whose results
-transfer between the Linux supplementary interpreter and Windows most directly.
-
-### 1.3 Backend-child integration (238 across 12 modules)
-
-These spawn a real `python -m aether.channel.service` (or `aether.channel.*`)
-child, speak the framed protocol to it, then assert on its exit code and bytes.
-They are the tests that detect interpreter and environment problems, because
-they fail loudly when the child cannot import the package.
+These spawn a real `sys.executable` child — usually
+`-m aether.channel.service` — speak the framed protocol to it, and assert on its
+exit code and bytes. They are the tests that detect interpreter and environment
+problems, because they fail loudly when the child cannot import the package.
 
 | Tests | Module |
 | ---: | --- |
 | 53 | `tests/test_phase2b_persistence.py` |
 | 51 | `tests/test_phase2c_filesystem.py` |
-| 46 | `tests/test_phase2_metadata_only_launch.py` |
-| 25 | `tests/test_phase2_end_to_end.py` |
+| 59 | `tests/test_phase2_metadata_only_launch.py` |
 | 21 | `tests/test_phase2_fixture_safety.py` |
 | 16 | `tests/test_phase2b_stage3.py` |
 | 13 | `tests/test_phase2c_session.py` |
-| 5 | `tests/coding/test_git_inspection.py` |
 | 4 | `tests/test_phase2_startup_reconciliation.py` |
 | 2 | `tests/test_phase2_interruption_harness.py` |
-| 1 | `tests/coding/test_interop.py` |
-| 1 | `tests/test_phase3_controlled_channel.py` |
 
-`tests/test_phase2_metadata_only_launch.py` is the module that carried the CP17
-corrections. Four of its tests spawn a child and assert on the *absence* of
-`channel.hello` in the child's output — the readiness-ordering claim cannot be
-tested any other way.
+`tests/test_phase2_metadata_only_launch.py` carries the CP17 corrections. Five of
+its tests spawn a child and assert on the **absence** of `channel.hello` in its
+output — the readiness-ordering claim cannot be tested any other way.
 
-### 1.4 Windows-native ACL / junction / reparse (169 across 9 modules)
+### 1.3 Category 3 — Git, Node and OS utility subprocesses (29 across 2 modules)
+
+| Tests | Module | What it executes |
+| ---: | --- | --- |
+| 28 | `tests/test_phase2b_stage4_migration.py` | `sys.executable -m hatchling build`, and 1 test also runs `git` |
+| 1 | `tests/coding/test_interop.py` | `node -e <script> <contract.js>` |
+
+`tests/test_git_inspection.py` also shells out, but to a **Python** child
+(`sys.executable -c`), so it is counted in category 2 rather than here. One of
+its tests is POSIX-only and skips on Windows.
+
+The interop test is the one whose skip state depends on build state rather than
+platform: it needs `apps/vscode-extension/dist/src/evidenceContract.js` to have
+been compiled. **It passes when built** — observed, not assumed.
+
+### 1.4 Category 4 — real Windows ACL and junction operations (122 across 7 modules)
+
+This is the category the previous inventory described inaccurately. These tests
+do not merely *name* Windows mechanisms; they execute operating-system tools
+against disposable fixtures under `tmp_path`.
+
+| Tests | Module | Real operation |
+| ---: | --- | --- |
+| 21 | `tests/test_phase2b_stage3_corrections.py` | `icacls.exe /deny`, then `/reset` or `/remove:d` |
+| 28 | `tests/test_phase2_vault_key_protection.py` | native ACLs on vault key/directory |
+| 25 | `tests/test_phase2_windows_acl.py` | native ACL verification |
+| 17 | `tests/test_phase2_activation_b.py` | junctions via `make_junction` |
+| 11 | `tests/test_phase2_bounded_read.py` | junctions via `make_junction` |
+| 11 | `tests/test_phase3_cp3_prereqs.py` | junctions via `make_junction` |
+| 9 | `tests/test_phase3_workspace_layout.py` | junctions via `make_junction` |
+
+`tests/fs_support.py::make_junction` runs
+`subprocess.run(["cmd", "/c", "mklink", "/J", link, target])`. It is a *helper*,
+not a module, so it contributes no tests of its own; four modules use it.
+
+**The `icacls` case deserves a precise description**, because "applies a deny ACE"
+sounds more alarming than it is. `_icacls` resolves
+`%SystemRoot%/System32/icacls.exe` explicitly, skips if it is genuinely absent,
+and operates on a single synthetic file inside the test's `tmp_path`. The test
+denies *read* to the current user on that file, confirms the narrative is
+unreadable and the system fails closed, then restores access with `/reset` (with
+`/remove:d` as a retry). It never touches a file the test did not create.
+
+Six of the tests in this category skip on Linux for lack of the mechanism and
+will run for real on Windows.
+
+### 1.5 Category 5 — native desktop, window and hook operations: zero
+
+Still zero, and this time verified by auditing execution paths rather than by
+grepping for API names.
+
+`tests/test_phase3_n3_input_safety.py` is the only module naming Windows window
+and hook APIs. It builds
+`SimpleNamespace(SetWindowsHookExW=..., SetWinEventHook=...)` stand-ins and
+asserts the configured ABI signatures on those stand-ins — pointer-sized
+`HHOOK`/`HWND` results, `LRESULT` as `c_ssize_t`. No hook is installed, no
+window is created, no message pump runs, and no subprocess is spawned.
+
+The distinction that matters: this suite performs **real operating-system
+operations on disposable fixtures** (category 4) but performs **no native
+application, desktop, window or hook operation** (category 5). The first is
+legitimate and necessary; the second would be an application effect.
+
+### 1.6 Category 6 — optional real-model and AppContainer (77 across 7 modules)
 
 | Tests | Module |
 | ---: | --- |
 | 31 | `tests/test_wp03_appcontainer_smoke_readiness.py` |
-| 28 | `tests/test_phase2_vault_key_protection.py` |
-| 25 | `tests/test_phase2_windows_acl.py` |
-| 21 | `tests/test_phase2b_stage3_corrections.py` |
-| 17 | `tests/test_phase2_activation_b.py` |
 | 16 | `tests/coding/test_windows_appcontainer_candidate.py` |
-| 11 | `tests/test_phase2_bounded_read.py` |
-| 11 | `tests/test_phase3_cp3_prereqs.py` |
-| 9 | `tests/test_phase3_workspace_layout.py` |
-
-**These behave differently on Windows, and the direction is favourable.** Six of
-them skip on Linux for lack of the mechanism and will run for real on Windows.
-One test runs on Linux and will skip on Windows:
-
-- `tests/test_phase2b_persistence.py` — one test is
-  `@pytest.mark.skipif(os.name == "nt", reason="POSIX flock pathname-replacement regression")`.
-
-So the Windows suite is expected to be **larger and stronger** than the Linux
-one, not weaker. A Windows run reporting the same skip count as Linux should be
-investigated rather than accepted.
-
-### 1.5 Optional real-model (30 across 5 modules)
-
-| Tests | Module |
-| ---: | --- |
 | 12 | `tests/test_model_gateway.py` |
 | 9 | `tests/test_model_supervisor.py` |
 | 7 | `tests/test_model_manifest.py` |
 | 1 | `tests/test_model_integration.py` |
 | 1 | `tests/test_coding_runtime_retry.py` |
 
-Only `tests/test_model_integration.py::test_local_model_runtime_smoke` is gated
-behind `AETHER_RUN_MODEL_INTEGRATION=1`; it needs a local llama.cpp runtime and
-must stay **off** during the campaign. The others exercise gateway and supervisor
-logic with fakes and run unconditionally.
+**Only `tests/test_model_integration.py::test_local_model_runtime_smoke` is gated
+behind `AETHER_RUN_MODEL_INTEGRATION=1`.** It requires a local llama.cpp runtime
+and must remain **unset**. The other 76 exercise gateway, supervisor, manifest
+and AppContainer *readiness* logic against fakes and run unconditionally — the
+AppContainer modules inspect policy and candidates, they do not activate.
 
 ---
 
 ## 2. Environment and fixture prerequisites
-
-### 2.1 Required for any run
 
 | Requirement | Detail |
 | --- | --- |
 | CPython | **3.12.10, AMD64, 64-bit** — the pinned interpreter, not the host default |
 | Packages | `uv sync --locked --all-extras` from the candidate's own `backend/uv.lock`; 45 distributions |
 | `pytest` | 8.4.2, `pytest-asyncio` 1.5.0 (`asyncio_mode = "auto"`), `httpx` 0.28.1 |
-| `PYTHONPATH` | the candidate worktree's `backend`; the child tests import `aether` from it |
 | Working directory | `backend/` — `testpaths = ["tests"]` |
-| `git` on `PATH` | `tests/coding/test_git_inspection.py` skips without it |
+| `git` on `PATH` | `tests/coding/test_git_inspection.py` and one migration test skip without it |
+| `node` on `PATH` | the interop test skips without it (and without a compiled contract) |
 | `uv.lock` integrity | unchanged before and after the run |
 
 The child-process tests resolve the interpreter from the environment. They must
 be given the pinned one; if they inherit a different `python`, they test a
 different installation and the result describes neither.
 
-### 2.2 Optional, and what each unlocks
+### 2.1 Optional, and what each unlocks
 
 | Prerequisite | Effect if absent |
 | --- | --- |
-| `AETHER_RUN_MODEL_INTEGRATION=1` **and** a local llama.cpp runtime | `test_local_model_runtime_smoke` skips. **Must remain unset** during the campaign. |
-| `hatchling` installed | `test_built_wheel_contains_the_verified_migration` skips (it builds a wheel, then hashes it) |
-| `apps/vscode-extension/dist/src/evidenceContract.js` compiled | `test_actual_typescript_extension_payload_is_consumed_by_backend` skips; **it passes when built** — verified |
-| a packaged VSIX in the expected location | `test_recorded_artifact_digests_match_the_actual_files` skips |
-| real Windows host | 6 junction/ACL tests run instead of skipping; 1 POSIX test skips instead of running |
+| `AETHER_RUN_MODEL_INTEGRATION=1` + llama.cpp runtime | 1 skip. **Must remain unset.** |
+| `hatchling` installed | 1 skip (builds a wheel, then hashes it) |
+| `apps/vscode-extension/dist/src/evidenceContract.js` compiled | 1 skip; passes when built |
+| a packaged VSIX in the expected location | 1 skip |
+| real Windows host | 6 junction/ACL tests run instead of skipping; 1 POSIX test skips |
 
-### 2.3 Fixtures
+### 2.2 Fixtures
 
-Fixtures are created under `tmp_path` per test; nothing reads real owner data.
-The campaign layout fixtures need `project/`, `storage/` and the marker file,
-and `storage/` must be owner-only (`0o700`) — the store enforces this on open
-and raises `database directory permissions must be owner-only` otherwise. This
-is a real prerequisite, not a formality: it is what the metadata-only layout
-validation checks.
+All fixtures are created under `tmp_path` per test. Nothing reads real owner
+data, `AETHER_APP_DB`, the user profile, or a previously created campaign.
 
-No fixture outside `tmp_path` is read or written. The suite does not touch
-`AETHER_APP_DB`, the user profile, or any previously created campaign.
+Campaign layout fixtures need `project/`, `storage/` and the marker file, and
+`storage/` must be owner-only (`0o700`) — the store enforces this on open and
+raises `database directory permissions must be owner-only` otherwise. This is a
+real prerequisite: it is what the metadata-only layout validation checks.
+
+The ACL and junction fixtures write only inside their own `tmp_path`, and the
+`icacls` deny is applied to a file the test created and is removed afterwards.
 
 ---
 
@@ -167,17 +198,16 @@ No fixture outside `tmp_path` is read or written. The suite does not touch
 
 | Test | Linux | Windows | Reason |
 | --- | --- | --- | --- |
-| `test_phase2_activation_b.py::test_project_junction_redirect_is_refused_without_elevation` | skip | **run** | needs a junction without elevation |
+| `test_phase2_activation_b.py::test_project_junction_redirect_is_refused_without_elevation` | skip | **run** | junction without elevation |
 | `test_phase2_bounded_read.py::test_junction_escape_refused_without_elevation` | skip | **run** | same |
 | `test_phase3_workspace_layout.py::test_workspace_junction_substitution_refused` | skip | **run** | same |
 | `test_phase2_vault_key_protection.py::test_windows_key_acl_is_protected_and_owner_only` | skip | **run** | native ACL |
 | `test_phase2_vault_key_protection.py::test_windows_vault_directory_acl_is_owner_only` | skip | **run** | native ACL |
 | `test_phase2b_stage3_corrections.py::test_narrative_unreadable_by_windows_acl_fails_closed` | skip | **run** | access-denial semantics |
-| `tests/test_phase2b_persistence.py` POSIX flock test | **run** | skip | POSIX-only cleanup assertion |
+| `test_phase2b_persistence.py` POSIX flock test | **run** | skip | POSIX-only cleanup assertion |
 
-Six tests move from skip to run; one moves the other way. The remaining four
-Linux skips (model integration, wheel build, interop, VSIX digests) depend on
-build state, not on the platform.
+Six tests move from skip to run; one moves the other way. The remaining skips
+depend on build state (wheel, interop, VSIX) or the model gate, not on platform.
 
 **Do not compare Windows and Linux skip counts as if they ranked quality.** The
 sets are different, not ranked.
@@ -187,11 +217,10 @@ sets are different, not ranked.
 ## 4. What the result will and will not mean
 
 A green Windows suite establishes that the Python backend behaves correctly on
-the pinned interpreter with the locked distributions, on Windows, for those
+the pinned interpreter, with the locked distributions, on Windows, for those
 tests.
 
-It does **not** establish any of the following, and none may be inferred from a
-green run:
+It does **not** establish any of the following:
 
 - that the application runs, launches, or is accepted;
 - that AppContainer activation works — it remains **unavailable**;
@@ -201,6 +230,7 @@ green run:
 - that an application campaign was authorized. **It was not.**
 
 The native runner remains `UNAVAILABLE`. The trusted runtime pin remains unset.
-No application campaign, AppContainer activation, Phase 3 effect, ordinary
-production mutation, security-setting change or automatic cloud/RSI fallback is
-authorized by this document or by any result it describes.
+No merge, native application launch, native mutation campaign, AppContainer
+activation, real-model execution, Phase 3 effect, security-setting change or
+automatic cloud/RSI fallback is authorized by this document or by any result it
+describes.

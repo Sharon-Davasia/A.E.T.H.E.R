@@ -240,6 +240,18 @@ The capability set is unchanged from CP16 and deliberately retains
 | No open mutation intent is not the same as clean storage: inherited authority is detected even when the journal is empty. | `tests/test_phase2_metadata_only_launch.py::test_a_consumed_grant_ledger_is_not_fresh_storage` |
 | The history probe does not refuse the storage the campaign is meant to use: a freshly created store is accepted. | `tests/test_phase2_metadata_only_launch.py::test_fresh_campaign_storage_is_accepted_by_both_probes` |
 
+## Part A13 — unused storage is the startup contract (CP17 finalization)
+
+| Claim | Evidence |
+| --- | --- |
+| A campaign whose storage contains anything at all refuses before any store is opened — including the consumption database, the vault, and artifacts no code anticipates. | `tests/test_phase2_metadata_only_launch.py::test_any_existing_artifact_refuses_startup` |
+| The strict contract does not refuse the campaign it exists to permit: empty or not-yet-created storage is accepted. | `tests/test_phase2_metadata_only_launch.py::test_unused_campaign_storage_is_accepted` |
+| A previously used campaign cannot produce a success hello, asserted in a real child process. | `tests/test_phase2_metadata_only_launch.py::test_a_used_campaign_cannot_produce_a_success_hello` |
+| A metadata-only campaign refuses readiness when its trusted composition cannot be created, and only metadata-only launches are affected. | `tests/test_phase2_metadata_only_launch.py::test_a_failed_metadata_only_composition_cannot_advertise_readiness` |
+| A metadata-only campaign refuses readiness when its store cannot be opened. | `tests/test_phase2_metadata_only_launch.py::test_a_metadata_only_store_that_cannot_open_cannot_advertise_readiness` |
+| The Windows inventory classifies real execution paths, including `cmd /c mklink` and `icacls.exe`, rather than grepping for API names. | `tests/test_wp03_windows_acceptance_scripts.py::test_inventory_classifies_real_execution_paths_not_api_names` |
+| The inventory's stated totals reconcile exactly against the suite. | `tests/test_wp03_windows_acceptance_scripts.py::test_inventory_counts_reconcile_with_the_suite` |
+
 ## Part B3 — no identity, no signal (CP15)
 
 | Claim | Evidence |

@@ -1645,6 +1645,30 @@ def main(env_override: dict[str, str] | None = None) -> int:
             from aether.channel.app_storage import metadata_only_campaign_root_for
 
             metadata_only_root = metadata_only_campaign_root_for(Path(env["AETHER_APP_DB"]))
+            # The startup contract, and it runs HERE - before
+            # ``open_application_store`` below, which creates the schema, and
+            # before any composition, which creates the four sidecars. A
+            # campaign is disposable: it is created once, runs once, and is
+            # discarded. So the precondition is that its storage has never been
+            # used, and "never used" means nothing is there yet.
+            #
+            # This replaces the design that enumerated known database files and
+            # tables. That design missed an entire database
+            # (``.consumption.sqlite3``, with its budgets, consumptions and
+            # attempts) because it asked about what it knew rather than about
+            # what exists. Requiring emptiness inverts the test: an artifact
+            # nobody anticipated still makes the directory non-empty.
+            from aether.channel.app_storage import metadata_only_storage_is_unused
+
+            unused, _storage_detail = metadata_only_storage_is_unused(
+                Path(env["AETHER_APP_DB"])
+            )
+            if not unused:
+                # Before hello, before the store exists, before the vault can
+                # be unlocked: a campaign that has already run must not open
+                # anything at all.
+                _emit_bounded(_error_payload("campaign_storage_already_used"))
+                return 4
         except MetadataOnlyLaunchError:
             # Refuse startup outright: no hello, never ready. A campaign that
             # could not be proven metadata-only must not run at all.
@@ -1652,7 +1676,15 @@ def main(env_override: dict[str, str] | None = None) -> int:
     app_store: SQLiteTaskStore | None
     fixture_project_root: Path | None = None
     if metadata_only:
-        app_store = open_application_store(env)
+        # A metadata-only campaign whose store or composition cannot be
+        # created must not become ready. It is disposable storage with no
+        # fallback path: if it cannot be opened, the campaign cannot run, and
+        # reporting readiness would advertise a campaign that has no storage.
+        try:
+            app_store = open_application_store(env)
+        except Exception:
+            _emit_bounded(_error_payload("campaign_storage_unavailable"))
+            return 4
         bridge = None
     elif env.get(ACCEPTANCE_MODE_ENV) == "fixture":
         try:
@@ -1796,6 +1828,14 @@ def main(env_override: dict[str, str] | None = None) -> int:
             # review surface is independent and keeps working.
             composition = None
             live_bridge = None
+            if metadata_only_root is not None:
+                # ...but a metadata-only campaign has no audit-only tier to
+                # fall back to. Its whole purpose is a trusted composition over
+                # disposable storage; without one there is nothing to be ready
+                # for. Reporting readiness here would advertise a campaign that
+                # cannot serve a single metadata read.
+                _emit_bounded(_error_payload("campaign_composition_unavailable"))
+                return 4
 
     # Hello is emitted here, and only here: after the pre-composition
     # freshness and history gates, after the composition has been built, and

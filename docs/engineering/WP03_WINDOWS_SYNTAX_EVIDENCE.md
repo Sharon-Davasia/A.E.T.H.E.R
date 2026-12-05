@@ -144,6 +144,47 @@ correctly on that interpreter, or anything about the application. `Tests
 executed: false` and `Application launched: false` are part of the result, not
 caveats added afterwards.
 
+### 2.6 Focused backend verification on `b992c83` under CPython 3.12.10
+
+| Field | Value |
+| --- | --- |
+| Tested candidate | `b992c83cbf13afb7320085f8caaad34e704093c4` |
+| Timestamp (UTC) | `2026-12-05T02:50:05.4563803Z` |
+| Runtime | CPython `3.12.10` AMD64, 64-bit |
+| Environment | the candidate-local locked environment |
+| Ruff | passed, exit 0 |
+| Mypy | zero issues across **163** source files, exit 0 |
+| Focused regressions | **49 passed**, exit 0 |
+| Metadata contract | **11 passed, 30 deselected**, exit 0 |
+| Total selected | **60 passed, zero failures** |
+| Candidate clean | true |
+| Locks unchanged | true |
+| Original checkout preserved | true |
+| Full backend suite executed | **false** |
+| Application launched | **false** |
+| Native campaign executed | **false** |
+| Evidence | `D:\\AETHER-WP03-Build-3156b81daaa2487692881589339788bf\\tests-cp17-7d21ff6e0c284d6184f4f212e4d4643b` |
+
+The evidence directory contains `test-report.json`, the stage logs and two JUnit
+XML files.
+
+**What this establishes:** the backend runs correctly under the pinned
+interpreter with the locked distributions on Windows, for the 60 selected
+regressions, and both static checks pass on that host.
+
+**What it does not establish — and must not be read as establishing:**
+
+- that the *whole* backend suite passed. `FullBackendSuiteExecuted: false`.
+  This is a focused selection, not a full run.
+- anything about the application. `ApplicationLaunched: false`.
+- anything about a native campaign. `NativeCampaignExecuted: false`.
+
+**Attribution.** This result belongs to candidate `b992c83` — the **published**
+candidate. It must **not** be attributed to `2127842` or `08c839b`: those are the
+unpublished corrections, they contain changes the owner has not run, and an
+earlier candidate's result says nothing about later bytes for the same reason a
+parse result does not.
+
 ---
 
 ## 3. Which candidates are covered

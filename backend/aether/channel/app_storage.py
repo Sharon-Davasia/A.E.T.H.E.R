@@ -562,6 +562,68 @@ def metadata_only_database_carries_no_history(database: Path | str) -> tuple[boo
     return True, "no_historical_authority"
 
 
+
+# Every sidecar ``TrustedComposition`` creates beside the campaign database.
+# Derived from composition.py, where they are constructed:
+#
+#   <name>.consumption.sqlite3   ConsumptionLedger  -- budgets, consumption, attempts
+#   <name>.journal.sqlite3       MutationJournal    -- mutation intents
+#   <name>.receipts.sqlite3      ReceiptStore       -- action receipts
+#   <name>.vault                 UndoVault          -- a directory: key, objects/
+#
+# This tuple is used to *explain* a refusal, not to decide one. Deciding by
+# enumerating artifacts is the mistake this function is written to avoid: the
+# previous probe listed tables, then missed an entire database because the list
+# was about the tables it knew rather than the storage that exists.
+_METADATA_ONLY_SIDECARS: tuple[str, ...] = (
+    ".consumption.sqlite3",
+    ".journal.sqlite3",
+    ".receipts.sqlite3",
+    ".vault",
+)
+
+
+def metadata_only_storage_is_unused(database: Path | str) -> tuple[bool, str]:
+    """True only when the campaign has never run: its storage directory is empty.
+
+    This is the startup contract, and it is deliberately stronger than asking
+    "are any known artifacts present?". A campaign is disposable: it is created
+    once, runs once, and is discarded. So the honest precondition is that
+    *nothing exists yet* - not that nothing recognisable exists yet.
+
+    Enumerating tables or sidecars requires the list to be complete forever.
+    It was not: the consumption database was missed because the check asked
+    about the tables it knew. Inverting the test removes that failure mode -
+    an artifact nobody anticipated still makes the directory non-empty, and
+    unknown artifacts are exactly the ones a table list cannot see.
+
+    Read-only. It never creates the directory, never opens a database, and
+    never migrates anything, because initialization is what it is gating.
+
+    A *missing* directory returns True: a campaign whose storage has not been
+    created cannot have inherited anything. An unreadable directory is **not**
+    treated as empty - unreadable is not the same as unused.
+    """
+
+    database = Path(database)
+    storage = database.parent
+    if not storage.exists():
+        return True, "campaign_storage_not_created"
+    try:
+        entries = sorted(entry.name for entry in storage.iterdir())
+    except OSError as exc:
+        return False, f"campaign_storage_unreadable:{type(exc).__name__}"
+    if entries:
+        # Name the artifact when it is a known one; otherwise say only that
+        # something is there, because an unknown name is host information the
+        # peer has no reason to receive.
+        for name in entries:
+            for suffix in _METADATA_ONLY_SIDECARS:
+                if name == f"{database.name}{suffix}":
+                    return False, f"campaign_storage_in_use:{suffix}"
+        return False, f"campaign_storage_in_use:{entries[0] if len(entries) == 1 else 'multiple'}"
+    return True, "campaign_storage_empty"
+
 @dataclass(frozen=True, slots=True)
 class MetadataOnlyCampaignLayout:
     """The validated metadata-only campaign layout.

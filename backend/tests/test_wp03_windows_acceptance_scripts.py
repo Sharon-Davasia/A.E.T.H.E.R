@@ -1389,3 +1389,61 @@ def test_verification_does_not_assume_pip_in_a_uv_environment() -> None:
     assert "'-m', 'pip', 'freeze'" not in body, (
         "a uv-created environment has no pip module to run"
     )
+
+
+INVENTORY = REPO / "docs" / "engineering" / "WP03_WINDOWS_TEST_INVENTORY.md"
+
+
+def test_inventory_classifies_real_execution_paths_not_api_names() -> None:
+    """The inventory must describe what runs, including OS tools by name.
+
+    An earlier revision claimed the suite spawned no native subprocess other
+    than Python children. That was produced by grepping for Windows API names,
+    which cannot see `cmd /c mklink` or `icacls.exe`. These assertions pin the
+    auditing method as well as the conclusion.
+    """
+
+    text = INVENTORY.read_text(encoding="utf-8")
+
+    # The two operations the reviewer found, named as real subprocesses.
+    assert "make_junction" in text
+    assert "mklink" in text
+    assert "icacls" in text
+    assert "fs_support.py" in text
+
+    # And the truthful category for them, distinguished from native app effects.
+    assert "Real Windows ACL and junction operations on disposable fixtures" in text
+    assert "Category 5" in text and "zero" in text.lower()
+
+    # The retraction is recorded rather than silently overwritten.
+    assert "subprocess" in text
+    assert "1691" in text and "1703" in text
+
+
+def test_inventory_counts_reconcile_with_the_suite() -> None:
+    """The stated totals must be internally consistent, not merely plausible."""
+
+    import re
+
+    text = INVENTORY.read_text(encoding="utf-8")
+
+    suite = re.search(r"\*\*Suite size at the current candidate: (\d+) tests across (\d+) modules\.\*\*", text)
+    assert suite, "the inventory no longer states an exact suite size"
+    total = int(suite.group(1))
+
+    summed = re.search(r"\*\*(\d+) passed \+ (\d+) skipped = (\d+)\*\*", text)
+    assert summed, "the inventory no longer reconciles passed + skipped"
+    passed, skipped, reconciled = (int(g) for g in summed.groups())
+    assert passed + skipped == reconciled == total, (
+        f"{passed} + {skipped} != {reconciled} != {total}"
+    )
+
+
+def test_inventory_keeps_the_optional_gates_stated_as_off() -> None:
+    """A green suite must not be readable as authorizing optional effects."""
+
+    text = INVENTORY.read_text(encoding="utf-8")
+    assert "AETHER_RUN_MODEL_INTEGRATION" in text
+    assert "remain **unset**" in text or "remain unset" in text
+    assert "UNAVAILABLE" in text
+    assert "trusted runtime pin remains unset" in text

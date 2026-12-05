@@ -210,10 +210,17 @@ def test_patch_artifacts_are_recorded_with_digests() -> None:
             r"`(exports/[a-z0-9-]+\.patch)`[^|]*\| (?:[^|]*\| )?`([0-9a-f]{64})`", text
         )
     )
-    assert "exports/cp17-correction-incremental-2127842.patch" in digests, digests
-    # The cumulative artifact's digest cannot live inside itself, so the
-    # document must say so rather than silently omitting it.
-    assert "exports/cp17-through-correction-cumulative.patch" in text
+    # The frozen single-commit artifacts carry recorded digests.
+    assert "exports/cp17-correction-1-2127842.patch" in digests, digests
+    assert "exports/cp17-correction-2-08c839b.patch" in digests, digests
+    assert len(set(digests.values())) == len(digests), (
+        "two different artifacts must not share a digest"
+    )
+
+    # The artifacts that contain this document cannot record their own digest,
+    # so the document must say so rather than silently omitting them.
+    assert "exports/cp17-corrections-incremental-b992c83-to-5817fe9.patch" in text
+    assert "exports/cp17-through-finalization-cumulative.patch" in text
     assert "reported on delivery" in text
     # Reconstruction is the only claim worth making about a patch.
     assert "verified by reconstruction" in text.lower()

@@ -34,7 +34,7 @@ current state.
 
 | Check | Result |
 | --- | --- |
-| Backend pytest (`tests/`) | **1693 passed, 9 skipped** (~80-110 s) |
+| Backend pytest (`tests/`) | **1697 passed, 9 skipped** (~80-110 s) |
 | Ruff (`aether`, `tests`) | **All checks passed** |
 | mypy (`aether`) | **no issues found, 163 source files** |
 | Desktop tests | **194 tests, 193 pass, 1 skip** |
@@ -643,6 +643,60 @@ A refusal here reports `inherited_campaign_history` and deliberately does not
 report *which* table or how many rows: that would tell the peer how much history
 the host holds.
 
+### 2f.1b The startup contract is "unused storage", not "no known tables"
+
+The history probe in §2f.1a was still the wrong *shape*. It listed tables, and it
+missed an entire database: `TrustedComposition` creates
+`<name>.consumption.sqlite3`, whose schema in
+`backend/aether/core/grants/consumption.py` holds `capability_grant_budgets`,
+`capability_grant_consumptions` and `capability_grant_attempts` — historical
+authority records the list did not name.
+
+Adding those three tables would have fixed the instance and preserved the
+defect. A list of known artifacts can only cover what was known when it was
+written, and the next store someone adds is invisible to it by construction.
+
+**The contract is now inverted.** A metadata-only campaign is disposable: it is
+created once, runs once, and is discarded. So its storage must be *unused*, and
+"unused" means the storage directory is **empty**. `metadata_only_storage_is_unused`
+checks exactly that, read-only, before `open_application_store` creates the
+schema and before any composition creates the four sidecars
+(`.consumption.sqlite3`, `.journal.sqlite3`, `.receipts.sqlite3`, `.vault`).
+
+Two properties follow, and the second is the one worth having:
+
+- an artifact the code knows about makes the directory non-empty;
+- **an artifact nobody anticipated also makes the directory non-empty.**
+
+`_METADATA_ONLY_SIDECARS` still exists, but only to *explain* a refusal, never to
+decide one. The historical probes from §2f.1a are kept as defence in depth; they
+are no longer the contract, and this document no longer claims that a table
+inventory proves fresh storage, because it does not.
+
+A missing storage directory counts as unused — a campaign whose storage does not
+exist cannot have inherited anything. An **unreadable** directory does not: it
+is treated as used, because unreadable is not the same as empty.
+
+This applies only to disposable metadata-only campaigns. Ordinary application
+storage is untouched: refusing a used store would make the application unable to
+start twice, which is the normal case, not an error.
+
+### 2f.1c A metadata-only campaign cannot be ready without storage or composition
+
+The unconditional hello is still correct for ordinary, review and controlled-entry
+launches — a review surface is independent of the trusted tier, so failing closed
+there does not remove readiness. A metadata-only campaign has no such fallback:
+its entire purpose is a trusted composition over disposable storage.
+
+Two narrow refusals were added, both before hello:
+
+- `campaign_storage_unavailable` when the campaign store cannot be opened;
+- `campaign_composition_unavailable` when `TrustedComposition` cannot be built.
+
+Both are scoped to `metadata_only_root is not None` and neither changes any
+other launch shape. Reporting readiness without either would advertise a campaign
+that cannot serve a single metadata read.
+
 ### 2f.2 Resolution could launder a substituted workspace
 
 The designated-workspace check resolved both paths and compared the results. If
@@ -719,32 +773,36 @@ dependency verification result is collected and reviewed.
 
 ### 2g.1 Patch artifacts
 
-Generated with `git format-patch`, which embeds the original commit objects and
-messages, so the commits are recoverable rather than merely described. They are
-written to `exports/`, which this repository already ignores as a local export
-location.
+Generated with `git format-patch`, which records the original commit object in a
+`From <sha>` header alongside the author, date, message and diff. They are written
+to `exports/`, which this repository already ignores as a local export location.
 
 | Artifact | Commits | SHA-256 |
 | --- | --- | --- |
-| `exports/cp17-correction-incremental-2127842.patch` | 1 (`2127842`) | `bca6c1e5e12820748cca44e92554b3de7c2623ad9e9e485c7f077573d35857b3` |
-| `exports/cp17-through-correction-cumulative.patch` | 2 (`2127842`, `8f35b9f`→`0df7490`) | *reported on delivery, see below* |
+| `exports/cp17-correction-1-2127842.patch` | 1 (`2127842`) | `bca6c1e5e12820748cca44e92554b3de7c2623ad9e9e485c7f077573d35857b3` |
+| `exports/cp17-correction-2-08c839b.patch` | 1 (`08c839b`) | `1fd6efde4f071c0e42a701bf0f9d3156f01d435f1708d9a47ea833f5d552ee7b` |
+| `exports/cp17-corrections-incremental-b992c83-to-5817fe9.patch` | 3 | reported on delivery |
+| `exports/cp17-through-finalization-cumulative.patch` | 3 | reported on delivery |
 
-The incremental digest can be recorded here because commit `2127842` is fixed and
-will not change. **The cumulative digest cannot be**, and the reason is worth
-stating rather than hiding: the cumulative patch contains this document, so a
-digest written here would have to appear inside the artifact whose digest it
-describes. It is therefore computed after the final commit and reported with the
-delivery, not embedded.
+The two single-commit digests can be recorded here because `2127842` and
+`08c839b` are frozen: they are preserved unrewritten, so their patches never
+change. The three-commit artifacts contain this document, so a digest written
+here would have to appear inside the artifact whose digest it describes. Those
+are computed after the final commit and reported with the delivery rather than
+embedded — a genuine circularity, stated rather than hidden.
 
-Both were **verified by reconstruction**, not by inspection: each was applied to a
-fresh tree exported from `b992c83`, and the resulting tree hashes compared against
-the real commits. The incremental patch reproduces `2127842` exactly; the
-cumulative patch reproduces the tip exactly. A patch that has not been applied
-somewhere is a claim about a patch, not evidence of one.
+**Verified by reconstruction, not inspection.** A tree exported from `b992c83`
+was given each artifact and the resulting tree hashes were compared against the
+real commits. The three-commit patch reproduces the tip exactly, and applying the
+three single-commit patches in order reproduces it exactly too. A patch that has
+not been applied somewhere is a claim about a patch, not evidence of one.
 
-The incremental artifact is deliberately separate from the cumulative one: the
-reviewer asked for the correction on its own, and a cumulative patch cannot show
-which commit is which.
+**What "commit-preserving" does and does not mean.** The patch preserves the
+author, date, message, diff and the original commit SHA in its header. Replaying
+it on a different base produces a *different* object name, because a commit's name
+covers its parent as well as its content. That is inherent to git, not a defect
+in the artifact: the work is preserved and identifiable, while the exact object
+identity belongs to this repository's history.
 
 ## 3. Windows acceptance: prepared, not executed
 

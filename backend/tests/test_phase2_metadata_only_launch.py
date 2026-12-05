@@ -1147,4 +1147,158 @@ def test_an_inherited_consumed_authority_cannot_produce_a_success_hello(
     assert b"channel.hello" not in raw, (
         "the child reported readiness over inherited campaign authority"
     )
-    assert b"inherited_campaign_history" in raw, raw[:400]
+    # The strict startup contract fires before the history probes now, so the
+    # refusal names unused storage rather than a particular table. That is the
+    # stronger statement: the campaign never opened anything.
+    assert b"campaign_storage_already_used" in raw, raw[:400]
+
+
+@pytest.mark.parametrize(
+    "artifact",
+    [
+        "app.sqlite3",
+        "app.sqlite3.consumption.sqlite3",
+        "app.sqlite3.journal.sqlite3",
+        "app.sqlite3.receipts.sqlite3",
+        "app.sqlite3.vault",
+        "something-nobody-anticipated.bin",
+    ],
+)
+def test_any_existing_artifact_refuses_startup(
+    tmp_path: Path, artifact: str
+) -> None:
+    """The contract is "unused storage", so an unknown artifact must also refuse.
+
+    The parametrised cases include the consumption database, which the earlier
+    table-enumeration probe missed entirely. They also include a name no code in
+    this repository creates: requiring emptiness is what makes that case work,
+    and a list of known sidecars can never cover it.
+    """
+
+    from aether.channel.app_storage import metadata_only_storage_is_unused
+
+    root = tmp_path / "AETHER-Phase2-MetadataOnly-artifacts"
+    storage = root / "storage"
+    storage.mkdir(parents=True, mode=0o700)
+    storage.chmod(0o700)
+    database = storage / "app.sqlite3"
+
+    assert metadata_only_storage_is_unused(database)[0] is True
+
+    (storage / artifact).write_bytes(b"")
+    unused, detail = metadata_only_storage_is_unused(database)
+    assert unused is False, f"{artifact} must make the campaign storage used"
+    assert detail.startswith("campaign_storage_in_use:"), detail
+
+
+def test_unused_campaign_storage_is_accepted(tmp_path: Path) -> None:
+    """The strict contract must not refuse the campaign it is meant to permit."""
+
+    from aether.channel.app_storage import metadata_only_storage_is_unused
+
+    root = tmp_path / "AETHER-Phase2-MetadataOnly-fresh"
+    storage = root / "storage"
+    storage.mkdir(parents=True, mode=0o700)
+    storage.chmod(0o700)
+
+    assert metadata_only_storage_is_unused(storage / "app.sqlite3") == (
+        True,
+        "campaign_storage_empty",
+    )
+    # And a storage directory that does not exist yet is not "used".
+    assert metadata_only_storage_is_unused(root / "absent" / "app.sqlite3") == (
+        True,
+        "campaign_storage_not_created",
+    )
+
+
+def test_a_used_campaign_cannot_produce_a_success_hello(tmp_path: Path) -> None:
+    """A campaign that has already run must not become ready, in the real child.
+
+    Only the main database is planted. The refusal must come from the absence of
+    *unused* storage, not from recognising any particular file.
+    """
+
+    from aether.core.persistence.sqlite_store import SQLiteTaskStore
+
+    root = tmp_path / "AETHER-Phase2-MetadataOnly-used"
+    storage = root / "storage"
+    storage.mkdir(parents=True, mode=0o700)
+    storage.chmod(0o700)
+    database = storage / "app.sqlite3"
+    SQLiteTaskStore(database).close()
+
+    env = {
+        "PATH": os.path.dirname(PYTHON),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "AETHER_METADATA_ONLY_LAUNCH": "1",
+        "AETHER_APP_DB": str(database),
+    }
+    process = subprocess.Popen(
+        [PYTHON, "-P", "-I", "-B", "-u", "-m", "aether.channel.service"],
+        cwd=BACKEND_ROOT,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert process.stdin is not None and process.stdout is not None
+        key = secrets.token_bytes(32)
+        session = secrets.token_hex(16)
+        process.stdin.write(
+            MAGIC + bytes.fromhex(session) + key + secrets.token_bytes(32) + bytes(32)
+        )
+        process.stdin.flush()
+        process.stdin.close()
+        try:
+            code = process.wait(timeout=30)
+        except subprocess.TimeoutExpired:  # pragma: no cover - diagnostic path
+            process.kill()
+            raise AssertionError("child hung on used campaign storage") from None
+        raw = process.stdout.read()
+    finally:
+        if process.poll() is None:
+            process.kill()
+        stderr_tail = process.stderr.read() if process.stderr is not None else b""
+
+    assert code == 4, (
+        f"expected refusal exit 4, got {code}; stderr="
+        f"{stderr_tail.decode('utf-8', 'replace')[-800:]!r}"
+    )
+    assert b"channel.hello" not in raw, "the child advertised readiness over used storage"
+    assert b"campaign_storage_already_used" in raw, raw[:400]
+
+
+def test_a_failed_metadata_only_composition_cannot_advertise_readiness() -> None:
+    """A failed composition has no audit-only tier to fall back to.
+
+    Ordinary launches keep the unconditional hello even when the trusted tier
+    fails closed, because the review surface is independent. A metadata-only
+    campaign has no such surface: its whole purpose is a trusted composition
+    over disposable storage, so readiness without one is a false claim.
+    """
+
+    source = (BACKEND_ROOT / "aether/channel/service.py").read_text(encoding="utf-8")
+    failure = source.index("live_bridge = None", source.index("except CompositionUnavailable:"))
+    guard = source.index('"campaign_composition_unavailable"')
+    hello = source.index("_emit_bounded(_hello(session, challenge, key))")
+
+    assert failure < guard < hello, (
+        "a failed metadata-only composition must refuse before hello is emitted"
+    )
+    # And it must be scoped to metadata-only: ordinary launches keep hello.
+    scoped = source[failure:guard]
+    assert "if metadata_only_root is not None:" in scoped, scoped[-400:]
+
+
+def test_a_metadata_only_store_that_cannot_open_cannot_advertise_readiness() -> None:
+    """No store means no campaign, and no readiness."""
+
+    source = (BACKEND_ROOT / "aether/channel/service.py").read_text(encoding="utf-8")
+    open_store = source.index("app_store = open_application_store(env)")
+    refusal = source.index('"campaign_storage_unavailable"')
+    hello = source.index("_emit_bounded(_hello(session, challenge, key))")
+
+    assert open_store < refusal < hello
