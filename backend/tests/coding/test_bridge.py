@@ -48,7 +48,16 @@ def evidence_payload(
         "dirty": False,
         "line_ending": "lf",
         "encoding": "utf-8",
-        "buffer_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        # Two distinct identities. The buffer is what the editor holds; the
+        # disk is what is on the filesystem. Deriving both from read_bytes()
+        # makes them identical by construction, which passes on Linux only
+        # because the fixture happens to be written with LF. On Windows the
+        # same fixture is written CRLF, so the buffer hash silently became the
+        # disk hash and contradicted the LF source_text. The validation in
+        # aether/coding/workspace.py was right to refuse that.
+        "buffer_sha256": hashlib.sha256(
+            source.read_bytes() if source_text is None else source_text.encode("utf-8")
+        ).hexdigest(),
         "disk_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
         "observed_at": datetime.now(UTC).isoformat(),
     }
@@ -77,7 +86,9 @@ def test_bridge_accepts_sensitive_context_only_as_correlated_server_response(
     root = tmp_path / "root"
     root.mkdir()
     source = root / "main.py"
-    source.write_text("value = 1\n", encoding="utf-8")
+    # Explicit bytes: text mode would translate the newline to CRLF on
+    # Windows, and this test supplies the LF source_text below.
+    source.write_bytes(b"value = 1\n")
     bridge = CodingBridge(make_registry(root))
     active = session(datetime.now(UTC))
     bridge.handle(
@@ -308,7 +319,9 @@ def test_expired_sensitive_evidence_is_evicted_on_session_listing_and_all_contex
     root = tmp_path / "root"
     root.mkdir()
     source = root / "main.py"
-    source.write_text("value = 1\n", encoding="utf-8")
+    # Explicit bytes: text mode would translate the newline to CRLF on
+    # Windows, and this test supplies the LF source_text below.
+    source.write_bytes(b"value = 1\n")
     bridge = CodingBridge(make_registry(root))
     active = session(datetime.now(UTC))
     bridge.handle(
@@ -477,3 +490,220 @@ def test_per_resource_source_consent_is_opaque_bounded_and_one_use(tmp_path: Pat
     assert consumed == (grant,)
     with pytest.raises(TransportError, match="source_resource_consent_missing"):
         bridge.consume_source_contexts(active, (grant.resource_ref,))
+
+
+# ---------------------------------------------------------------------------
+# Newline identity: the buffer and the disk are different things, and the
+# platform must not collapse them into one.
+#
+# The Windows failure was not a production bug. `write_text("value = 1\n")`
+# translates the newline to CRLF on Windows, while the test still supplied an LF
+# `source_text`. The evidence helper derived both hashes from `read_bytes()`, so
+# `buffer_sha256` became the CRLF digest, and workspace validation correctly
+# refused an LF buffer against a CRLF claim. These tests exercise the contract
+# directly so the defect cannot stay invisible just because CI runs Linux.
+# ---------------------------------------------------------------------------
+
+
+
+
+def _notify_and_authorize(
+    bridge: CodingBridge, active: ExtensionSession, root: Path, source: Path
+) -> dict[str, object]:
+    """Observe the editor, then obtain the trusted-context grant."""
+
+    bridge.handle(
+        active,
+        "coding.editor.notify",
+        evidence_payload(active.session_id, root, source, source_text=None),
+    )
+    return authorize_current(bridge, active)
+
+
+def _context_response(
+    bridge: CodingBridge,
+    active: ExtensionSession,
+    grant: dict[str, object],
+    root: Path,
+    source: Path,
+    *,
+    source_text: str,
+    buffer_sha256: str,
+) -> tuple[dict[str, object], str]:
+    """Build the correlated server-response shape the bridge expects.
+
+    The observation supplies the URIs, so the evidence is built from the same
+    helper the other tests use and only the hash identity is overridden. That
+    keeps this test about newlines rather than about reconstructing payloads.
+    """
+
+    observation = bridge.context_sessions((active,))[0]
+    request = bridge.server_context_request(
+        active,
+        consent_token=str(grant["consentToken"]),
+        observation_id=str(observation["observationId"]),
+        observation_revision=int(observation["observationRevision"]),
+        observation_digest=str(observation["observationDigest"]),
+        include_source=True,
+        include_diagnostics=False,
+    )
+    token = str(request["consentToken"])
+    payload = evidence_payload(active.session_id, root, source, source_text=source_text)
+    evidence = dict(payload["evidence"])  # type: ignore[arg-type]
+    evidence["buffer_sha256"] = buffer_sha256
+    evidence["disk_sha256"] = buffer_sha256
+    return {"consentToken": token, "evidence": evidence}, token
+
+
+def test_lf_buffer_over_lf_disk_is_accepted(tmp_path: Path) -> None:
+    """The positive LF case: the buffer and the disk hold the same bytes."""
+
+    root = tmp_path / "root"
+    root.mkdir()
+    source = root / "main.py"
+    source.write_bytes(b"value = 1\n")
+    lf = hashlib.sha256(b"value = 1\n").hexdigest()
+    assert lf == "585c93666fcb046b7b264d3fa73202aa2a38254ae82a4b3ba19e873c2d5a9886"
+
+    bridge = CodingBridge(make_registry(root))
+    active = session(datetime.now(UTC))
+    grant = _notify_and_authorize(bridge, active, root, source)
+    response, token = _context_response(
+        bridge, active, grant, root, source, source_text="value = 1\n", buffer_sha256=lf
+    )
+    bridge.accept_server_context(active, response, consent_token=token)
+    assert bridge.context(active).source_text == "value = 1\n"
+
+
+def test_crlf_disk_with_crlf_buffer_is_accepted(tmp_path: Path) -> None:
+    """The positive CRLF case, written as bytes so no platform rewrites it.
+
+    This is the Windows shape made explicit: 11 bytes on disk, and the buffer
+    hash is the CRLF digest because that is genuinely what the editor holds.
+    """
+
+    root = tmp_path / "root"
+    root.mkdir()
+    source = root / "main.py"
+    source.write_bytes(b"value = 1\r\n")
+    crlf = hashlib.sha256(b"value = 1\r\n").hexdigest()
+    assert crlf == "f05a65413338d4d74cc2e7115db156601cfcb7838936e091cb74c7ecf0609277"
+    assert len(source.read_bytes()) == 11
+
+    bridge = CodingBridge(make_registry(root))
+    active = session(datetime.now(UTC))
+    grant = _notify_and_authorize(bridge, active, root, source)
+    response, token = _context_response(
+        bridge, active, grant, root, source, source_text="value = 1\r\n", buffer_sha256=crlf
+    )
+    bridge.accept_server_context(active, response, consent_token=token)
+    assert bridge.context(active).source_text == "value = 1\r\n"
+
+
+def test_lf_buffer_against_a_crlf_claim_is_refused(tmp_path: Path) -> None:
+    """The exact Windows defect, reproduced on Linux with explicit bytes.
+
+    On Windows the fixture was written CRLF by text mode while the test supplied
+    an LF buffer, so the buffer hash became the CRLF digest. Validation refused
+    it - correctly. This reproduces that state deliberately, so the refusal is
+    asserted rather than merely avoided by a better fixture.
+    """
+
+    root = tmp_path / "root"
+    root.mkdir()
+    source = root / "main.py"
+    source.write_bytes(b"value = 1\r\n")  # what Windows write_text produces
+    crlf = hashlib.sha256(b"value = 1\r\n").hexdigest()
+
+    bridge = CodingBridge(make_registry(root))
+    active = session(datetime.now(UTC))
+    grant = _notify_and_authorize(bridge, active, root, source)
+    response, token = _context_response(
+        bridge, active, grant, root, source, source_text="value = 1\n", buffer_sha256=crlf
+    )
+    with pytest.raises(TransportError, match="buffer_hash_mismatch"):
+        bridge.accept_server_context(active, response, consent_token=token)
+
+
+def test_buffer_and_disk_identities_are_derived_separately(tmp_path: Path) -> None:
+    """The helper must not derive one identity from the other.
+
+    If both came from read_bytes(), the CRLF case above could never be
+    expressed and the platform would decide which digest the buffer has.
+    """
+
+    root = tmp_path / "root"
+    root.mkdir()
+    source = root / "main.py"
+    source.write_bytes(b"value = 1\r\n")
+
+    payload = evidence_payload(
+        session(datetime.now(UTC)).session_id, root, source, source_text="value = 1\n"
+    )
+    evidence = payload["evidence"]
+    assert isinstance(evidence, dict)
+    assert evidence["buffer_sha256"] == hashlib.sha256(b"value = 1\n").hexdigest()
+    assert evidence["disk_sha256"] == hashlib.sha256(b"value = 1\r\n").hexdigest()
+    assert evidence["buffer_sha256"] != evidence["disk_sha256"]
+
+
+def test_windows_newline_translation_cannot_reintroduce_the_defect(tmp_path: Path) -> None:
+    """Reproduce Windows text-mode translation on Linux, and require it to fail.
+
+    The defect was invisible in CI for a structural reason: `write_text` only
+    translates newlines on Windows, so Linux never produced the CRLF bytes that
+    triggered it. A fixture fix cannot prove the defect is really addressed,
+    because on Linux it addresses nothing.
+
+    So this test writes a file *the way Windows would* - explicitly, with CRLF
+    bytes - while supplying the LF buffer the defective fixture supplied. The
+    refusal is then asserted on Linux. If someone later "fixes" the production
+    hash comparison to accept inconsistent evidence, this test fails.
+    """
+
+    root = tmp_path / "root"
+    root.mkdir()
+    source = root / "main.py"
+
+    # Exactly what `write_text("value = 1\n")` produces under Windows.
+    source.write_bytes(b"value = 1\r\n")
+    assert source.read_bytes() == b"value = 1\r\n"
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == (
+        "f05a65413338d4d74cc2e7115db156601cfcb7838936e091cb74c7ecf0609277"
+    )
+
+    bridge = CodingBridge(make_registry(root))
+    active = session(datetime.now(UTC))
+    grant = _notify_and_authorize(bridge, active, root, source)
+
+    # The old helper derived buffer_sha256 from read_bytes(), so an LF
+    # source_text arrived carrying the CRLF digest. Validation must refuse it.
+    response, token = _context_response(
+        bridge,
+        active,
+        grant,
+        root,
+        source,
+        source_text="value = 1\n",
+        buffer_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+    )
+    with pytest.raises(TransportError, match="buffer_hash_mismatch"):
+        bridge.accept_server_context(active, response, consent_token=token)
+
+    # And the fixture we now use - explicit LF bytes - is accepted, which is
+    # what makes the difference a fixture difference rather than a code one.
+    source.write_bytes(b"value = 1\n")
+    replacement = CodingBridge(make_registry(root))
+    active2 = session(datetime.now(UTC))
+    grant2 = _notify_and_authorize(replacement, active2, root, source)
+    response2, token2 = _context_response(
+        replacement,
+        active2,
+        grant2,
+        root,
+        source,
+        source_text="value = 1\n",
+        buffer_sha256=hashlib.sha256(b"value = 1\n").hexdigest(),
+    )
+    replacement.accept_server_context(active2, response2, consent_token=token2)
+    assert replacement.context(active2).source_text == "value = 1\n"

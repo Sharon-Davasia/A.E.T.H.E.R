@@ -1302,3 +1302,82 @@ def test_a_metadata_only_store_that_cannot_open_cannot_advertise_readiness() -> 
     hello = source.index("_emit_bounded(_hello(session, challenge, key))")
 
     assert open_store < refusal < hello
+
+
+def test_a_missing_store_is_refused_through_the_real_none_return(
+    tmp_path: Path,
+) -> None:
+    """The store refusing to open must refuse startup, via None not an exception.
+
+    `open_application_store` catches its own failures and returns None, so a
+    test that injects an exception exercises a path production cannot take: the
+    old implementation already caught exceptions and would have passed it. This
+    drives the genuine None return instead.
+
+    The storage directory is empty, so the unused-storage gate admits it, and
+    unwritable to its owner, so the store cannot be created there.
+    """
+
+    from aether.channel.app_storage import (
+        metadata_only_storage_is_unused,
+        open_application_store,
+    )
+
+    root = tmp_path / "AETHER-Phase2-MetadataOnly-missing-store"
+    storage = root / "storage"
+    storage.mkdir(parents=True, mode=0o700)
+    database = storage / "app.sqlite3"
+    storage.chmod(0o500)  # readable, not writable: empty but unusable
+    try:
+        # The precondition that makes this test meaningful: the gate admits it.
+        unused, detail = metadata_only_storage_is_unused(database)
+        assert unused is True, (unused, detail)
+
+        # The real contract, observed rather than assumed.
+        assert open_application_store({"AETHER_APP_DB": str(database)}) is None
+
+        env = {
+            "PATH": os.path.dirname(PYTHON),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "AETHER_METADATA_ONLY_LAUNCH": "1",
+            "AETHER_APP_DB": str(database),
+        }
+        process = subprocess.Popen(
+            [PYTHON, "-P", "-I", "-B", "-u", "-m", "aether.channel.service"],
+            cwd=BACKEND_ROOT,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            assert process.stdin is not None and process.stdout is not None
+            key = secrets.token_bytes(32)
+            session = secrets.token_hex(16)
+            process.stdin.write(
+                MAGIC + bytes.fromhex(session) + key + secrets.token_bytes(32) + bytes(32)
+            )
+            process.stdin.flush()
+            process.stdin.close()
+            try:
+                code = process.wait(timeout=30)
+            except subprocess.TimeoutExpired:  # pragma: no cover - diagnostic
+                process.kill()
+                raise AssertionError("child hung with no application store") from None
+            raw = process.stdout.read()
+        finally:
+            if process.poll() is None:
+                process.kill()
+            stderr_tail = process.stderr.read() if process.stderr is not None else b""
+    finally:
+        storage.chmod(0o700)
+
+    assert code == 4, (
+        f"a campaign with no store must exit 4, got {code}; stderr="
+        f"{stderr_tail.decode('utf-8', 'replace')[-600:]!r}"
+    )
+    assert b"channel.hello" not in raw, (
+        "the child advertised readiness for a campaign with no application store"
+    )
+    assert b"campaign_storage_unavailable" in raw, raw[:400]

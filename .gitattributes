@@ -1,3 +1,10 @@
 backend/aether/core/persistence/migrations/*.sql text eol=lf
 # Byte-exact synthetic fixtures intentionally exercise CRLF and EOF variants.
 backend/tests/fixtures/coding/line_endings/*.py -text -diff
+# Every fixture in this tree is pinned by exact byte count AND sha256 in
+# backend/tests/fixtures/coding/manifest.json, which test_fixtures.py verifies by
+# reading raw bytes. With `core.autocrlf=true` on Windows, checkout rewrites LF
+# to CRLF in the seven LF fixtures and the manifest test fails for a reason that
+# has nothing to do with the code. -text disables that conversion for the whole
+# tree so the pinned bytes are the bytes that arrive.
+backend/tests/fixtures/coding/** -text -diff

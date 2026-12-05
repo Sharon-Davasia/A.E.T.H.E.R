@@ -5,8 +5,8 @@ worktree. This document describes **what the backend suite contains and what it
 needs**. It is not a result: no full Windows run is recorded here, and nothing
 below authorizes one.
 
-**Suite size at the current candidate: 1706 tests across 118 modules.**
-Reconciled exactly: **1697 passed + 9 skipped = 1706**.
+**Suite size at the current candidate: 1712 tests across 118 modules.**
+Reconciled exactly: **1703 passed + 9 skipped = 1712**.
 
 Counts are generated from the final candidate's own JUnit XML and collection
 output. They are not carried forward.
@@ -17,7 +17,7 @@ output. They are not carried forward.
 > recorded rather than quietly overwritten:
 >
 > - 1691 was a stale snapshot taken before the correction commits added their
->   own regressions. The suite grew to 1706.
+>   own regressions. The suite grew, and is now 1712.
 > - `fs_support.make_junction` runs `cmd /c mklink /J`, and
 >   `test_phase2b_stage3_corrections.py` runs `icacls.exe` to apply and then
 >   remove a deny ACE. Both are real operating-system subprocesses. The earlier
@@ -35,20 +35,20 @@ spawns a child and uses a junction; the counts therefore do not sum to 1703.
 
 | # | Category | Tests | Modules |
 | ---: | --- | ---: | ---: |
-| 1 | Pure synthetic, in-process | 1259 | 94 |
-| 2 | Real backend and other *Python* subprocesses | 219 | 8 |
+| 1 | Pure synthetic, in-process | 1267 | 94 |
+| 2 | Real backend and other *Python* subprocesses | 217 | 8 |
 | 3 | Git, Node and OS utility subprocesses (`git`, `node`, `hatchling`) | 29 | 2 |
 | 4 | Real Windows ACL and junction operations on disposable fixtures | 122 | 7 |
 | 5 | Actual native desktop / window / hook operations | **0** | 0 |
 | 6 | Optional real-model, and AppContainer activation | 77 | 7 |
 
-### 1.1 Category 1 — pure synthetic (1259 across 94 modules)
+### 1.1 Category 1 — pure synthetic (1267 across 94 modules)
 
 In-process tests: storage, migrations, policy, planning, receipts, resource
 registry, script-content assertions, and the WP03 evidence documents. No child
 process, no Windows call, no filesystem operation outside `tmp_path`.
 
-### 1.2 Category 2 — real Python subprocesses (219 across 8 modules)
+### 1.2 Category 2 — real Python subprocesses (217 across 8 modules)
 
 These spawn a real `sys.executable` child — usually
 `-m aether.channel.service` — speak the framed protocol to it, and assert on its
@@ -59,7 +59,7 @@ problems, because they fail loudly when the child cannot import the package.
 | ---: | --- |
 | 53 | `tests/test_phase2b_persistence.py` |
 | 51 | `tests/test_phase2c_filesystem.py` |
-| 59 | `tests/test_phase2_metadata_only_launch.py` |
+| 57 | `tests/test_phase2_metadata_only_launch.py` |
 | 21 | `tests/test_phase2_fixture_safety.py` |
 | 16 | `tests/test_phase2b_stage3.py` |
 | 13 | `tests/test_phase2c_session.py` |

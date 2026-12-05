@@ -185,6 +185,90 @@ unpublished corrections, they contain changes the owner has not run, and an
 earlier candidate's result says nothing about later bytes for the same reason a
 parse result does not.
 
+### 2.7 First full-suite Windows verification of `0f33432`
+
+| Field | Value |
+| --- | --- |
+| Candidate | `0f3343239a732758b2ebd164bd94cfcf5bf79b87` |
+| Timestamp (UTC) | `2026-12-05T04:09:08.1785887Z` |
+| Runtime | CPython `3.12.10` AMD64 64-bit, existing locked environment |
+| PowerShell 5.1 syntax | 10 parsed, 0 failures |
+| Dependency compatibility | 45 packages compatible, inventory unchanged |
+| Ruff / Mypy | exit 0 / exit 0 (163 source files) |
+| Backend collection | **1706** tests |
+| Backend execution | **4 passed, 1 failed**, stopped at first failure |
+| Not reached | 1701 |
+| FullBackendPassed | **false** |
+| ArtifactPreparationPassed | **false** |
+| LocksUnchanged | true |
+| CandidateHeadPreserved | true |
+| TrackedSourceClean | true |
+| OriginalCheckoutPreserved | true |
+| ApplicationLaunched | false |
+| NativeCampaignExecuted | false |
+| AppContainerActivated | false |
+| RealModelExecuted | false |
+| Evidence | `D:\\AETHER-WP03-Build-3156b81daaa2487692881589339788bf\\final-verification-04a9efe2e91e44c2867e39ee037b50a1` |
+
+**The failing node**, which is the only backend failure observed:
+
+`tests/coding/test_bridge.py::test_bridge_accepts_sensitive_context_only_as_correlated_server_response`
+
+`TransportError: buffer_hash_mismatch: workspace evidence was refused`
+
+**Diagnosis.** Not a production defect. The fixture wrote the file with
+`write_text("value = 1\n")`, which translates to CRLF on Windows, while the test
+supplied an LF `source_text`; the evidence helper then derived `buffer_sha256`
+from `read_bytes()`, so the buffer hash silently became the disk hash:
+
+| Bytes | Length | SHA-256 |
+| --- | ---: | --- |
+| LF `value = 1\n` | 10 | `585c93666fcb046b7b264d3fa73202aa2a38254ae82a4b3ba19e873c2d5a9886` |
+| CRLF `value = 1\r\n` | 11 | `f05a65413338d4d74cc2e7115db156601cfcb7838936e091cb74c7ecf0609277` |
+
+The second digest is the one in the owner's failure output. Workspace validation
+was correct to refuse inconsistent evidence; the fixture was wrong. See §2.8 for
+the correction.
+
+**What this does not establish:** the full suite passed (`FullBackendPassed:
+false`), artifacts were prepared (`ArtifactPreparationPassed: false`), or anything
+about the application. 1701 tests were never reached, so this run says nothing
+about them either way.
+
+### 2.8 Cross-platform newline correction
+
+The defect was fixed in the fixtures and the test helper, not in production
+hashing. Reproducing Windows text-mode translation on Linux (`write_text` with
+`newline="\r\n"`) produced exactly the CRLF digest above, which is what made the
+defect diagnosable without a Windows host.
+
+Two fixes:
+
+- **Fixtures** for the failing test and one other now write explicit bytes
+  (`write_bytes(b"value = 1\n")`), so the disk content is identical on every
+  platform.
+- **The evidence helper** now derives `buffer_sha256` from the supplied
+  `source_text` and `disk_sha256` from `read_bytes()`. They are different
+  identities and must stay different; deriving both from disk made the platform
+  decide which digest the buffer had.
+
+**A second latent failure was found and pre-empted.** Running the whole suite
+under the same simulation showed the same defect in a second node the owner had
+not reached (`test_expired_sensitive_evidence_is_evicted_on_session_listing_and_all_context_reads`).
+Both are fixed; the audit covers the whole suite rather than the reported node.
+
+**A third, separate Windows blocker was found by audit.**
+`backend/tests/fixtures/coding/manifest.json` pins exact byte counts and SHA-256
+values for nine fixtures, verified by reading raw bytes. Only
+`line_endings/` was `-text` protected, so under `core.autocrlf=true` the seven
+LF fixtures would be rewritten on checkout and the manifest test would fail for
+a reason unrelated to the code. `.gitattributes` now marks the whole
+`backend/tests/fixtures/coding/` tree `-text -diff`.
+
+**Verification.** The full backend suite passes identically on Linux and under
+Windows newline simulation: **1712 collected = 1703 passed + 9 skipped, 0
+failed**. That is not a Windows result and is not reported as one.
+
 ---
 
 ## 3. Which candidates are covered

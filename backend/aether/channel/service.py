@@ -1680,9 +1680,14 @@ def main(env_override: dict[str, str] | None = None) -> int:
         # created must not become ready. It is disposable storage with no
         # fallback path: if it cannot be opened, the campaign cannot run, and
         # reporting readiness would advertise a campaign that has no storage.
-        try:
-            app_store = open_application_store(env)
-        except Exception:
+        # open_application_store does not raise: it catches its own failures
+        # and returns None. An except clause here would therefore never fire
+        # for an unopenable database, and the failure would surface as an
+        # ordinary None that the readiness path treats as "no composition
+        # configured" rather than "this campaign has no storage". The explicit
+        # None check is the only thing that can see it.
+        app_store = open_application_store(env)
+        if app_store is None:
             _emit_bounded(_error_payload("campaign_storage_unavailable"))
             return 4
         bridge = None

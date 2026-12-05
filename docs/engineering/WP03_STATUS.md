@@ -34,7 +34,7 @@ current state.
 
 | Check | Result |
 | --- | --- |
-| Backend pytest (`tests/`) | **1697 passed, 9 skipped** (~80-110 s) |
+| Backend pytest (`tests/`) | **1703 passed, 9 skipped** (~80-110 s) |
 | Ruff (`aether`, `tests`) | **All checks passed** |
 | mypy (`aether`) | **no issues found, 163 source files** |
 | Desktop tests | **194 tests, 193 pass, 1 skip** |

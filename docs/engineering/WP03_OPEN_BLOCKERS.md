@@ -11,7 +11,10 @@ evidence-hygiene correction to the exported patch artifacts.
 
 ## B-1 (launch blocker) — a metadata-only campaign can become ready with no store
 
-**Status:** reproduced, root-caused, unfixed by instruction. Not published.
+**Status: CLOSED.** Reproduced, root-caused, and now fixed in the candidate
+following `bb85cfc`. The analysis below is retained verbatim because the
+reproduction is the evidence that the fix addresses the real defect rather than a
+plausible one.
 
 ### The reviewer's finding, confirmed
 
@@ -87,14 +90,20 @@ if app_store is None:
 The `try/except` should be removed rather than kept alongside it: it is dead code
 for this failure mode and its presence is what made the gap look handled.
 
-**Validated, then reverted.** The fix above was applied locally and re-observed
-against the same unwritable-storage case: the child then exits **4** with reason
-`campaign_storage_unavailable` and emits **no** `channel.hello`. It was then
-reverted so the frozen candidate remains byte-identical — `git diff` against
-`0f33432` for `backend/aether/` is empty, and the blocker reproduces again on
-restored code. The point of validating was to record a fix that is known to work
-rather than a proposed edit; the point of reverting is that the owner's
-verification must describe the bytes they were given.
+**Validated, reverted, then restored.** The fix was applied, re-observed to make
+the same unwritable-storage case exit **4** with reason
+`campaign_storage_unavailable` and no `channel.hello`, then reverted so the
+candidate the owner verified stayed byte-identical. It is now committed, with the
+regression that fails when the guard is removed (see the mutation table in the
+closing commit). The `except Exception` was deleted rather than kept alongside the
+`None` check: it is dead code for this failure mode, and its presence is what made
+the gap look handled.
+
+**The regression drives the real `None` return**, not an injected exception.
+`test_a_missing_store_is_refused_through_the_real_none_return` asserts in three
+steps: the unused-storage gate admits the directory, `open_application_store`
+genuinely returns `None` there, and the child then exits 4 with no hello.
+Removing the guard makes it fail with exit 0.
 
 ### The test that must accompany it
 
