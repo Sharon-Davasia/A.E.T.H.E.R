@@ -34,7 +34,7 @@ current state.
 
 | Check | Result |
 | --- | --- |
-| Backend pytest (`tests/`) | **1682 passed, 10 skipped** (~83 s) |
+| Backend pytest (`tests/`) | **1687 passed, 10 skipped** (~80-110 s) |
 | Ruff (`aether`, `tests`) | **All checks passed** |
 | mypy (`aether`) | **no issues found, 163 source files** |
 | Desktop tests | **194 tests, 193 pass, 1 skip** |
@@ -46,12 +46,37 @@ current state.
 The single desktop skip is the pinned-3.12.10 prerequisite, and it is the
 honest one: the check does not pretend to have run it.
 
-The 10 skips are environmental: optional real-model integration (1), Windows
-junction/reparse (3), native Windows ACL (2), Windows access-denial semantics
-(1), optional wheel packaging (1), cross-language interop awaiting a compiled
-extension (1), and packaged VSIX artifacts absent from this checkout (1). The
-last two appear only when those artifacts have not been built here; neither is
-a gap in the code.
+The skip count above is the **uncompiled-tree** state, which is the baseline
+this document records. It is genuinely conditional: if
+`apps/vscode-extension` has been compiled, row 1 below stops skipping and the
+test runs and passes for real (verified - the count becomes 9). Neither state
+is better evidence than the other, because they describe different trees. The
+recorded number is the one that holds without a prior build, so that it can be
+reproduced from a clean checkout.
+
+The skips come from **8 reasons**, which is worth stating because
+the counts differ and the difference has been mistaken for a missing test:
+
+| # | Node | Reason |
+| ---: | --- | --- |
+| 1 | `tests/coding/test_interop.py::test_actual_typescript_extension_payload_is_consumed_by_backend` | extension not compiled |
+| 2 | `tests/test_model_integration.py::test_local_model_runtime_smoke` | `AETHER_RUN_MODEL_INTEGRATION` unset |
+| 3 | `tests/test_phase2_activation_b.py::test_project_junction_redirect_is_refused_without_elevation` | Windows junction |
+| 4 | `tests/test_phase2_bounded_read.py::test_junction_escape_refused_without_elevation` | Windows junction |
+| 5 | `tests/test_phase3_workspace_layout.py::test_workspace_junction_substitution_refused` | Windows junction |
+| 6 | `tests/test_phase2_vault_key_protection.py::test_windows_key_acl_is_protected_and_owner_only` | native Windows ACL |
+| 7 | `tests/test_phase2_vault_key_protection.py::test_windows_vault_directory_acl_is_owner_only` | native Windows ACL |
+| 8 | `tests/test_phase2b_stage3_corrections.py::test_narrative_unreadable_by_windows_acl_fails_closed` | Windows access-denial semantics |
+| 9 | `tests/test_phase2b_stage4_migration.py::test_built_wheel_contains_the_verified_migration` | hatchling not installed |
+| 10 | `tests/test_wp03_status_single_source.py::test_recorded_artifact_digests_match_the_actual_files` | VSIX artifacts not built here |
+
+Rows 3-5 share one reason, which is why eight reasons produce ten skips (nine
+when row 1 has been built out). Row 1 has been observed in both states and
+passes when it runs, which is the only reason it is trusted as an environment
+skip rather than a hidden failure. Row 10 is likewise a build artifact: it
+skips because the VSIX is absent here, not because the digests disagree.
+
+Every one is an environment fact, none is a code gap, and none is a pass.
 
 There is no randomness-relaxed rerun. The concurrent-receipt failure from
 checkpoint 12 is now a deterministic barrier test, not a flake to be rerun away.
@@ -545,6 +570,97 @@ the runbook carried an abbreviated VSIX digest (`46a5c54e…`) plus a
 and inventory identity; the framing now says authority is *absent*, not
 switched off.
 
+## 2f. Checkpoint 17 stabilization — the reads behind the readiness claim
+
+The reviewer found two more ordering defects, and asked for two diagnostics to
+be stated precisely rather than waved at. No new capability was added.
+
+### 2f.1 Readiness was reported before it was established
+
+`main()` emitted `channel.hello` and then constructed `TrustedComposition`, and
+only *after both* checked whether the campaign database carried inherited
+mutation intents. The consequences are not cosmetic:
+
+- a peer received an **authenticated success hello** from a process that was
+  about to refuse, so the refusal looks like a mid-session failure rather than
+  a refusal to start;
+- the composition was **constructed over the state it was meant to reject**,
+  and construction is where journal, consumption, vault and receipt stores are
+  opened and startup reconciliation can run.
+
+The gate now runs on the database file itself, before the composition exists
+and before hello. It is a read-only probe (`mode=ro`), it never creates or
+migrates the journal, and an unreadable journal is treated as *not fresh*
+rather than as empty. Once the composition exists, the probe's verdict is
+cross-checked against `recovery_is_fresh()`; if the two disagree the process
+refuses, because guessing which is right would be worse than starting.
+
+`test_an_inherited_recovery_database_cannot_produce_a_success_hello` drives the
+real child process over a database with a genuine planted intent and asserts
+that no `channel.hello` byte appears in its output and that it exits 4. Moving
+hello back before the gate fails it with
+`the child emitted a hello over inherited recovery state`.
+
+### 2f.2 Resolution could launder a substituted workspace
+
+The designated-workspace check resolved both paths and compared the results. If
+the designated directory is moved aside and a link is put in its place, both
+resolve to the same target and the comparison **passes** - so a substituted
+workspace was indistinguishable from the real one.
+
+Lexical validation now happens on both paths *before* any resolution: the
+requested path, the campaign root, and the designated workspace are each
+rejected for reparse components on their names as they appear on disk. The
+in-campaign redirect case was added because the outside-root case could not
+detect this; the outside-root test passed even with the designated-path check
+removed, which is precisely why both tests exist.
+
+### 2f.3 The two diagnostics, stated exactly
+
+**The "ninth" skip.** There are ten skipped tests, but only eight skip reasons.
+The discrepancy is one reason covering three tests: "directory junctions are a
+Windows reparse-point mechanism" skips
+`tests/test_phase2_activation_b.py::test_project_junction_redirect_is_refused_without_elevation`,
+`tests/test_phase2_bounded_read.py::test_junction_escape_refused_without_elevation`
+and `tests/test_phase3_workspace_layout.py::test_workspace_junction_substitution_refused`.
+The complete set is recorded by node ID in §1.
+
+**The intermittent desktop failure.** It was `not ok 52`, test
+`the complete metadata-only observation workflow` in
+`apps/desktop/tests/launch-spec.metadata-only.test.ts`, with diagnostic
+`capability_outside_root_scope: the coding handler refused the request` and
+duration ~440 ms.
+
+It is **not** a timing flake and must not be recorded as "passed on rerun".
+It occurred during CP17 work in a tree whose backend module still carried the
+CP16-era capability set - `fs.inspect_file` and `fs.open_folder` without
+`fs.read_file` - while the desktop test already exercised the CP17 flow. The
+resource layer needs `fs.read_file` to bind the active editor to a root, so the
+refusal is deterministic. Reproduced deliberately by restoring that capability
+set: 2 of 2 runs failed with the identical node, diagnostic and duration. With
+the correct set, the test passes 193/193 across repeated full runs.
+
+The honest reading: the tree was momentarily inconsistent, not the test. The
+underlying hazard - that a stale module produces a *confusing* error rather
+than a clear one - is why §1 records node IDs for skips and why the capability
+constant carries its rationale in the code.
+
+### 2f.4 Verification script corrections
+
+`Test-CandidateVerification.ps1` gained what the owner's procedure needs:
+adopting an already-verified detached worktree (`-AdoptExisting`, which proves
+the tree is a worktree of *this* repository, detached, clean and at the
+candidate, rather than trusting the path), a hard version **and architecture**
+pin read from the interpreter itself (`AMD64`, 64-bit), and
+`UV_PYTHON_DOWNLOADS=never` plus `--no-python-downloads` so a missing pinned
+interpreter is a stop rather than a silent download.
+
+It also no longer assumes `pip`: `uv sync` does not install pip, so
+`python -m pip freeze` fails in exactly the environment this procedure creates.
+Provenance comes from `uv pip freeze --python`, falling back to
+`importlib.metadata`. Every environment variable it sets is captured and
+restored.
+
 ## 3. Windows acceptance: prepared, not executed
 
 `WP03_WINDOWS_ACCEPTANCE_RUNBOOK.md` is an executable PowerShell 5.1 procedure
@@ -556,23 +672,32 @@ property of the scripts themselves rather than of a run.
 No campaign has been run and none is authorized. The Arena sandbox has no
 Windows host and no `pwsh`, so nothing here can produce a Windows result.
 
-The **owner** has run the syntax-only stage twice on Windows, both under
-Windows PowerShell `5.1.26100.9818`, both 9 scripts parsed with 0 failures and
+The **owner** has run the syntax-only stage three times on Windows, each under
+Windows PowerShell `5.1.26100.9818`, each 9 scripts parsed with 0 failures and
 `CampaignExecuted: false`:
 
 | Candidate | Checkpoint | Archive SHA-256 |
 | --- | --- | --- |
 | `4e9cc78` | CP14 | `5ED6038A203DA58C4BCC9D28EF8DBDCE29F90C85AE9D3BF3488394550C88226D` |
 | `b3dd790` | CP15 | `E9D61D96B0035E6A658C4A6C3D1452F6F5F735DAA1B928A1AFFBC8778BAEB7FF` |
+| `a0916da` | CP16 | `EF8636676A1A1E0A75C57592B474C2DDFFB2F63D210B762D53DB7F09730A146A` |
 
-Both are real Windows results, recorded verbatim in
+All three are real Windows results, recorded verbatim in
 `WP03_WINDOWS_SYNTAX_EVIDENCE.md`. They are narrow ones: they prove nine files
 parsed on 5.1, that no stage works and that no campaign ran.
 
-Together they **do not cover the current candidate**. CP16 and CP17 both edit
-three of the nine scripts, so the syntax status of the current scripts on
-Windows is *not parsed*. Re-run `Test-ScriptSyntax.ps1` before claiming
-otherwise. This is the largest open risk in the Windows preparation work.
+**None covers the current candidate, and the count alone shows why:** CP17 has
+**ten** scripts, not nine, because it adds `Test-CandidateVerification.ps1`. A
+parse report for nine files cannot describe a ten-file directory. The syntax
+status of the current scripts on Windows is *not parsed*, and the CP17 result
+must not be inferred before the owner supplies it.
+
+The owner also prepared an isolated detached CP16 worktree at
+`D:\AETHER-WP03-Build-3156b81daaa2487692881589339788bf\source`: source
+preparation passed, the original checkout was preserved, the candidate was
+clean, all three lockfiles were hashed, and no dependencies were installed and
+no application was launched. That is a **preparation** result - it is not a
+dependency-installation result, not a test result, and not acceptance.
 
 No sentence anywhere may present a POSIX result as Windows evidence, and
 several suites exist specifically to catch that drift.

@@ -616,6 +616,38 @@ def test_metadata_only_registration_is_confined_to_the_synthetic_workspace(
             )
         link.unlink()
 
+    # A redirected workspace that stays INSIDE the campaign root. The
+    # designated directory is moved aside and a link is put in its place, so a
+    # resolve-then-compare check sees two identical canonical paths and passes.
+    # Only rejecting the lexical reparse component before resolution can refuse
+    # this, which is why it is asserted separately from the outside-root case.
+    redirect_root = tmp_path / "AETHER-Phase2-MetadataOnly-redirect"
+    redirect_project = redirect_root / "project"
+    redirect_project.mkdir(parents=True)
+    retained = redirect_project / f"retained-{METADATA_ONLY_WORKSPACE_NAME}"
+    retained.mkdir()
+    substitution = redirect_project / METADATA_ONLY_WORKSPACE_NAME
+    try:
+        substitution.symlink_to(retained, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        # The designated path is now a redirect to another directory in-campaign.
+        with pytest.raises(MetadataOnlyLaunchError):
+            validate_metadata_only_request(
+                "project.register",
+                {"alias": "x", "path": str(substitution)},
+                campaign_root=redirect_root,
+            )
+        # So is its target: naming the redirect's destination is not a way in.
+        with pytest.raises(MetadataOnlyLaunchError):
+            validate_metadata_only_request(
+                "project.register",
+                {"alias": "x", "path": str(retained)},
+                campaign_root=redirect_root,
+            )
+        substitution.unlink()
+
     # Traversal that lexically stays inside but canonically escapes.
     traversal = root / "project" / METADATA_ONLY_WORKSPACE_NAME / ".." / ".." / ".." / "owner-home"
     with pytest.raises(MetadataOnlyLaunchError):
@@ -824,3 +856,102 @@ def test_metadata_only_registration_cannot_cause_a_target_read(
         "the ordinary bridge must still attempt reconciliation - otherwise "
         "this test proves nothing about the metadata-only guard"
     )
+
+
+def test_an_inherited_recovery_database_cannot_produce_a_success_hello(
+    tmp_path: Path,
+) -> None:
+    """Freshness must be established before hello, not after.
+
+    The gate used to run after the composition was built and after the hello
+    frame was emitted. A database with inherited mutation intents therefore
+    produced a *successful authenticated hello* and only then refused - so a
+    peer saw readiness, and the composition had already been constructed over
+    state it was supposed to reject.
+
+    This drives the real child process and asserts the frame it writes before
+    anything else. The child either refuses without a hello, or the test fails:
+    there is no ordering in which a hello is acceptable here.
+    """
+
+    root = tmp_path / "AETHER-Phase2-MetadataOnly-inherited"
+    storage = root / "storage"
+    storage.mkdir(parents=True)
+    database = storage / "tasks.sqlite3"
+
+    # Build a real journal beside the database with one durable intent. The
+    # session service opens `<database>.journal.sqlite3`; a synthetic file with
+    # the same schema is what an interrupted previous run would leave behind.
+    from aether.core.edits.journal import MutationJournal
+
+    journal_path = storage / f"{database.name}.journal.sqlite3"
+    journal = MutationJournal(journal_path, clock=lambda: NOW)
+    try:
+        journal.begin(
+            task_id=UUID(int=1),
+            step_id=UUID(int=2),
+            approval_id=UUID(int=3),
+            capability_id="fs.apply_approved_edit",
+            resource_id="resource:inherited",
+            target_path=root / "project" / METADATA_ONLY_WORKSPACE_NAME / "target.txt",
+            resource_version="0" * 64,
+            pre_sha256="0" * 64,
+            intended_post_sha256="1" * 64,
+            expected_effect_sha256="2" * 64,
+            now=NOW,
+        )
+    finally:
+        journal.close()
+
+    # The pre-open probe must already say "not fresh".
+    from aether.channel.app_storage import metadata_only_database_is_fresh
+
+    fresh, detail = metadata_only_database_is_fresh(database)
+    assert fresh is False, "the file probe must see the planted intent"
+    assert detail.startswith("inherited_mutation_intents:"), detail
+
+    env = {
+        "PATH": os.path.dirname(PYTHON),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "AETHER_METADATA_ONLY_LAUNCH": "1",
+        "AETHER_APP_DB": str(database),
+    }
+    process = subprocess.Popen(
+        [PYTHON, "-P", "-I", "-B", "-u", "-m", "aether.channel.service"],
+        cwd=BACKEND_ROOT,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert process.stdin is not None and process.stdout is not None
+        key = secrets.token_bytes(32)
+        session = secrets.token_hex(16)
+        process.stdin.write(MAGIC + bytes.fromhex(session) + key + secrets.token_bytes(32) + bytes(32))
+        process.stdin.flush()
+
+        # The first frame must NOT be a hello. Reading with a deadline keeps a
+        # hung child from passing by producing nothing at all.
+        process.stdin.close()
+        try:
+            code = process.wait(timeout=30)
+        except subprocess.TimeoutExpired:  # pragma: no cover - diagnostic path
+            process.kill()
+            raise AssertionError("metadata-only child hung on an inherited database") from None
+        raw = process.stdout.read()
+    finally:
+        if process.poll() is None:
+            process.kill()
+        stderr_tail = (
+            process.stderr.read() if process.stderr is not None else b""
+        )  # pragma: no cover - the pipe is always present here
+
+    assert code == 4, (
+        f"expected refusal exit 4, got {code}; stderr="
+        f"{stderr_tail.decode('utf-8', 'replace')[-800:]!r}"
+    )
+    # No hello frame may appear anywhere in the child's output.
+    assert b"channel.hello" not in raw, "the child emitted a hello over inherited recovery state"
+    assert raw or stderr_tail, "the child must say something rather than exit silently"

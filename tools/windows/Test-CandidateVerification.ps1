@@ -66,6 +66,12 @@ param(
     [string]$EvidenceRoot,
     [string]$UvExecutable,
     [string]$PythonVersion = '3.12.10',
+    [string]$PythonPlatform = 'x86_64-pc-windows-msvc',
+    # Adopt a worktree that already exists at exactly the candidate, rather
+    # than creating one. The owner prepares the CP17 tree by hand in an
+    # isolated location; recreating it would either fail or, worse, discard the
+    # tree that was carefully produced.
+    [switch]$AdoptExisting,
     [switch]$SkipTests
 )
 
@@ -80,8 +86,12 @@ if ($CandidateCommit -notmatch '^[0-9a-f]{40}$') {
 if (-not [System.IO.Path]::IsPathRooted($WorktreeRoot)) {
     Stop-Campaign -Message "WorktreeRoot must be an absolute path (got '$WorktreeRoot')" -Code 40
 }
-if (Test-Path -LiteralPath $WorktreeRoot) {
-    Stop-Campaign -Message "WorktreeRoot already exists; verification must start from a new tree: $WorktreeRoot" -Code 40
+$worktreeExists = Test-Path -LiteralPath $WorktreeRoot
+if ($worktreeExists -and -not $AdoptExisting) {
+    Stop-Campaign -Message "WorktreeRoot already exists; pass -AdoptExisting to verify that tree, or choose a new path: $WorktreeRoot" -Code 40
+}
+if (-not $worktreeExists -and $AdoptExisting) {
+    Stop-Campaign -Message "WorktreeRoot does not exist, so there is nothing to adopt: $WorktreeRoot" -Code 40
 }
 if (-not $EvidenceRoot) {
     $EvidenceRoot = Split-Path -Parent ([System.IO.Path]::GetFullPath($WorktreeRoot))
@@ -116,16 +126,51 @@ try {
     if ($known -ne 'commit') {
         Stop-Campaign -Message "candidate $CandidateCommit is not a commit in this repository" -Code 10
     }
-    # --detach is the point: the verification must not be able to see the
-    # owner's working tree, index or current branch position.
-    Invoke-Checked -FilePath 'git' -Arguments @(
-        'worktree', 'add', '--detach', $WorktreeRoot, $CandidateCommit
-    ) | Out-Null
+    if (-not $AdoptExisting) {
+        # --detach is the point: the verification must not be able to see the
+        # owner's working tree, index or current branch position.
+        Invoke-Checked -FilePath 'git' -Arguments @(
+            'worktree', 'add', '--detach', $WorktreeRoot, $CandidateCommit
+        ) | Out-Null
+    }
 }
 finally {
     Pop-Location
 }
-Write-Pass 'detached worktree created at the candidate commit'
+
+if ($AdoptExisting) {
+    # An adopted tree gets no benefit of the doubt. It must be a real worktree
+    # (not a copy of one), detached, at the candidate, and clean - and the
+    # checks below are the same whether the tree was created here or not.
+    $commonDir = (Invoke-Checked -FilePath 'git' -Arguments @(
+        '-C', $WorktreeRoot, 'rev-parse', '--git-common-dir'
+    )).Trim()
+    if (-not $commonDir) {
+        Stop-Campaign -Message "adopted path is not a git worktree: $WorktreeRoot" -Code 10
+    }
+    if (-not [System.IO.Path]::IsPathRooted($commonDir)) {
+        $commonDir = Join-Path $WorktreeRoot $commonDir
+    }
+    $repoCommon = (Invoke-Checked -FilePath 'git' -Arguments @(
+        '-C', $repo, 'rev-parse', '--git-common-dir'
+    )).Trim()
+    if (-not [System.IO.Path]::IsPathRooted($repoCommon)) {
+        $repoCommon = Join-Path $repo $repoCommon
+    }
+    if ((Resolve-Path -LiteralPath $commonDir).Path -ne (Resolve-Path -LiteralPath $repoCommon).Path) {
+        Stop-Campaign -Message "adopted worktree shares no common dir with this repository, so it is a different checkout" -Code 10
+    }
+    $adoptedBranch = (Invoke-Checked -FilePath 'git' -Arguments @(
+        '-C', $WorktreeRoot, 'rev-parse', '--abbrev-ref', 'HEAD'
+    )).Trim()
+    if ($adoptedBranch -ne 'HEAD') {
+        Stop-Campaign -Message "adopted worktree is on branch '$adoptedBranch', not detached at the candidate" -Code 10
+    }
+    Write-Pass 'adopted worktree is a detached worktree of this repository'
+}
+else {
+    Write-Pass 'detached worktree created at the candidate commit'
+}
 
 $worktreeHead = (Invoke-Checked -FilePath 'git' -Arguments @('-C', $WorktreeRoot, 'rev-parse', 'HEAD')).Trim()
 if ($worktreeHead -ne $CandidateCommit) {
@@ -178,31 +223,74 @@ Write-Pass 'backend\uv.lock is present and is the candidate commit''s own lock'
 # --------------------------------------------------------------------------
 Write-Banner '3. Pinned interpreter'
 
-# `uv python find` is asked for the exact version. If it cannot supply it, this
-# stops. It does not fall back to 3.12, to whatever is newest, or to the
-# host's existing interpreter: a substitute would make every later claim wrong
-# in a way no output would reveal.
-$pinnedPython = $null
+# Hard pin: exact version AND exact platform, with downloads disabled.
+#
+# `UV_PYTHON_DOWNLOADS=never` is load-bearing. Without it, `uv python find`
+# will fetch a matching interpreter from the network when the host lacks one -
+# a runtime appearing mid-procedure that nobody installed deliberately, and one
+# whose provenance the evidence would then describe as if it were local. A
+# missing pinned interpreter must be a stop, not a download.
+$previousDownloads = $env:UV_PYTHON_DOWNLOADS
+$env:UV_PYTHON_DOWNLOADS = 'never'
 try {
-    $pinnedPython = (Invoke-Checked -FilePath $UvExecutable -Arguments @(
-        'python', 'find', $PythonVersion
-    )).Trim()
+    # `--no-python-downloads` is passed explicitly as well: the environment
+    # variable is inherited by children, but the flag makes the intent visible
+    # in the command that failed if this ever regresses.
+    $pinnedPython = $null
+    try {
+        $pinnedPython = (Invoke-Checked -FilePath $UvExecutable -Arguments @(
+            'python', 'find', $PythonVersion, '--no-python-downloads'
+        )).Trim()
+    }
+    catch {
+        Stop-Campaign -Message (
+            "CPython $PythonVersion is not installed on this host and downloads are " +
+            'disabled by design; install the pinned interpreter deliberately rather ' +
+            'than substituting or auto-downloading one'
+        ) -Code 11
+    }
 }
-catch {
-    Stop-Campaign -Message "CPython $PythonVersion is not available via uv; install it deliberately rather than substituting another interpreter" -Code 11
+finally {
+    if ($null -eq $previousDownloads) {
+        Remove-Item Env:\UV_PYTHON_DOWNLOADS -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:UV_PYTHON_DOWNLOADS = $previousDownloads
+    }
 }
 if (-not $pinnedPython -or -not (Test-Path -LiteralPath $pinnedPython)) {
     Stop-Campaign -Message "uv resolved no interpreter for CPython $PythonVersion" -Code 11
 }
+
+# Both facts are read from the interpreter itself, not from the path name and
+# not from what uv reported. A path can say 3.12 and be an ARM64 build, or an
+# x86 emulation layer, and every later claim would inherit the mistake.
 $reportedVersion = (Invoke-Checked -FilePath $pinnedPython -Arguments @(
     '-c', 'import platform; print(platform.python_version())'
+)).Trim()
+$reportedMachine = (Invoke-Checked -FilePath $pinnedPython -Arguments @(
+    '-c', 'import platform; print(platform.machine())'
+)).Trim()
+$reportedArch = (Invoke-Checked -FilePath $pinnedPython -Arguments @(
+    '-c', 'import struct,sys; print(struct.calcsize("P")*8)'
 )).Trim()
 if ($reportedVersion -ne $PythonVersion) {
     Stop-Campaign -Message "interpreter reports $reportedVersion, expected exactly $PythonVersion" -Code 11
 }
+# AMD64 means a 64-bit CPython build on x86-64 Windows. `platform.machine()`
+# returns 'AMD64' on that host; 'ARM64' or a 32-bit 'x86' build must not pass.
+if ($PythonPlatform -like '*windows*') {
+    if ($reportedMachine -ne 'AMD64') {
+        Stop-Campaign -Message "interpreter reports machine '$reportedMachine', expected AMD64" -Code 11
+    }
+    if ($reportedArch -ne '64') {
+        Stop-Campaign -Message "interpreter is $reportedArch-bit, expected a 64-bit build" -Code 11
+    }
+}
 Write-Observed "interpreter    $pinnedPython"
-Write-Observed "reports        $reportedVersion"
-Write-Pass "interpreter is exactly CPython $PythonVersion"
+Write-Observed "reports        $reportedVersion / $reportedMachine / $reportedArch-bit"
+Write-Observed "downloads      disabled (UV_PYTHON_DOWNLOADS=never)"
+Write-Pass "interpreter is exactly CPython $PythonVersion ($reportedMachine, $reportedArch-bit)"
 
 # --------------------------------------------------------------------------
 # 4. Locked installation into a candidate-local environment
@@ -255,9 +343,33 @@ Write-Pass "locked installation complete; uv.lock unchanged"
 # --------------------------------------------------------------------------
 Write-Banner '5. Installed provenance'
 
-$freeze = (Invoke-Checked -FilePath $venvPython -Arguments @(
-    '-m', 'pip', 'freeze'
-)).Trim()
+# A uv-created environment has no `pip` module. `uv sync` builds the venv from
+# the lock and does not install pip, so `python -m pip freeze` fails with
+# "No module named pip" on exactly the environment this procedure creates. Ask
+# uv itself, which reports the same facts from its own record of the install.
+$freeze = $null
+try {
+    $freeze = (Invoke-Checked -FilePath $UvExecutable -Arguments @(
+        'pip', 'freeze', '--python', $venvPython
+    )).Trim()
+}
+catch {
+    # No pip, and no uv pip either: fall back to importlib.metadata, which is
+    # part of the standard library and therefore cannot be missing.
+    # A single-quoted here-string keeps the Python verbatim, with no PowerShell
+    # interpolation: it only uses double quotes internally, so nothing in it can
+    # be mistaken for a PowerShell variable.
+    $provenanceScript = @'
+import importlib.metadata as metadata
+rows = sorted(
+    {dist.metadata["Name"] + "==" + dist.version for dist in metadata.distributions()}
+)
+print("\n".join(rows))
+'@
+    $freeze = (Invoke-Checked -FilePath $venvPython -Arguments @(
+        '-c', $provenanceScript
+    )).Trim()
+}
 if (-not $freeze) {
     Stop-Campaign -Message 'the candidate-local environment reports no installed distributions' -Code 11
 }

@@ -78,20 +78,45 @@ Set-Location <repo>\tools\windows
     -WorktreeRoot D:\aether-verify\wt-<candidate-prefix>
 ```
 
+If the isolated worktree has **already been prepared** - the normal case when
+the owner has made one by hand, as for CP16 - pass `-AdoptExisting`:
+
+```powershell
+.\Test-CandidateVerification.ps1 `
+    -CandidateCommit <40-hex sha> `
+    -WorktreeRoot D:\AETHER-WP03-Build-<hash>\source `
+    -AdoptExisting
+```
+
+Adoption is verified, not trusted. The path must share a git common dir with
+this repository (so it is a worktree of *this* checkout and not a copy), be
+detached, be clean, and be at the candidate. Without the switch, an existing
+path is still refused - the script never silently reuses a tree.
+
 It requires, and stops rather than substituting:
 
-- **CPython 3.12.10 exactly.** If `uv python find 3.12.10` cannot supply it, the
-  script stops. It does not fall back to 3.12, to the newest interpreter, or to
-  the host's existing one - a substituted interpreter would make every later
-  claim wrong in a way no output would reveal.
+- **CPython 3.12.10 exactly, AMD64, 64-bit.** If it cannot be found, the script
+  stops. It does not fall back to 3.12, to the newest interpreter, or to the
+  host's existing one - a substituted interpreter would make every later
+  claim wrong in a way no output would reveal. The version and architecture are
+  read *from the interpreter*, not from its path.
+- **No interpreter downloads.** `UV_PYTHON_DOWNLOADS=never` and
+  `--no-python-downloads` are set, so a missing pinned build is a stop. Without
+  them `uv` would fetch one over the network, and the evidence would describe a
+  runtime nobody installed deliberately.
+- **Restored environment.** Every variable the script sets is captured and put
+  back, so the caller's session is not left modified.
 - **The candidate's own `uv.lock`.** Installation is `uv sync --locked`, which
   refuses to resolve or update anything. A dependency that no longer satisfies
   the lock is an error, not an upgrade.
 - **Unchanged lock.** The lock digest is taken before and after installation
   and compared. `uv.lock` is part of the candidate and may legitimately differ
   from the parent baseline - but it must not change *because of this run*.
-- **Provenance.** The environment's distributions, their digest, the
-  interpreter path and the resolved `aether` package location are recorded.
+- **Provenance without pip.** `uv sync` does not install `pip`, so
+  `python -m pip freeze` fails in exactly the environment this creates. The
+  distributions come from `uv pip freeze --python`, with an
+  `importlib.metadata` fallback, and their digest, the interpreter path and the
+  resolved `aether` package location are recorded.
   `aether` must resolve *inside the worktree*: an editable install of another
   checkout would test code the result does not name.
 

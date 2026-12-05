@@ -71,37 +71,65 @@ that §3 previously recorded.
 **What it does not establish:** the same limits as §2.1 - no campaign ran, no
 stage was exercised, and it says nothing about any later candidate.
 
+### 2.3 Candidate `a0916da` (Checkpoint 16)
+
+| Field | Value |
+| --- | --- |
+| Candidate tested | `a0916da88a75acd5e1f2d9221fe2b55fc2d7cb64` |
+| PowerShell | `5.1.26100.9818` |
+| Timestamp (UTC) | `2026-12-04T16:47:45.0429327Z` |
+| Scripts parsed | 9 |
+| Failed | 0 |
+| Campaign executed | **false** |
+| Archive SHA-256 | `EF8636676A1A1E0A75C57592B474C2DDFFB2F63D210B762D53DB7F09730A146A` |
+| Evidence file | `D:\AETHER-WP03-Syntax-77e226621b1145739d59a57b7b564fb2\syntax-report.json` |
+
+**What this establishes:** on Windows PowerShell 5.1, the nine scripts as
+Checkpoint 16 left them parse without error.
+
+**What it does not establish:** no campaign ran, no stage was exercised, and it
+says nothing about the ten scripts of Checkpoint 17 (see §3).
+
+The same owner session also prepared an isolated detached worktree for
+Checkpoint 16 at
+`D:\AETHER-WP03-Build-3156b81daaa2487692881589339788bf\source`. Source
+preparation passed: the original checkout was preserved, the candidate tree was
+clean, all three lockfiles were hashed, and **no dependencies were installed and
+no application was launched** at that stage. That is a preparation result only -
+it is not a dependency-installation result and not a test result.
+
 ---
 
 ## 3. Which candidates are covered
 
-Two results exist, and each belongs to the bytes that were parsed:
+Three results exist, and each belongs to the bytes that were parsed:
 
 | Candidate | PowerShell | Scripts | Failed | Campaign | Status |
 | --- | --- | --- | ---: | --- | --- |
 | `4e9cc78` (CP14) | 5.1.26100.9818 | 9 | 0 | false | **parsed** |
 | `b3dd790` (CP15) | 5.1.26100.9818 | 9 | 0 | false | **parsed** |
-| current (CP16+) | - | - | - | - | **NOT PARSED ON WINDOWS** |
+| `a0916da` (CP16) | 5.1.26100.9818 | 9 | 0 | false | **parsed** |
+| `b992c83` (CP17) | - | **10** | - | - | **NOT PARSED ON WINDOWS** |
 
-Checkpoint 16 changed three of the nine scripts again and added
-`Test-Sustained` and `Test-ChannelEndpoint`. Checkpoint 17 changes them again.
-Each of those edits invalidates the CP15 result for the files it touches, so:
+Checkpoint 17 changes three of those nine scripts **and adds a tenth**,
+`Test-CandidateVerification.ps1`. A parse pass covers the files it was given;
+it says nothing about a file that did not exist when it ran. So the CP16 result
+cannot cover CP17 even in principle, and the test count differs (10, not 9),
+which is the cheapest way to notice that a stale report is being reused.
 
-**Current status of the nine scripts at the current candidate: NOT PARSED ON
-WINDOWS.**
+**Current status of the ten scripts at the current candidate: NOT PARSED ON
+WINDOWS.** Do not infer the CP17 result before the owner supplies it.
 
-This is the single largest open risk in the Windows preparation work. Both
-recorded passes are real owner results; neither one covers the current bytes.
-The owner must run `Test-ScriptSyntax.ps1` against the checkpoint 16/17
-candidate and return the report before any syntax statement about it is made.
+This is the single largest open risk in the Windows preparation work. All three
+recorded passes are real owner results; none covers the current bytes.
 
-The earlier revision of this document said CP15 had not been parsed. That was
-true when written and is now obsolete: the CP15 result arrived afterwards and
-is recorded in §2.2. Do not cite the old sentence.
+**A syntax pass is not a campaign authorization.** No application campaign has
+been authorized, and these results must not be read as authorizing one. They
+establish that files parse.
 
-A parse result is evidence about the bytes that were parsed. The pass for
-`4e9cc78` says nothing about `b3dd790`, and neither says anything about the
-current bytes, because three of the nine files have been edited since each run.
+An earlier revision of this document said CP15 had not been parsed, and a later
+one still said the CP15 gap was open. Both are obsolete: the CP15 result
+arrived and is recorded in §2.2. Do not cite either sentence.
 
 ---
 

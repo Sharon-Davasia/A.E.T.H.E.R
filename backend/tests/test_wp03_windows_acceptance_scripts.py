@@ -1043,6 +1043,11 @@ def test_owner_windows_syntax_evidence_is_recorded_verbatim() -> None:
         "2026-12-04T15:08:55.1443334Z",
         "E9D61D96B0035E6A658C4A6C3D1452F6F5F735DAA1B928A1AFFBC8778BAEB7FF",
         "D:\\AETHER-WP03-Syntax-92bf815d311c4f80865ce09a8867d67e\\syntax-report.json",
+        # CP16
+        "a0916da88a75acd5e1f2d9221fe2b55fc2d7cb64",
+        "2026-12-04T16:47:45.0429327Z",
+        "EF8636676A1A1E0A75C57592B474C2DDFFB2F63D210B762D53DB7F09730A146A",
+        "D:\\AETHER-WP03-Syntax-77e226621b1145739d59a57b7b564fb2\\syntax-report.json",
         # Shared host facts
         "5.1.26100.9818",
     ):
@@ -1051,9 +1056,13 @@ def test_owner_windows_syntax_evidence_is_recorded_verbatim() -> None:
     assert "CampaignExecuted: false" in text.replace("`", "")
     assert "Campaign executed" in text
 
-    # Both results are labelled with the checkpoint they belong to.
-    assert "Checkpoint 14" in text
-    assert "Checkpoint 15" in text
+    # Each result is labelled with the checkpoint it belongs to.
+    for checkpoint in ("Checkpoint 14", "Checkpoint 15", "Checkpoint 16"):
+        assert checkpoint in text, f"the evidence omits the {checkpoint} result"
+
+    # The CP16 worktree preparation is recorded as preparation only.
+    assert "no dependencies were installed" in text
+    assert "preparation result only" in text
 
 
 def test_the_owner_result_is_scoped_to_its_candidate() -> None:
@@ -1067,7 +1076,9 @@ def test_the_owner_result_is_scoped_to_its_candidate() -> None:
     assert "NOT PARSED ON\nWINDOWS" in text or "NOT PARSED ON WINDOWS" in text, (
         "the current candidate's syntax status must be stated explicitly"
     )
-    assert "`4e9cc78`" in text and "`b3dd790`" in text
+    assert "`4e9cc78`" in text and "`b3dd790`" in text and "`a0916da`" in text
+    # CP17 has ten scripts, not nine: a stale nine-script report cannot cover it.
+    assert "**10**" in text
 
     # CP15 has now been parsed: the document must not still say it has not.
     assert "CP15 has not been parsed" not in text
@@ -1184,8 +1195,8 @@ def test_verification_never_substitutes_the_pinned_interpreter() -> None:
     assert "$PythonVersion = '3.12.10'" in text
     assert "reportedVersion -ne $PythonVersion" in text
     # It must stop rather than pick something else.
-    assert "rather than substituting" in text or "rather than substituting another interpreter" in text
-    assert "python', 'find'" in text or "'python', 'find'" in text
+    assert "substituting" in text and "auto-downloading" in text
+    assert "'python', 'find'" in text
 
 
 def test_verification_uses_a_detached_worktree() -> None:
@@ -1307,3 +1318,58 @@ def test_the_endpoint_probe_stays_unauthenticated_transport_evidence() -> None:
         assert forbidden not in probe, (
             f"the endpoint probe must not fabricate authentication ({forbidden})"
         )
+
+
+def test_verification_can_adopt_an_existing_isolated_worktree() -> None:
+    """The owner prepares the tree by hand; verification must not discard it."""
+
+    text = VERIFY
+    body = read(text)
+    assert "[switch]$AdoptExisting" in body
+    # Adoption is verified, not trusted.
+    assert "--git-common-dir" in body, "an adopted tree must be proven to be a worktree"
+    assert "is a different checkout" in body
+    assert "'--abbrev-ref', 'HEAD'" in body, "an adopted tree must be proven detached"
+    assert "not detached at the candidate" in body
+    # Without the switch, an existing path is still refused rather than reused.
+    assert "pass -AdoptExisting to verify that tree" in body
+    # Creation still uses --detach.
+    assert "'--detach'" in body
+
+
+def test_verification_hard_pins_the_interpreter_and_forbids_downloads() -> None:
+    """An interpreter that appears mid-procedure is not a pinned interpreter."""
+
+    body = read(VERIFY)
+    assert "UV_PYTHON_DOWNLOADS" in body
+    assert "$env:UV_PYTHON_DOWNLOADS = 'never'" in body
+    assert "--no-python-downloads" in body
+    assert "downloads are " in body or "disabled by design" in body
+
+    # Exact version AND architecture, read from the interpreter itself.
+    assert "expected AMD64" in body
+    assert "64-bit build" in body
+    assert "platform.machine()" in body
+    assert "calcsize" in body
+
+
+def test_verification_restores_inherited_environment_values() -> None:
+    """A procedure that edits the caller's environment must put it back."""
+
+    body = read(VERIFY)
+    # Each variable it sets is captured first and restored in a finally block.
+    for variable in ("UV_PYTHON_DOWNLOADS", "UV_PROJECT_ENVIRONMENT", "UV_PYTHON"):
+        assert f"$env:{variable}" in body
+    assert "$previousDownloads" in body
+    assert "Remove-Item Env:\\UV_PYTHON_DOWNLOADS" in body
+
+
+def test_verification_does_not_assume_pip_in_a_uv_environment() -> None:
+    """`uv sync` does not install pip, so `python -m pip freeze` cannot work."""
+
+    body = read(VERIFY)
+    assert "'pip', 'freeze'" in body, "provenance must come from uv pip freeze"
+    assert "importlib.metadata" in body, "a stdlib fallback must exist"
+    assert "'-m', 'pip', 'freeze'" not in body, (
+        "a uv-created environment has no pip module to run"
+    )

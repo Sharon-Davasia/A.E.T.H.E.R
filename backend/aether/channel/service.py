@@ -70,6 +70,7 @@ from aether.channel.app_storage import (
     AcceptanceStorageError,
     MetadataOnlyLaunchError,
     fixture_layout,
+    metadata_only_database_is_fresh,
     metadata_only_requested,
     open_application_store,
     open_fixture_store,
@@ -1698,11 +1699,38 @@ def main(env_override: dict[str, str] | None = None) -> int:
     # owner-side activation mechanism.
     if env.get("AETHER_PHASE3_SIMULATED") == "simulated-acceptance":
         phase3_bridge = _simulated_phase3_bridge(env, gesture_key) or phase3_bridge
-    # Hello is emitted only after storage resolution: an acceptance
-    # launch with invalid fixture storage exits above without ever
-    # becoming ready.
-    _emit_bounded(_hello(session, challenge, key))
+    # Hello is emitted only after storage resolution AND after the
+    # metadata-only freshness gate below. Emitting it earlier would report
+    # readiness for a process that is about to refuse: the client would see a
+    # successful authenticated hello and could then observe a refusal, which is
+    # a worse contract than never becoming ready. The gate has to be able to
+    # fail before anything claims success.
     composition_store = bridge.store if bridge is not None else app_store
+
+    # Metadata-only freshness is decided HERE, before the composition is built
+    # and before hello is emitted. It has to be: a composition constructed over
+    # an inherited database can begin recovery processing, and a hello emitted
+    # first would report authenticated success for a process about to refuse.
+    # Neither is acceptable, so the gate runs on the file itself.
+    if metadata_only_root is not None:
+        fresh, freshness_detail = metadata_only_database_is_fresh(env["AETHER_APP_DB"])
+        if not fresh:
+            # The detail names *why* (inherited intents, or an unreadable
+            # journal) without naming paths or counts the peer could use to
+            # probe the host.
+            refusal_reason = (
+                "inherited_mutation_state"
+                if freshness_detail.startswith("inherited_mutation_intents")
+                else "recovery_state_unverifiable"
+            )
+            _emit_bounded(_error_payload(refusal_reason))
+            return 4
+
+    # Hello follows the freshness gate and precedes composition construction:
+    # every refusal that must not look like readiness has already happened, and
+    # nothing that could fail from here on is a readiness claim.
+    _emit_bounded(_hello(session, challenge, key))
+
     if composition_store is not None:
         try:
             # Activation B: only a validated acceptance-fixture launch
@@ -1717,18 +1745,14 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 gesture_key=gesture_key,
                 activation_scope=activation_scope,
             )
-            # A metadata-only campaign requires a fresh database: no
-            # inherited recovery records. Reconciliation reads the target
-            # file to prove a historical post-image, so a database carrying
-            # mutation intents would give the campaign a way to read through
-            # the capability retained for identity binding. Refuse to become
-            # ready rather than rely on the bridge to decline later.
+            # Two independent paths decide freshness: the pre-open file probe
+            # above and the composition's own journal view. They must agree; a
+            # disagreement means one of them is wrong, and guessing which would
+            # be worse than refusing.
             if metadata_only_root is not None:
-                fresh, _freshness_detail = composition.recovery_is_fresh()
-                if not fresh:
-                    _emit_bounded(
-                        _error_payload("metadata_only_inherited_recovery_state")
-                    )
+                composed_fresh, _composed_detail = composition.recovery_is_fresh()
+                if composed_fresh != fresh:
+                    _emit_bounded(_error_payload("recovery_state_inconsistent"))
                     return 4
             live_bridge = LiveBridge(composition, metadata_only=metadata_only_root is not None)
             fixture_gateway: ModelGateway | None = None

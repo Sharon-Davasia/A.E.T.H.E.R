@@ -27,6 +27,7 @@ fallback path is invented.
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -341,27 +342,45 @@ def validate_metadata_only_request(
             raise _metadata_only_refusal(
                 "metadata-only project registration has no designated campaign root"
             )
-        # Canonical containment, not a string prefix: `..` and a trailing
-        # separator are not a range.
+        canonical_root = campaign_root.resolve(strict=True)
+
+        # Lexical reparse rejection, on BOTH paths, BEFORE either is resolved.
+        #
+        # Resolving first is a real hole: if the designated workspace is itself
+        # a junction, `resolve()` maps requested and designated to the same
+        # target and the equality check below passes. A renamed substitution -
+        # the designated directory moved aside and a junction put in its place -
+        # would then be indistinguishable from the real workspace. The check has
+        # to look at the *names on disk*, not at where they point.
+        try:
+            reject_reparse_components(candidate)
+            reject_reparse_components(canonical_root)
+            designated_lexical = canonical_root.joinpath(*METADATA_ONLY_WORKSPACE_RELATIVE)
+            reject_reparse_components(designated_lexical)
+        except PathSafetyError as exc:
+            raise _metadata_only_refusal(
+                "metadata-only project registration may not pass through a "
+                "reparse point or symbolic link"
+            ) from exc
+
+        # Now resolution is safe to use for containment.
         try:
             resolved = candidate.resolve(strict=True)
+            designated = designated_lexical.resolve(strict=True)
         except OSError as exc:
             raise _metadata_only_refusal(
                 "metadata-only project registration path does not exist"
             ) from exc
-        canonical_root = campaign_root.resolve(strict=True)
+
         if not resolved.is_relative_to(canonical_root):
             raise _metadata_only_refusal(
                 "metadata-only project registration must stay inside the campaign root"
             )
+
         # The exact designated workspace, not merely a matching basename
-        # somewhere inside the root. `resolve(strict=True)` above has already
-        # dereferenced the candidate, so a reparse point anywhere on the path
-        # is resolved to its target and then compared: a junction named
-        # `synthetic-workspace` pointing outside the campaign cannot pass.
-        designated = canonical_root.joinpath(*METADATA_ONLY_WORKSPACE_RELATIVE).resolve(
-            strict=True
-        )
+        # somewhere inside the root. Checked independently of containment so a
+        # nested substitution is refused for its own reason rather than
+        # incidentally by a parent check.
         if resolved != designated:
             raise _metadata_only_refusal(
                 "metadata-only project registration must target the designated "
@@ -392,6 +411,53 @@ def metadata_only_campaign_root_for(candidate: Path) -> Path | None:
         if parent.name.startswith(METADATA_ONLY_MARKER):
             return parent
     return None
+
+
+def metadata_only_database_is_fresh(database: Path | str) -> tuple[bool, str]:
+    """True when the campaign database carries no mutation intents.
+
+    This runs *before* the trusted composition is built, so the readiness gate
+    cannot be preceded by a successful hello or by any recovery processing. It
+    therefore cannot ask ``TrustedComposition.recovery_is_fresh()`` - that needs
+    a composition, which is the thing being gated.
+
+    The check is read-only and additive: it opens the journal database if it
+    exists, counts rows, and closes it. A missing journal file means no mutation
+    history, which is fresh. It never creates the journal, never migrates it and
+    never writes to it - constructing a ``MutationJournal`` here would create
+    schema as a side effect of a *check*, which is the wrong shape for a gate.
+
+    Reading the count directly is deliberate rather than a shortcut around the
+    composition's own check: both must agree, and the startup path asserts this
+    probe and ``recovery_is_fresh()`` reach the same verdict once the
+    composition exists.
+    """
+
+    database = Path(database)
+    journal_path = database.parent / f"{database.name}.journal.sqlite3"
+    if not journal_path.exists():
+        return True, "no_mutation_journal"
+    connection = None
+    try:
+        # Read-only URI mode: a check must not be able to modify the file.
+        connection = sqlite3.connect(f"file:{journal_path}?mode=ro", uri=True)
+        row = connection.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='mutation_intents'"
+        ).fetchone()
+        if not row or not row[0]:
+            # The file exists but carries no intent table: nothing to inherit.
+            return True, "no_mutation_intents_table"
+        count = connection.execute("SELECT COUNT(*) FROM mutation_intents").fetchone()
+        inherited = int(count[0]) if count else 0
+    except sqlite3.Error as exc:
+        # Unreadable is not the same as fresh. Refuse rather than assume.
+        return False, f"journal_unreadable:{type(exc).__name__}"
+    finally:
+        if connection is not None:
+            connection.close()
+    if inherited:
+        return False, f"inherited_mutation_intents:{inherited}"
+    return True, "no_mutation_intents"
 
 
 @dataclass(frozen=True, slots=True)
@@ -536,6 +602,7 @@ __all__ = [
     "fixture_layout",
     "fixture_root_for",
     "metadata_only_campaign_root_for",
+    "metadata_only_database_is_fresh",
     "metadata_only_requested",
     "open_application_store",
     "open_fixture_store",

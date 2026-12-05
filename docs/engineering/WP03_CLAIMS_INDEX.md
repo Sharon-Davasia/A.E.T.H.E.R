@@ -214,6 +214,23 @@ The capability set is unchanged from CP16 and deliberately retains
 | The endpoint probe validates `Sec-WebSocket-Accept` against the RFC 6455 derivation and tolerates fragmented headers. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_endpoint_probe_validates_the_accept_value` |
 | The probe remains unauthenticated transport evidence and fabricates no authentication. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_endpoint_probe_stays_unauthenticated_transport_evidence` |
 
+## Part A10 — readiness is established before it is claimed (CP17 stabilization)
+
+| Claim | Evidence |
+| --- | --- |
+| An inherited-recovery database cannot produce a success hello: the gate runs before the composition is built and before `channel.hello`, and an unreadable journal counts as not fresh. | `tests/test_phase2_metadata_only_launch.py::test_an_inherited_recovery_database_cannot_produce_a_success_hello` |
+| Lexical reparse rejection happens on the requested path, the campaign root and the designated workspace before resolution, so a redirected designated directory and its target are both refused. | `tests/test_phase2_metadata_only_launch.py::test_metadata_only_registration_is_confined_to_the_synthetic_workspace` |
+
+## Part A11 — the verification script matches the host it runs on (CP17 stabilization)
+
+| Claim | Evidence |
+| --- | --- |
+| An existing verified detached worktree can be adopted, and adoption proves it is a worktree of this repository at the candidate rather than trusting the path. | `tests/test_wp03_windows_acceptance_scripts.py::test_verification_can_adopt_an_existing_isolated_worktree` |
+| The interpreter is pinned by exact version and architecture read from the interpreter itself, with auto-download disabled so a missing pinned build stops rather than appears. | `tests/test_wp03_windows_acceptance_scripts.py::test_verification_hard_pins_the_interpreter_and_forbids_downloads` |
+| Environment variables the procedure sets are captured and restored. | `tests/test_wp03_windows_acceptance_scripts.py::test_verification_restores_inherited_environment_values` |
+| Provenance does not assume `pip` exists in a uv-created environment. | `tests/test_wp03_windows_acceptance_scripts.py::test_verification_does_not_assume_pip_in_a_uv_environment` |
+| Three owner syntax passes are recorded verbatim, each scoped to its candidate, and CP17's ten scripts are named as unparsed. | `tests/test_wp03_windows_acceptance_scripts.py::test_owner_windows_syntax_evidence_is_recorded_verbatim` |
+
 ## Part B3 — no identity, no signal (CP15)
 
 | Claim | Evidence |
