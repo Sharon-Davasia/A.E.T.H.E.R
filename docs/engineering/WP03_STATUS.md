@@ -36,16 +36,17 @@ Two bytes-sets are involved and they must not be mixed.
 
 The Windows candidate the owner verified is `14c97bd`; on those bytes the
 backend suite collects 1712. The published tree adds the portable missing-store
-regressions and the coherent CRLF metadata, and collects 1714.
+regressions, the coherent CRLF metadata and the child-environment helper,
+and collects 1725.
 
 Every check in the table below was run on the **published tree** on Linux with
-CPython 3.11.2, where the suite reports **1705 passed, 9 skipped**. The owner's
+CPython 3.11.2, where the suite reports **1716 passed, 9 skipped**. The owner's
 Windows 18-test coding regression belongs to `14c97bd` and does **not** carry to
 these corrections.
 
 | Check | Result (corrected tree) |
 | --- | --- |
-| Backend pytest (`tests/`) | **1705 passed, 9 skipped** (1714 collected) |
+| Backend pytest (`tests/`) | **1716 passed, 9 skipped** (1725 collected) |
 | Ruff (`aether`, `tests`) | **All checks passed** |
 | mypy (`aether`) | **no issues found, 166 source files** |
 | Desktop tests | **194 tests, 193 pass, 1 skip** |

@@ -25,6 +25,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from child_env_support import restricted_child_env
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 MAGIC = b"AETHR1\x00\x01"
@@ -61,12 +62,14 @@ class ServiceProcess:
     def __init__(
         self, db_path: Path, *, dev_seed: bool = True, narrative: Path | None = None
     ) -> None:
-        env = {
-            "PATH": os.path.dirname(sys.executable),
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
-            "AETHER_REVIEW_DB": str(db_path),
-        }
+        env = restricted_child_env(
+            {
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "AETHER_REVIEW_DB": str(db_path),
+            },
+            path=os.path.dirname(sys.executable),
+        )
         if dev_seed:
             env["AETHER_REVIEW_DEV_SEED"] = "synthetic-review"
         if narrative is not None:
@@ -164,11 +167,9 @@ def test_ping_roundtrip_with_review_transport(db_path: Path) -> None:
 
 
 def test_review_unavailable_without_configuration(tmp_path: Path) -> None:
-    env = {
-        "PATH": os.path.dirname(sys.executable),
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-    }
+    env = restricted_child_env(
+        {"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}, path=os.path.dirname(sys.executable)
+    )
     process = subprocess.Popen(
         [sys.executable, "-P", "-I", "-B", "-u", "-m", "aether.channel.service"],
         cwd=BACKEND_ROOT,

@@ -31,6 +31,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from child_env_support import restricted_child_env
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 MAGIC = b"AETHR1\x00\x01"
@@ -73,12 +74,14 @@ class ServiceProcess:
         narrative: Path | None = None,
         shadow_dir: Path | None = None,
     ) -> None:
-        env = {
-            "PATH": os.path.dirname(sys.executable),
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
-            "AETHER_REVIEW_DB": str(db_path),
-        }
+        env = restricted_child_env(
+            {
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "AETHER_REVIEW_DB": str(db_path),
+            },
+            path=os.path.dirname(sys.executable),
+        )
         if dev_seed:
             env["AETHER_REVIEW_DEV_SEED"] = "synthetic-review"
         if narrative is not None:
@@ -760,14 +763,18 @@ def test_hardened_launch_sys_path_carries_no_cwd_or_user_site(tmp_path: Path) ->
 
 
 def test_hardened_launch_ignores_pythonhome_and_pythonusersite(tmp_path: Path) -> None:
-    env = {
-        "PATH": os.path.dirname(sys.executable),
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-        "PYTHONPATH": str(tmp_path / "does-not-exist"),
-        "PYTHONHOME": str(tmp_path / "does-not-exist"),
-        "PYTHONUSERBASE": str(tmp_path / "does-not-exist"),
-    }
+    # The three PYTHON* variables are deliberately hostile and must stay: the
+    # hardened flags are what makes the interpreter ignore them.
+    env = restricted_child_env(
+        {
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "PYTHONPATH": str(tmp_path / "does-not-exist"),
+            "PYTHONHOME": str(tmp_path / "does-not-exist"),
+            "PYTHONUSERBASE": str(tmp_path / "does-not-exist"),
+        },
+        path=os.path.dirname(sys.executable),
+    )
     result = subprocess.run(
         [
             sys.executable,

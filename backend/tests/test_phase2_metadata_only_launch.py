@@ -33,6 +33,7 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+from child_env_support import restricted_child_env
 from stage4_support import NOW  # import parity with sibling suites
 
 from aether.channel.app_storage import (
@@ -254,15 +255,7 @@ class MetadataOnlyProcess:
     """A real backend child launched under the metadata-only contract."""
 
     def __init__(self, database: Path, *, extra_env: dict[str, str] | None = None) -> None:
-        env = {
-            "PATH": os.path.dirname(PYTHON),
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
-            "AETHER_METADATA_ONLY_LAUNCH": "1",
-            "AETHER_APP_DB": str(database),
-        }
-        if extra_env:
-            env.update(extra_env)
+        env = _metadata_only_env(str(database), extra_env or {})
         self.process = subprocess.Popen(
             [PYTHON, "-P", "-I", "-B", "-u", "-m", "aether.channel.service"],
             cwd=BACKEND_ROOT,
@@ -418,15 +411,14 @@ def test_allowed_observation_kinds_still_work(process: MetadataOnlyProcess) -> N
 def test_fixture_variables_cannot_be_smuggled_in(isolated_db: Path) -> None:
     """A launch inheriting fixture configuration must refuse to start at all."""
 
-    env = {
-        "PATH": os.path.dirname(PYTHON),
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-        "AETHER_METADATA_ONLY_LAUNCH": "1",
-        "AETHER_APP_DB": str(isolated_db),
-        "AETHER_ACCEPTANCE_MODE": "fixture",
-        "AETHER_FIXTURE_DB": str(isolated_db.parent / "fixture.sqlite3"),
-    }
+    # Deliberate conflict: the launch must refuse this configuration outright.
+    env = _metadata_only_env(
+        str(isolated_db),
+        {
+            "AETHER_ACCEPTANCE_MODE": "fixture",
+            "AETHER_FIXTURE_DB": str(isolated_db.parent / "fixture.sqlite3"),
+        },
+    )
     # A valid bootstrap is required to reach the launch-contract check at all:
     # reading the bootstrap happens first, so empty stdin would exit 2 for an
     # unrelated reason and the test would "pass" by accident.
@@ -912,13 +904,7 @@ def test_an_inherited_recovery_database_cannot_produce_a_success_hello(
     assert fresh is False, "the file probe must see the planted intent"
     assert detail.startswith("inherited_mutation_intents:"), detail
 
-    env = {
-        "PATH": os.path.dirname(PYTHON),
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-        "AETHER_METADATA_ONLY_LAUNCH": "1",
-        "AETHER_APP_DB": str(database),
-    }
+    env = _metadata_only_env(str(database))
     process = subprocess.Popen(
         [PYTHON, "-P", "-I", "-B", "-u", "-m", "aether.channel.service"],
         cwd=BACKEND_ROOT,
@@ -1106,13 +1092,7 @@ def test_an_inherited_consumed_authority_cannot_produce_a_success_hello(
     finally:
         inherited_connection.close()
 
-    env = {
-        "PATH": os.path.dirname(PYTHON),
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-        "AETHER_METADATA_ONLY_LAUNCH": "1",
-        "AETHER_APP_DB": str(database),
-    }
+    env = _metadata_only_env(str(database))
     process = subprocess.Popen(
         [PYTHON, "-P", "-I", "-B", "-u", "-m", "aether.channel.service"],
         cwd=BACKEND_ROOT,
@@ -1229,13 +1209,7 @@ def test_a_used_campaign_cannot_produce_a_success_hello(tmp_path: Path) -> None:
     database = storage / "app.sqlite3"
     SQLiteTaskStore(database).close()
 
-    env = {
-        "PATH": os.path.dirname(PYTHON),
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-        "AETHER_METADATA_ONLY_LAUNCH": "1",
-        "AETHER_APP_DB": str(database),
-    }
+    env = _metadata_only_env(str(database))
     process = subprocess.Popen(
         [PYTHON, "-P", "-I", "-B", "-u", "-m", "aether.channel.service"],
         cwd=BACKEND_ROOT,
@@ -1338,14 +1312,34 @@ def _run_child(env: dict[str, str]) -> tuple[int, bytes, bytes]:
     return code, raw, stderr_tail
 
 
+def _metadata_only_env(
+    database: str, extra: dict[str, str] | None = None
+) -> dict[str, str]:
+    """A restricted metadata-only child environment, correct on every platform.
+
+    The isolation is deliberate and is preserved: this replaces the environment
+    rather than inheriting it, so no ambient ``AETHER_*`` variable, credential,
+    application database path or model opt-in can leak in. What it adds is only
+    what Windows needs to import ``asyncio`` at all -- without ``SYSTEMROOT`` the
+    child dies at import with WinError 10106 and the test would report a
+    bootstrap failure as though it were an application refusal
+    (python/cpython#118234).
+    """
+
+    return restricted_child_env(
+        {
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "AETHER_METADATA_ONLY_LAUNCH": "1",
+            "AETHER_APP_DB": database,
+            **(extra or {}),
+        },
+        path=os.path.dirname(PYTHON),
+    )
+
+
 def _campaign_env(database: Path) -> dict[str, str]:
-    return {
-        "PATH": os.path.dirname(PYTHON),
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-        "AETHER_METADATA_ONLY_LAUNCH": "1",
-        "AETHER_APP_DB": str(database),
-    }
+    return _metadata_only_env(str(database))
 
 
 def test_a_missing_store_is_refused_when_the_store_constructor_fails(
@@ -1495,6 +1489,11 @@ def test_the_service_refuses_a_store_returning_none_on_every_platform(
         "the service advertised readiness although its store could not open"
     )
     assert b"campaign_storage_unavailable" in raw, raw[:400]
+    # A child that never imported asyncio never writes the refusal frame either,
+    # so this is implied; asserted explicitly because the import-death failure
+    # (WinError 10106) produced exit 1 with an empty stdout and was easy to
+    # misread as "the application refused".
+    assert raw, "the child produced no frames at all; it did not reach the service"
 
 
 def test_a_missing_store_is_refused_when_the_directory_denies_writes(
@@ -1582,7 +1581,10 @@ def test_a_missing_store_is_refused_when_the_directory_denies_writes(
             (storage / "restoration-canary").write_bytes(b"x")
 
     assert code == 4, (
-        f"a campaign whose store cannot be created must exit 4, got {code}; stderr="
+        f"a campaign whose store cannot be created must exit 4, got {code}; the "
+        "child must reach the application's refusal logic, so an exit of 1 with "
+        "an import error means the harness failed to start it, not that the "
+        "application refused. stderr="
         f"{stderr_tail.decode('utf-8', 'replace')[-600:]!r}"
     )
     assert b"channel.hello" not in raw, (

@@ -369,6 +369,54 @@ about any later commit. The 60-test Windows pass remains attributed exclusively
 to `b992c83`, and no Windows result is claimed for the successor corrections.
 No application was launched and no native campaign ran.
 
+### 2.11 Windows focused verification of `2a4246f` — one failure, diagnosed
+
+| Field | Value |
+| --- | --- |
+| Candidate | `2a4246fc0636038902d7dd257297de482b508d43` |
+| Timestamp (UTC) | `2026-12-05T11:51:44.498685+00:00` |
+| Interpreter | CPython 3.12.10, AMD64 64-bit |
+| PowerShell syntax | **10/10 passed** |
+| Fixture-tree byte integrity | **11/11 passed** |
+| Dependency compatibility | 45 packages compatible; inventory unchanged |
+| `HatchlingAvailable` | false |
+| Ruff | passed |
+| mypy | 163 source files, no issues |
+| Focused pytest | **21 collected, 20 passed, 1 failed, 0 skipped**, 2.86 s |
+| `FullBackendSuiteExecuted` | false |
+| `CandidateClean` / `LocksUnchanged` / `OriginalCheckoutPreserved` | true / true / true |
+| `ApplicationLaunched` / `NativeCampaignExecuted` | false / false |
+
+Evidence:
+`D:\AETHER-WP03-Build-3156b81daaa2487692881589339788bf\backend-final-e80fbc8d26d94a9f9dd36af14ded8941`
+
+The 18 coding/fixture regressions passed, and **both portable missing-store
+regressions passed**. The single failure was
+`test_a_missing_store_is_refused_when_the_directory_denies_writes`.
+
+**The failure was in the test harness, not the application.** The denial test
+reached its final exit-code assertion, so its denial canary, unused-storage
+check, genuine `None` return, ACL removal and restoration write canary all
+completed without raising. The child then returned **exit 1 instead of exit 4**,
+with this traceback:
+
+```
+service.py:49 imports asyncio
+asyncio.windows_events imports _overlapped
+OSError: [WinError 10106] The requested service provider could not be loaded or initialized
+```
+
+The child never reached the application's startup refusal logic. `_campaign_env`
+replaced the subprocess environment with `PATH`, `LANG`, `LC_ALL` and the two
+campaign variables, and **omitted `SYSTEMROOT`**. Per python/cpython#118234 a
+replacement environment on Windows must supply it; the real desktop launcher
+already does, at `apps/desktop/electron/launch-spec.ts:147-156`, together with
+`WINDIR` and a `System32` PATH entry.
+
+**This is important to read correctly:** the test did not "fail to refuse". The
+application was never asked. Treating exit 1 as a storage refusal would have
+been the actual defect, which is why the assertion now distinguishes the two.
+
 ---
 
 ## 3. Which candidates are covered
