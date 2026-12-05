@@ -1433,6 +1433,70 @@ def _prove_directory_denied(directory: Path) -> None:
     )
 
 
+def test_the_service_refuses_a_store_returning_none_on_every_platform(
+    tmp_path: Path,
+) -> None:
+    """The service, not just the store, must refuse a None return.
+
+    The constructor-failure test above proves `open_application_store` returns
+    None. It does not prove the *service* reacts to that None: if the explicit
+    guard in `main` were deleted, the store would still return None and that
+    test would still pass. The child-process denial test does cover the
+    response, but it may skip where no denial mechanism exists, so on such a
+    platform nothing would catch the guard's removal.
+
+    This closes that gap portably by calling `service.main()` in this process
+    with its declared `env_override` parameter -- the same seam
+    `aether.channel.controlled_service` already uses -- so the failure is
+    injected at the construction boundary while the real `main` still runs its
+    real refusal path. No production hook is added and no production function
+    is replaced.
+
+    The stdin/stdout swap is process-local: `main` reads its bootstrap from
+    `sys.stdin.buffer` and writes frames to `sys.stdout.buffer`, and both are
+    restored in `finally`.
+    """
+
+    import io
+
+    from aether.channel import app_storage, service
+
+    root = tmp_path / "AETHER-Phase2-MetadataOnly-service-none"
+    storage = root / "storage"
+    storage.mkdir(parents=True, mode=0o700)
+    storage.chmod(0o700)
+    database = storage / "app.sqlite3"
+
+    class _Refuses:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            raise OSError("injected construction failure")
+
+    key = secrets.token_bytes(32)
+    bootstrap = (
+        MAGIC + bytes.fromhex(secrets.token_hex(16)) + key + secrets.token_bytes(32) + bytes(32)
+    )
+
+    original_store = app_storage.SQLiteTaskStore
+    original_stdin, original_stdout = sys.stdin, sys.stdout
+    app_storage.SQLiteTaskStore = _Refuses  # type: ignore[assignment]
+    sys.stdin = io.TextIOWrapper(io.BytesIO(bootstrap))  # type: ignore[assignment]
+    sys.stdout = io.TextIOWrapper(io.BytesIO())  # type: ignore[assignment]
+    try:
+        code = service.main(env_override=_campaign_env(database))
+        sys.stdout.flush()
+        raw = sys.stdout.buffer.getvalue()  # type: ignore[attr-defined]
+    finally:
+        app_storage.SQLiteTaskStore = original_store  # type: ignore[assignment]
+        sys.stdin, sys.stdout = original_stdin, original_stdout
+
+    # Frames on this channel are length-prefixed canonical JSON.
+    assert code == 4, f"the service must exit 4 when the store is None, got {code}"
+    assert b"channel.hello" not in raw, (
+        "the service advertised readiness although its store could not open"
+    )
+    assert b"campaign_storage_unavailable" in raw, raw[:400]
+
+
 def test_a_missing_store_is_refused_when_the_directory_denies_writes(
     tmp_path: Path,
 ) -> None:
