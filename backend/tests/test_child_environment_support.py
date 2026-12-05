@@ -182,13 +182,21 @@ def test_relative_system_root_is_refused() -> None:
         windows_system_environment_for({"SYSTEMROOT": "Windows"})
 
 
-def test_implausible_system_root_is_refused() -> None:
-    """A path that is not a directory is rejected rather than passed through."""
+def test_implausible_system_root_is_refused(tmp_path: Path) -> None:
+    """An absolute path that does not exist is rejected, not passed through.
 
+    The path must be absolute *on the host running the test*. A hardcoded POSIX
+    path such as ``/definitely/not/a/real/directory`` is root-relative without a
+    drive on Windows, so it would be refused earlier with "is not absolute" and
+    this test could never exercise the directory check there. Deriving the path
+    from ``tmp_path`` keeps it absolute on every platform without creating it.
+    """
+
+    missing = tmp_path / "no-such-system-root"
+    assert missing.is_absolute()
+    assert not missing.exists()
     with pytest.raises(ChildEnvironmentError, match="is not a directory"):
-        windows_system_environment_for(
-            {"SYSTEMROOT": "/definitely/not/a/real/directory"}
-        )
+        windows_system_environment_for({"SYSTEMROOT": str(missing)})
 
 
 def _synthetic_system_root(base: Path) -> Path:
@@ -257,14 +265,18 @@ def test_every_replacement_environment_site_is_covered() -> None:
     )
 
 
-def test_the_metadata_only_env_keeps_its_isolation() -> None:
+def test_the_metadata_only_env_keeps_its_isolation(tmp_path: Path) -> None:
     """The campaign environment stays explicit, and still carries its canaries."""
 
     import test_phase2_metadata_only_launch as module
 
-    env = module._campaign_env(Path("/tmp/example/storage/app.sqlite3"))
+    # A platform-appropriate synthetic path: the helper stores str(database), so
+    # asserting against a hardcoded POSIX literal would compare a Windows path
+    # with a POSIX string and fail for a reason unrelated to isolation.
+    database = tmp_path / "storage" / "app.sqlite3"
+    env = module._campaign_env(database)
     assert env["AETHER_METADATA_ONLY_LAUNCH"] == "1"
-    assert env["AETHER_APP_DB"] == "/tmp/example/storage/app.sqlite3"
+    assert env["AETHER_APP_DB"] == str(database)
     assert env["LANG"] == "C.UTF-8"
     assert env["LC_ALL"] == "C.UTF-8"
     if os.name == "nt":

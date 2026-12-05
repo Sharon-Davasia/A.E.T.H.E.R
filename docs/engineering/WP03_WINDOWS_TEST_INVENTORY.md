@@ -5,14 +5,40 @@ worktree. This document describes **what the backend suite contains and what it
 needs**. It is not a result: no full Windows run is recorded here, and nothing
 below authorizes one.
 
-**Suite size at the current candidate: 1730 tests across 119 modules.**
-Reconciled exactly: **1721 passed + 9 skipped = 1730**.
+**Suite size at the current candidate: 1750 tests across 119 modules.**
+Reconciled exactly: **1738 passed + 12 skipped = 1750**.
 
-Two bytes-sets are involved. The candidate the owner verifies on Windows is
-`14c97bd`, where the suite is 1712 across the same 118 modules (1703 + 9). The
-published tree adds two tests and no modules; §1.2 records where they land. The
-Windows pytest result for `14c97bd` is a two-module focused coding regression
-(18 passed), not a full-suite run, and is not a count for the 1714 suite.
+Two bytes-sets are involved, and they differ by more than the number of tests.
+
+`14c97bd` is the first candidate the owner verified on Windows, where the suite
+is **1712 across 118 modules** (1703 + 9).
+
+The prepared tree is **1750 across 119 modules** — **+38 tests and +1 module**
+relative to `14c97bd`. The additions land in five places:
+
+| Module | `14c97bd` | This candidate | Delta |
+| --- | ---: | ---: | ---: |
+| `tests/test_phase2_metadata_only_launch.py` | 57 | 59 | +2 (portable missing-store regressions) |
+| `tests/test_child_environment_support.py` | — | 16 | +16 (new module: child environment helper) |
+| `tests/coding/test_runner_contract.py` | 6 | 9 | +3 (portable reconciliation, retained durable reconciliation, Windows refusal) |
+| `tests/coding/test_windows_appcontainer_candidate.py` | 16 | 18 | +2 (scratch-root refusal, structural guard) |
+| `tests/coding/test_git_inspection.py` | 5 | 20 | +15 (Windows filesystem-probed config: positive, negative, and case-folding coverage) |
+
+`tests/coding/test_bridge.py` stays at 17: the CRLF work changed those tests'
+content, not their number. `test_phase2b_stage3.py` and
+`test_phase2b_stage3_corrections.py` were refactored onto the shared helper
+without changing their counts.
+
+Earlier revisions of this paragraph said the published tree "adds two tests and
+no modules". That was true of `2a4246f`, which had only the portable
+missing-store regressions, and it went stale when the child-environment
+correction added a whole module. It is stated here as a table because an
+arithmetic phrase is what drifted.
+
+The Windows pytest results recorded for the candidates are **focused
+regressions, not full-suite runs**: 18 passed for `14c97bd` (two modules) and 1
+passed for `9da906a` (the native storage-denial node). Neither is a count for
+the 1750 suite, and no full Windows suite has completed.
 
 Counts are generated from the final candidate's own JUnit XML and collection
 output. They are not carried forward.
@@ -23,7 +49,8 @@ output. They are not carried forward.
 > recorded rather than quietly overwritten:
 >
 > - 1691 was a stale snapshot taken before the correction commits added their
->   own regressions. The suite grew, and is now 1712.
+>   own regressions. The suite has grown again since and is now 1750; 1712 is
+>   the count at `14c97bd` only.
 > - `fs_support.make_junction` runs `cmd /c mklink /J`, and
 >   `test_phase2b_stage3_corrections.py` runs `icacls.exe` to apply and then
 >   remove a deny ACE. Both are real operating-system subprocesses. The earlier
@@ -37,7 +64,7 @@ output. They are not carried forward.
 
 The reviewer asked for six categories, distinguished by **what each test
 actually executes**, not by what it mentions. Each test is assigned to exactly
-one category, so the six columns sum to the suite total: 1714.
+one category, so the six columns sum to the suite total: 1750.
 
 The earlier revision warned that modules overlap where a test both spawns a
 child and uses a junction, and that the counts therefore would not sum. That
@@ -47,18 +74,27 @@ sum exactly.
 
 | # | Category | Tests | Modules |
 | ---: | --- | ---: | ---: |
-| 1 | Pure synthetic, in-process | 1283 | 95 |
+| 1 | Pure synthetic, in-process | 1303 | 95 |
 | 2 | Real backend and other *Python* subprocesses | 219 | 8 |
 | 3 | Git, Node and OS utility subprocesses (`git`, `node`, `hatchling`) | 29 | 2 |
 | 4 | Real Windows ACL and junction operations on disposable fixtures | 122 | 7 |
 | 5 | Actual native desktop / window / hook operations | **0** | 0 |
 | 6 | Optional real-model, and AppContainer activation | 77 | 7 |
 
-### 1.1 Category 1 — pure synthetic (1283 across 95 modules)
+### 1.1 Category 1 — pure synthetic (1303 across 95 modules)
 
 In-process tests: storage, migrations, policy, planning, receipts, resource
 registry, script-content assertions, and the WP03 evidence documents. No child
 process, no Windows call, no filesystem operation outside `tmp_path`.
+
+This category includes `tests/test_child_environment_support.py`, which holds
+**16** test functions covering the shared child-environment helper: the
+allowlist property, PATH and extra-variable precedence, POSIX shape, Windows
+construction and separator handling, structural validation of a system root,
+and a per-line check that no module hand-builds a child environment. The helper
+itself is category 1 because it constructs a mapping; it does not spawn
+anything. An earlier commit message said 15, which was a miscount of the file it
+describes; the file has 16.
 
 ### 1.2 Category 2 — real Python subprocesses (219 across 8 modules)
 
@@ -199,6 +235,24 @@ different installation and the result describes neither.
 | `apps/vscode-extension/dist/src/evidenceContract.js` compiled | 1 skip; passes when built |
 | a packaged VSIX in the expected location | 1 skip |
 | real Windows host | 6 junction/ACL tests run instead of skipping; 1 POSIX test skips |
+
+**Reconciling the 9 skips actually observed on Linux.** The rows above describe
+what each prerequisite *would* cost, not a running total:
+
+| Cause | Skips observed |
+| --- | ---: |
+| model gate (`AETHER_RUN_MODEL_INTEGRATION` unset) | 1 |
+| interop contract not compiled | 1 |
+| packaged VSIX absent | 1 |
+| junction / ACL / access-denial (need a real Windows host) | 6 |
+| `hatchling` absent | **0** — it is installed in the verified environment |
+| **total** | **9** |
+
+`hatchling` is the row that makes naive addition disagree with observation: the
+table lists it as a potential skip, but with it installed the packaging test
+runs. The verified environment installs it deliberately, so the observed total
+is 9 rather than 10. Adding the table's rows as if they were additive yields 10;
+that is the arithmetic error this table exists to prevent.
 
 ### 2.2 Fixtures
 

@@ -468,6 +468,284 @@ directory of that shape satisfies them.
 The allowlist stays closed; the full ambient environment is still never
 inherited.
 
+### 2.14 Native storage-denial regression **PASSED** on `9da906a`
+
+The blocker recorded in §2.11 is **closed**, on candidate-scoped evidence.
+
+| Field | Value |
+| --- | --- |
+| Candidate | `9da906af951d94808e1d39edcdc64d82ab081f29` |
+| Interpreter | CPython 3.12.10, AMD64 64-bit |
+| Fixture integrity | **11/11 passed** |
+| Dependency compatibility | 45 packages compatible; inventory unchanged |
+| Ruff | passed |
+| mypy | 163 source files, no issues |
+| Native storage-denial regression | **1 passed**, 1.06 s |
+
+Passed node:
+`tests/test_phase2_metadata_only_launch.py::test_a_missing_store_is_refused_when_the_directory_denies_writes`
+
+Evidence:
+`D:\AETHER-WP03-Build-3156b81daaa2487692881589339788bf\backend-diagnostic-81c3cb2a3b04438baedf5105f7340a63`
+
+This is the test that failed on `2a4246f` with exit 1 instead of 4. It now
+passes, which means the real Windows permission denial, the child
+initialization, the storage refusal, the exit-code assertion, the absence of
+`channel.hello` and the ACL restoration assertion all held on the target host.
+The `icacls` branch is therefore **executed and verified on Windows** — the one
+piece of this work that Linux could never establish.
+
+**Scope.** One node. It is not a full-suite result. The full backend run was
+started and **interrupted by the owner**, so no completion or success is claimed
+for it (see §2.15).
+
+### 2.15 The interrupted full backend run — what is and is not known
+
+The owner interrupted the full backend diagnostic with Ctrl+C because the
+terminal showed no progress.
+
+**Absence of terminal output does not establish a hang.** The wrapper redirected
+output into `full-backend.log` rather than streaming it live, so a silent
+terminal is consistent with a healthy run whose stdout went to a file. No
+conclusion about the cause is drawn here, and none should be drawn from this
+document: the owner is inspecting the existing log and checking for remaining
+candidate-associated processes.
+
+Consequently:
+
+- **No full Windows suite has completed.**
+- There is no full-suite count, pass rate or duration for `9da906a`.
+- The Linux figures in this repository (1730 collected) describe Linux and are
+  not a substitute.
+
+Whatever the log shows is the next fact, and it belongs in this section when it
+arrives rather than being inferred in advance.
+
+### 2.16 Partial Windows suite on `9da906a` — 12 failures, not a complete run
+
+The owner recovered the log from the interrupted run. What it recorded:
+
+| Field | Value |
+| --- | --- |
+| Candidate | `9da906af951d94808e1d39edcdc64d82ab081f29` |
+| Outcomes recorded | **1402** (1361 passed, 12 failed, 29 skipped) |
+| Warnings | 3 |
+| Duration before interruption | 245.51 s |
+| Termination | `KeyboardInterrupt` |
+| Suite complete | **No** |
+| Candidate HEAD / worktree | correct / clean |
+| Residual candidate processes | none found |
+
+The collection is confirmed at **1730**, so the gap is now exact:
+
+| Quantity | Value |
+| --- | ---: |
+| Collection | 1730 |
+| Completed outcomes (1361 + 12 + 29) | **1402** |
+| JUnit testcase records | **1403** |
+| Without a completed outcome | **328** |
+| Without a JUnit record | **327** |
+
+The one-record difference is the **interrupted** record, which is not a completed
+outcome and is never counted as a pass. Nothing here establishes that the
+remaining 328 would pass, fail or skip, and nothing here is a full-suite result.
+The native storage-denial regression remains separately verified at 1 passed
+(§2.14).
+
+The 12 failures fall into four groups, each with a *source-level* explanation.
+Only the two child-environment failures are confirmed by traceback; the rest are
+**source findings still requiring traceback confirmation**, and are recorded as
+such rather than as diagnosed defects.
+
+| Group | Nodes | Traceback | Correction |
+| --- | ---: | --- | --- |
+| Child environment | 2 | confirmed | **implemented** (§2.20) |
+| Mocked AppContainer harness | 6 | confirmed — all six report `scratch_root_outside_private_app_data` | **implemented** (§2.20) |
+| Runner receipt store | 1 | confirmed — `runner_receipt_store_windows_acl_unverified` | **implemented** (§2.20) |
+| Unavailable runner | 1 | confirmed — argument validation rejects a non-absolute path | **implemented** (§2.20) |
+| Git inspection | 2 | confirmed — `repository_configuration_unsupported` | **implemented** (§2.19): narrow, value-validated allowlist |
+
+**Why these passed on Linux and failed on Windows.** Every mechanism above is
+behind an `os.name == "nt"` branch, so a POSIX run never executes it:
+
+- The AppContainer scratch-root comparison only runs on Windows. On Linux
+  `tmp_path / "scratch"` is accepted, so all six tests pass there. Two of the
+  six construct the harness directly and four go through the shared `_candidate`
+  helper, so **one** line explains all six rather than six independent defects.
+- The receipt store raises **unconditionally** on Windows. The adjacent test
+  `test_runner_receipt_store_is_append_only_and_durable` already skips for
+  exactly this reason; the reconciliation test does not.
+- `TestRunArguments.require_absolute_executable` accepts a path if it is
+  absolute in POSIX *or* Windows form. On Windows the literal
+  `/does/not/execute/python` is neither — root-relative without a drive — so
+  construction raises before the `UNAVAILABLE` assertion is reached.
+
+All twelve are now corrected. Eleven are test-side; the twelfth is the only
+production behaviour change in this candidate — a narrow, value-validated
+widening of the local-config allowlist for two filesystem-probed keys (§2.19).
+
+### 2.17 What will not be done to reduce the Windows skip count
+
+The run recorded **29 skips**, against 9 on Linux. The difference is expected:
+six junction/ACL tests run instead of skipping, and Windows adds skips the POSIX
+host never sees. The 29 will be reviewed individually against the log.
+
+None of the following is authorized to reduce that count, and each would change
+the meaning of the result rather than improve it:
+
+- enabling Developer Mode or elevating privileges;
+- installing `hatchling` on the Windows host purely to un-skip one test;
+- enabling `AETHER_RUN_MODEL_INTEGRATION` or any real-model inference;
+- altering Windows security settings, ACLs or policy;
+- relaxing the scratch-root restriction, the receipt-store refusal, or the
+  executable-provenance checks.
+
+A skip that records a genuinely unavailable capability is a correct result. The
+`requirement` per the standing rules is honesty about what was not exercised,
+not a smaller number.
+
+### 2.20 The ten confirmed corrections
+
+Each correction removes a **POSIX assumption from a test**, and none changes
+production behaviour. The policies being tested stay exactly as strict as they
+were; what changes is that the tests can now reach them on Windows.
+
+| Correction | Principle applied |
+| --- | --- |
+| Child environment (2) | Paths derived from `tmp_path` must be absolute on the host, not spelled with a leading slash |
+| Unavailable runner (1) | `executable_path` is derived from `tmp_path`; `UNAVAILABLE`, `executed=False` and `strong_isolation_unavailable` are unchanged, and nothing is launched |
+| Receipt reconciliation (1) | The contract is exercised through the synthetic `Receipts` store that the module already defines |
+| AppContainer (6) | A disposable synthetic `LOCALAPPDATA` with the canonical `AETHER/coding-runner-candidate` child |
+
+**Three points where the fix could quietly have become a weakening, and did not:**
+
+1. *The receipt store.* It would have been simplest to delete the Windows refusal
+   in `runner.py:317`, and that is exactly what must not happen: the standalone
+   store's ACL posture is unverified on Windows, so it refuses to exist. Instead
+   the reconciliation contract is tested through the `ReceiptStore` protocol,
+   the durable SQLite reconciliation is **retained** on platforms that permit it,
+   and a new test asserts the Windows refusal — the boundary is now covered
+   rather than merely encountered.
+
+2. *The AppContainer scratch root.* Pointing the fixtures at the canonical layout
+   makes six tests pass, but by itself would also stop the suite from noticing if
+   the restriction vanished. Two safeguards were added: a negative test that
+   asserts a non-canonical root is refused (Windows-only), and a structural test
+   that runs on every host and fails if the comparison or its refusal code is
+   removed or short-circuited. Both were verified against mutants — forcing
+   `if False and ...` and deleting the block each fail the structural test.
+
+3. *The unavailable runner.* The path stays a path that does not exist, so the
+   assertion still proves that execution is refused rather than attempted.
+
+**Counts.** Twenty tests are added across four modules — three in
+`test_runner_contract.py`, two in `test_windows_appcontainer_candidate.py`, and
+fifteen in `test_git_inspection.py` for the Windows configuration work. With the
+two child-environment corrections (which changed no test count), the suite moves
+from 1730 to **1750 collected**. On Linux that measures **1738 passed + 12
+skipped**.
+
+**No Windows skip count is predicted here.** The two new Windows-only regressions
+are *intended to run* on Windows, not to skip, and the earlier figure of 29 came
+from an **incomplete** suite, so it is not a baseline to add to. The next
+completed Windows run must be measured and its skip reasons reviewed
+individually.
+
+The miscount is worth recording rather than quietly fixing: this section first
+said "four tests ... 1736 collected" and the measured collection said 1735.
+Arithmetic was asserted before it was measured. Every count above is now stated
+as measured.
+
+### 2.18 Phase 3 foreground node: what the source shows, and what it does not
+
+The interrupted record was
+`tests/test_phase3_project_context_handoff.py::test_real_foreground_event_path_via_fake_platform`.
+**No conclusion is drawn about why that run stopped there.** A `KeyboardInterrupt`
+records where the interrupt landed, not what the test was doing, and a thread
+stack is required to say more. What can be said without speculation:
+
+- The test is **not** platform-gated. It runs on Linux, where it takes **0.31 s**.
+- It uses the fake seams, and `build_native_platform` honours `seams` when
+  supplied, so Windows does not silently substitute real providers here.
+- The fake message pump polls every 10 ms, so `stop()` is not expected to block.
+- Its capture loop is bounded at 10 s, and `finally: assert comp.shutdown() is True`
+  means a failure to confirm shutdown surfaces as an **assertion**, not a hang.
+
+One structural observation, offered as a hypothesis rather than a finding:
+`shutdown()` reports `confirmed = False` when `observer_service.running` is still
+true, and the assertion lives in `finally`. A shutdown whose confirmation failed
+would therefore be reported at teardown as an assertion failure — a shape that
+can look like a stall if the surrounding output is buffered. Whether that is what
+happened here is unknown, and stays unknown until the watchdog diagnostic runs.
+
+**No change is proposed for this node.** The test is not disabled, no timeout is
+extended, and no observer or shutdown guarantee is weakened.
+
+### 2.19 Git inspection: a real compatibility limitation, now fixed narrowly
+
+Both failures raise `repository_configuration_unsupported` from the local-config
+preflight, and the second never reaches its `.gitattributes` assertion. The owner
+recovered the keys from both preserved synthetic repositories:
+
+```
+core.repositoryformatversion
+core.filemode    = false
+core.bare
+core.logallrefupdates
+core.symlinks    = false
+core.ignorecase  = true
+```
+
+`core.symlinks` and `core.ignorecase` were absent from the allowlist. These are
+**filesystem-probed settings**: Git detects them during `git init` and records
+them, and its documentation describes them as automatic detection results rather
+than user intent. So this was not a malformed fixture — AETHER genuinely refused
+to inspect **ordinary repositories initialised on Windows**. Recording that as a
+fixture bug would have made the suite green while the capability stayed broken.
+
+**The correction** accepts exactly these two keys, each only with the value Git
+writes for a filesystem that has those semantics:
+
+| key | accepted value | refused |
+| --- | --- | --- |
+| `core.symlinks` | `false` | `true`, `1`, `yes`, `maybe`, ... |
+| `core.ignorecase` | `true` | `false`, `0`, `no`, `TRUE-ish`, ... |
+
+Adding the names to the allowlist with any value would have been an unrestricted
+allowlist; these keys describe filesystem semantics, so a mismatched value means
+Git acting on semantics that do not hold. Everything else — other keys, other
+sections, includes, executable helpers, attributes, alternates, submodules,
+symlinks, reparse points — stays fail-closed.
+
+**Case-insensitive comparison.** Three Git metadata names were compared
+case-sensitively (`.git`, `.gitmodules`, `.gitattributes`). On the
+case-insensitive filesystem that `core.ignorecase = true` describes, those are
+the same files as their lowercase spellings, so a refusal could be evaded by
+capitalization. The comparison is now folded; every branch still refuses, so this
+widens *detection*, never acceptance. Protected-file secret filtering already
+folded and is unchanged.
+
+**Scope of the claim.** This makes supported *plain* repositories inspectable
+regardless of which filesystem initialised them. It is not a claim of arbitrary
+Git repository support.
+
+### 2.22 Foreground node: passes on Windows
+
+The node the interrupt landed on was re-run on Windows with a diagnostic:
+
+| Field | Value |
+| --- | --- |
+| Node | `tests/test_phase3_project_context_handoff.py::test_real_foreground_event_path_via_fake_platform` |
+| Result | **1 collected, 1 passed**, 0.98 s, exit code 0 |
+| Candidate HEAD | preserved; worktree clean |
+| Standalone blocking condition | none reproduced |
+
+This is **fake-platform test evidence**, not native Phase 3 acceptance. No
+production observer, synchronization, privacy-gate or shutdown logic was changed
+on the strength of the earlier interruption. A suite-order interaction is not
+excluded, so the next full Windows run streams live output and retains thread
+stacks.
+
 ---
 
 ## 3. Which candidates are covered
@@ -482,6 +760,9 @@ Each result belongs to the bytes that were parsed, and to nothing else.
 | `b992c83` (CP17) | 5.1.26100.9818 | **10** | 0 | false | **parsed** |
 | `2127842` (correction) | - | 10 | - | - | **NOT PARSED ON WINDOWS** |
 | `14c97bd` | 5.1 (pytest only) | - | 0 | false | **focused coding regression passed** (§2.10) |
+| `2a4246f` | - | - | 1 | false | **focused: 20/21**, one harness failure diagnosed (§2.11) |
+| `9da906a` | - | - | 0 | false | **native storage-denial regression passed** (§2.14) |
+| `9da906a` | - | - | 0 | false | **foreground node passed, fake platform** (§2.22) |
 
 **Backend pytest results, kept separate from syntax parsing.** These are
 different things and are not interchangeable:
@@ -490,10 +771,18 @@ different things and are not interchangeable:
 | --- | --- | --- | --- |
 | `b992c83` | focused | 60 passed | not full |
 | `14c97bd` | `coding/test_bridge`, `coding/test_fixtures` | **18 passed, 0 failed, 0 skipped** | not full |
+| `2a4246f` | focused | **20 passed, 1 failed** | not full |
+| `9da906a` | `test_phase2_metadata_only_launch` denial node | **1 passed** | not full |
 
-The 60-test pass belongs to `b992c83` only. The 18-test pass belongs to
-`14c97bd` only. Neither is a full-backend-suite result, and neither carries to
-any successor commit.
+Each belongs to exactly one candidate. The 60-test pass belongs to `b992c83`,
+the 18-test pass to `14c97bd`, the 20-of-21 to `2a4246f`, and the single denial
+node to `9da906a`. **None is a full-backend-suite result and none carries to a
+successor commit.** The failure at `2a4246f` is **not** retroactively marked as
+passed; it is superseded by a later candidate's separate result, which is a
+different statement.
+
+**No full Windows suite has completed.** One was started on `9da906a` and
+interrupted; see §2.15.
 
 The unpublished correction `2127842` adds `Test-CandidateVerification.ps1`
 changes and one new refusal path. Its scripts have **not** been parsed on

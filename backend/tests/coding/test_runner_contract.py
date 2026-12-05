@@ -270,7 +270,56 @@ def test_runner_receipt_store_refuses_insecure_parent_permissions(tmp_path: Path
         SQLiteRunnerReceiptStore(parent / "runner.sqlite3")
 
 
-def test_restart_reconciliation_marks_nonterminal_runs_uncertain(tmp_path: Path) -> None:
+def test_restart_reconciliation_marks_nonterminal_runs_uncertain() -> None:
+    # The reconciliation contract is a property of the coordinator acting on a
+    # ``ReceiptStore``, not of any one storage engine. Exercising it through the
+    # synthetic store keeps the assertion portable: the durable SQLite backend
+    # is deliberately unavailable on Windows (see the refusal test below), and
+    # using it here would have tested the platform gate rather than restart
+    # reconciliation. Durable reconciliation is still covered on the platforms
+    # where that store is permitted, by the append-only test that follows.
+    store = Receipts()
+    run_id = uuid4()
+    store.append_lifecycle(run_id, RunState.CREATED, "created", datetime.now(UTC))
+    store.append_lifecycle(run_id, RunState.RUNNING, "running", datetime.now(UTC))
+    coordinator = RunnerCoordinator(provider=None, receipts=store)
+
+    assert coordinator.reconcile_abandoned() == ((run_id, RunState.RUNNING),)
+    assert store.unresolved_runs() == ((run_id, RunState.CLEANUP_UNCERTAIN),)
+
+
+def test_restart_reconciliation_is_idempotent_for_already_uncertain_runs() -> None:
+    store = Receipts()
+    run_id = uuid4()
+    store.append_lifecycle(run_id, RunState.RUNNING, "running", datetime.now(UTC))
+    coordinator = RunnerCoordinator(provider=None, receipts=store)
+    before = list(store.lifecycle)
+
+    assert coordinator.reconcile_abandoned() == ((run_id, RunState.RUNNING),)
+    after_first = list(store.lifecycle)
+    assert store.unresolved_runs() == ((run_id, RunState.CLEANUP_UNCERTAIN),)
+    # The first reconciliation must have appended exactly one transition, and it
+    # must be the CLEANUP_UNCERTAIN one -- not a rewrite of the original state.
+    assert len(after_first) == len(before) + 1
+    assert after_first[:-1] == before
+    assert after_first[-1] == (run_id, RunState.CLEANUP_UNCERTAIN)
+
+    # A second restart over an already-uncertain run must append *nothing*. A
+    # state-only assertion cannot see a redundant transition, because the final
+    # state is identical either way; the append count is what proves idempotence.
+    assert coordinator.reconcile_abandoned() == (
+        (run_id, RunState.CLEANUP_UNCERTAIN),
+    )
+    assert store.lifecycle == after_first, "reconciliation appended a duplicate transition"
+    assert len(store.lifecycle) == len(before) + 1
+    assert store.unresolved_runs() == ((run_id, RunState.CLEANUP_UNCERTAIN),)
+
+
+def test_durable_sqlite_reconciliation_marks_nonterminal_runs_uncertain(
+    tmp_path: Path,
+) -> None:
+    if os.name == "nt":
+        pytest.skip("standalone runner receipt storage is deliberately disabled on Windows")
     store = SQLiteRunnerReceiptStore(tmp_path / "private" / "runner.sqlite3")
     run_id = uuid4()
     store.append_lifecycle(run_id, RunState.CREATED, "created", datetime.now(UTC))
@@ -279,6 +328,17 @@ def test_restart_reconciliation_marks_nonterminal_runs_uncertain(tmp_path: Path)
 
     assert coordinator.reconcile_abandoned() == ((run_id, RunState.RUNNING),)
     assert store.unresolved_runs() == ((run_id, RunState.CLEANUP_UNCERTAIN),)
+
+
+def test_standalone_receipt_store_refuses_to_open_on_windows(tmp_path: Path) -> None:
+    if os.name != "nt":
+        pytest.skip("Windows-only refusal: the ACL posture is unverified elsewhere")
+    # This refusal is the security boundary, not an inconvenience to route
+    # around. It is asserted, never bypassed: an unverified ACL posture on the
+    # standalone store would let runner receipts be read or rewritten by other
+    # principals, so the store must decline to exist at all.
+    with pytest.raises(RunnerError, match="runner_receipt_store_windows_acl_unverified"):
+        SQLiteRunnerReceiptStore(tmp_path / "private" / "runner.sqlite3")
 
 
 def test_runner_receipt_store_is_append_only_and_durable(tmp_path: Path) -> None:

@@ -376,6 +376,22 @@ class RepositoryInspector:
             "user.name",
             "user.email",
         }
+        # Filesystem-probed settings written by ``git init`` on platforms whose
+        # filesystem has different semantics from the ones Git was built to
+        # assume. Git detects these and records them; they are inert facts about
+        # the local filesystem, not instructions, so a plain repository that was
+        # initialised on Windows is still a plain repository.
+        #
+        # They are accepted only with the exact values Git itself writes for
+        # such a filesystem, and only as the *safe* value. Accepting the setting
+        # by name with any value would be an unrestricted allowlist: these keys
+        # describe filesystem semantics, so a mismatched value would mean Git
+        # acting on semantics that do not hold. Nothing here lets a repository
+        # select a helper, and every other key stays fail-closed.
+        filesystem_probed_safe_values = {
+            "core.symlinks": "false",
+            "core.ignorecase": "true",
+        }
         section = ""
         for line in lines:
             stripped = line.strip()
@@ -402,11 +418,19 @@ class RepositoryInspector:
                 )
             key = f"{section}.{match.group(1).casefold()}"
             value = match.group(2) or "true"
-            if key not in allowed or len(value) > 1_024 or "\\n" in value or "\\r" in value:
-                raise EvidenceError(
-                    "repository_configuration_unsupported",
-                    "local Git config may not select executable helpers",
-                )
+            bounded = len(value) <= 1_024 and "\\n" not in value and "\\r" not in value
+            if key in allowed and bounded:
+                continue
+            # The only keys accepted outside ``allowed`` are the filesystem-probed
+            # pair above, and only with their exact safe value. Everything else --
+            # including an accepted key carrying a control character or an
+            # over-long value -- stays fail-closed.
+            if bounded and filesystem_probed_safe_values.get(key) == value.strip().casefold():
+                continue
+            raise EvidenceError(
+                "repository_configuration_unsupported",
+                "local Git config may not select executable helpers",
+            )
         forbidden_metadata = [
             git_metadata / "config.worktree",
             git_metadata / "commondir",
@@ -433,14 +457,24 @@ class RepositoryInspector:
                     continue
                 for name in (*directories, *files):
                     candidate = current_path / name
-                    if name == ".git":
+                    # Git metadata names are matched case-insensitively. On a
+                    # case-insensitive filesystem -- which is exactly the case a
+                    # repository signals with ``core.ignorecase = true`` --
+                    # ".GITMODULES" and ".gitmodules" are the same file, and
+                    # comparing case-sensitively would let a differently-cased
+                    # submodule declaration or nested repository slip past the
+                    # refusals below. Every branch here still refuses; only the
+                    # comparison is casefolded, so this can widen detection but
+                    # never acceptance.
+                    folded = name.casefold()
+                    if folded == ".git":
                         if current_path == repo and candidate == git_metadata:
                             continue
                         raise EvidenceError(
                             "repository_layout_unsupported",
                             "nested repositories and submodule worktrees are unsupported",
                         )
-                    if name == ".gitmodules":
+                    if folded == ".gitmodules":
                         raise EvidenceError(
                             "repository_layout_unsupported",
                             "submodule declarations are unsupported",
@@ -451,7 +485,7 @@ class RepositoryInspector:
                             "repository_entry_limit",
                             "repository metadata preflight exceeded its bound",
                         )
-                    if name == ".gitattributes":
+                    if folded == ".gitattributes":
                         raise EvidenceError(
                             "repository_attributes_unsupported",
                             "repository attributes may invoke filters or text conversion",
@@ -469,7 +503,7 @@ class RepositoryInspector:
                             "reparse points in the selected checkout are unsupported",
                         ) from exc
                 if current_path == repo:
-                    directories[:] = [name for name in directories if name != ".git"]
+                    directories[:] = [name for name in directories if name.casefold() != ".git"]
         except OSError as exc:
             raise EvidenceError(
                 "repository_preflight_failed", "repository structure could not be verified"

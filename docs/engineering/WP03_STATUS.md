@@ -34,19 +34,47 @@ current state.
 
 Two bytes-sets are involved and they must not be mixed.
 
-The Windows candidate the owner verified is `14c97bd`; on those bytes the
-backend suite collects 1712. The published tree adds the portable missing-store
-regressions, the coherent CRLF metadata and the child-environment helper,
-and collects 1730.
+Three candidates carry Windows results, and they must not be mixed:
+
+| Candidate | Windows result | Scope |
+| --- | --- | --- |
+| `14c97bd` | 18 passed, 0 failed | two-module focused coding regression |
+| `2a4246f` | 20 passed, 1 failed | focused; the failure was a harness defect |
+| `9da906a` | **1 passed** | the native storage-denial regression, now passing |
+
+At `14c97bd` the backend suite collects 1712; this candidate collects 1750.
 
 Every check in the table below was run on the **published tree** on Linux with
-CPython 3.11.2, where the suite reports **1721 passed, 9 skipped**. The owner's
-Windows 18-test coding regression belongs to `14c97bd` and does **not** carry to
-these corrections.
+CPython 3.11.2, where the suite reports **1738 passed, 12 skipped**. The Windows
+results above are focused regressions: none is a full-suite run, none carries to
+a different candidate, and the `2a4246f` failure is not retroactively marked as
+passed — it is superseded by a separate result on later bytes.
+
+**No full Windows suite has completed.** One was started on `9da906a` and
+interrupted by the owner. The recovered log records **1402 outcomes** (1361
+passed, 12 failed, 29 skipped) before the `KeyboardInterrupt`, against an
+expected collection of 1730 — so 328 outcomes are unknown, and no completion or
+success is claimed.
+
+The 12 failures are recorded in §2.16 of the evidence document. All twelve now
+have confirmed tracebacks. **Ten are corrected** in this tree — child environment
+(2), mocked AppContainer harness (6), the unavailable-runner argument validation
+(1) and the receipt reconciliation (1), each fixing a POSIX assumption in a test
+without changing production behaviour. **All twelve are now resolved.** The last two -- both git
+inspection nodes -- were a genuine Windows repository compatibility limitation,
+not a malformed fixture: `git init` on Windows records `core.symlinks = false`
+and `core.ignorecase = true`, which the allowlist rejected. Production now
+accepts exactly those two keys with exactly those values (§2.21). This is the
+only production behaviour change in this candidate.
+
+The Phase 3 node that the interrupt landed on **passes on Windows**: 1 collected,
+1 passed, 0.98 s, exit code 0 (§2.22). That is fake-platform test evidence, not
+native Phase 3 acceptance, and no observer, synchronization, privacy or shutdown
+logic was changed.
 
 | Check | Result (corrected tree) |
 | --- | --- |
-| Backend pytest (`tests/`) | **1721 passed, 9 skipped** (1730 collected) |
+| Backend pytest (`tests/`) | **1738 passed, 12 skipped** (1750 collected) |
 | Ruff (`aether`, `tests`) | **All checks passed** |
 | mypy (`aether`) | **no issues found, 166 source files** |
 | Desktop tests | **194 tests, 193 pass, 1 skip** |

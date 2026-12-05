@@ -7,6 +7,8 @@ They do not exercise any Windows security API or establish isolation.
 from __future__ import annotations
 
 import hashlib
+import inspect
+import os
 from pathlib import Path
 
 import pytest
@@ -82,8 +84,36 @@ def _runtime_manifest(runtime: Path) -> TrustedRuntimeManifest:
     return TrustedRuntimeManifest("a" * 64, "python.exe", tuple(entries))
 
 
+def _private_scratch_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Return the scratch root the production harness will accept here.
+
+    On Windows the harness refuses any scratch root outside the canonical
+    ``<LOCALAPPDATA>\\AETHER\\coding-runner-candidate`` layout, and that refusal
+    is a deliberate containment boundary: candidate scratch data must never be
+    created in a shared or caller-chosen location. The fixture therefore
+    supplies a disposable synthetic ``LOCALAPPDATA`` inside ``tmp_path`` and the
+    matching canonical child beneath it, so the restriction is *satisfied*
+    rather than disabled. The real user profile is never touched and no Windows
+    security API is involved.
+
+    On POSIX there is no such restriction, so the plain private directory is
+    used. Both branches stay inside the pytest temporary directory.
+    """
+    if os.name == "nt":
+        synthetic = tmp_path / "local-app-data"
+        synthetic.mkdir(exist_ok=True)
+        monkeypatch.setenv("LOCALAPPDATA", str(synthetic))
+        return synthetic / "AETHER" / "coding-runner-candidate"
+    return tmp_path / "scratch"
+
+
 def _candidate(
-    tmp_path: Path, api: FakeNativeApi, evidence: FakeEvidence, *, authorized: bool = True
+    tmp_path: Path,
+    api: FakeNativeApi,
+    evidence: FakeEvidence,
+    *,
+    authorized: bool = True,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AppContainerSyntheticHarness:
     runtime = tmp_path / "pinned-runtime"
     runtime.mkdir()
@@ -93,7 +123,7 @@ def _candidate(
         python=python,
         python_sha256=hashlib.sha256(python.read_bytes()).hexdigest(),
         runtime_root=runtime,
-        scratch_root=tmp_path / "scratch",
+        scratch_root=_private_scratch_root(tmp_path, monkeypatch),
         runtime_manifest=manifest,
         evidence=evidence,  # type: ignore[arg-type]
         authorization=SyntheticHarnessAuthorization(authorized),
@@ -101,7 +131,8 @@ def _candidate(
     )
 
 
-def test_mocked_fixed_harness_stages_pinned_runtime_and_records_terminal(tmp_path: Path) -> None:
+def test_mocked_fixed_harness_stages_pinned_runtime_and_records_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     evidence = FakeEvidence()
     api = FakeNativeApi(
         (
@@ -112,7 +143,7 @@ def test_mocked_fixed_harness_stages_pinned_runtime_and_records_terminal(tmp_pat
             False,
         )
     )
-    candidate = _candidate(tmp_path, api, evidence)
+    candidate = _candidate(tmp_path, api, evidence, monkeypatch=monkeypatch)
     result = candidate.run()
 
     assert result.exit_code == 0 and result.cleanup_verified
@@ -144,7 +175,78 @@ def test_harness_requires_explicit_synthetic_authorization(tmp_path: Path) -> No
         )
 
 
-def test_hash_mismatch_and_stale_run_block_before_native_calls(tmp_path: Path) -> None:
+def test_scratch_root_guard_is_wired_into_the_constructor() -> None:
+    """Structural guard that runs on every host.
+
+    ``test_scratch_root_outside_private_app_data_is_refused`` can only execute
+    on Windows, so on a Linux host nothing would notice if the containment
+    check were deleted outright. This test reads the constructor source and
+    asserts the comparison and its refusal are still present, so removing or
+    bypassing the restriction fails here even where it cannot run. It is a
+    presence check, not a behavioural proof: the behavioural proof is the
+    Windows-only test above, and neither substitutes for the other.
+    """
+    source = inspect.getsource(AppContainerSyntheticHarness.__init__)
+    assert "coding-runner-candidate" in source, (
+        "the canonical private scratch layout is no longer referenced; the "
+        "containment boundary may have been removed"
+    )
+    assert "scratch_root_outside_private_app_data" in source, (
+        "the refusal code for a non-canonical scratch root is gone"
+    )
+    # Guard against a condition that can never fire, e.g. `if False and ...`.
+    guard = [
+        line.strip()
+        for line in source.splitlines()
+        if "scratch_root.resolve()" in line and "expected_scratch" in line
+    ]
+    assert guard, "the scratch root is no longer compared against the canonical layout"
+    assert not any("if False" in line for line in guard), (
+        "the scratch root comparison is short-circuited and can never refuse"
+    )
+
+
+def test_scratch_root_outside_private_app_data_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The containment boundary must reject a caller-chosen scratch location.
+
+    This is the negative half of ``_private_scratch_root``: the fixtures moved
+    to the canonical layout, so this test exists to prove the restriction was
+    *not* thereby removed. On Windows any directory other than the canonical
+    ``<LOCALAPPDATA>\\AETHER\\coding-runner-candidate`` must be refused even
+    when it is absolute, exists and is private. On POSIX there is no such
+    restriction and nothing to assert.
+    """
+    if os.name != "nt":
+        pytest.skip("scratch-root containment is enforced on Windows only")
+    synthetic = tmp_path / "local-app-data"
+    synthetic.mkdir()
+    monkeypatch.setenv("LOCALAPPDATA", str(synthetic))
+    runtime = tmp_path / "rt"
+    runtime.mkdir()
+    python = runtime / "python.exe"
+    manifest = _runtime_manifest(runtime)
+
+    for rejected in (tmp_path / "scratch", synthetic / "AETHER" / "elsewhere"):
+        with pytest.raises(
+            NativeCandidateError, match="scratch_root_outside_private_app_data"
+        ):
+            AppContainerSyntheticHarness(
+                python=python,
+                python_sha256=hashlib.sha256(python.read_bytes()).hexdigest(),
+                runtime_root=runtime,
+                scratch_root=rejected,
+                runtime_manifest=manifest,
+                evidence=FakeEvidence(),  # type: ignore[arg-type]
+                authorization=SyntheticHarnessAuthorization(True),
+                api=FakeNativeApi((0, b"", b"", False, False)),  # type: ignore[arg-type]
+            )
+
+
+def test_hash_mismatch_and_stale_run_block_before_native_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     runtime = tmp_path / "rt"
     runtime.mkdir()
     python = runtime / "python.exe"
@@ -154,7 +256,7 @@ def test_hash_mismatch_and_stale_run_block_before_native_calls(tmp_path: Path) -
             python=python,
             python_sha256="0" * 64,
             runtime_root=runtime,
-            scratch_root=tmp_path / "scratch",
+            scratch_root=_private_scratch_root(tmp_path, monkeypatch),
             runtime_manifest=manifest,
             evidence=FakeEvidence(),  # type: ignore[arg-type]
             authorization=SyntheticHarnessAuthorization(True),
@@ -163,13 +265,14 @@ def test_hash_mismatch_and_stale_run_block_before_native_calls(tmp_path: Path) -
 
     evidence = FakeEvidence(unresolved=True)
     api = FakeNativeApi((0, b"", b"", False, False))
-    candidate = _candidate(tmp_path, api, evidence)
+    candidate = _candidate(tmp_path, api, evidence, monkeypatch=monkeypatch)
     with pytest.raises(NativeCandidateError, match="prior_native_cleanup_unresolved"):
         candidate.run()
     assert not api.calls
 
 
-def test_timeout_or_output_overflow_is_not_a_pass(tmp_path: Path) -> None:
+def test_timeout_or_output_overflow_is_not_a_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     for result_tuple, expected in [
         ((None, b"", b"", True, False), "TIMED_OUT"),
         ((None, b"partial", b"", False, True), "FAILED"),
@@ -177,19 +280,20 @@ def test_timeout_or_output_overflow_is_not_a_pass(tmp_path: Path) -> None:
         case = tmp_path / expected
         case.mkdir()
         evidence = FakeEvidence()
-        candidate = _candidate(case, FakeNativeApi(result_tuple), evidence)
+        candidate = _candidate(case, FakeNativeApi(result_tuple), evidence, monkeypatch=monkeypatch)
         result = candidate.run()
         assert result.cleanup_verified
         assert evidence.events[-1][1]["outcome"] == expected
         assert result.reason in {"deadline_exceeded", "output_limit_exceeded"}
 
 
-def test_zero_exit_with_wrong_fixed_output_is_not_success(tmp_path: Path) -> None:
+def test_zero_exit_with_wrong_fixed_output_is_not_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     evidence = FakeEvidence()
     api = FakeNativeApi(
         (0, b"wrong\n", b"AETHER_APPContainer_SYNTHETIC_DIAGNOSTIC\n", False, False)
     )
-    result = _candidate(tmp_path, api, evidence).run()
+    result = _candidate(tmp_path, api, evidence, monkeypatch=monkeypatch).run()
 
     assert result.exit_code == 0
     assert result.cleanup_verified
@@ -211,7 +315,7 @@ def test_cleanup_uncertainty_blocks_success_even_with_exact_zero_exit(
             False,
         )
     )
-    candidate = _candidate(tmp_path, api, evidence)
+    candidate = _candidate(tmp_path, api, evidence, monkeypatch=monkeypatch)
 
     def uncertain_cleanup(path: Path) -> None:
         raise OSError("synthetic cleanup uncertainty")
@@ -469,7 +573,7 @@ def test_cleanup_path_security_error_preserves_terminal_uncertain_evidence(
             False,
         )
     )
-    candidate = _candidate(tmp_path, api, evidence)
+    candidate = _candidate(tmp_path, api, evidence, monkeypatch=monkeypatch)
 
     def deny_cleanup(_path: Path) -> None:
         raise NativeCandidateError("cleanup_reparse_point_detected")
@@ -544,7 +648,7 @@ def test_native_manifest_launch_remains_unavailable_until_candidate_pin_is_revie
             python=python,
             python_sha256=hashlib.sha256(python.read_bytes()).hexdigest(),
             runtime_root=runtime,
-            scratch_root=tmp_path / "scratch",
+            scratch_root=_private_scratch_root(tmp_path, monkeypatch),
             runtime_manifest=manifest,
             evidence=FakeEvidence(),  # type: ignore[arg-type]
             authorization=SyntheticHarnessAuthorization(True),
