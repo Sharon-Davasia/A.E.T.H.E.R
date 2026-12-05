@@ -42,10 +42,10 @@ Three candidates carry Windows results, and they must not be mixed:
 | `2a4246f` | 20 passed, 1 failed | focused; the failure was a harness defect |
 | `9da906a` | **1 passed** | the native storage-denial regression, now passing |
 
-At `14c97bd` the backend suite collects 1712; this candidate collects 1750.
+At `14c97bd` the backend suite collects 1712; this candidate collects 1751.
 
 Every check in the table below was run on the **published tree** on Linux with
-CPython 3.11.2, where the suite reports **1738 passed, 12 skipped**. The Windows
+CPython 3.11.2, where the suite reports **1739 passed, 12 skipped**. The Windows
 results above are focused regressions: none is a full-suite run, none carries to
 a different candidate, and the `2a4246f` failure is not retroactively marked as
 passed — it is superseded by a separate result on later bytes.
@@ -74,7 +74,7 @@ logic was changed.
 
 | Check | Result (corrected tree) |
 | --- | --- |
-| Backend pytest (`tests/`) | **1738 passed, 12 skipped** (1750 collected) |
+| Backend pytest (`tests/`) | **1739 passed, 12 skipped** (1751 collected) |
 | Ruff (`aether`, `tests`) | **All checks passed** |
 | mypy (`aether`) | **no issues found, 166 source files** |
 | Desktop tests | **194 tests, 193 pass, 1 skip** |

@@ -7,8 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from aether.coding.workspace import EvidenceError, RepositoryInspector, _communicate_bounded
-from aether.core.resources.path_safety import VolumeInfo, VolumeKind
+from aether.coding.workspace import (
+    EvidenceError,
+    RepositoryInspector,
+    _communicate_bounded,
+    is_protected_relative,
+)
+from aether.core.resources.path_safety import VolumeInfo, VolumeKind, is_protected_path
 from aether.core.resources.registry import ResourceRegistry
 
 
@@ -20,6 +25,13 @@ class FixedVolume:
 def git(executable: str, cwd: Path, *args: str) -> None:
     result = subprocess.run([executable, *args], cwd=cwd, capture_output=True, timeout=20)
     assert result.returncode == 0, result.stderr.decode(errors="replace")
+
+
+def _raw_git(executable: str, cwd: Path, *args: str) -> str:
+    """Return raw Git output as text, for fixtures that assert against reality."""
+    result = subprocess.run([executable, *args], cwd=cwd, capture_output=True, timeout=20)
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    return result.stdout.decode("utf-8", errors="replace")
 
 
 def make_inspector(repo: Path) -> RepositoryInspector:
@@ -350,44 +362,170 @@ def test_attributes_alternates_and_nested_repositories_still_fail_closed_with_pr
         make_inspector(repo).status()
 
 
-@pytest.mark.skipif(
-    shutil.which("git") is None, reason="Git executable unavailable in this environment"
-)
-def test_secret_filtering_hides_differently_capitalized_protected_names(
+def test_secret_filtering_hides_protected_filenames_and_canaries(
     tmp_path: Path,
 ) -> None:
-    """Case-insensitive matching for protected names, matching Git metadata names.
+    """Secret filtering must hide protected names whatever their capitalization.
 
-    A repository that declares ``core.ignorecase = true`` may be inspected on a
-    filesystem where ``.ENV.local`` and ``.env.local`` are the same file. Secret
-    filtering must not depend on the capitalization a checkout happens to use.
+    The earlier version of this test committed four synthetic secrets but then
+    modified only one, so an *unchanged* ``Credentials.json`` could legitimately
+    be absent from ``git status`` -- and the test would pass even with the
+    protection defect present. This version modifies **every** protected file
+    after committing and asserts against raw Git output first, so each intended
+    change is proven to exist before the inspector is asked to hide it.
     """
     executable = str(Path(shutil.which("git") or "git").resolve())
     repo = tmp_path / "project"
     _seeded_repository(executable, repo)
-    for name in ("MiXeD.Env", "PRIVATE.Key", "API_Token.txt", "Credentials.json"):
-        (repo / name).write_text("synthetic-secret\n", encoding="utf-8")
+
+    # A distinct byte canary per file, so a leak is attributable to one path
+    # rather than merely "some secret-looking text appeared".
+    protected: dict[str, str] = {
+        "Credentials.json": "canary-credentials-upper",
+        "credentials.json": "canary-credentials-lower",
+        "Secrets.json": "canary-secrets-upper",
+        "secrets.json": "canary-secrets-lower",
+        "MiXeD.Env": "canary-mixed-env",
+        "PRIVATE.Key": "canary-private-key",
+        "API_Token.txt": "canary-api-token",
+        "config/credentials.json": "canary-nested-credentials",
+        "config/deep/secrets.json": "canary-deep-secrets",
+    }
+    legit = "src.py"
+    legit_canary = "canary-legitimate-source"
+
+    for name, canary in protected.items():
+        target = repo / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(f"value = '{canary}'\n".encode())
     git(executable, repo, "add", "-A")
     git(
         executable,
         repo,
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "-qm",
-        "mixed-case secrets",
+        "-c", "user.name=Fixture",
+        "-c", "user.email=fixture@example.invalid",
+        "commit", "-qm", "mixed-case protected fixtures",
     )
-    (repo / "MiXeD.Env").write_text("rotated\n", encoding="utf-8")
+
+    # Modify every protected file *and* the legitimate file.
+    for name, canary in protected.items():
+        (repo / name).write_bytes(f"value = '{canary}-rotated'\n".encode())
+    (repo / legit).write_bytes(f"value = '{legit_canary}'\n".encode())
     _write_local_config(repo, _WINDOWS_LOCAL_CONFIG)
 
+    # 4. Prove the raw working tree really contains every intended change, so a
+    #    later absence cannot be mistaken for correct filtering.
+    raw_status = _raw_git(executable, repo, "status", "--porcelain=v1", "-z")
+    raw_diff = _raw_git(executable, repo, "diff", "HEAD", "--name-only", "-z")
+    raw_status_text = raw_status.casefold()
+    raw_diff_text = raw_diff.casefold()
+    for name in protected:
+        folded = name.casefold()
+        assert folded in raw_status_text, f"fixture defect: {name} not changed in raw status"
+        assert folded in raw_diff_text, f"fixture defect: {name} not changed in raw diff"
+    assert legit in raw_status_text and legit in raw_diff_text
+
     inspector = make_inspector(repo)
-    status_text = inspector.status().stdout.casefold()
-    diff_text = inspector.diff().stdout.casefold()
-    for name in ("mixed.env", "private.key", "api_token.txt", "credentials.json"):
-        assert name not in status_text, f"{name} leaked into status"
-        assert name not in diff_text, f"{name} leaked into diff"
+    status = inspector.status()
+    diff = inspector.diff()
+
+    # 10. Successful Git return codes.
+    assert status.return_code == 0
+    assert diff.return_code == 0
+
+    # 6/7. No protected filename or canary survives filtering.
+    status_text = status.stdout.casefold()
+    diff_text = diff.stdout.casefold()
+    for name in protected:
+        folded = name.casefold()
+        assert folded not in status_text, f"{name} leaked into status"
+        assert folded not in diff_text, f"{name} leaked into diff"
+    for name, canary in protected.items():
+        for probe in (canary, f"{canary}-rotated"):
+            assert probe.casefold() not in status_text, f"{name} canary leaked into status"
+            assert probe.casefold() not in diff_text, f"{name} canary leaked into diff"
+
+    # 8/9. The legitimate change is still visible: filtering must not hide
+    #      ordinary source files along with the protected ones.
+    #
+    #      ``diff()`` filters paths first and then requests patch content only
+    #      for the paths that survived, so a legitimate canary appearing in the
+    #      diff is expected -- and is precisely why the protected-file canary
+    #      assertions above are meaningful rather than vacuous.
+    assert legit in status_text, "legitimate source file was filtered out of status"
+    assert legit in diff_text, "legitimate source file was filtered out of diff"
+    assert legit_canary.casefold() in diff_text, (
+        "diff content for an allowed path should be present; if it is not, the "
+        "protected-canary assertions are not proving anything"
+    )
+
+
+def test_protected_predicate_denies_credentials_and_secrets_without_git(
+    tmp_path: Path,
+) -> None:
+    """Direct predicate coverage, independent of any Git working-tree state.
+
+    The disclosure this guards against is a property of the predicate: both
+    ``status`` and ``diff`` route through it. Asserting it here means the
+    protection is covered even on a host where Git cannot run, and even when no
+    file happens to be modified.
+    """
+    for name in (
+        "credentials.json",
+        "Credentials.json",
+        "CREDENTIALS.JSON",
+        "secrets.json",
+        "Secrets.json",
+        "config/credentials.json",
+        "config/deep/secrets.json",
+        "nested/Credentials.json",
+    ):
+        assert is_protected_relative(name), f"{name} is not protected"
+        assert is_protected_path(Path(name)), f"{name} not protected by authoritative policy"
+
+    # The Git predicate normalizes Windows separators before composing the
+    # authoritative policy, so a backslash-separated relative path is protected
+    # even though ``Path`` on this host would not split on a backslash.
+    assert is_protected_relative("nested\\Credentials.json")
+    assert is_protected_relative("config\\deep\\secrets.json")
+    assert is_protected_relative("config\\deep\\ordinary.py") is False
+
+    # A protected *parent directory* must protect its children even when the
+    # basename is innocuous. These are the cases that distinguish testing the
+    # whole path from testing only its final component, and they are named in
+    # the authoritative policy as credential locations.
+    for name in (
+        "credentials/token.txt",
+        "credentials/nested/deeper.txt",
+        ".aws/profile",
+        ".ssh/known_hosts_backup",
+        ".gnupg/whatever.txt",
+    ):
+        assert is_protected_path(Path(name)), f"{name} not protected by whole-path policy"
+        assert is_protected_relative(name), f"{name} not protected by the Git predicate"
+        assert not is_protected_path(Path(Path(name).name)), (
+            f"{name} protects only by its parent, so it is a real whole-path case"
+        )
+
+    # Existing Git-specific restrictions must survive composition.
+    for name in (
+        ".env.local",
+        "MiXeD.Env",
+        "API_Token.txt",
+        "config/private.key",
+        "id_rsa",
+        "../outside.py",
+        "src/.git/config",
+    ):
+        assert is_protected_relative(name), f"regressed: {name} no longer protected"
+
+    # ``.gitmodules`` is refused by the repository preflight as an unsupported
+    # layout, not by this predicate; that path is covered by the fail-closed
+    # tests above. Asserting it here would be asserting the wrong mechanism.
+
+    # Ordinary paths stay visible.
+    for name in ("src.py", "src/ordinary.py", "tests/test_app.py", "README.md"):
+        assert not is_protected_relative(name), f"{name} incorrectly protected"
 
 
 @pytest.mark.skipif(

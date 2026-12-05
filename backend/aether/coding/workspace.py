@@ -231,7 +231,26 @@ def is_protected_relative(relative: str) -> bool:
         return True
     if any(part.casefold() in _SECRET_DIRECTORIES for part in parts):
         return True
-    return Path(relative).suffix.casefold() in {".pem", ".p12", ".pfx", ".key", ".kdbx"}
+    if Path(relative).suffix.casefold() in {".pem", ".p12", ".pfx", ".key", ".kdbx"}:
+        return True
+    # The rules above are Git-specific and deliberately narrower than the
+    # repository's authoritative protected-path policy: they key on secret-ish
+    # tokens in a name rather than on an exact protected filename. That left
+    # ``credentials.json`` and ``secrets.json`` unprotected here even though
+    # ``aether.core.resources.path_safety.is_protected_path`` names them
+    # explicitly -- and both ``status`` and ``diff`` rely on this predicate, so
+    # the same gap would have disclosed both a path and its content.
+    #
+    # The authoritative policy is therefore composed in rather than duplicated:
+    # a path is protected if either policy says so. Composition can only widen
+    # this predicate, never narrow it, so every existing Git-specific refusal
+    # above still applies. The whole relative path and each of its trailing
+    # sub-paths are tested, so a nested protected name is caught by the policy
+    # that keys on the final component (``config/credentials.json``).
+    #
+    # ``parts`` is already split on both separators above, so a Windows-style
+    # relative path normalizes identically here.
+    return any(is_protected_path(Path(*parts[index:])) for index in range(len(parts)))
 
 
 @dataclass(frozen=True, slots=True)

@@ -5,15 +5,15 @@ worktree. This document describes **what the backend suite contains and what it
 needs**. It is not a result: no full Windows run is recorded here, and nothing
 below authorizes one.
 
-**Suite size at the current candidate: 1750 tests across 119 modules.**
-Reconciled exactly: **1738 passed + 12 skipped = 1750**.
+**Suite size at the current candidate: 1751 tests across 119 modules.**
+Reconciled exactly: **1739 passed + 12 skipped = 1751**.
 
 Two bytes-sets are involved, and they differ by more than the number of tests.
 
 `14c97bd` is the first candidate the owner verified on Windows, where the suite
 is **1712 across 118 modules** (1703 + 9).
 
-The prepared tree is **1750 across 119 modules** — **+38 tests and +1 module**
+This candidate is **1751 across 119 modules** — **+39 tests and +1 module**
 relative to `14c97bd`. The additions land in five places:
 
 | Module | `14c97bd` | This candidate | Delta |
@@ -22,7 +22,7 @@ relative to `14c97bd`. The additions land in five places:
 | `tests/test_child_environment_support.py` | — | 16 | +16 (new module: child environment helper) |
 | `tests/coding/test_runner_contract.py` | 6 | 9 | +3 (portable reconciliation, retained durable reconciliation, Windows refusal) |
 | `tests/coding/test_windows_appcontainer_candidate.py` | 16 | 18 | +2 (scratch-root refusal, structural guard) |
-| `tests/coding/test_git_inspection.py` | 5 | 20 | +15 (Windows filesystem-probed config: positive, negative, and case-folding coverage) |
+| `tests/coding/test_git_inspection.py` | 5 | 21 | +16 (Windows configuration, secret-filter composition and whole-path predicate coverage) |
 
 `tests/coding/test_bridge.py` stays at 17: the CRLF work changed those tests'
 content, not their number. `test_phase2b_stage3.py` and
@@ -38,7 +38,7 @@ arithmetic phrase is what drifted.
 The Windows pytest results recorded for the candidates are **focused
 regressions, not full-suite runs**: 18 passed for `14c97bd` (two modules) and 1
 passed for `9da906a` (the native storage-denial node). Neither is a count for
-the 1750 suite, and no full Windows suite has completed.
+the 1751 suite, and no full Windows suite has completed.
 
 Counts are generated from the final candidate's own JUnit XML and collection
 output. They are not carried forward.
@@ -49,7 +49,7 @@ output. They are not carried forward.
 > recorded rather than quietly overwritten:
 >
 > - 1691 was a stale snapshot taken before the correction commits added their
->   own regressions. The suite has grown again since and is now 1750; 1712 is
+>   own regressions. The suite has grown again since and is now 1751; 1712 is
 >   the count at `14c97bd` only.
 > - `fs_support.make_junction` runs `cmd /c mklink /J`, and
 >   `test_phase2b_stage3_corrections.py` runs `icacls.exe` to apply and then
@@ -64,7 +64,7 @@ output. They are not carried forward.
 
 The reviewer asked for six categories, distinguished by **what each test
 actually executes**, not by what it mentions. Each test is assigned to exactly
-one category, so the six columns sum to the suite total: 1750.
+one category, so the six columns sum to the suite total: 1751.
 
 The earlier revision warned that modules overlap where a test both spawns a
 child and uses a junction, and that the counts therefore would not sum. That
@@ -74,14 +74,14 @@ sum exactly.
 
 | # | Category | Tests | Modules |
 | ---: | --- | ---: | ---: |
-| 1 | Pure synthetic, in-process | 1303 | 95 |
+| 1 | Pure synthetic, in-process | 1304 | 95 |
 | 2 | Real backend and other *Python* subprocesses | 219 | 8 |
 | 3 | Git, Node and OS utility subprocesses (`git`, `node`, `hatchling`) | 29 | 2 |
 | 4 | Real Windows ACL and junction operations on disposable fixtures | 122 | 7 |
 | 5 | Actual native desktop / window / hook operations | **0** | 0 |
 | 6 | Optional real-model, and AppContainer activation | 77 | 7 |
 
-### 1.1 Category 1 — pure synthetic (1303 across 95 modules)
+### 1.1 Category 1 — pure synthetic (1304 across 95 modules)
 
 In-process tests: storage, migrations, policy, planning, receipts, resource
 registry, script-content assertions, and the WP03 evidence documents. No child

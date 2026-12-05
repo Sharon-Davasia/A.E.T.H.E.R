@@ -584,6 +584,111 @@ All twelve are now corrected. Eleven are test-side; the twelfth is the only
 production behaviour change in this candidate — a narrow, value-validated
 widening of the local-config allowlist for two filesystem-probed keys (§2.19).
 
+### 2.16a The twelve Linux skips at `8d10487`, node by node
+
+Recorded before the Windows run so the two hosts can be reconciled by node
+rather than by count. Each is a capability gate, not a failure.
+
+| # | Node | Gate |
+| ---: | --- | --- |
+| 1 | `coding.test_interop::test_actual_typescript_extension_payload_is_consumed_by_backend` | VS Code extension not compiled here |
+| 2 | `coding.test_runner_contract::test_standalone_receipt_store_refuses_to_open_on_windows` | **Windows-only** — runs on Windows |
+| 3 | `coding.test_windows_appcontainer_candidate::test_scratch_root_outside_private_app_data_is_refused` | **Windows-only** — runs on Windows |
+| 4 | `test_model_integration::test_local_model_runtime_smoke` | requires `AETHER_RUN_MODEL_INTEGRATION=1` |
+| 5 | `test_phase2_activation_b::test_project_junction_redirect_is_refused_without_elevation` | junction is a Windows reparse mechanism |
+| 6 | `test_phase2_bounded_read::test_junction_escape_refused_without_elevation` | junction is a Windows reparse mechanism |
+| 7 | `test_phase2_vault_key_protection::test_windows_key_acl_is_protected_and_owner_only` | native Windows ACL only |
+| 8 | `test_phase2_vault_key_protection::test_windows_vault_directory_acl_is_owner_only` | native Windows ACL only |
+| 9 | `test_phase2b_stage3_corrections::test_narrative_unreadable_by_windows_acl_fails_closed` | Windows access-denial semantics |
+| 10 | `test_phase2b_stage4_migration::test_built_wheel_contains_the_verified_migration` | `hatchling` not installed on this host |
+| 11 | `test_phase3_workspace_layout::test_workspace_junction_substitution_refused` | junction is a Windows reparse mechanism |
+| 12 | `test_wp03_status_single_source::test_recorded_artifact_digests_match_the_actual_files` | packaged VSIX artifacts absent |
+
+Ten reasons explain twelve skips because two reason strings are shared by two
+nodes each (native Windows ACL, and the junction gate used by three).
+
+**Rows 2 and 3 are expected to run — not skip — on Windows**, so they cannot be
+carried across as skips. Rows 4, 10 and 12 are environmental and are expected to
+skip on Windows too; row 1 depends on whether the extension is compiled there.
+The junction and ACL rows should convert to real passes, which is precisely why
+the previous total of 29 must be re-measured rather than adjusted.
+
+### 2.16b The six focused Windows skips at `8d10487`
+
+Candidate-scoped, from the 89-test focused run. **Not** a prediction of the full
+Windows skip count, which must be measured on a complete run.
+
+| # | Skip | Why it cannot run there |
+| ---: | --- | --- |
+| 1 | POSIX process-group cleanup assertion | POSIX process-group semantics |
+| 2 | Symbolic-link creation | the host cannot create symlinks without elevation |
+| 3 | Standalone receipt-store POSIX permission assertion | `0o700`-style modes are POSIX |
+| 4 | Durable SQLite reconciliation | deliberately disabled on Windows (ACL unverified) |
+| 5 | Standalone receipt-store append-only durability | same deliberate refusal |
+| 6 | POSIX environment-shape test | POSIX environment layout |
+
+Skips 4 and 5 are the deliberate security refusal working as designed, not gaps.
+None of these was cleared by enabling Developer Mode, elevating privileges, or
+relaxing a security mechanism, and none will be.
+
+### 2.16c Secret-filter policy divergence — the sole focused failure at `8d10487`
+
+The first focused Windows run at `8d10487` produced **89 collected, 82 passed, 1
+failed, 6 skipped**. All twelve previously failing nodes passed. The one failure
+exposed a real production defect:
+
+```
+tests/coding/test_git_inspection.py::test_secret_filtering_hides_differently_capitalized_protected_names
+AssertionError: credentials.json leaked into status
+```
+
+**Root cause.** `is_protected_relative` in `workspace.py` keyed on a singular
+token regex — `(env|key|secret|token|credential|password)` — which matches
+`credential` but **not** `credentials`. The repository already had an
+authoritative predicate, `is_protected_path` in
+`core/resources/path_safety.py`, which names `credentials.json` and
+`secrets.json` explicitly. The Git-specific predicate never consulted it. Two
+policies, silently divergent.
+
+This is **not** a capitalization defect. Both spellings were unprotected. The
+failure only surfaced on the mixed-case fixture because that was the only one
+asserting it.
+
+**Why it matters beyond a filename.** Both `status()` and `diff()` filter through
+this one predicate, and `diff()` requests patch content only for paths that
+survive filtering. A gap in it therefore withholds a path in status *and*
+discloses content in diff. The observed disclosure was a synthetic filename; no
+real credential was involved, and none was used in testing.
+
+**Correction.** The authoritative policy is now *composed* into the Git
+predicate rather than duplicated, testing the whole relative path and each
+trailing sub-path so a protected parent directory protects its children. This
+matters: `credentials/token.txt` is protected only by its parent, and a
+basename-only composition would miss it. `parts` is already split on both
+separators, so Windows-style paths normalize identically.
+
+Composition can only **widen** the predicate. It is not a superset swap — the
+Git-specific rules catch `MiXeD.Env` and `API_Token.txt`, which the authoritative
+policy does not — so both are retained, and a mutant that drops the token rule is
+caught.
+
+**The regression was also made deterministic.** The old fixture committed four
+protected files but modified only one, so an *unchanged* `Credentials.json` never
+appeared in raw Git output — the assertion passed vacuously even with the defect
+present. Verified explicitly. The replacement modifies every protected file,
+asserts each change exists in raw Git output *before* inspecting, uses distinct
+per-file canaries, covers nested and protected-parent cases, and confirms a
+legitimate file stays visible with its diff content intact.
+
+| Mutant | Caught by |
+| --- | --- |
+| Remove the composed policy | both new tests (**on Linux**) |
+| Compose basename only | whole-path predicate test |
+| Drop the existing token rule | both new tests |
+
+All mutation runs were performed on Linux, so the protection is proven to fail
+here as well as on Windows.
+
 ### 2.17 What will not be done to reduce the Windows skip count
 
 The run recorded **29 skips**, against 9 on Linux. The difference is expected:
@@ -642,8 +747,8 @@ were; what changes is that the tests can now reach them on Windows.
 `test_runner_contract.py`, two in `test_windows_appcontainer_candidate.py`, and
 fifteen in `test_git_inspection.py` for the Windows configuration work. With the
 two child-environment corrections (which changed no test count), the suite moves
-from 1730 to **1750 collected**. On Linux that measures **1738 passed + 12
-skipped**.
+from 1730 to **1750 collected**, and the secret-filter correction adds one more
+for **1751**. On Linux that measures **1739 passed + 12 skipped**.
 
 **No Windows skip count is predicted here.** The two new Windows-only regressions
 are *intended to run* on Windows, not to skip, and the earlier figure of 29 came
