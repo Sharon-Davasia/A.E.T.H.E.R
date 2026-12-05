@@ -773,36 +773,31 @@ dependency verification result is collected and reviewed.
 
 ### 2g.1 Patch artifacts
 
-Generated with `git format-patch`, which records the original commit object in a
-`From <sha>` header alongside the author, date, message and diff. They are written
-to `exports/`, which this repository already ignores as a local export location.
+See `WP03_OPEN_BLOCKERS.md` §B-2: the first export of these artifacts **mislabelled
+two of them**. Two files were produced by the same `git format-patch
+b992c83..HEAD` command under different names, so their identical SHA-256 values
+reported in that delivery were a duplicate, not a corroboration. The reviewer
+caught it. The set below is the corrected one, with each name matching exactly
+one range.
 
-| Artifact | Commits | SHA-256 |
+| Artifact | Scope | SHA-256 |
 | --- | --- | --- |
-| `exports/cp17-correction-1-2127842.patch` | 1 (`2127842`) | `bca6c1e5e12820748cca44e92554b3de7c2623ad9e9e485c7f077573d35857b3` |
-| `exports/cp17-correction-2-08c839b.patch` | 1 (`08c839b`) | `1fd6efde4f071c0e42a701bf0f9d3156f01d435f1708d9a47ea833f5d552ee7b` |
-| `exports/cp17-corrections-incremental-b992c83-to-5817fe9.patch` | 3 | reported on delivery |
-| `exports/cp17-through-finalization-cumulative.patch` | 3 | reported on delivery |
+| `exports/cp17-correction-1-2127842.patch` | `-1 2127842` | `bca6c1e5e12820748cca44e92554b3de7c2623ad9e9e485c7f077573d35857b3` |
+| `exports/cp17-correction-2-08c839b.patch` | `-1 08c839b` | `1fd6efde4f071c0e42a701bf0f9d3156f01d435f1708d9a47ea833f5d552ee7b` |
+| `exports/cp17-corrections-b992c83-to-0f33432.patch` | `b992c83..HEAD` (3) | `eba9024d966b91662dbd5e2f90845db8d5bed26fb5a3291a258191c3dab9c42e` |
+| `exports/cp17-full-line-a0916da-to-0f33432.patch` | `a0916da..HEAD` (5) | `03b957929996a344b2539094c9d96975f9e821957338fd639a592ee1195b75f2` |
 
-The two single-commit digests can be recorded here because `2127842` and
-`08c839b` are frozen: they are preserved unrewritten, so their patches never
-change. The three-commit artifacts contain this document, so a digest written
-here would have to appear inside the artifact whose digest it describes. Those
-are computed after the final commit and reported with the delivery rather than
-embedded — a genuine circularity, stated rather than hidden.
-
-**Verified by reconstruction, not inspection.** A tree exported from `b992c83`
-was given each artifact and the resulting tree hashes were compared against the
-real commits. The three-commit patch reproduces the tip exactly, and applying the
-three single-commit patches in order reproduces it exactly too. A patch that has
-not been applied somewhere is a claim about a patch, not evidence of one.
+Four artifacts, four distinct digests. **Verified by reconstruction**: each was
+applied to a tree exported from its own base commit and the resulting tree hashes
+compared against `0f33432`. A patch that has not been applied somewhere is a
+claim about a patch, not evidence of one.
 
 **What "commit-preserving" does and does not mean.** The patch preserves the
-author, date, message, diff and the original commit SHA in its header. Replaying
-it on a different base produces a *different* object name, because a commit's name
-covers its parent as well as its content. That is inherent to git, not a defect
-in the artifact: the work is preserved and identifiable, while the exact object
-identity belongs to this repository's history.
+author, date, message, diff and the original commit SHA in its `From` header.
+Replaying it on a different base produces a *different* object name, because a
+commit's name covers its parent as well as its content. That is inherent to git,
+not a defect in the artifact: the work is preserved and identifiable, while the
+exact object identity belongs to this repository's history.
 
 ## 3. Windows acceptance: prepared, not executed
 

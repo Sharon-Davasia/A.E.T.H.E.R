@@ -210,17 +210,23 @@ def test_patch_artifacts_are_recorded_with_digests() -> None:
             r"`(exports/[a-z0-9-]+\.patch)`[^|]*\| (?:[^|]*\| )?`([0-9a-f]{64})`", text
         )
     )
-    # The frozen single-commit artifacts carry recorded digests.
-    assert "exports/cp17-correction-1-2127842.patch" in digests, digests
-    assert "exports/cp17-correction-2-08c839b.patch" in digests, digests
+    for expected in (
+        "exports/cp17-correction-1-2127842.patch",
+        "exports/cp17-correction-2-08c839b.patch",
+        "exports/cp17-corrections-b992c83-to-0f33432.patch",
+        "exports/cp17-full-line-a0916da-to-0f33432.patch",
+    ):
+        assert expected in digests, (expected, sorted(digests))
+
+    # The defect the reviewer found: two artifacts under different names shared
+    # one digest, because both were exported over the same range. A set of
+    # artifacts claiming different scopes must not contain that.
     assert len(set(digests.values())) == len(digests), (
-        "two different artifacts must not share a digest"
+        f"two artifacts share a digest, so one scope is exported twice: {digests}"
     )
 
-    # The artifacts that contain this document cannot record their own digest,
-    # so the document must say so rather than silently omitting them.
-    assert "exports/cp17-corrections-incremental-b992c83-to-5817fe9.patch" in text
-    assert "exports/cp17-through-finalization-cumulative.patch" in text
-    assert "reported on delivery" in text
+    # Each artifact must name the range it actually covers.
+    assert "`b992c83..HEAD` (3)" in text
+    assert "`a0916da..HEAD` (5)" in text
     # Reconstruction is the only claim worth making about a patch.
     assert "verified by reconstruction" in text.lower()
