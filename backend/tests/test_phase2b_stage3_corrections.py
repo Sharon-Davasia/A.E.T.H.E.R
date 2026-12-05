@@ -80,7 +80,7 @@ class ServiceProcess:
                 "LC_ALL": "C.UTF-8",
                 "AETHER_REVIEW_DB": str(db_path),
             },
-            path=os.path.dirname(sys.executable),
+            runtime_dir=os.path.dirname(sys.executable),
         )
         if dev_seed:
             env["AETHER_REVIEW_DEV_SEED"] = "synthetic-review"
@@ -773,7 +773,7 @@ def test_hardened_launch_ignores_pythonhome_and_pythonusersite(tmp_path: Path) -
             "PYTHONHOME": str(tmp_path / "does-not-exist"),
             "PYTHONUSERBASE": str(tmp_path / "does-not-exist"),
         },
-        path=os.path.dirname(sys.executable),
+        runtime_dir=os.path.dirname(sys.executable),
     )
     result = subprocess.run(
         [

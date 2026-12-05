@@ -51,6 +51,12 @@ def _validated_system_root(ambient: dict[str, str]) -> Path:
     ``SYSTEMROOT`` and ``WINDIR`` are normally set by the operating system and
     are the same value. Both spellings are checked because a replacement
     environment is often built from scratch and it is easy to supply only one.
+
+    The requirements are deliberately structural -- absolute, an existing
+    directory, and containing ``System32``. They reject a root that could not be
+    a Windows directory, and they are enough to keep a replacement environment
+    from silently pointing at nothing. They do **not** authenticate an
+    operating-system installation: any directory of that shape satisfies them.
     """
 
     for name in WINDOWS_SYSTEM_VARIABLES:
@@ -58,9 +64,17 @@ def _validated_system_root(ambient: dict[str, str]) -> Path:
         if not raw:
             continue
         candidate = Path(raw)
+        if not candidate.is_absolute():
+            raise ChildEnvironmentError(
+                f"{name}={raw!r} is not absolute; a system root must be a real path"
+            )
         if not candidate.is_dir():
             raise ChildEnvironmentError(
                 f"{name}={raw!r} is not a directory; refusing to fabricate a system root"
+            )
+        if not (candidate / "System32").is_dir():
+            raise ChildEnvironmentError(
+                f"{name}={raw!r} has no System32 directory; that is not a Windows root"
             )
         return candidate
     raise ChildEnvironmentError(
@@ -68,6 +82,18 @@ def _validated_system_root(ambient: dict[str, str]) -> Path:
         "replacement environment cannot start a Windows Python child without "
         "one (python/cpython#118234)"
     )
+
+
+def windows_runtime_path(runtime_dir: str, system_root: str) -> str:
+    """``<runtime_dir>;<root>\\System32`` -- Windows separators, always.
+
+    Built by hand rather than with ``Path`` because this branch describes
+    Windows even when a POSIX test host exercises it: ``Path`` would emit a
+    ``/`` before ``System32``, which a Windows child would not resolve.
+    """
+
+    root = system_root.replace("/", "\\").rstrip("\\")
+    return f"{runtime_dir};{root}\\System32"
 
 
 def windows_system_environment_for(
@@ -105,30 +131,42 @@ def restricted_child_env(
     extra: dict[str, str] | None = None,
     *,
     ambient: dict[str, str] | None = None,
-    path: str | None = None,
+    runtime_dir: str | None = None,
+    path_override: str | None = None,
 ) -> dict[str, str]:
     """Build a restricted child environment, platform-correct but never ambient.
 
-    ``extra`` is the caller's own explicit configuration and is applied last, so
-    a caller can still override ``PATH`` deliberately. ``path`` overrides the
-    default ``PATH`` (the interpreter's directory) on POSIX, where several
-    suites pin it to the interpreter so that no tool is reachable by accident.
+    ``runtime_dir`` names the interpreter's directory -- the *component*, not the
+    whole variable. It is the normal argument, and it is deliberately not a
+    ``PATH`` replacement: on Windows the resulting value must still contain
+    ``System32``, so a caller supplying only its runtime directory previously
+    removed it. ``PATH`` is therefore assembled per platform as
+    ``<runtime_dir>[;<SystemRoot>\\System32]`` and the separator is never joined
+    across platforms.
 
-    Nothing from ``os.environ`` is inherited. The returned mapping contains only
-    what this function adds and what the caller passes.
+    ``path_override`` is the escape hatch for the rare test that genuinely needs
+    an exact ``PATH`` (and a POSIX-only expectation). It is named explicitly so
+    that a caller reaching for it is making a visible choice rather than
+    accidentally deleting ``System32`` on Windows.
+
+    ``extra`` is applied last, so a caller can still override ``PATH`` through
+    it. Nothing from ``os.environ`` is inherited: the returned mapping contains
+    only what this function adds and what the caller passes.
     """
 
     environment: dict[str, str] = {}
     if os.name == "nt":
         system = windows_system_environment(ambient)
-        if path is None:
-            environment["PATH"] = system["PATH"]
+        runtime = os.path.dirname(sys.executable) if runtime_dir is None else runtime_dir
+        environment["PATH"] = windows_runtime_path(runtime, system["SYSTEMROOT"])
         environment["SYSTEMROOT"] = system["SYSTEMROOT"]
         environment["WINDIR"] = system["WINDIR"]
     else:
-        environment["PATH"] = os.path.dirname(sys.executable) if path is None else path
-    if path is not None:
-        environment["PATH"] = path
+        environment["PATH"] = (
+            os.path.dirname(sys.executable) if runtime_dir is None else runtime_dir
+        )
+    if path_override is not None:
+        environment["PATH"] = path_override
     if extra:
         environment.update(extra)
     return environment
@@ -139,6 +177,7 @@ __all__ = [
     "WINDOWS_SYSTEM_VARIABLES",
     "ChildEnvironmentError",
     "restricted_child_env",
+    "windows_runtime_path",
     "windows_system_environment",
     "windows_system_environment_for",
 ]

@@ -68,7 +68,7 @@ class ServiceProcess:
                 "LC_ALL": "C.UTF-8",
                 "AETHER_REVIEW_DB": str(db_path),
             },
-            path=os.path.dirname(sys.executable),
+            runtime_dir=os.path.dirname(sys.executable),
         )
         if dev_seed:
             env["AETHER_REVIEW_DEV_SEED"] = "synthetic-review"
@@ -168,7 +168,7 @@ def test_ping_roundtrip_with_review_transport(db_path: Path) -> None:
 
 def test_review_unavailable_without_configuration(tmp_path: Path) -> None:
     env = restricted_child_env(
-        {"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}, path=os.path.dirname(sys.executable)
+        {"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}, runtime_dir=os.path.dirname(sys.executable)
     )
     process = subprocess.Popen(
         [sys.executable, "-P", "-I", "-B", "-u", "-m", "aether.channel.service"],

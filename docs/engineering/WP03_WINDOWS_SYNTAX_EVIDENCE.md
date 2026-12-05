@@ -417,6 +417,57 @@ already does, at `apps/desktop/electron/launch-spec.ts:147-156`, together with
 application was never asked. Treating exit 1 as a storage refusal would have
 been the actual defect, which is why the assertion now distinguishes the two.
 
+### 2.12 Native confirmation of the missing `SYSTEMROOT`
+
+The owner ran a Python child-bootstrap probe on the actual Windows host, against
+`2a4246f`, under CPython 3.12.10 AMD64. Each case changed exactly one thing:
+
+| Case | Environment | Exit | Result |
+| --- | --- | ---: | --- |
+| A | `PATH`, `LANG`, `LC_ALL` | 1 | `asyncio` → `_overlapped` → `WinError 10106` |
+| B | A **+ `SYSTEMROOT`** | 0 | `IMPORT_OK`, empty stderr |
+| C | B **+ `WINDIR` and System32 PATH** | 0 | `IMPORT_OK`, empty stderr |
+
+Evidence:
+`D:\AETHER-WP03-Build-3156b81daaa2487692881589339788bf\child-env-probe-04526a31bf6c431b98099c61d2c2c175`
+
+**Case B is the discriminating case.** It changed only `SYSTEMROOT` and
+eliminated the failure, so the missing variable is the confirmed root cause on
+the actual target host. Case C adds `WINDIR` and a `System32` PATH entry and is
+indistinguishable from B here: it produced no further change, so the PATH
+composition below is a *consistency* requirement, **not** a second demonstrated
+failure. Nothing in this repository claims otherwise.
+
+**What this does not establish.** It is a child-bootstrap diagnostic. It is not
+application acceptance, not a passing directory-denial regression, and not a
+full-suite result. The `2a4246f` candidate keeps its actual 20-of-21 focused
+result; the native directory-denial test is **not** retroactively marked as
+passed.
+
+### 2.13 PATH consistency and stricter root validation
+
+Two defects were found by review in the first correction, and neither is a
+native failure:
+
+**PATH replacement.** The helper composed a Windows `PATH` containing the
+runtime directory and `System32`, but the migrated callers passed their
+interpreter directory as `path=`, which replaced the entire value and removed
+`System32`. The argument is now `runtime_dir=` — a *component* — and `PATH` is
+assembled per platform. `windows_runtime_path` joins with `\` and `;`
+explicitly, because this branch describes Windows even when a POSIX host
+exercises it and `Path` would emit a forward slash. A genuinely exact `PATH` is
+still expressible through `path_override=`, which is named so that using it is a
+visible choice rather than an accidental deletion of `System32`.
+
+**Weak root validation.** A system root must now be absolute, exist, and contain
+`System32`. These are **structural** checks: they reject a root that could not
+be a Windows directory and keep a replacement environment from silently pointing
+at nothing. They do **not** authenticate an operating-system installation — any
+directory of that shape satisfies them.
+
+The allowlist stays closed; the full ambient environment is still never
+inherited.
+
 ---
 
 ## 3. Which candidates are covered

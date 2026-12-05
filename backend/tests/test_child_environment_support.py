@@ -24,6 +24,7 @@ from child_env_support import (
     WINDOWS_SYSTEM_VARIABLES,
     ChildEnvironmentError,
     restricted_child_env,
+    windows_runtime_path,
     windows_system_environment,
     windows_system_environment_for,
 )
@@ -61,11 +62,70 @@ def test_the_environment_is_an_allowlist_not_an_inheritance() -> None:
         del os.environ[sentinel]
 
 
-def test_explicit_overrides_win_over_the_helper_defaults() -> None:
-    """A caller that pins PATH deliberately must not be overridden."""
+def test_windows_runtime_path_uses_windows_separators() -> None:
+    """The composed PATH must resolve on Windows, not merely look plausible."""
+
+    bs = chr(92)
+    runtime = "C:" + bs + "runtime" + bs + "python"
+    root = "C:" + bs + "Windows"
+    path = windows_runtime_path(runtime, root)
+    assert path == runtime + ";" + root + bs + "System32"
+    assert "/" not in path
+    assert path.endswith(bs + "System32")
+    # A trailing separator on the root must not double up.
+    assert windows_runtime_path(runtime, root + bs) == path
+
+
+def test_windows_branch_composes_path_through_the_shared_function() -> None:
+    """The Windows branch must not inline its own PATH arithmetic.
+
+    The behavioural Windows assertion lives in
+    ``test_runtime_dir_is_a_component_not_a_path_replacement`` but only runs on
+    Windows. This guards the wiring on every host: if the branch stops calling
+    ``windows_runtime_path``, a Windows run would silently lose ``System32``
+    again and no Linux test would notice.
+
+    This is a structural check on purpose, and it is limited to that: it does
+    not simulate an interpreter, and it is not evidence of native execution.
+    """
+
+    source = (BACKEND_ROOT / "tests" / "child_env_support.py").read_text(encoding="utf-8")
+    windows_branch = source.split('if os.name == "nt":', 1)[1].split("else:", 1)[0]
+    assert "windows_runtime_path(" in windows_branch, (
+        "the Windows branch no longer composes PATH through windows_runtime_path"
+    )
+    assert 'environment["PATH"] = runtime' not in windows_branch
+
+
+def test_runtime_dir_is_a_component_not_a_path_replacement() -> None:
+    """Passing a runtime directory must not delete System32 on Windows.
+
+    This is the defect this test exists for: the migrated callers passed their
+    interpreter directory as ``path``, which replaced the whole Windows ``PATH``
+    and removed ``System32``. The owner diagnostic showed ``SYSTEMROOT`` alone
+    fixes the observed import failure, so this is a consistency requirement --
+    not another demonstrated native failure.
+    """
+
+    runtime = "/nonexistent/interpreter/bin"
+    env = restricted_child_env({"AETHER_APP_DB": "/tmp/example/app.sqlite3"}, runtime_dir=runtime)
+    if os.name == "nt":
+        assert "System32" in env["PATH"]
+        assert env["PATH"].startswith(runtime)
+        assert ";" in env["PATH"]
+    else:
+        # POSIX path: the runtime directory is the whole PATH, by design.
+        assert env["PATH"] == runtime
+        assert ";" not in env["PATH"]
+
+
+def test_explicit_path_override_is_still_available() -> None:
+    """A test that genuinely needs an exact PATH can still say so, visibly."""
 
     custom = "/nonexistent/interpreter/bin"
-    env = restricted_child_env({"AETHER_APP_DB": "/tmp/example/app.sqlite3"}, path=custom)
+    env = restricted_child_env(
+        {"AETHER_APP_DB": "/tmp/example/app.sqlite3"}, path_override=custom
+    )
     assert env["PATH"] == custom
 
 
@@ -106,6 +166,22 @@ def test_missing_system_root_is_detected_not_fabricated() -> None:
         windows_system_environment_for({})
 
 
+def test_root_without_system32_is_refused(tmp_path: Path) -> None:
+    """A well-shaped directory that is not a Windows root is still refused."""
+
+    bare = tmp_path / "NotWindows"
+    bare.mkdir()
+    with pytest.raises(ChildEnvironmentError, match="has no System32 directory"):
+        windows_system_environment_for({"SYSTEMROOT": str(bare)})
+
+
+def test_relative_system_root_is_refused() -> None:
+    """A relative root cannot describe an installation, so it is rejected."""
+
+    with pytest.raises(ChildEnvironmentError, match="is not absolute"):
+        windows_system_environment_for({"SYSTEMROOT": "Windows"})
+
+
 def test_implausible_system_root_is_refused() -> None:
     """A path that is not a directory is rejected rather than passed through."""
 
@@ -115,15 +191,27 @@ def test_implausible_system_root_is_refused() -> None:
         )
 
 
-def test_windows_variable_construction_from_a_real_root() -> None:
-    """Given a real directory, the Windows mapping is complete and closed.
+def _synthetic_system_root(base: Path) -> Path:
+    """A directory of the right *shape*: absolute, existing, with System32.
 
-    ``sys.prefix`` supplies a genuine directory, so provenance validation
-    passes and the *shape* can be asserted on any platform. This does not claim the
-    child would start on Windows -- it checks keys, not execution.
+    This is a structural stand-in. It satisfies the helper's checks and nothing
+    more -- it does not authenticate an operating-system installation, which is
+    why those checks are described as structural rather than verifying.
     """
 
-    root = Path(sys.prefix)
+    root = base / "Windows"
+    (root / "System32").mkdir(parents=True)
+    return root
+
+
+def test_windows_variable_construction_from_a_real_root(tmp_path: Path) -> None:
+    """Given a well-shaped root, the Windows mapping is complete and closed.
+
+    The *shape* can be asserted on any platform. This does not claim the child
+    would start on Windows -- it checks keys and structure, not execution.
+    """
+
+    root = _synthetic_system_root(tmp_path)
     system = windows_system_environment_for(
         {"SYSTEMROOT": str(root), "WINDIR": str(root)}
     )
@@ -136,10 +224,10 @@ def test_windows_variable_construction_from_a_real_root() -> None:
     assert "AETHER_APP_DB" not in system
 
 
-def test_windir_is_accepted_when_systemroot_is_absent() -> None:
+def test_windir_is_accepted_when_systemroot_is_absent(tmp_path: Path) -> None:
     """Windows sets both; a replacement environment may supply either spelling."""
 
-    root = Path(sys.prefix)
+    root = _synthetic_system_root(tmp_path)
     system = windows_system_environment_for({"WINDIR": str(root)})
     assert system["SYSTEMROOT"] == str(root)
 
@@ -179,7 +267,15 @@ def test_the_metadata_only_env_keeps_its_isolation() -> None:
     assert env["AETHER_APP_DB"] == "/tmp/example/storage/app.sqlite3"
     assert env["LANG"] == "C.UTF-8"
     assert env["LC_ALL"] == "C.UTF-8"
-    assert env["PATH"] == os.path.dirname(module.PYTHON)
+    if os.name == "nt":
+        # Restricting to the interpreter directory alone would drop System32.
+        assert env["PATH"].startswith(os.path.dirname(module.PYTHON))
+        assert "System32" in env["PATH"]
+        assert "SYSTEMROOT" in env
+        assert env["WINDIR"] == env["SYSTEMROOT"]
+    else:
+        assert env["PATH"] == os.path.dirname(module.PYTHON)
+        assert "SYSTEMROOT" not in env
     # No ambient state may have entered.
     assert "AETHER_RUN_MODEL_INTEGRATION" not in env
     assert "PYTHONPATH" not in env

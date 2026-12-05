@@ -5,8 +5,8 @@ worktree. This document describes **what the backend suite contains and what it
 needs**. It is not a result: no full Windows run is recorded here, and nothing
 below authorizes one.
 
-**Suite size at the current candidate: 1725 tests across 119 modules.**
-Reconciled exactly: **1716 passed + 9 skipped = 1725**.
+**Suite size at the current candidate: 1730 tests across 119 modules.**
+Reconciled exactly: **1721 passed + 9 skipped = 1730**.
 
 Two bytes-sets are involved. The candidate the owner verifies on Windows is
 `14c97bd`, where the suite is 1712 across the same 118 modules (1703 + 9). The
@@ -47,14 +47,14 @@ sum exactly.
 
 | # | Category | Tests | Modules |
 | ---: | --- | ---: | ---: |
-| 1 | Pure synthetic, in-process | 1278 | 95 |
+| 1 | Pure synthetic, in-process | 1283 | 95 |
 | 2 | Real backend and other *Python* subprocesses | 219 | 8 |
 | 3 | Git, Node and OS utility subprocesses (`git`, `node`, `hatchling`) | 29 | 2 |
 | 4 | Real Windows ACL and junction operations on disposable fixtures | 122 | 7 |
 | 5 | Actual native desktop / window / hook operations | **0** | 0 |
 | 6 | Optional real-model, and AppContainer activation | 77 | 7 |
 
-### 1.1 Category 1 — pure synthetic (1278 across 95 modules)
+### 1.1 Category 1 — pure synthetic (1283 across 95 modules)
 
 In-process tests: storage, migrations, policy, planning, receipts, resource
 registry, script-content assertions, and the WP03 evidence documents. No child

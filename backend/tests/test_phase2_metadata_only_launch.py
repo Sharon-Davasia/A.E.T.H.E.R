@@ -1334,7 +1334,7 @@ def _metadata_only_env(
             "AETHER_APP_DB": database,
             **(extra or {}),
         },
-        path=os.path.dirname(PYTHON),
+        runtime_dir=os.path.dirname(PYTHON),
     )
 
 
