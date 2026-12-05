@@ -24,6 +24,7 @@ import hashlib
 import os
 import re
 import secrets
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -955,3 +956,195 @@ def test_an_inherited_recovery_database_cannot_produce_a_success_hello(
     # No hello frame may appear anywhere in the child's output.
     assert b"channel.hello" not in raw, "the child emitted a hello over inherited recovery state"
     assert raw or stderr_tail, "the child must say something rather than exit silently"
+
+def _isolated_store_database(tmp_path: Path) -> Path:
+    """A store path outside any campaign layout, for probe-level tests."""
+
+    storage = tmp_path / "probe-storage"
+    storage.mkdir(parents=True, exist_ok=True)
+    # The store enforces owner-only directory permissions on open, so the
+    # probe tests have to satisfy the same requirement the campaign does.
+    storage.chmod(0o700)
+    return storage / "app.sqlite3"
+
+
+def test_a_consumed_grant_ledger_is_not_fresh_storage(tmp_path: Path) -> None:
+    """No open intent is not the same as no inherited authority.
+
+    The journal gate counts mutation intents. A campaign that inherited a
+    *consumed* grant leaves zero open intents while the store still holds the
+    authority that produced them, the consumption record and the receipts. That
+    is the residual of a previous campaign, so the launch must refuse it even
+    though the journal probe reports fresh.
+    """
+
+    from aether.channel.app_storage import (
+        metadata_only_database_carries_no_history,
+        metadata_only_database_is_fresh,
+    )
+    from aether.core.persistence.sqlite_store import SQLiteTaskStore
+
+    database = _isolated_store_database(tmp_path)
+    SQLiteTaskStore(database).close()
+    # A recorded task is itself prior campaign history, and needs only the
+    # columns the schema genuinely requires. Inserted directly because the
+    # store has no public write path for "a task that already ran", which is
+    # exactly the state this test is about detecting.
+    inherited_connection = sqlite3.connect(database)
+    try:
+        inherited_connection.execute(
+            "INSERT INTO tasks (id, user_goal, state, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (
+                "inherited-task",
+                "previous campaign goal",
+                "COMPLETED",
+                "2026-12-05T00:00:00+00:00",
+                "2026-12-05T00:00:00+00:00",
+            ),
+        )
+        inherited_connection.commit()
+    finally:
+        inherited_connection.close()
+
+    # The journal sees nothing: this is why the second probe has to exist.
+    fresh, journal_detail = metadata_only_database_is_fresh(database)
+    assert fresh is True, journal_detail
+    assert journal_detail == "no_mutation_journal", journal_detail
+
+    clean, history_detail = metadata_only_database_carries_no_history(database)
+    assert clean is False, "inherited task history must not read as clean storage"
+    assert history_detail == "inherited_tasks:1", history_detail
+
+
+def test_fresh_campaign_storage_is_accepted_by_both_probes(tmp_path: Path) -> None:
+    """The new probe must not refuse the storage the campaign is meant to use.
+
+    A store opened by the campaign itself has its migration ledger populated and
+    every authority table empty. If that counted as history, the campaign could
+    never start at all.
+    """
+
+    from aether.channel.app_storage import (
+        metadata_only_database_carries_no_history,
+        metadata_only_database_is_fresh,
+    )
+    from aether.core.persistence.sqlite_store import SQLiteTaskStore
+
+    database = _isolated_store_database(tmp_path)
+    SQLiteTaskStore(database).close()
+
+    assert metadata_only_database_is_fresh(database) == (True, "no_mutation_journal")
+    assert metadata_only_database_carries_no_history(database) == (
+        True,
+        "no_historical_authority",
+    )
+
+
+def test_hello_is_not_emitted_before_the_composition_freshness_check() -> None:
+    """The ordering itself, asserted against the source.
+
+    A behavioural test cannot easily force the two probes to disagree, because
+    both read the same file and the pre-composition gate refuses first. What can
+    be checked is the structural invariant the reviewer asked for: on the
+    metadata-only path, the hello emission must appear *after* the composition
+    is built and after its freshness verdict is read. Reintroducing an early
+    hello is the exact regression this guards.
+    """
+
+    source = (BACKEND_ROOT / "aether/channel/service.py").read_text(encoding="utf-8")
+
+    hello = source.index("_emit_bounded(_hello(session, challenge, key))")
+    built = source.index("composition = TrustedComposition.build(")
+    verdict = source.index("composed_fresh, _composed_detail = composition.recovery_is_fresh()")
+    probe = source.index("fresh, freshness_detail = metadata_only_database_is_fresh(")
+
+    assert probe < built, "the file probe must run before the composition is built"
+    assert built < verdict, "the composition must be built before its verdict is read"
+    assert verdict < hello, (
+        "hello must follow the composition's own freshness verdict, or a "
+        "secondary inconsistency could occur after a successful hello"
+    )
+    # Exactly one hello on this path: two would mean one of them is early.
+    assert source.count("_emit_bounded(_hello(session, challenge, key))") == 1
+
+
+def test_an_inherited_consumed_authority_cannot_produce_a_success_hello(
+    tmp_path: Path,
+) -> None:
+    """The history gate must refuse in the real child, before anything is ready.
+
+    The probe test above shows the decision is correct. This one shows the
+    decision is *used*: a campaign database carrying prior authority, with an
+    empty journal, must exit 4 with no hello bytes at all.
+    """
+
+    from aether.core.persistence.sqlite_store import SQLiteTaskStore
+
+    root = tmp_path / "AETHER-Phase2-MetadataOnly-inherited"
+    storage = root / "storage"
+    storage.mkdir(parents=True, mode=0o700)
+    storage.chmod(0o700)
+    database = storage / "app.sqlite3"
+
+    SQLiteTaskStore(database).close()
+    inherited_connection = sqlite3.connect(database)
+    try:
+        inherited_connection.execute(
+            "INSERT INTO tasks (id, user_goal, state, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (
+                "previous-campaign",
+                "previous campaign goal",
+                "COMPLETED",
+                "2026-12-05T00:00:00+00:00",
+                "2026-12-05T00:00:00+00:00",
+            ),
+        )
+        inherited_connection.commit()
+    finally:
+        inherited_connection.close()
+
+    env = {
+        "PATH": os.path.dirname(PYTHON),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "AETHER_METADATA_ONLY_LAUNCH": "1",
+        "AETHER_APP_DB": str(database),
+    }
+    process = subprocess.Popen(
+        [PYTHON, "-P", "-I", "-B", "-u", "-m", "aether.channel.service"],
+        cwd=BACKEND_ROOT,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert process.stdin is not None and process.stdout is not None
+        key = secrets.token_bytes(32)
+        session = secrets.token_hex(16)
+        process.stdin.write(
+            MAGIC + bytes.fromhex(session) + key + secrets.token_bytes(32) + bytes(32)
+        )
+        process.stdin.flush()
+        process.stdin.close()
+        try:
+            code = process.wait(timeout=30)
+        except subprocess.TimeoutExpired:  # pragma: no cover - diagnostic path
+            process.kill()
+            raise AssertionError("child hung on inherited campaign authority") from None
+        raw = process.stdout.read()
+    finally:
+        if process.poll() is None:
+            process.kill()
+        stderr_tail = process.stderr.read() if process.stderr is not None else b""
+
+    assert code == 4, (
+        f"expected refusal exit 4, got {code}; stderr="
+        f"{stderr_tail.decode('utf-8', 'replace')[-800:]!r}"
+    )
+    assert b"channel.hello" not in raw, (
+        "the child reported readiness over inherited campaign authority"
+    )
+    assert b"inherited_campaign_history" in raw, raw[:400]

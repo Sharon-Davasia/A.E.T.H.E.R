@@ -231,6 +231,15 @@ The capability set is unchanged from CP16 and deliberately retains
 | Provenance does not assume `pip` exists in a uv-created environment. | `tests/test_wp03_windows_acceptance_scripts.py::test_verification_does_not_assume_pip_in_a_uv_environment` |
 | Three owner syntax passes are recorded verbatim, each scoped to its candidate, and CP17's ten scripts are named as unparsed. | `tests/test_wp03_windows_acceptance_scripts.py::test_owner_windows_syntax_evidence_is_recorded_verbatim` |
 
+## Part A12 — nothing that can refuse is left ahead of hello (CP17 correction)
+
+| Claim | Evidence |
+| --- | --- |
+| Hello follows the pre-composition probe, composition construction and the composition's own freshness verdict, so no secondary inconsistency can occur after a successful hello. | `tests/test_phase2_metadata_only_launch.py::test_hello_is_not_emitted_before_the_composition_freshness_check` |
+| A campaign database carrying prior authority, with an empty journal, is refused before readiness in a real child process. | `tests/test_phase2_metadata_only_launch.py::test_an_inherited_consumed_authority_cannot_produce_a_success_hello` |
+| No open mutation intent is not the same as clean storage: inherited authority is detected even when the journal is empty. | `tests/test_phase2_metadata_only_launch.py::test_a_consumed_grant_ledger_is_not_fresh_storage` |
+| The history probe does not refuse the storage the campaign is meant to use: a freshly created store is accepted. | `tests/test_phase2_metadata_only_launch.py::test_fresh_campaign_storage_is_accepted_by_both_probes` |
+
 ## Part B3 — no identity, no signal (CP15)
 
 | Claim | Evidence |

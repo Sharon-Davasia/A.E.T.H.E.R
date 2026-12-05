@@ -98,38 +98,81 @@ clean, all three lockfiles were hashed, and **no dependencies were installed and
 no application was launched** at that stage. That is a preparation result only -
 it is not a dependency-installation result and not a test result.
 
+### 2.4 Candidate `b992c83` (Checkpoint 17)
+
+| Field | Value |
+| --- | --- |
+| Candidate tested | `b992c83cbf13afb7320085f8caaad34e704093c4` |
+| PowerShell | `5.1.26100.9818` |
+| Timestamp (UTC) | `2026-12-05T02:00:42.7658374Z` |
+| Scripts parsed | **10** |
+| Failed | 0 |
+| Campaign executed | **false** |
+
+**What this establishes:** on Windows PowerShell 5.1, all ten scripts as
+Checkpoint 17 leaves them parse without error. This is the first result covering
+the tenth script, `Test-CandidateVerification.ps1`.
+
+It still establishes nothing about behaviour: no stage ran, and no campaign ran.
+
+### 2.5 Candidate-local locked dependency preparation for `b992c83`
+
+| Field | Value |
+| --- | --- |
+| Timestamp (UTC) | `2026-12-05T02:00:59.6852572Z` |
+| Candidate | `b992c83cbf13afb7320085f8caaad34e704093c4` |
+| CPython | `3.12.10`, **64-bit** |
+| `uv` | `0.13.8` |
+| Installed packages | **45** |
+| Locks unchanged | true |
+| Candidate clean | true |
+| Original checkout preserved | true |
+| Tests executed | **false** |
+| Application launched | **false** |
+| Candidate source | `D:\\AETHER-WP03-Build-3156b81daaa2487692881589339788bf\\source` |
+| Backend environment | `D:\\AETHER-WP03-Build-3156b81daaa2487692881589339788bf\\source\\backend.venv` |
+| Evidence | `D:\\AETHER-WP03-Build-3156b81daaa2487692881589339788bf\\verification-cp17-1277f60b09fa40e1afff703c6caf35bf` |
+
+**What this establishes:** the required pinned runtime and a locked environment
+now exist on the owner host, built from the candidate's own `backend/uv.lock`,
+without changing any lockfile and without touching the original checkout. The
+45 distributions match what the verification script's provenance step expects
+to enumerate.
+
+**What it does not establish:** that any test passed, that the backend behaves
+correctly on that interpreter, or anything about the application. `Tests
+executed: false` and `Application launched: false` are part of the result, not
+caveats added afterwards.
+
 ---
 
 ## 3. Which candidates are covered
 
-Three results exist, and each belongs to the bytes that were parsed:
+Five results exist, and each belongs to the bytes that were parsed:
 
 | Candidate | PowerShell | Scripts | Failed | Campaign | Status |
 | --- | --- | --- | ---: | --- | --- |
 | `4e9cc78` (CP14) | 5.1.26100.9818 | 9 | 0 | false | **parsed** |
 | `b3dd790` (CP15) | 5.1.26100.9818 | 9 | 0 | false | **parsed** |
 | `a0916da` (CP16) | 5.1.26100.9818 | 9 | 0 | false | **parsed** |
-| `b992c83` (CP17) | - | **10** | - | - | **NOT PARSED ON WINDOWS** |
+| `b992c83` (CP17) | 5.1.26100.9818 | **10** | 0 | false | **parsed** |
+| `2127842` (correction) | - | 10 | - | - | **NOT PARSED ON WINDOWS** |
 
-Checkpoint 17 changes three of those nine scripts **and adds a tenth**,
-`Test-CandidateVerification.ps1`. A parse pass covers the files it was given;
-it says nothing about a file that did not exist when it ran. So the CP16 result
-cannot cover CP17 even in principle, and the test count differs (10, not 9),
-which is the cheapest way to notice that a stale report is being reused.
+The unpublished correction `2127842` adds `Test-CandidateVerification.ps1`
+changes and one new refusal path. Its scripts have **not** been parsed on
+Windows. It must not inherit the CP17 parse result: a parse covers the bytes it
+was given, and the correction changed bytes.
 
-**Current status of the ten scripts at the current candidate: NOT PARSED ON
-WINDOWS.** Do not infer the CP17 result before the owner supplies it.
-
-This is the single largest open risk in the Windows preparation work. All three
-recorded passes are real owner results; none covers the current bytes.
+**Current status:** the published candidate `b992c83` is parsed on Windows; the
+unpublished correction `2127842` is not. Do not infer one from the other.
 
 **A syntax pass is not a campaign authorization.** No application campaign has
 been authorized, and these results must not be read as authorizing one. They
 establish that files parse.
 
 An earlier revision of this document said CP15 had not been parsed, and a later
-one still said the CP15 gap was open. Both are obsolete: the CP15 result
-arrived and is recorded in §2.2. Do not cite either sentence.
+one still said the CP15 gap was open. Both are obsolete: the CP15 result arrived
+and is recorded in §2.2. Do not cite either sentence.
 
 ---
 

@@ -1048,6 +1048,11 @@ def test_owner_windows_syntax_evidence_is_recorded_verbatim() -> None:
         "2026-12-04T16:47:45.0429327Z",
         "EF8636676A1A1E0A75C57592B474C2DDFFB2F63D210B762D53DB7F09730A146A",
         "D:\\AETHER-WP03-Syntax-77e226621b1145739d59a57b7b564fb2\\syntax-report.json",
+        # CP17, and the dependency preparation that followed it
+        "b992c83cbf13afb7320085f8caaad34e704093c4",
+        "2026-12-05T02:00:42.7658374Z",
+        "2026-12-05T02:00:59.6852572Z",
+        "0.13.8",
         # Shared host facts
         "5.1.26100.9818",
     ):
@@ -1057,12 +1062,19 @@ def test_owner_windows_syntax_evidence_is_recorded_verbatim() -> None:
     assert "Campaign executed" in text
 
     # Each result is labelled with the checkpoint it belongs to.
-    for checkpoint in ("Checkpoint 14", "Checkpoint 15", "Checkpoint 16"):
+    for checkpoint in ("Checkpoint 14", "Checkpoint 15", "Checkpoint 16", "Checkpoint 17"):
         assert checkpoint in text, f"the evidence omits the {checkpoint} result"
 
     # The CP16 worktree preparation is recorded as preparation only.
     assert "no dependencies were installed" in text
     assert "preparation result only" in text
+
+    # CP17's dependency preparation is recorded too, and scoped as narrowly:
+    # it establishes the environment exists, not that anything passed.
+    assert "45 packages" in text or "**45**" in text
+    assert "Locked dependency preparation" in text or "locked dependency preparation" in text
+    assert "Tests executed" in text and "Application launched" in text
+    assert "**false**" in text
 
 
 def test_the_owner_result_is_scoped_to_its_candidate() -> None:
@@ -1077,8 +1089,12 @@ def test_the_owner_result_is_scoped_to_its_candidate() -> None:
         "the current candidate's syntax status must be stated explicitly"
     )
     assert "`4e9cc78`" in text and "`b3dd790`" in text and "`a0916da`" in text
+    assert "`b992c83`" in text
     # CP17 has ten scripts, not nine: a stale nine-script report cannot cover it.
     assert "**10**" in text
+    # The unpublished correction must not inherit CP17's parse result.
+    assert "`2127842`" in text
+    assert "NOT PARSED ON WINDOWS" in text
 
     # CP15 has now been parsed: the document must not still say it has not.
     assert "CP15 has not been parsed" not in text

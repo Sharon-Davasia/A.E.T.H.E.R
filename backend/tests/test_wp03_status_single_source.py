@@ -177,3 +177,43 @@ def test_recorded_artifact_digests_match_the_actual_files() -> None:
         "the inventorySha256 recorded in the status document does not match "
         f"the built inventory ({recorded_inventory})"
     )
+
+
+def test_preserved_correction_commits_are_recorded_unrewritten() -> None:
+    """The correction commits are engineering work and must stay identifiable.
+
+    Rewriting either one would orphan the evidence the owner has already
+    reviewed. Recording the pair here means a rewrite is caught by the suite
+    rather than discovered later, when the SHAs no longer resolve.
+    """
+
+    text = _status()
+
+    # The relationship is the part that matters: each commit's parent.
+    assert "| `2127842` | `b992c83` |" in text, "the correction's parent is not recorded"
+    assert "| `8f35b9f` | `2127842` |" in text, "the ordering fix's parent is not recorded"
+
+    # And the publication state, because a correction that quietly became
+    # published would change what all of this means.
+    assert "The remote remains at `b992c83`" in text
+
+
+def test_patch_artifacts_are_recorded_with_digests() -> None:
+    """Both artifacts, with distinct digests, and the incremental one separate."""
+
+    import re
+
+    text = _status()
+    digests = dict(
+        (name, digest)
+        for name, digest in re.findall(
+            r"`(exports/[a-z0-9-]+\.patch)`[^|]*\| (?:[^|]*\| )?`([0-9a-f]{64})`", text
+        )
+    )
+    assert "exports/cp17-correction-incremental-2127842.patch" in digests, digests
+    # The cumulative artifact's digest cannot live inside itself, so the
+    # document must say so rather than silently omitting it.
+    assert "exports/cp17-through-correction-cumulative.patch" in text
+    assert "reported on delivery" in text
+    # Reconstruction is the only claim worth making about a patch.
+    assert "verified by reconstruction" in text.lower()

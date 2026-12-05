@@ -460,6 +460,108 @@ def metadata_only_database_is_fresh(database: Path | str) -> tuple[bool, str]:
     return True, "no_mutation_intents"
 
 
+# Tables in the campaign store that hold *historical authority*: granted,
+# consumed or receipted permission to act. None of them is consulted by the
+# journal probe above, because the journal only ever records mutation intents.
+#
+# The distinction matters. A campaign can inherit a grant ledger in which every
+# intent has been resolved and consumed - no open intent, so the journal gate
+# sees nothing - while the database still contains the authority that produced
+# those intents, the consumption records that prove it was spent, and the
+# receipts that bind it to effects on real files. That is not fresh storage; it
+# is the residual record of a previous campaign.
+#
+# ``schema_migrations`` is deliberately absent: it is the ledger of applied
+# migrations, present with two rows in every store, and carries no authority.
+_HISTORICAL_AUTHORITY_TABLES: tuple[str, ...] = (
+    # Durable approval scope and lifecycle counters.
+    "exact_approval_grants",
+    "exact_approval_grant_state",
+    "exact_approval_grant_events",
+    # Evidence that authority was spent.
+    "exact_approval_grant_consumptions",
+    "approval_records",
+    # Task/step/plan history and the effects attributed to it.
+    "tasks",
+    "task_plans",
+    "task_steps",
+    "task_events",
+)
+
+
+def metadata_only_database_carries_no_history(database: Path | str) -> tuple[bool, str]:
+    """True when the campaign store holds no prior authority, consumption or receipts.
+
+    Companion to :func:`metadata_only_database_is_fresh`, which covers the
+    journal only. Both run before the composition is built, and both are
+    read-only: this one never creates the store or applies a migration.
+
+    "Clean" means every table that could carry historical authority is empty.
+    A missing store is clean - a campaign that has never run has no database
+    yet. A *present but unreadable* store is not clean, for the same reason an
+    unreadable journal is not fresh: unreadable is not the same as empty.
+
+    The receipt store is a separate database (``<name>.receipts.sqlite3``) and is
+    checked too, because a receipt binds an approval to a real effect and is
+    exactly the kind of inherited record this campaign must not carry.
+    """
+
+    database = Path(database)
+    if not database.exists():
+        # No store at all: nothing has run here.
+        return True, "no_campaign_store"
+
+    connection = None
+    try:
+        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+        present = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        # Iterate the constant, not the database: a table the schema no longer
+        # defines is still history if it has rows, and a table that is absent
+        # cannot have rows. Only tables that actually exist are counted.
+        for table in _HISTORICAL_AUTHORITY_TABLES:
+            if table not in present:
+                continue
+            counted = connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+            populated = int(counted[0]) if counted else 0
+            if populated:
+                return False, f"inherited_{table}:{populated}"
+    except sqlite3.Error as exc:
+        return False, f"store_unreadable:{type(exc).__name__}"
+    finally:
+        if connection is not None:
+            connection.close()
+
+    receipts_path = database.parent / f"{database.name}.receipts.sqlite3"
+    if receipts_path.exists():
+        receipt_connection = None
+        try:
+            receipt_connection = sqlite3.connect(
+                f"file:{receipts_path}?mode=ro", uri=True
+            )
+            counted = receipt_connection.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='action_receipts'"
+            ).fetchone()
+            if counted and counted[0]:
+                rows = receipt_connection.execute(
+                    "SELECT COUNT(*) FROM action_receipts"
+                ).fetchone()
+                inherited = int(rows[0]) if rows else 0
+                if inherited:
+                    return False, f"inherited_action_receipts:{inherited}"
+        except sqlite3.Error as exc:
+            return False, f"receipts_unreadable:{type(exc).__name__}"
+        finally:
+            if receipt_connection is not None:
+                receipt_connection.close()
+
+    return True, "no_historical_authority"
+
+
 @dataclass(frozen=True, slots=True)
 class MetadataOnlyCampaignLayout:
     """The validated metadata-only campaign layout.

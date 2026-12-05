@@ -70,6 +70,7 @@ from aether.channel.app_storage import (
     AcceptanceStorageError,
     MetadataOnlyLaunchError,
     fixture_layout,
+    metadata_only_database_carries_no_history,
     metadata_only_database_is_fresh,
     metadata_only_requested,
     open_application_store,
@@ -1725,11 +1726,21 @@ def main(env_override: dict[str, str] | None = None) -> int:
             )
             _emit_bounded(_error_payload(refusal_reason))
             return 4
-
-    # Hello follows the freshness gate and precedes composition construction:
-    # every refusal that must not look like readiness has already happened, and
-    # nothing that could fail from here on is a readiness claim.
-    _emit_bounded(_hello(session, challenge, key))
+        # A journal with no intents is not the same as clean storage. The
+        # campaign must also carry no prior authority, consumption record or
+        # receipt: an inherited grant ledger whose intents have all been
+        # resolved leaves the journal gate with nothing to see while the
+        # database still holds the authority that produced them. That is the
+        # residual of a previous campaign, not a fresh one.
+        clean, _history_detail = metadata_only_database_carries_no_history(
+            env["AETHER_APP_DB"]
+        )
+        if not clean:
+            # The reason is deliberately not sent to the peer: "inherited_tasks:1"
+            # would tell it how much history exists, which is host information it
+            # has no reason to receive. The refusal code is the whole message.
+            _emit_bounded(_error_payload("inherited_campaign_history"))
+            return 4
 
     if composition_store is not None:
         try:
@@ -1746,14 +1757,23 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 activation_scope=activation_scope,
             )
             # Two independent paths decide freshness: the pre-open file probe
-            # above and the composition's own journal view. They must agree; a
+            # above and the composition's own journal view. For a metadata-only
+            # campaign they must *both* be fresh, not merely agree. A
             # disagreement means one of them is wrong, and guessing which would
-            # be worse than refusing.
+            # be worse than refusing; an agreement that both are stale is the
+            # probe's own refusal and was already handled before composition.
             if metadata_only_root is not None:
                 composed_fresh, _composed_detail = composition.recovery_is_fresh()
                 if composed_fresh != fresh:
+                    # Still before hello: this is a readiness decision, so it
+                    # happens for every campaign, not only metadata-only ones.
                     _emit_bounded(_error_payload("recovery_state_inconsistent"))
                     return 4
+                if not composed_fresh:
+                    # Agreement on "not fresh" still must not become readiness.
+                    _emit_bounded(_error_payload("inherited_mutation_state"))
+                    return 4
+
             live_bridge = LiveBridge(composition, metadata_only=metadata_only_root is not None)
             fixture_gateway: ModelGateway | None = None
             if fixture_project_root is not None and env.get("AETHER_CODING_ACCEPTANCE_MODEL") in {
@@ -1776,6 +1796,24 @@ def main(env_override: dict[str, str] | None = None) -> int:
             # review surface is independent and keeps working.
             composition = None
             live_bridge = None
+
+    # Hello is emitted here, and only here: after the pre-composition
+    # freshness and history gates, after the composition has been built, and
+    # after its own freshness verdict has been confirmed. Every refusal that
+    # must not look like readiness has already happened, so a successful hello
+    # can no longer be followed by a refusal that contradicts it.
+    #
+    # It is emitted once, on this path, for every launch shape - a healthy
+    # composition, a composition that failed closed, and a launch that carries
+    # no composition at all. Emitting it inside the success branch would make
+    # readiness conditional on the tier that happens to be available, and a
+    # composition-free launch would then never become ready.
+    #
+    # The pre-composition probe stays where it is. It is what stops an inherited
+    # database *before* construction, so recovery processing never begins; the
+    # post-construction check is not a substitute for it.
+    _emit_bounded(_hello(session, challenge, key))
+
     try:
         inbound_seen: set[str] = set()
         inbound_seq = 1

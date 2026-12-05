@@ -34,7 +34,7 @@ current state.
 
 | Check | Result |
 | --- | --- |
-| Backend pytest (`tests/`) | **1687 passed, 10 skipped** (~80-110 s) |
+| Backend pytest (`tests/`) | **1693 passed, 9 skipped** (~80-110 s) |
 | Ruff (`aether`, `tests`) | **All checks passed** |
 | mypy (`aether`) | **no issues found, 163 source files** |
 | Desktop tests | **194 tests, 193 pass, 1 skip** |
@@ -588,18 +588,60 @@ mutation intents. The consequences are not cosmetic:
   and construction is where journal, consumption, vault and receipt stores are
   opened and startup reconciliation can run.
 
-The gate now runs on the database file itself, before the composition exists
-and before hello. It is a read-only probe (`mode=ro`), it never creates or
-migrates the journal, and an unreadable journal is treated as *not fresh*
-rather than as empty. Once the composition exists, the probe's verdict is
-cross-checked against `recovery_is_fresh()`; if the two disagree the process
-refuses, because guessing which is right would be worse than starting.
+The first pass moved the gate ahead of composition construction but left hello
+between the two checks. The reviewer caught the residual: a *secondary*
+mismatch - the file probe saying fresh while the composition's own journal view
+disagreed - could still occur **after** a successful hello. The fix moved hello
+to the one place where nothing that can refuse remains ahead of it.
 
-`test_an_inherited_recovery_database_cannot_produce_a_success_hello` drives the
-real child process over a database with a genuine planted intent and asserts
-that no `channel.hello` byte appears in its output and that it exits 4. Moving
-hello back before the gate fails it with
-`the child emitted a hello over inherited recovery state`.
+The order is now, and is asserted as a structural invariant by
+`test_hello_is_not_emitted_before_the_composition_freshness_check`:
+
+1. the read-only file probe, before the composition exists;
+2. `TrustedComposition.build`;
+3. the composition's own `recovery_is_fresh()`, cross-checked against the probe;
+4. `channel.hello`.
+
+Step 1 is what stops an inherited database *before* recovery processing can
+begin; step 3 is not a substitute for it and does not replace it. A mismatch
+refuses (`recovery_state_inconsistent`) for **every** campaign, not only
+metadata-only ones — a readiness decision should not be narrower than the
+readiness claim.
+
+Both probes are read-only (`mode=ro`), never create or migrate a journal, and
+treat "unreadable" as not fresh rather than as empty.
+
+There is exactly one hello emission on the startup path, and it is
+unconditional: making it conditional on a composition existing would withhold
+readiness from launches that legitimately carry no composition (the
+controlled-entry and review paths). An earlier draft of this correction did
+exactly that and made those launches hang waiting for a hello that never came;
+`test_phase3_controlled_channel.py` caught it.
+
+### 2f.1a A journal with no intents is not clean storage
+
+The journal probe answers one question: are there mutation intents? That is not
+the same as "has this campaign ever run". A database can inherit a grant ledger
+whose intents were all resolved, leaving nothing for the journal gate to see
+while still holding the authority that produced them, the consumption records
+that prove they were spent, and the receipts binding them to real effects.
+
+`metadata_only_database_carries_no_history` answers the second question. It is
+read-only, and it counts rows in every table that can carry historical
+authority: `exact_approval_grants`, `exact_approval_grant_state`,
+`exact_approval_grant_events`, `exact_approval_grant_consumptions`,
+`approval_records`, `tasks`, `task_plans`, `task_steps`, `task_events`. It also
+checks the separate receipts database (`<name>.receipts.sqlite3`).
+
+`schema_migrations` is deliberately excluded: it is the migration ledger, it
+holds two rows in every store including a brand-new one, and it carries no
+authority. Including it would make every campaign refuse, so
+`test_fresh_campaign_storage_is_accepted_by_both_probes` exists to catch that
+mistake specifically.
+
+A refusal here reports `inherited_campaign_history` and deliberately does not
+report *which* table or how many rows: that would tell the peer how much history
+the host holds.
 
 ### 2f.2 Resolution could launder a substituted workspace
 
@@ -661,6 +703,49 @@ Provenance comes from `uv pip freeze --python`, falling back to
 `importlib.metadata`. Every environment variable it sets is captured and
 restored.
 
+## 2g. Commit preservation and the correction artifacts
+
+Two commits exist beyond the published candidate and both are preserved
+unrewritten:
+
+| Commit | Parent | What it is |
+| --- | --- | --- |
+| `2127842` | `b992c83` | the CP17 stabilization correction |
+| `8f35b9f` | `2127842` | the ordering and clean-storage correction recorded in §2f.1/§2f.1a |
+
+Neither is published. **The remote remains at `b992c83`** and the publication
+freeze is in force: no candidate is pushed until the owner's focused pinned
+dependency verification result is collected and reviewed.
+
+### 2g.1 Patch artifacts
+
+Generated with `git format-patch`, which embeds the original commit objects and
+messages, so the commits are recoverable rather than merely described. They are
+written to `exports/`, which this repository already ignores as a local export
+location.
+
+| Artifact | Commits | SHA-256 |
+| --- | --- | --- |
+| `exports/cp17-correction-incremental-2127842.patch` | 1 (`2127842`) | `bca6c1e5e12820748cca44e92554b3de7c2623ad9e9e485c7f077573d35857b3` |
+| `exports/cp17-through-correction-cumulative.patch` | 2 (`2127842`, `8f35b9f`→`0df7490`) | *reported on delivery, see below* |
+
+The incremental digest can be recorded here because commit `2127842` is fixed and
+will not change. **The cumulative digest cannot be**, and the reason is worth
+stating rather than hiding: the cumulative patch contains this document, so a
+digest written here would have to appear inside the artifact whose digest it
+describes. It is therefore computed after the final commit and reported with the
+delivery, not embedded.
+
+Both were **verified by reconstruction**, not by inspection: each was applied to a
+fresh tree exported from `b992c83`, and the resulting tree hashes compared against
+the real commits. The incremental patch reproduces `2127842` exactly; the
+cumulative patch reproduces the tip exactly. A patch that has not been applied
+somewhere is a claim about a patch, not evidence of one.
+
+The incremental artifact is deliberately separate from the cumulative one: the
+reviewer asked for the correction on its own, and a cumulative patch cannot show
+which commit is which.
+
 ## 3. Windows acceptance: prepared, not executed
 
 `WP03_WINDOWS_ACCEPTANCE_RUNBOOK.md` is an executable PowerShell 5.1 procedure
@@ -672,25 +757,36 @@ property of the scripts themselves rather than of a run.
 No campaign has been run and none is authorized. The Arena sandbox has no
 Windows host and no `pwsh`, so nothing here can produce a Windows result.
 
-The **owner** has run the syntax-only stage three times on Windows, each under
-Windows PowerShell `5.1.26100.9818`, each 9 scripts parsed with 0 failures and
-`CampaignExecuted: false`:
+The **owner** has run the syntax-only stage four times on Windows, all under
+Windows PowerShell `5.1.26100.9818` with 0 failures and `CampaignExecuted: false`.
+The first three parsed 9 scripts; CP17 parsed **10**:
 
 | Candidate | Checkpoint | Archive SHA-256 |
 | --- | --- | --- |
 | `4e9cc78` | CP14 | `5ED6038A203DA58C4BCC9D28EF8DBDCE29F90C85AE9D3BF3488394550C88226D` |
 | `b3dd790` | CP15 | `E9D61D96B0035E6A658C4A6C3D1452F6F5F735DAA1B928A1AFFBC8778BAEB7FF` |
 | `a0916da` | CP16 | `EF8636676A1A1E0A75C57592B474C2DDFFB2F63D210B762D53DB7F09730A146A` |
+| `b992c83` | CP17 | *not archived; 10 scripts parsed* |
 
 All three are real Windows results, recorded verbatim in
 `WP03_WINDOWS_SYNTAX_EVIDENCE.md`. They are narrow ones: they prove nine files
 parsed on 5.1, that no stage works and that no campaign ran.
 
-**None covers the current candidate, and the count alone shows why:** CP17 has
-**ten** scripts, not nine, because it adds `Test-CandidateVerification.ps1`. A
-parse report for nine files cannot describe a ten-file directory. The syntax
-status of the current scripts on Windows is *not parsed*, and the CP17 result
-must not be inferred before the owner supplies it.
+**The published candidate is now covered.** CP17's parse result arrived and
+covered all ten scripts, including the new `Test-CandidateVerification.ps1`.
+
+**The unpublished correction is not covered.** Its scripts changed again and
+have not been parsed on Windows. Its result must not be inferred from CP17's,
+for the same reason CP17's could not be inferred from CP16's: a parse covers the
+bytes it was given.
+
+The owner has also completed **candidate-local locked dependency installation**
+for `b992c83` on Windows: CPython `3.12.10` 64-bit, `uv 0.13.8`, 45 packages
+installed from the candidate's own `uv.lock`, locks unchanged, candidate clean,
+original checkout preserved, `Tests executed: false`, `Application launched:
+false`. The pinned runtime and a locked environment now exist on the owner host.
+That is a **dependency-preparation** result: it establishes the environment
+exists and matches the lock. It does not establish that any test passed.
 
 The owner also prepared an isolated detached CP16 worktree at
 `D:\AETHER-WP03-Build-3156b81daaa2487692881589339788bf\source`: source
