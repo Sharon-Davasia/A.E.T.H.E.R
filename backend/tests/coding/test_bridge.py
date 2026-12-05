@@ -36,8 +36,19 @@ def make_registry(root: Path) -> ResourceRegistry:
 
 
 def evidence_payload(
-    session_id: str, root: Path, source: Path, *, source_text: str | None
+    session_id: str,
+    root: Path,
+    source: Path,
+    *,
+    source_text: str | None,
 ) -> dict[str, object]:
+    # The buffer decides the line ending. The disk copy is not consulted: an
+    # editor holding unsaved CRLF text is a CRLF document even before it is
+    # saved, and vice versa.
+    if source_text is not None:
+        line_ending = "crlf" if "\r\n" in source_text else "lf"
+    else:
+        line_ending = "crlf" if b"\r\n" in source.read_bytes() else "lf"
     raw: dict[str, object] = {
         "session_id": session_id,
         "user_invoked": True,
@@ -46,7 +57,13 @@ def evidence_payload(
         "active_editor_uri": source.as_uri(),
         "document_version": 1,
         "dirty": False,
-        "line_ending": "lf",
+        # Derived from the buffer, never hardcoded. A payload that says "lf"
+        # while carrying CRLF text is inconsistent metadata: the bridge derives
+        # the authoritative ending from the bytes it reads when it issues a
+        # source context, so an inconsistent claim here would describe a
+        # document that cannot exist. Declaring it from the content keeps the
+        # positive cases coherent instead of merely accepted.
+        "line_ending": line_ending,
         "encoding": "utf-8",
         # Two distinct identities. The buffer is what the editor holds; the
         # disk is what is on the filesystem. Deriving both from read_bytes()
@@ -596,6 +613,15 @@ def test_crlf_disk_with_crlf_buffer_is_accepted(tmp_path: Path) -> None:
     response, token = _context_response(
         bridge, active, grant, root, source, source_text="value = 1\r\n", buffer_sha256=crlf
     )
+    # The metadata must describe the buffer that is actually being sent. An LF
+    # label over CRLF text is the inconsistency this case exists to prevent: it
+    # asserts the positive case is coherent, not merely accepted.
+    evidence = response["evidence"]  # type: ignore[index]
+    assert evidence["line_ending"] == "crlf", evidence["line_ending"]
+    assert evidence["buffer_sha256"] == hashlib.sha256(
+        str(evidence["source_text"]).encode("utf-8")  # type: ignore[union-attr]
+    ).hexdigest()
+    assert evidence["disk_sha256"] == crlf  # saved and unsaved agree here
     bridge.accept_server_context(active, response, consent_token=token)
     assert bridge.context(active).source_text == "value = 1\r\n"
 

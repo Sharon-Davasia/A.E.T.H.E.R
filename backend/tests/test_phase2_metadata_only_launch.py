@@ -28,6 +28,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from uuid import UUID
 
@@ -1304,77 +1305,220 @@ def test_a_metadata_only_store_that_cannot_open_cannot_advertise_readiness() -> 
     assert open_store < refusal < hello
 
 
-def test_a_missing_store_is_refused_through_the_real_none_return(
+def _run_child(env: dict[str, str]) -> tuple[int, bytes, bytes]:
+    """Start the real service child, complete the bootstrap, and collect output."""
+
+    process = subprocess.Popen(
+        [PYTHON, "-P", "-I", "-B", "-u", "-m", "aether.channel.service"],
+        cwd=BACKEND_ROOT,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert process.stdin is not None and process.stdout is not None
+        key = secrets.token_bytes(32)
+        session = secrets.token_hex(16)
+        process.stdin.write(
+            MAGIC + bytes.fromhex(session) + key + secrets.token_bytes(32) + bytes(32)
+        )
+        process.stdin.flush()
+        process.stdin.close()
+        try:
+            code = process.wait(timeout=30)
+        except subprocess.TimeoutExpired:  # pragma: no cover - diagnostic
+            process.kill()
+            raise AssertionError("metadata-only child hung") from None
+        raw = process.stdout.read()
+    finally:
+        if process.poll() is None:
+            process.kill()
+        stderr_tail = process.stderr.read() if process.stderr is not None else b""
+    return code, raw, stderr_tail
+
+
+def _campaign_env(database: Path) -> dict[str, str]:
+    return {
+        "PATH": os.path.dirname(PYTHON),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "AETHER_METADATA_ONLY_LAUNCH": "1",
+        "AETHER_APP_DB": str(database),
+    }
+
+
+def test_a_missing_store_is_refused_when_the_store_constructor_fails(
     tmp_path: Path,
 ) -> None:
-    """The store refusing to open must refuse startup, via None not an exception.
+    """Portable: the failure is injected at the construction boundary.
 
-    `open_application_store` catches its own failures and returns None, so a
-    test that injects an exception exercises a path production cannot take: the
-    old implementation already caught exceptions and would have passed it. This
-    drives the genuine None return instead.
+    This is the regression that holds on every platform. `open_application_store`
+    calls `SQLiteTaskStore(...)` inside its own `try` and returns None when that
+    fails, so making the constructor raise exercises the genuine None-return
+    contract: the real `open_application_store` still runs, still catches the
+    failure itself, and still returns None. The production function is never
+    replaced and nothing about the path is bypassed.
 
-    The storage directory is empty, so the unused-storage gate admits it, and
-    unwritable to its owner, so the store cannot be created there.
+    The child-process consequence is covered separately, by
+    `test_a_missing_store_is_refused_when_the_directory_denies_writes`, which
+    uses whichever real denial mechanism the platform actually provides. Splitting
+    them is deliberate: the contract is platform-independent, the denial is not.
     """
 
-    from aether.channel.app_storage import (
-        metadata_only_storage_is_unused,
-        open_application_store,
-    )
+    from aether.channel import app_storage
 
-    root = tmp_path / "AETHER-Phase2-MetadataOnly-missing-store"
+    root = tmp_path / "AETHER-Phase2-MetadataOnly-ctor-failure"
     storage = root / "storage"
     storage.mkdir(parents=True, mode=0o700)
+    storage.chmod(0o700)
     database = storage / "app.sqlite3"
-    storage.chmod(0o500)  # readable, not writable: empty but unusable
-    try:
-        # The precondition that makes this test meaningful: the gate admits it.
-        unused, detail = metadata_only_storage_is_unused(database)
-        assert unused is True, (unused, detail)
 
-        # The real contract, observed rather than assumed.
+    constructed: list[Path] = []
+
+    class _Refuses:
+        def __init__(self, path: object, *_args: object, **_kwargs: object) -> None:
+            constructed.append(Path(str(path)))
+            raise OSError("injected construction failure")
+
+    original = app_storage.SQLiteTaskStore
+    app_storage.SQLiteTaskStore = _Refuses  # type: ignore[assignment]
+    try:
+        # The real implementation, with only its dependency replaced.
+        assert app_storage.open_application_store({"AETHER_APP_DB": str(database)}) is None
+    finally:
+        app_storage.SQLiteTaskStore = original  # type: ignore[assignment]
+
+    # The injection is proved to have been reached, so the assertion above
+    # cannot have passed merely because the patch missed the call site.
+    assert constructed == [database], constructed
+    # The gate still admits this directory, so the store check is genuinely the
+    # thing that has to refuse rather than an earlier, unrelated guard.
+    assert app_storage.metadata_only_storage_is_unused(database)[0] is True
+
+
+def _posix_directory_denial_supported() -> bool:
+    """True when a directory mode can actually deny its owner the right to write."""
+
+    if os.name != "posix":
+        return False
+    with tempfile.TemporaryDirectory() as probe_dir:
+        probe = Path(probe_dir) / "storage"
+        probe.mkdir(mode=0o700)
+        probe.chmod(0o500)
+        try:
+            (probe / "canary").write_bytes(b"x")
+        except OSError:
+            return True
+        finally:
+            probe.chmod(0o700)
+        return False
+
+
+def _windows_directory_denial_helper() -> Path | None:
+    system_root = os.environ.get("SYSTEMROOT", r"C:\\Windows")
+    tool = Path(system_root) / "System32" / "icacls.exe"
+    return tool if tool.is_file() else None
+
+
+def _prove_directory_denied(directory: Path) -> None:
+    """Fail unless writing into ``directory`` is genuinely refused right now."""
+
+    try:
+        (directory / "denial-canary").write_bytes(b"x")
+    except OSError:
+        return
+    raise AssertionError(
+        f"the denial precondition did not hold: {directory} was writable"
+    )
+
+
+def test_a_missing_store_is_refused_when_the_directory_denies_writes(
+    tmp_path: Path,
+) -> None:
+    """Real permission denial, through the mechanism the platform actually has.
+
+    POSIX: an owner without the write bit cannot create a file, so the store
+    cannot be constructed and `open_application_store` returns None.
+
+    Windows: `chmod` only maps the read-only attribute and does **not** remove
+    the owner's right to create files in a directory. The equivalent is an
+    explicit deny ACE applied with `icacls` to a disposable directory owned by
+    this test. `(WD,AD)` denies create-file and create-directory for the
+    current user; unlike `(OI)(CI)` inheritance it changes nothing outside the
+    directory, and `/remove:d` removes exactly that ACE.
+
+    Either way the precondition is *proved* by attempting a write before relying
+    on it, and the ACL is restored and re-proved in a `finally`. If the platform
+    offers no denial mechanism that works, the test skips with the reason stated
+    rather than silently passing.
+    """
+
+    root = tmp_path / "AETHER-Phase2-MetadataOnly-denied"
+    storage = root / "storage"
+    storage.mkdir(parents=True, mode=0o700)
+    storage.chmod(0o700)
+    database = storage / "app.sqlite3"
+
+    restore: list[str] = []
+    if _posix_directory_denial_supported():
+        storage.chmod(0o500)
+        restore.append("posix")
+    elif os.name == "nt":
+        tool = _windows_directory_denial_helper()
+        user = os.environ.get("USERNAME")
+        if tool is None or not user:
+            pytest.skip("icacls.exe or USERNAME is unavailable; no ACL denial mechanism")
+        applied = subprocess.run(
+            [str(tool), str(storage), "/deny", f"{user}:(WD,AD)"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if applied.returncode != 0:
+            pytest.skip(
+                f"a deny ACE could not be applied (exit {applied.returncode}): "
+                f"{applied.stdout.strip()} {applied.stderr.strip()}"
+            )
+        restore.append("windows")
+    else:
+        pytest.skip(f"no directory write-denial mechanism on {os.name!r}")
+
+    try:
+        # The precondition, proved rather than assumed: on Windows this is the
+        # step that would have silently passed under the previous chmod(0o500).
+        _prove_directory_denied(storage)
+        from aether.channel.app_storage import (
+            metadata_only_storage_is_unused,
+            open_application_store,
+        )
+
+        assert metadata_only_storage_is_unused(database)[0] is True
         assert open_application_store({"AETHER_APP_DB": str(database)}) is None
 
-        env = {
-            "PATH": os.path.dirname(PYTHON),
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
-            "AETHER_METADATA_ONLY_LAUNCH": "1",
-            "AETHER_APP_DB": str(database),
-        }
-        process = subprocess.Popen(
-            [PYTHON, "-P", "-I", "-B", "-u", "-m", "aether.channel.service"],
-            cwd=BACKEND_ROOT,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        try:
-            assert process.stdin is not None and process.stdout is not None
-            key = secrets.token_bytes(32)
-            session = secrets.token_hex(16)
-            process.stdin.write(
-                MAGIC + bytes.fromhex(session) + key + secrets.token_bytes(32) + bytes(32)
-            )
-            process.stdin.flush()
-            process.stdin.close()
-            try:
-                code = process.wait(timeout=30)
-            except subprocess.TimeoutExpired:  # pragma: no cover - diagnostic
-                process.kill()
-                raise AssertionError("child hung with no application store") from None
-            raw = process.stdout.read()
-        finally:
-            if process.poll() is None:
-                process.kill()
-            stderr_tail = process.stderr.read() if process.stderr is not None else b""
+        code, raw, stderr_tail = _run_child(_campaign_env(database))
     finally:
-        storage.chmod(0o700)
+        if "posix" in restore:
+            storage.chmod(0o700)
+        elif "windows" in restore:
+            tool = _windows_directory_denial_helper()
+            user = os.environ.get("USERNAME", "")
+            assert tool is not None
+            cleared = subprocess.run(
+                [str(tool), str(storage), "/remove:d", user],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert cleared.returncode == 0, (
+                "the deny ACE could not be removed; the disposable directory is "
+                f"left restricted: {cleared.stdout.strip()} {cleared.stderr.strip()}"
+            )
+            # Prove restoration rather than trusting the tool's exit code.
+            (storage / "restoration-canary").write_bytes(b"x")
 
     assert code == 4, (
-        f"a campaign with no store must exit 4, got {code}; stderr="
+        f"a campaign whose store cannot be created must exit 4, got {code}; stderr="
         f"{stderr_tail.decode('utf-8', 'replace')[-600:]!r}"
     )
     assert b"channel.hello" not in raw, (
