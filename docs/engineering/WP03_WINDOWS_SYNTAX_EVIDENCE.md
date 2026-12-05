@@ -269,11 +269,111 @@ a reason unrelated to the code. `.gitattributes` now marks the whole
 Windows newline simulation: **1712 collected = 1703 passed + 9 skipped, 0
 failed**. That is not a Windows result and is not reported as one.
 
+### 2.9 Owner fixture-integrity incident and its resolution
+
+The owner advanced the isolated Windows checkout to
+`14c97bd02ea01c3fb034311f655a33fa615f8368` successfully, then the focused
+verification stopped **before pytest**: seven of the nine byte-exact fixtures
+still held CRLF-converted bytes from an earlier checkout.
+
+**The `.gitattributes` rule was correct and is not at fault.** `-text` is
+applied when Git writes a file, so adding it cannot rewrite a working tree that
+predates it. Re-checking out an existing tree does not restore those files.
+
+**The reported differences were exclusively newline translation.** Each
+observed count was the LF count of the manifest-pinned content plus one byte per
+LF, which is what `\n` -> `\r\n` produces and all it produces:
+
+| Fixture | Manifest bytes | Observed | LFs | +1 per LF |
+| --- | ---: | ---: | ---: | ---: |
+| `dependency_change/pyproject.toml` | 93 | 97 | 4 | 97 |
+| `multi_file/src/rate.py` | 54 | 56 | 2 | 56 |
+| `multi_file/tests/test_rate.py.fixture` | 80 | 84 | 4 | 84 |
+| `single_file/before.py` | 28 | 30 | 2 | 30 |
+| `single_file/test_answer.py.fixture` | 72 | 76 | 4 | 76 |
+| `stale_editor/disk_after_observation.py` | 10 | 11 | 1 | 11 |
+| `stale_editor/observed.py` | 10 | 11 | 1 | 11 |
+| `line_endings/crlf_final_newline.py` | 28 | 28 | 0 | 28 |
+| `line_endings/crlf_no_final_newline.py` | 26 | 26 | 0 | 26 |
+
+The two protected CRLF fixtures were unaffected because CRLF is already their
+canonical form, so translating them is a no-op. That is why they were the pair
+that passed, and it is not evidence that the tree was clean. `manifest.json`
+(1468 bytes) and `README.md` (1361 bytes) are the two tracked files in that
+directory that the manifest does not pin; they were initially missed and were
+later restored as well.
+
+**A second, distinct condition followed the byte restoration.** After all
+eleven tracked fixture-tree files matched their committed bytes, Git still
+reported nine paths as unstaged modified while `git diff --raw` was empty. This
+was an **index-state inconsistency**, resolved by verified entry
+reconstruction: a fresh diagnostic index reported the worktree clean, the
+existing index was backed up, and the nine affected entries were rebuilt using
+their unchanged committed object identities. Both normal and independently
+refreshed `git status` were clean afterwards.
+
+The file-mode, fsmonitor and `assume-unchanged` explanations were all tested and
+**none was established as the cause**; no further index investigation was
+requested. What is known is the shape of the state and the fact that
+reconstructing entries from unchanged object identities resolved it without
+touching a single file.
+
+**Nothing was changed to accommodate any of this.** Fixture bytes, the manifest,
+the integrity assertions and `.gitattributes` are untouched, because weakening
+any of them would remove the check that detected the condition.
+
+### 2.10 Focused Windows coding regression on `14c97bd` — PASSED
+
+| Field | Value |
+| --- | --- |
+| Candidate | `14c97bd02ea01c3fb034311f655a33fa615f8368` |
+| Timestamp (UTC) | `2026-12-05T05:58:34.975585+00:00` |
+| Interpreter | CPython 3.12.10, AMD64 64-bit |
+| Modules | `tests/coding/test_bridge.py`, `tests/coding/test_fixtures.py` |
+| Result | **18 passed, 0 failed, 0 skipped**, 0.37 s |
+
+Owner-reported assertions:
+
+```
+FourWayObjectIdentitiesVerified : 11
+FreshDiagnosticIndexClean       : true
+IndexEntriesReconstructed       : 9
+IndexRefreshExitCode            : 0
+StagedContentChanges            : false
+FixtureBytesUnchanged           : true
+CandidateClean                  : true
+LocksUnchanged                  : true
+OriginalCheckoutPreserved       : true
+TestsExecuted                   : true
+CodingRegressionExitCode        : 0
+CodingRegressionsPassed         : true
+FullBackendSuiteExecuted        : false
+ApplicationLaunched             : false
+NativeCampaignExecuted          : false
+```
+
+Evidence directory:
+`D:\AETHER-WP03-Build-3156b81daaa2487692881589339788bf\index-diagnostic-0a3082f656494b0cb0ff137fd993d04d`
+(original index backup, object-identity comparisons, JUnit XML, logs and
+`verification-report.json`).
+
+The previously failing `test_bridge_accepts_sensitive_context_only_as_correlated_server_response`
+passed, as did both LF and CRLF positive cases, mismatch refusal, separate
+buffer/disk identity, sensitive evidence eviction and fixture manifest
+verification.
+
+**Scope, stated plainly.** This is a **two-module focused coding regression** on
+`14c97bd`. It is not a full backend suite, and `FullBackendSuiteExecuted` is
+false. It is the only Windows pytest result for `14c97bd`, and it says nothing
+about any later commit. The 60-test Windows pass remains attributed exclusively
+to `b992c83`, and no Windows result is claimed for the successor corrections.
+No application was launched and no native campaign ran.
+
 ---
 
 ## 3. Which candidates are covered
 
-Five results exist, and each belongs to the bytes that were parsed:
+Each result belongs to the bytes that were parsed, and to nothing else.
 
 | Candidate | PowerShell | Scripts | Failed | Campaign | Status |
 | --- | --- | --- | ---: | --- | --- |
@@ -282,6 +382,19 @@ Five results exist, and each belongs to the bytes that were parsed:
 | `a0916da` (CP16) | 5.1.26100.9818 | 9 | 0 | false | **parsed** |
 | `b992c83` (CP17) | 5.1.26100.9818 | **10** | 0 | false | **parsed** |
 | `2127842` (correction) | - | 10 | - | - | **NOT PARSED ON WINDOWS** |
+| `14c97bd` | 5.1 (pytest only) | - | 0 | false | **focused coding regression passed** (§2.10) |
+
+**Backend pytest results, kept separate from syntax parsing.** These are
+different things and are not interchangeable:
+
+| Candidate | Modules | Result | Suite |
+| --- | --- | --- | --- |
+| `b992c83` | focused | 60 passed | not full |
+| `14c97bd` | `coding/test_bridge`, `coding/test_fixtures` | **18 passed, 0 failed, 0 skipped** | not full |
+
+The 60-test pass belongs to `b992c83` only. The 18-test pass belongs to
+`14c97bd` only. Neither is a full-backend-suite result, and neither carries to
+any successor commit.
 
 The unpublished correction `2127842` adds `Test-CandidateVerification.ps1`
 changes and one new refusal path. Its scripts have **not** been parsed on

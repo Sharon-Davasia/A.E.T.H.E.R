@@ -5,8 +5,14 @@ worktree. This document describes **what the backend suite contains and what it
 needs**. It is not a result: no full Windows run is recorded here, and nothing
 below authorizes one.
 
-**Suite size at the current candidate: 1712 tests across 118 modules.**
-Reconciled exactly: **1703 passed + 9 skipped = 1712**.
+**Suite size at the current candidate: 1714 tests across 118 modules.**
+Reconciled exactly: **1705 passed + 9 skipped = 1714**.
+
+Two bytes-sets are involved. The candidate the owner verifies on Windows is
+`14c97bd`, where the suite is 1712 across the same 118 modules (1703 + 9). The
+published tree adds two tests and no modules; §1.2 records where they land. The
+Windows pytest result for `14c97bd` is a two-module focused coding regression
+(18 passed), not a full-suite run, and is not a count for the 1714 suite.
 
 Counts are generated from the final candidate's own JUnit XML and collection
 output. They are not carried forward.
@@ -30,13 +36,19 @@ output. They are not carried forward.
 ## 1. Categories
 
 The reviewer asked for six categories, distinguished by **what each test
-actually executes**, not by what it mentions. Modules overlap where a test both
-spawns a child and uses a junction; the counts therefore do not sum to 1703.
+actually executes**, not by what it mentions. Each test is assigned to exactly
+one category, so the six columns sum to the suite total: 1714.
+
+The earlier revision warned that modules overlap where a test both spawns a
+child and uses a junction, and that the counts therefore would not sum. That
+applies to *modules*, not to tests: a module can appear in two categories, but
+no individual test is counted twice. The published numbers are per-test and do
+sum exactly.
 
 | # | Category | Tests | Modules |
 | ---: | --- | ---: | ---: |
 | 1 | Pure synthetic, in-process | 1267 | 94 |
-| 2 | Real backend and other *Python* subprocesses | 217 | 8 |
+| 2 | Real backend and other *Python* subprocesses | 219 | 8 |
 | 3 | Git, Node and OS utility subprocesses (`git`, `node`, `hatchling`) | 29 | 2 |
 | 4 | Real Windows ACL and junction operations on disposable fixtures | 122 | 7 |
 | 5 | Actual native desktop / window / hook operations | **0** | 0 |
@@ -48,7 +60,7 @@ In-process tests: storage, migrations, policy, planning, receipts, resource
 registry, script-content assertions, and the WP03 evidence documents. No child
 process, no Windows call, no filesystem operation outside `tmp_path`.
 
-### 1.2 Category 2 — real Python subprocesses (217 across 8 modules)
+### 1.2 Category 2 — real Python subprocesses (219 across 8 modules)
 
 These spawn a real `sys.executable` child — usually
 `-m aether.channel.service` — speak the framed protocol to it, and assert on its
@@ -59,16 +71,25 @@ problems, because they fail loudly when the child cannot import the package.
 | ---: | --- |
 | 53 | `tests/test_phase2b_persistence.py` |
 | 51 | `tests/test_phase2c_filesystem.py` |
-| 57 | `tests/test_phase2_metadata_only_launch.py` |
+| 59 | `tests/test_phase2_metadata_only_launch.py` |
 | 21 | `tests/test_phase2_fixture_safety.py` |
 | 16 | `tests/test_phase2b_stage3.py` |
 | 13 | `tests/test_phase2c_session.py` |
 | 4 | `tests/test_phase2_startup_reconciliation.py` |
 | 2 | `tests/test_phase2_interruption_harness.py` |
 
-`tests/test_phase2_metadata_only_launch.py` carries the CP17 corrections. Five of
-its tests spawn a child and assert on the **absence** of `channel.hello` in its
-output — the readiness-ordering claim cannot be tested any other way.
+`tests/test_phase2_metadata_only_launch.py` carries the CP17 corrections, and is
+now 59 rather than 57. The two additions are the portable missing-store
+regressions: one injects at the `SQLiteTaskStore` construction boundary and
+asserts the real `open_application_store` still returns `None`, the other drives
+`service.main` in-process through its existing `env_override` seam to prove the
+service's `None` guard on every platform, including where the child-process
+denial test skips. Six of its tests now spawn a child and assert on the
+**absence** of `channel.hello` in its output — the readiness-ordering claim
+cannot be tested any other way.
+
+`tests/coding/test_bridge.py` stays at 17 tests; the CRLF work changed their
+content, not their number, so it does not move the category totals.
 
 ### 1.3 Category 3 — Git, Node and OS utility subprocesses (29 across 2 modules)
 

@@ -32,11 +32,22 @@ current state.
 
 ## 1. Verification (supplemental interpreter)
 
-| Check | Result |
+Two bytes-sets are involved and they must not be mixed.
+
+The Windows candidate the owner verified is `14c97bd`; on those bytes the
+backend suite collects 1712. The published tree adds the portable missing-store
+regressions and the coherent CRLF metadata, and collects 1714.
+
+Every check in the table below was run on the **published tree** on Linux with
+CPython 3.11.2, where the suite reports **1705 passed, 9 skipped**. The owner's
+Windows 18-test coding regression belongs to `14c97bd` and does **not** carry to
+these corrections.
+
+| Check | Result (corrected tree) |
 | --- | --- |
-| Backend pytest (`tests/`) | **1703 passed, 9 skipped** (~80-110 s) |
+| Backend pytest (`tests/`) | **1705 passed, 9 skipped** (1714 collected) |
 | Ruff (`aether`, `tests`) | **All checks passed** |
-| mypy (`aether`) | **no issues found, 163 source files** |
+| mypy (`aether`) | **no issues found, 166 source files** |
 | Desktop tests | **194 tests, 193 pass, 1 skip** |
 | Desktop ESLint | **clean** (`--max-warnings 0`) |
 | Crash integration (`coding-execution-crash.integration.test.ts`) | **6/6 scenarios** |
