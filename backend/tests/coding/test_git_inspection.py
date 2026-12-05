@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,43 @@ def _raw_git(executable: str, cwd: Path, *args: str) -> str:
     result = subprocess.run([executable, *args], cwd=cwd, capture_output=True, timeout=20)
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     return result.stdout.decode("utf-8", errors="replace")
+
+
+def _status_paths(executable: str, cwd: Path) -> set[str]:
+    """Parse NUL-delimited ``git status --porcelain=v1 -z`` into exact paths.
+
+    Parsed rather than substring-matched: with substring matching a single entry
+    can satisfy several intended-path assertions at once, which is how a fixture
+    with aliased paths still appears to cover every case. The format is
+    ``XY <path>\0`` and, because the fixtures never rename, no extra record
+    follows.
+    """
+    raw = subprocess.run(
+        [executable, "status", "--porcelain=v1", "-z", "--no-renames"],
+        cwd=cwd,
+        capture_output=True,
+        timeout=20,
+    )
+    assert raw.returncode == 0, raw.stderr.decode(errors="replace")
+    paths: set[str] = set()
+    for record in raw.stdout.split(b"\0"):
+        if not record:
+            continue
+        assert len(record) >= 4, f"malformed status record: {record!r}"
+        paths.add(os.fsdecode(record[3:]))
+    return paths
+
+
+def _diff_name_paths(executable: str, cwd: Path) -> set[str]:
+    """Parse NUL-delimited ``git diff HEAD --name-only -z`` into exact paths."""
+    raw = subprocess.run(
+        [executable, "diff", "HEAD", "--name-only", "-z", "--no-renames"],
+        cwd=cwd,
+        capture_output=True,
+        timeout=20,
+    )
+    assert raw.returncode == 0, raw.stderr.decode(errors="replace")
+    return {os.fsdecode(record) for record in raw.stdout.split(b"\0") if record}
 
 
 def make_inspector(repo: Path) -> RepositoryInspector:
@@ -362,17 +400,28 @@ def test_attributes_alternates_and_nested_repositories_still_fail_closed_with_pr
         make_inspector(repo).status()
 
 
+@pytest.mark.skipif(
+    shutil.which("git") is None, reason="Git executable unavailable in this environment"
+)
 def test_secret_filtering_hides_protected_filenames_and_canaries(
     tmp_path: Path,
 ) -> None:
     """Secret filtering must hide protected names whatever their capitalization.
 
-    The earlier version of this test committed four synthetic secrets but then
-    modified only one, so an *unchanged* ``Credentials.json`` could legitimately
-    be absent from ``git status`` -- and the test would pass even with the
-    protection defect present. This version modifies **every** protected file
-    after committing and asserts against raw Git output first, so each intended
-    change is proven to exist before the inspector is asked to hide it.
+    Two defects in the earlier version of this test are corrected here.
+
+    **Case aliasing.** ``Credentials.json`` and ``credentials.json`` were created
+    in the same directory, as were ``Secrets.json`` and ``secrets.json``. On a
+    case-insensitive filesystem -- which is the default on Windows, and which
+    this test must not require anyone to change -- each pair is one physical
+    file, so the second write silently overwrote the first canary. The variants
+    now live in distinct directories and the test asserts that every intended
+    path stays distinct after casefolding, so the fixture cannot quietly collapse
+    on one platform while appearing complete on another.
+
+    **Vacuous non-vacuity checks.** The raw Git assertions used casefolded
+    substring membership, so a single entry could satisfy several intended path
+    assertions at once. Git output is now parsed into exact relative path sets.
     """
     executable = str(Path(shutil.which("git") or "git").resolve())
     repo = tmp_path / "project"
@@ -382,17 +431,27 @@ def test_secret_filtering_hides_protected_filenames_and_canaries(
     # rather than merely "some secret-looking text appeared".
     protected: dict[str, str] = {
         "Credentials.json": "canary-credentials-upper",
-        "credentials.json": "canary-credentials-lower",
+        "lower/credentials.json": "canary-credentials-lower",
         "Secrets.json": "canary-secrets-upper",
-        "secrets.json": "canary-secrets-lower",
+        "lower/secrets.json": "canary-secrets-lower",
         "MiXeD.Env": "canary-mixed-env",
         "PRIVATE.Key": "canary-private-key",
         "API_Token.txt": "canary-api-token",
         "config/credentials.json": "canary-nested-credentials",
         "config/deep/secrets.json": "canary-deep-secrets",
+        "credentials/nested/deeper.txt": "canary-protected-parent",
     }
     legit = "src.py"
     legit_canary = "canary-legitimate-source"
+
+    # 1. The fixture must not collapse on a case-insensitive filesystem. Assert it
+    #    rather than trust the layout: a future edit that reintroduces a colliding
+    #    pair fails here instead of silently weakening the test on Windows.
+    folded_paths = [name.casefold() for name in protected]
+    assert len(set(folded_paths)) == len(folded_paths), (
+        "fixture defect: two protected paths alias after casefolding, so on a "
+        "case-insensitive filesystem one write would overwrite another"
+    )
 
     for name, canary in protected.items():
         target = repo / name
@@ -407,29 +466,36 @@ def test_secret_filtering_hides_protected_filenames_and_canaries(
         "commit", "-qm", "mixed-case protected fixtures",
     )
 
-    # Modify every protected file *and* the legitimate file.
+    # 2. Modify every protected file *and* the legitimate file.
     for name, canary in protected.items():
         (repo / name).write_bytes(f"value = '{canary}-rotated'\n".encode())
     (repo / legit).write_bytes(f"value = '{legit_canary}'\n".encode())
     _write_local_config(repo, _WINDOWS_LOCAL_CONFIG)
 
-    # 4. Prove the raw working tree really contains every intended change, so a
-    #    later absence cannot be mistaken for correct filtering.
-    raw_status = _raw_git(executable, repo, "status", "--porcelain=v1", "-z")
-    raw_diff = _raw_git(executable, repo, "diff", "HEAD", "--name-only", "-z")
-    raw_status_text = raw_status.casefold()
-    raw_diff_text = raw_diff.casefold()
+    # 3. Prove the raw working tree really contains every intended change, by
+    #    exact path -- not by substring, which would let one entry satisfy
+    #    several assertions.
+    raw_status_paths = _status_paths(executable, repo)
+    raw_diff_paths = _diff_name_paths(executable, repo)
     for name in protected:
-        folded = name.casefold()
-        assert folded in raw_status_text, f"fixture defect: {name} not changed in raw status"
-        assert folded in raw_diff_text, f"fixture defect: {name} not changed in raw diff"
-    assert legit in raw_status_text and legit in raw_diff_text
+        assert name in raw_status_paths, f"fixture defect: {name} not changed in raw status"
+        assert name in raw_diff_paths, f"fixture defect: {name} not changed in raw diff"
+    assert legit in raw_status_paths and legit in raw_diff_paths
+
+    # 4. The unfiltered diff must really carry every protected canary, so the
+    #    exclusion assertions below are not vacuously satisfied by content that
+    #    was never present in the first place.
+    raw_patch = _raw_git(executable, repo, "diff", "HEAD", "--no-color", "--unified=0")
+    for name, canary in protected.items():
+        assert canary in raw_patch, f"fixture defect: {name} original canary absent"
+        assert f"{canary}-rotated" in raw_patch, f"fixture defect: {name} rotated canary absent"
+    assert legit_canary in raw_patch, "fixture defect: legitimate canary absent from raw diff"
 
     inspector = make_inspector(repo)
     status = inspector.status()
     diff = inspector.diff()
 
-    # 10. Successful Git return codes.
+    # 5. Successful Git return codes.
     assert status.return_code == 0
     assert diff.return_code == 0
 
@@ -437,9 +503,8 @@ def test_secret_filtering_hides_protected_filenames_and_canaries(
     status_text = status.stdout.casefold()
     diff_text = diff.stdout.casefold()
     for name in protected:
-        folded = name.casefold()
-        assert folded not in status_text, f"{name} leaked into status"
-        assert folded not in diff_text, f"{name} leaked into diff"
+        assert name.casefold() not in status_text, f"{name} leaked into status"
+        assert name.casefold() not in diff_text, f"{name} leaked into diff"
     for name, canary in protected.items():
         for probe in (canary, f"{canary}-rotated"):
             assert probe.casefold() not in status_text, f"{name} canary leaked into status"
@@ -458,75 +523,6 @@ def test_secret_filtering_hides_protected_filenames_and_canaries(
         "diff content for an allowed path should be present; if it is not, the "
         "protected-canary assertions are not proving anything"
     )
-
-
-def test_protected_predicate_denies_credentials_and_secrets_without_git(
-    tmp_path: Path,
-) -> None:
-    """Direct predicate coverage, independent of any Git working-tree state.
-
-    The disclosure this guards against is a property of the predicate: both
-    ``status`` and ``diff`` route through it. Asserting it here means the
-    protection is covered even on a host where Git cannot run, and even when no
-    file happens to be modified.
-    """
-    for name in (
-        "credentials.json",
-        "Credentials.json",
-        "CREDENTIALS.JSON",
-        "secrets.json",
-        "Secrets.json",
-        "config/credentials.json",
-        "config/deep/secrets.json",
-        "nested/Credentials.json",
-    ):
-        assert is_protected_relative(name), f"{name} is not protected"
-        assert is_protected_path(Path(name)), f"{name} not protected by authoritative policy"
-
-    # The Git predicate normalizes Windows separators before composing the
-    # authoritative policy, so a backslash-separated relative path is protected
-    # even though ``Path`` on this host would not split on a backslash.
-    assert is_protected_relative("nested\\Credentials.json")
-    assert is_protected_relative("config\\deep\\secrets.json")
-    assert is_protected_relative("config\\deep\\ordinary.py") is False
-
-    # A protected *parent directory* must protect its children even when the
-    # basename is innocuous. These are the cases that distinguish testing the
-    # whole path from testing only its final component, and they are named in
-    # the authoritative policy as credential locations.
-    for name in (
-        "credentials/token.txt",
-        "credentials/nested/deeper.txt",
-        ".aws/profile",
-        ".ssh/known_hosts_backup",
-        ".gnupg/whatever.txt",
-    ):
-        assert is_protected_path(Path(name)), f"{name} not protected by whole-path policy"
-        assert is_protected_relative(name), f"{name} not protected by the Git predicate"
-        assert not is_protected_path(Path(Path(name).name)), (
-            f"{name} protects only by its parent, so it is a real whole-path case"
-        )
-
-    # Existing Git-specific restrictions must survive composition.
-    for name in (
-        ".env.local",
-        "MiXeD.Env",
-        "API_Token.txt",
-        "config/private.key",
-        "id_rsa",
-        "../outside.py",
-        "src/.git/config",
-    ):
-        assert is_protected_relative(name), f"regressed: {name} no longer protected"
-
-    # ``.gitmodules`` is refused by the repository preflight as an unsupported
-    # layout, not by this predicate; that path is covered by the fail-closed
-    # tests above. Asserting it here would be asserting the wrong mechanism.
-
-    # Ordinary paths stay visible.
-    for name in ("src.py", "src/ordinary.py", "tests/test_app.py", "README.md"):
-        assert not is_protected_relative(name), f"{name} incorrectly protected"
-
 
 @pytest.mark.skipif(
     shutil.which("git") is None, reason="Git executable unavailable in this environment"
@@ -567,3 +563,77 @@ def test_actual_symbolic_links_remain_refused_with_probed_keys(tmp_path: Path) -
         pytest.skip("this host cannot create symbolic links")
     with pytest.raises(EvidenceError, match="repository_symlink_unsupported"):
         make_inspector(repo).status()
+
+
+def test_protected_predicate_denies_credentials_and_secrets_without_git() -> None:
+    """Direct predicate coverage, independent of Git availability and state.
+
+    The disclosure this guards against is a property of the predicate: both
+    ``status`` and ``diff`` route through it. Asserting it here means the
+    protection is covered even on a host without Git, and even when no file
+    happens to be modified, so this test carries no ``skipif``.
+    """
+    # The defect: singular-token matching missed the plural filenames the
+    # authoritative policy names explicitly. Both spellings, every casing.
+    for name in (
+        "credentials.json",
+        "Credentials.json",
+        "CREDENTIALS.JSON",
+        "secrets.json",
+        "Secrets.json",
+        "SECRETS.JSON",
+    ):
+        assert is_protected_relative(name), f"{name} is not protected"
+        assert is_protected_path(Path(name)), f"{name} not protected by authoritative policy"
+
+    # Nested protected names, where the final component is the protected one.
+    for name in (
+        "config/credentials.json",
+        "config/deep/secrets.json",
+        "lower/credentials.json",
+        "lower/secrets.json",
+    ):
+        assert is_protected_relative(name), f"{name} is not protected"
+
+    # The Git predicate normalizes Windows separators before composing the
+    # authoritative policy, so a backslash-separated relative path is protected
+    # even though ``Path`` on this host would not split on a backslash.
+    assert is_protected_relative("nested\\Credentials.json")
+    assert is_protected_relative("config\\deep\\secrets.json")
+    assert is_protected_relative("config\\deep\\ordinary.py") is False
+
+    # A protected *parent directory* must protect its children even when the
+    # basename is innocuous. These are the cases that distinguish testing the
+    # whole path from testing only its final component.
+    for name in (
+        "credentials/token.txt",
+        "credentials/nested/deeper.txt",
+        ".aws/profile",
+        ".ssh/known_hosts_backup",
+        ".gnupg/whatever.txt",
+    ):
+        assert is_protected_path(Path(name)), f"{name} not protected by whole-path policy"
+        assert is_protected_relative(name), f"{name} not protected by the Git predicate"
+        assert not is_protected_path(Path(Path(name).name)), (
+            f"{name} protects only by its parent, so it is a real whole-path case"
+        )
+
+    # Existing Git-specific restrictions must survive composition.
+    for name in (
+        ".env.local",
+        "MiXeD.Env",
+        "API_Token.txt",
+        "config/private.key",
+        "id_rsa",
+        "../outside.py",
+        "src/.git/config",
+    ):
+        assert is_protected_relative(name), f"regressed: {name} no longer protected"
+
+    # ``.gitmodules`` is refused by the repository preflight as an unsupported
+    # layout, not by this predicate; that path is covered by the fail-closed
+    # tests above. Asserting it here would be asserting the wrong mechanism.
+
+    # Ordinary paths stay visible.
+    for name in ("src.py", "src/ordinary.py", "tests/test_app.py", "README.md"):
+        assert not is_protected_relative(name), f"{name} incorrectly protected"

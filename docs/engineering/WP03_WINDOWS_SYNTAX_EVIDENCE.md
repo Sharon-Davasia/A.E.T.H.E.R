@@ -689,6 +689,39 @@ legitimate file stays visible with its diff content intact.
 All mutation runs were performed on Linux, so the protection is proven to fail
 here as well as on Windows.
 
+### 2.16d Fixture portability and non-vacuity in the secret-filter regression
+
+The published fixture had two defects that would have made it weaker on Windows
+than on Linux, in the very test meant to catch a Windows disclosure.
+
+**Case aliasing.** `Credentials.json` and `credentials.json` were created in one
+directory, as were `Secrets.json` and `secrets.json`. On a case-insensitive
+filesystem — the Windows default, which the test must not require anyone to
+change — each pair is one physical file, so the second write overwrote the first
+canary. Nine intended paths collapsed to seven. The variants now live in distinct
+directories, and the test asserts that every intended path stays distinct after
+casefolding, so a future edit that reintroduces a collision fails everywhere
+rather than silently on one platform.
+
+**Vacuous non-vacuity.** The raw-output checks used casefolded *substring*
+membership, so a single Git entry could satisfy several intended-path assertions
+at once — precisely how an aliased fixture still appears complete. Git output is
+now parsed into exact relative path sets in no-rename mode, and the unfiltered
+diff is checked for every original **and** rotated canary before the filtered
+output is asserted to exclude them, so the exclusions cannot be satisfied by
+content that was never there.
+
+The Git-availability skip guard is restored on the integration regression; the
+direct predicate regression carries none, so predicate coverage survives on a
+host without Git.
+
+**A note on discovered fragility.** While rewriting, the direct predicate test
+was lost to an over-wide text slice and its imports were then auto-removed as
+unused. That would have deleted the only predicate coverage independent of Git
+availability — the guard this section is about. It was restored with fuller
+coverage, and the suite count is unchanged at 1751, which is what exposed the
+loss: a deletion would have shown as a drop.
+
 ### 2.17 What will not be done to reduce the Windows skip count
 
 The run recorded **29 skips**, against 9 on Linux. The difference is expected:
