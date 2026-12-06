@@ -116,23 +116,90 @@ Staging also requires the recorded `candidateCommit` to equal the live checkout'
 `HEAD`, and recomputes all seven artifact file hashes and the recorded lockfile
 identities before it will stage anything.
 
+The lockfiles are exactly three, taken from a fixed mapping in the script and
+never from a path supplied in the record:
+
+| Lockfile | |
+| --- | --- |
+| `apps\desktop\package-lock.json` | desktop dependency tree |
+| `apps\vscode-extension\package-lock.json` | extension dependency tree |
+| `backend\uv.lock` | Python dependency tree |
+
+An absent map, a partial map, a key that is not one of the three, a path that is
+a directory, a missing file and a malformed digest are each refused. The paths
+are resolved from the repository root the script computes, so a record cannot
+redirect the check to a file it controls.
+
+`<ROOT>\preparation.json` (`wp03-vscode-prep/1`, `status`
+`PREPARED-NOT-AUTHORIZED-NOT-RUN`) is written once, at the end of a successful
+staging run, and its presence is what makes the root single-use. The artifact
+identities are recorded in its `preparedRecord` member:
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | `wp03-vscode-prep/1` |
+| `status` | `PREPARED-NOT-AUTHORIZED-NOT-RUN` |
+| `preparedRecord.path` | the `evidence\artifacts.json` this run consumed |
+| `preparedRecord.candidateCommit` | the 40-hex candidate, rechecked live |
+| `preparedRecord.canonicalSha256` | the approved canonical VSIX digest |
+| `preparedRecord.inventoryFileSha256` | SHA-256 of the inventory **file** |
+| `preparedRecord.inventoryContentSha256` | SHA-256 of `JSON.stringify(entries)` |
+| `preparedRecord.entryCount` | archive entry count, 30 |
+
+The last two are different quantities and are never interchanged. The file hash
+is verified against `artifacts.json`; the content digest is verified by the
+reviewed canonicalizer against both the generated and the committed reference
+inventory. Writing the content digest into the file-hash field would make every
+comparison pass for the wrong reason, and is prohibited.
+
+Staging is single-use: a root that already carries `preparation.json`, either
+launch record (`session.json`, `launch-contract.json`), an
+`evidence\artifacts.json` that is not a file, or staging targets that disagree
+with the expected layout is refused before the first directory is created. A
+refused fixture is left in place for review; nothing is overwritten and no
+scratch content is removed from the campaign root.
+
 ### Verifying it
 
 `Test-PreparationIntegration.ps1` exercises the real boundary:
 
-1. requires the already-built artifacts;
+1. requires the already-built artifacts **and** an independently reviewed
+   `Code.exe` SHA-256;
 2. runs `New-CampaignRoot.ps1`;
 3. runs `Prepare-Candidate.ps1 -VerifyExistingArtifacts`;
 4. requires exit 0 and the real `evidence\artifacts.json`;
-5. runs `Prepare-VSCodeCampaign.ps1` against that exact record;
-6. requires exit 0, the exact staged VSIX, the same root retained, no workspace
-   change and no `session.json` or `launch-contract.json`;
-7. runs the combined driver on a second fresh root and requires a clean stop.
+5. seeds the campaign workspace with content the campaign is permitted to find
+   already present, so the "permitted pre-existing content" path is a real run
+   rather than an untested branch;
+6. runs `Prepare-VSCodeCampaign.ps1` against that exact record;
+7. requires exit 0, the exact staged VSIX bytes, a `preparation.json` whose
+   fields match the record, the same root retained, the workspace unchanged and
+   no `session.json` or `launch-contract.json`;
+8. runs the combined driver on a second fresh root and requires exactly one
+   `WP03-CAMPAIGN-ROOT=` line naming that root, a clean stop, and the driver's
+   own `evidence\artifacts.json` and `evidence\owner-decision.json` to validate
+   — schema, exact candidate, accepted canonical identity, and action
+   `preparation-only`;
+9. runs the negative cases from **genuine** baselines: each case copies the real
+   prepared record to a fresh isolated root and modifies only the field or path
+   under test.
+
+The negative cases are `negcandidate`, `negidentity`, `neglock`, `neglaunched`,
+`negexec` and `negreparse` (skipped only if the host cannot create a junction).
+Every case must be refused with the specific message, and the refused fixture
+must still be present afterwards.
 
 It builds nothing, packages nothing, installs no dependencies and launches
-nothing. **When the artifacts are absent it reports NOT RUN and exits 3** — it
-does not pass on a weaker claim. The contract stage states plainly that it does
-not run this path.
+nothing. The harness stops at the first failed prerequisite or stage
+(`Stop-IfFailed`) and checks record *contents*, not the existence of files.
+
+Exit codes: **0** every check passed; **1** a precondition or step failed, with
+the created roots preserved for review; **3** NOT RUN. It reports NOT RUN when
+the artifacts are absent, when `AETHER_TEST_VSCODE_EXE` is absent, **or when
+`AETHER_TEST_VSCODE_SHA256` is absent** — it does not pass on a weaker claim, and
+it does not accept a digest it read from the tree it is checking. The contract
+stage states plainly that it does not run this path, and holds no fabricated
+staging record of its own.
 
 ## Measured Windows evidence at candidate `20c5334`
 
@@ -235,7 +302,21 @@ cd <REPO>\tools\windows
 
 Prepares, verifies and **stops**. The driver has no launch path: no countdown, no
 `Start-Process`, no automatic shutdown. It writes `evidence\owner-decision.json`
-with `"action": "preparation-only"`.
+with `"action": "preparation-only"`, alongside the candidate it prepared and the
+canonical identity it accepted.
+
+**Output contract.** On success the driver writes exactly one line on the
+success stream:
+
+```
+WP03-CAMPAIGN-ROOT=<absolute path to the campaign root>
+```
+
+It is emitted once, after every stage has succeeded, so a consumer that finds no
+such line knows the invocation did not complete. Prose — including the human
+report — stays on the host stream, so it is not mistaken for the machine line.
+If you need to capture both, redirect the information stream as well: `2>&1` does
+not capture `Write-Host`; use `*>&1`.
 
 Preparation enforces the accepted artifact identity: the canonical VSIX digest
 must equal the accepted value; every inventory entry is opened from the archive

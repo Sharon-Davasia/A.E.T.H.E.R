@@ -387,19 +387,38 @@ def test_the_contract_stage_deletes_only_its_own_scratch() -> None:
     targets = re.findall(r"Remove-Item -LiteralPath (.+?) -Force", code)
     assert targets, "the stage no longer cleans up; either restore it or drop this test"
 
-    # Targets are either scratch-rooted literals/variables or local variables
-    # that were themselves derived from the scratch tree ($extraPath, $notesPath).
+    # A deletion target is acceptable only if it is rooted in something
+    # disposable. Two forms are acceptable: a literal scratch root, or an
+    # expression naming a variable that was itself created under the scratch
+    # parent. The variable form is checked against its own assignment below, so
+    # renaming a fixture root to a campaign path would fail there.
     scratch_roots = ("$scratch", "$syntheticDb", '"$syntheticDb', "(Join-Path $workspace")
-    derived = ("$extraPath", "$notesPath", "$metadataPath", "$prepTmp")
+    # The capture group already includes the leading $, so it is used as-is.
+    #
+    # Deliberately NOT included: anything assigned from New-CampaignRoot. That
+    # function creates a campaign root, which is operator evidence, not scratch.
+    # A previous revision of this list accepted those names and a stage then
+    # deleted an entire campaign root with -Recurse; the guard passed because it
+    # only asked whether the variable was "disposable-looking".
+    disposable = (
+        "$scratch",
+        "$prepTmp",
+        *re.findall(
+            r"^\s*(\$[A-Za-z][A-Za-z0-9]*) = (?:Join-Path \$(?:prepTmp|workspace))",
+            code,
+            re.MULTILINE,
+        ),
+    )
     for target in targets:
-        # The captured text carries any -Recurse/-Force flags after the path.
         bare = target.split(" -")[0].strip()
-        assert bare.startswith(scratch_roots) or bare in derived, (
+        named = re.findall(r"\$[A-Za-z][A-Za-z0-9_]*", bare)
+        assert bare.startswith(scratch_roots) or any(n in disposable for n in named), (
             f"the contract stage deletes {target!r}, which is not provably scratch-local"
         )
 
     # Every derived variable must be assigned inside the scratch tree, so a
     # rename that pointed one of them at a campaign path would fail here.
+    derived = tuple(n for n in disposable if n not in ("$scratch", "$prepTmp"))
     for name in derived:
         if f"Remove-Item -LiteralPath {name} " in code or f"Remove-Item -LiteralPath {name}," in code:
             assignment = re.search(rf"^\s*{re.escape(name)} = (.+)$", code, re.MULTILINE)
@@ -417,6 +436,22 @@ def test_the_contract_stage_deletes_only_its_own_scratch() -> None:
     assert "[guid]::NewGuid()" in code
     # And it is removed with -Recurse only as the whole scratch directory.
     assert "Remove-Item -LiteralPath $scratch -Recurse" in code
+
+    # A -Recurse deletion must never name a campaign root. This is stated as its
+    # own check because the loop above only inspects naming, and a variable that
+    # came from New-CampaignRoot looks disposable by that measure while being
+    # exactly the thing that must survive.
+    campaign_roots = re.findall(
+        r"^\s*(\$[A-Za-z][A-Za-z0-9_]*) = New-CampaignRoot", code, re.MULTILINE
+    )
+    assert campaign_roots, "this check is vacuous unless the stage creates a campaign root"
+    for root_name in campaign_roots:
+        recursive = re.findall(
+            r"Remove-Item -LiteralPath .*" + re.escape(root_name) + r".* -Recurse", code
+        )
+        assert not recursive, (
+            f"the contract stage deletes a campaign root recursively: {recursive}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1998,6 +2033,152 @@ def test_staging_refuses_before_writing_anything() -> None:
     # Evidence and workspace descendants are covered, not just extension dirs.
     assert "layout.Evidence" in staging
     assert "CampaignWorkspaceName" in staging
+
+
+def test_no_script_references_an_undefined_variable() -> None:
+    """$preparedInventory was referenced after being renamed away.
+
+    Under StrictMode Latest that throws at the point of use -- which was during
+    preparation-record construction, after the VSIX had already been copied. A
+    textual-presence assertion would not have caught it; a definition/use
+    comparison does.
+    """
+
+    staging = read_code(VSCODE)
+
+    assert "$preparedInventoryFileHash" in staging
+    # The bare name must not survive the rename.
+    assert not re.search(r"\$preparedInventory(?!FileHash|ContentSha)", staging), (
+        "a variable was renamed but an old reference remains"
+    )
+    # Both identities appear in the record, named unambiguously.
+    assert "inventoryFileSha256" in staging
+    assert "inventoryContentSha256" in staging
+    assert "inventorySha256 = $preparedInventory" not in staging
+
+
+def test_the_staging_record_names_both_inventory_identities() -> None:
+    """One field called inventorySha256 could hold either identity."""
+
+    staging = read_code(VSCODE)
+    record = staging[staging.index("preparedRecord = [ordered]@{") :]
+    record = record[: record.index("}", record.index("}"))]
+
+    assert "inventoryFileSha256" in record
+    assert "inventoryContentSha256" in record
+    assert "$script:ApprovedInventorySha256" in record, (
+        "the content digest must be the approved identity"
+    )
+    assert "$preparedInventoryFileHash" in record, (
+        "the file hash must come from the record, not from the approved digest"
+    )
+
+
+def test_staging_requires_all_three_lockfiles() -> None:
+    """An empty lockfiles map was previously tolerated."""
+
+    staging = read_code(VSCODE)
+    assert "apps\\desktop\\package-lock.json" in staging
+    assert "apps\\vscode-extension\\package-lock.json" in staging
+    assert "backend\\uv.lock" in staging
+    assert "carries no lockfiles map" in staging, "absence must be refused, not tolerated"
+    assert "lockfile identities; " in staging or "are required" in staging
+
+    # Paths are resolved from the fixed mapping, not from record-supplied keys.
+    assert "$prepared.lockfiles.PSObject.Properties[$lockName]" in staging
+    assert "Join-Path (Get-RepoRoot -ScriptRoot $PSScriptRoot) $lockName" in staging
+
+
+def test_the_workspace_enumeration_is_fail_closed() -> None:
+    """SilentlyContinue turns an unreadable directory into 'nothing found'."""
+
+    staging = read_code(VSCODE)
+    assert "Get-ChildItem -LiteralPath $synthetic -File -Recurse" not in staging
+    assert "-ErrorAction SilentlyContinue" not in staging
+    assert "cannot enumerate" in staging, "an unreadable path must be refused"
+    assert "ReparsePoint" in staging and "Hidden" in staging
+    # The reparse check happens before descent, not after.
+    assert staging.index("contains a reparse point") < staging.index("pendingDirectories.Push")
+
+
+def test_staging_refuses_a_prior_staging_record() -> None:
+    """Staging is single-use; overwriting preparation.json would lose a record."""
+
+    staging = read_code(VSCODE)
+    assert "already been staged" in staging
+    first_write = min(
+        staging.index("New-Item -ItemType Directory"),
+        staging.index("Copy-Item -LiteralPath"),
+    )
+    assert staging.index("already been staged") < first_write
+
+
+def test_the_driver_emits_its_own_root_contract() -> None:
+    """The driver captured the root internally and only printed it as prose."""
+
+    driver = read_code(DRIVER)
+    assert driver.count('Write-Output "WP03-CAMPAIGN-ROOT=') == 1, (
+        "exactly one tagged line, emitted once"
+    )
+    # It is emitted after the preparation stage, not from an early branch, so a
+    # failed run cannot publish a root that looks prepared.
+    assert driver.index('Write-Output "WP03-CAMPAIGN-ROOT=') > driver.index("Prepare-Candidate.ps1"), (
+        "the root must be published only after preparation has run"
+    )
+
+    integration = read_code(INTEGRATION)
+    assert "owner-decision.json" in integration
+    assert "wp03-owner-decision/1" in integration
+    assert "preparation-only" in integration
+    assert "the driver staged no extensions" in integration
+
+
+def test_the_integration_harness_builds_genuine_baselines() -> None:
+    """Negative cases must start from records preparation actually produced."""
+
+    integration = read_code(INTEGRATION)
+    assert "New-GenuineRoot" in integration
+    assert "Prepare-Candidate.ps1" in integration
+    assert "VerifyExistingArtifacts" in integration
+
+    # Each negative case mutates exactly one field, after a real preparation.
+    assert "Invoke-StagingExpecting" in integration
+    assert "different candidate" in integration
+    assert "not the accepted identity" in integration
+    assert "lockfile identities" in integration
+    assert "already been launched" in integration
+    assert "not permitted" in integration
+
+    # And a failed prerequisite terminates rather than cascading.
+    assert "Stop-IfFailed" in integration
+    assert "Terminating so later stages are not measured" in integration
+
+
+def test_the_contract_stage_keeps_no_fabricated_records() -> None:
+    """Placeholder records no longer reach their intended refusal boundary."""
+
+    contract = read_code(CONTRACT_TEST)
+    assert "New-PreparedRoot" not in contract, (
+        "manufactured records belong in the artifact-dependent harness"
+    )
+    assert "'a' * 40" not in contract
+    assert ("'1' * 64") not in contract
+    # The artifact-independent refusals remain.
+    assert "not a metadata-only root" in contract
+    assert "no evidence directory" in contract
+    assert "already been staged" in contract
+    assert "is a directory, not a file" in contract
+
+
+def test_the_integration_requires_a_reviewed_executable_digest() -> None:
+    """Staging against an unverified binary measures the wrong contract."""
+
+    integration = read_code(INTEGRATION)
+    assert "AETHER_TEST_VSCODE_SHA256" in integration
+    assert "RecordedVSCodeSha256" in integration
+    assert "the supplied executable is the reviewed one" in integration
+    # It seeds a permitted workspace before staging, rather than assuming success.
+    assert "pre-existing" in integration
 
 
 def test_the_integration_test_names_the_real_staging_record() -> None:

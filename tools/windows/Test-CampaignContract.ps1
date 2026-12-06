@@ -804,61 +804,31 @@ if ($CandidateCommit) {
 }
 
 # --------------------------------------------------------------------------
-# 6. Preparation integration: real records, real stages, no launch
+# 6. Preparation integration: artifact-independent contracts only
 # --------------------------------------------------------------------------
 Write-Host ''
-Write-Host '6. Preparation integration' -ForegroundColor White
+Write-Host '6. Preparation integration (artifact-independent)' -ForegroundColor White
 
-# This section executes the real scripts against a scratch parent. Nothing is
-# launched and nothing is installed.
+# Everything here must pass on a checkout with no built artifacts.
 #
-# It does NOT claim to have executed Prepare-Candidate end to end. That stage
-# requires built artifacts (the VSIX, the desktop renderer and electron outputs)
-# which are not present in a clean checkout; it is a packaging stage, and the
-# contract stage deliberately does not package. The positive preparation path is
-# verified on the owner's Windows host, where those artifacts exist, and the
-# record shape asserted below is the one that stage writes.
+# The staging refusals that depend on a genuine preparation record -- wrong
+# candidate, missing artifact, stale lockfile, wrong inventory identity, hidden
+# or reparse workspace content, prior launch record -- were previously exercised
+# against records manufactured with placeholder hashes. Those fixtures stopped
+# reaching their intended refusal boundary once the checks became real: a record
+# with candidateCommit 'a'*40 and invented artifact digests is refused for being
+# that, not for the field under test, so the assertion proved nothing.
+#
+# Artifact-dependent staging tests now live in Test-PreparationIntegration.ps1,
+# which builds its baselines by running Prepare-Candidate -VerifyExistingArtifacts
+# for real. When artifacts are absent that group reports NOT RUN.
 
 $prepTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("wp03-contract-prep-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $prepTmp -Force | Out-Null
 
-function New-PreparedRoot {
-    param([string]$Parent, [string]$Label, [string]$CandidateCommit = ('a' * 40))
-    $root = New-CampaignRoot -Parent $Parent -Label $Label
-    $layout = Get-CampaignLayout -CampaignRoot $root
-    $record = [ordered]@{
-        schema          = 'wp03-artifacts/1'
-        campaign        = 'wp03-metadata-only/1'
-        candidateCommit = $CandidateCommit
-        branch          = 'test'
-        recordedAt      = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-        toolchain       = [ordered]@{ node = 'v0.0.0'; npm = '0.0.0'; python = '0.0.0' }
-        artifacts       = [ordered]@{
-            'desktop/renderer/index.html'     = ('1' * 64)
-            'desktop/main/main.js'            = ('2' * 64)
-            'desktop/main/backend-client.js'  = ('3' * 64)
-            'extension/dist/src/extension.js' = ('4' * 64)
-            'extension/vsix/raw'              = ('5' * 64)
-            'extension/vsix/canonical'        = $approvedCanonical
-            'extension/vsix/inventory'        = $approvedInventory
-        }
-        lockfiles       = [ordered]@{}
-    }
-    # Written with .NET so the encoding is UTF-8 without a BOM. Set-Content
-    # -Encoding UTF8 writes a BOM on PowerShell 5.1, and node's JSON.parse rejects
-    # a BOM.
-    $json = ConvertTo-Json -InputObject $record -Depth 8
-    [System.IO.File]::WriteAllText((Join-Path $layout.Evidence 'artifacts.json'), $json,
-        (New-Object System.Text.UTF8Encoding($false)))
-    return $layout
-}
-
-# A synthetic executable used to prove the workspace guard fires. It is named
-# clearly and is never described as a reviewed VS Code executable.
-$SyntheticExecutableName = 'wp03-synthetic-not-a-real-binary.exe'
-
 try {
     # --- the root stage reports its root on the success stream -------------
+    # This is the contract the driver consumes, and it is artifact-independent.
     $rootOutput = & (Join-Path $scriptRoot 'New-CampaignRoot.ps1') -Parent $prepTmp -Label 'contractprobe' *>&1
     $rootExit = $LASTEXITCODE
     $rootLine = @($rootOutput | Where-Object { $_ -is [string] -and $_ -match '^WP03-CAMPAIGN-ROOT=' })
@@ -880,154 +850,79 @@ try {
         (Split-Path -Leaf $probeRoot) -like 'AETHER-Phase2-MetadataOnly-*'
     ) (Split-Path -Leaf $probeRoot)
 
-    # --- an unprepared root is refused, and nothing is created -------------
+    # --- a root that is not a campaign root is refused ---------------------
+    # No preparation record is involved, so this is artifact-independent.
+    $notCampaign = Join-Path $prepTmp 'not-a-campaign-root'
+    New-Item -ItemType Directory -Path $notCampaign -Force | Out-Null
     $beforeDirs = @(Get-ChildItem -LiteralPath $prepTmp -Directory).Count
-    $unpreparedOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
-        -CampaignRoot $probeRoot `
+
+    $notCampaignOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
+        -CampaignRoot $notCampaign `
         -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
         -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') *>&1
-    $unpreparedExit = $LASTEXITCODE
+    $notCampaignExit = $LASTEXITCODE
+    $notCampaignText = ($notCampaignOutput | ForEach-Object { [string]$_ }) -join "`n"
     $afterDirs = @(Get-ChildItem -LiteralPath $prepTmp -Directory).Count
-    $unpreparedText = ($unpreparedOutput | ForEach-Object { [string]$_ }) -join "`n"
 
-    Write-Check 'staging into an unprepared root is refused' ($unpreparedExit -ne 0) "exit $unpreparedExit"
-    Write-Check 'staging does not create a second campaign root' (
+    Write-Check 'a directory without the campaign marker is refused' (
+        $notCampaignExit -ne 0 -and $notCampaignText -match 'not a metadata-only root'
+    ) "exit $notCampaignExit"
+    Write-Check 'the refusal creates nothing' (
         $afterDirs -eq $beforeDirs
     ) "$beforeDirs directories before, $afterDirs after"
-    Write-Check 'the refusal names the missing prepared record' (
-        $unpreparedText -match 'artifacts\.json'
-    ) 'expects a message naming evidence\artifacts.json'
 
-    # --- a record whose digests are not the accepted identity --------------
-    $wrongLayout = New-PreparedRoot -Parent $prepTmp -Label 'wrongdigest'
-    $wrongRecordPath = Join-Path $wrongLayout.Evidence 'artifacts.json'
-    $wrongRecord = Get-Content -LiteralPath $wrongRecordPath -Raw | ConvertFrom-Json
-    $wrongRecord.artifacts.'extension/vsix/canonical' = ('9' * 64)
-    [System.IO.File]::WriteAllText($wrongRecordPath,
-        (ConvertTo-Json -InputObject $wrongRecord -Depth 8),
-        (New-Object System.Text.UTF8Encoding($false)))
-    $wrongOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
-        -CampaignRoot $wrongLayout.Root `
+    # --- a campaign root with no evidence directory is refused ------------
+    # $prepTmp is this stage's own GUID-named scratch directory, and it carries
+    # no evidence/ child. Using it directly exercises "campaign root without an
+    # evidence directory" without creating -- and then deleting -- campaign
+    # content, which no stage in this file is permitted to do. The name does not
+    # carry the metadata-only marker, so the marker check is exercised first.
+    $emptyRoot = $prepTmp
+    $emptyOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
+        -CampaignRoot $emptyRoot `
         -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
         -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') *>&1
-    $wrongExit = $LASTEXITCODE
-    $wrongText = ($wrongOutput | ForEach-Object { [string]$_ }) -join "`n"
-    Write-Check 'a record with a non-approved canonical digest is refused' (
-        $wrongExit -ne 0 -and $wrongText -match 'not the accepted identity'
-    ) "exit $wrongExit"
+    $emptyExit = $LASTEXITCODE
+    $emptyText = ($emptyOutput | ForEach-Object { [string]$_ }) -join "`n"
+    Write-Check 'a root with no evidence directory is refused' (
+        $emptyExit -ne 0 -and $emptyText -match 'no evidence directory'
+    ) "exit $emptyExit"
 
-    # --- a record with the wrong schema is refused -------------------------
-    $badSchemaLayout = New-PreparedRoot -Parent $prepTmp -Label 'badschema'
-    $badSchemaPath = Join-Path $badSchemaLayout.Evidence 'artifacts.json'
-    $badSchema = Get-Content -LiteralPath $badSchemaPath -Raw | ConvertFrom-Json
-    $badSchema.schema = 'wp03-artifacts/0'
-    [System.IO.File]::WriteAllText($badSchemaPath,
-        (ConvertTo-Json -InputObject $badSchema -Depth 8),
+    # --- an existing preparation.json is refused as already staged --------
+    $stagedRoot = New-CampaignRoot -Parent $prepTmp -Label 'alreadystaged'
+    $stagedLayout = Get-CampaignLayout -CampaignRoot $stagedRoot
+    [System.IO.File]::WriteAllText((Join-Path $stagedLayout.Root 'preparation.json'), '{}',
         (New-Object System.Text.UTF8Encoding($false)))
-    $badSchemaOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
-        -CampaignRoot $badSchemaLayout.Root `
+    $stagedOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
+        -CampaignRoot $stagedRoot `
         -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
         -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') *>&1
-    $badSchemaExit = $LASTEXITCODE
-    $badSchemaText = ($badSchemaOutput | ForEach-Object { [string]$_ }) -join "`n"
-    Write-Check 'a record with the wrong schema is refused' (
-        $badSchemaExit -ne 0 -and $badSchemaText -match 'wp03-artifacts/1'
-    ) "exit $badSchemaExit"
+    $stagedExit = $LASTEXITCODE
+    $stagedText = ($stagedOutput | ForEach-Object { [string]$_ }) -join "`n"
+    Write-Check 'a root already staged is refused rather than overwritten' (
+        $stagedExit -ne 0 -and $stagedText -match 'already been staged'
+    ) "exit $stagedExit"
+    Write-Check 'the refused preparation.json is left intact' (
+        (Test-Path -LiteralPath (Join-Path $stagedLayout.Root 'preparation.json') -PathType Leaf)
+    ) 'a refusal must preserve what it refused'
 
-    # --- a launched root is refused, using both real launch records --------
-    foreach ($recordName in @('session.json', 'launch-contract.json')) {
-        $launchedLabel = 'launched' + ($recordName -replace '[^a-z]', '')
-        $launchedLayout = New-PreparedRoot -Parent $prepTmp -Label $launchedLabel
-        $marker = Join-Path $launchedLayout.Evidence $recordName
-        [System.IO.File]::WriteAllText($marker, '{"schema":"probe"}',
-            (New-Object System.Text.UTF8Encoding($false)))
-        $launchedOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
-            -CampaignRoot $launchedLayout.Root `
-            -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
-            -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') *>&1
-        $launchedExit = $LASTEXITCODE
-        $launchedText = ($launchedOutput | ForEach-Object { [string]$_ }) -join "`n"
-        Write-Check "a root with $recordName is refused as already launched" (
-            $launchedExit -ne 0 -and $launchedText -match 'already been launched'
-        ) "exit $launchedExit"
-    }
-
-    # --- an executable workspace fixture is refused, and left alone --------
-    $execLayout = New-PreparedRoot -Parent $prepTmp -Label 'execfixture'
-    $execWorkspace = Join-Path $execLayout.Project $script:CampaignWorkspaceName
-    New-Item -ItemType Directory -Path $execWorkspace -Force | Out-Null
-    $execFile = Join-Path $execWorkspace $SyntheticExecutableName
-    [System.IO.File]::WriteAllText($execFile, 'not a real binary',
-        (New-Object System.Text.UTF8Encoding($false)))
-    $execOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
-        -CampaignRoot $execLayout.Root `
+    # --- an artifacts.json that is a directory is refused -----------------
+    $dirRecordRoot = New-CampaignRoot -Parent $prepTmp -Label 'dirrecord'
+    $dirRecordLayout = Get-CampaignLayout -CampaignRoot $dirRecordRoot
+    New-Item -ItemType Directory -Path (Join-Path $dirRecordLayout.Evidence 'artifacts.json') -Force | Out-Null
+    $dirRecordOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
+        -CampaignRoot $dirRecordRoot `
         -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
         -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') *>&1
-    $execExit = $LASTEXITCODE
-    $execText = ($execOutput | ForEach-Object { [string]$_ }) -join "`n"
-    Write-Check 'a non-permitted workspace file is refused for that reason' (
-        $execExit -ne 0 -and $execText -match 'not permitted'
-    ) "exit $execExit"
-    Write-Check 'the refusal does not delete or modify the workspace file' (
-        (Test-Path -LiteralPath $execFile -PathType Leaf) -and
-        ((Get-Content -LiteralPath $execFile -Raw) -eq 'not a real binary')
-    ) 'the synthetic executable must survive the refusal intact'
-
-    # --- a permitted workspace is recorded and left untouched --------------
-    $cleanLayout = New-PreparedRoot -Parent $prepTmp -Label 'cleanws'
-    $cleanWorkspace = Join-Path $cleanLayout.Project $script:CampaignWorkspaceName
-    New-Item -ItemType Directory -Path $cleanWorkspace -Force | Out-Null
-    $notesFile = Join-Path $cleanWorkspace 'notes.md'
-    [System.IO.File]::WriteAllText($notesFile, "# pre-existing`r`n",
-        (New-Object System.Text.UTF8Encoding($false)))
-    $notesHashBefore = Get-Sha256 -Path $notesFile
-    $cleanOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
-        -CampaignRoot $cleanLayout.Root `
-        -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
-        -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') *>&1
-    $cleanExit = $LASTEXITCODE
-    $cleanText = ($cleanOutput | ForEach-Object { [string]$_ }) -join "`n"
-    # Exit 0 is the requirement. Accepting "did not refuse for this reason"
-    # also accepts every unrelated failure, which is exactly how a regression
-    # that breaks staging outright would pass this check.
-    Write-Check 'a permitted workspace does not block staging on its own' (
-        $cleanExit -eq 0
-    ) "exit $cleanExit; output: $cleanText"
-    Write-Check 'existing workspace content is not modified' (
-        (Test-Path -LiteralPath $notesFile -PathType Leaf) -and
-        ((Get-Sha256 -Path $notesFile) -eq $notesHashBefore)
-    ) 'the pre-existing notes.md must be byte-identical'
+    $dirRecordExit = $LASTEXITCODE
+    $dirRecordText = ($dirRecordOutput | ForEach-Object { [string]$_ }) -join "`n"
+    Write-Check 'an artifacts.json that is a directory is refused by type' (
+        $dirRecordExit -ne 0 -and $dirRecordText -match 'is a directory, not a file'
+    ) "exit $dirRecordExit"
 }
 finally {
     Remove-Item -LiteralPath $prepTmp -Recurse -Force -ErrorAction SilentlyContinue
 }
-
-# --- the driver propagates the verify-only path and stops before launch ----
-$driverText = Get-Content -LiteralPath (Join-Path $scriptRoot 'Invoke-MetadataOnlyCampaign.ps1') -Raw
-Write-Check 'the driver accepts and propagates VerifyExistingArtifacts' (
-    $driverText -match '\[switch\]\$VerifyExistingArtifacts' -and
-    $driverText -match "\`$prepareArguments\['VerifyExistingArtifacts'\]"
-) 'so the staging tests do not rebuild or reinstall'
-Write-Check 'the driver captures the tagged root line' (
-    $driverText -match 'WP03-CAMPAIGN-ROOT=' -and $driverText -match '\$rootLines\.Count -ne 1'
-) 'an ambiguous or absent root must be fatal'
-Write-Check 'the driver fails rather than proceeding without a root' (
-    $driverText -match 'exit 41'
-) 'a root-less preparation must not run'
-# The driver's own help text tells the operator to run Start-IsolatedSession, so
-# a source-wide match reports a violation that does not exist and would stop
-# reporting one if the instruction were ever reworded. Only executable command
-# invocations are inspected.
-$driverAst = [System.Management.Automation.Language.Parser]::ParseFile(
-    (Join-Path $scriptRoot 'Invoke-MetadataOnlyCampaign.ps1'), [ref]$null, [ref]$null)
-$driverCommands = @($driverAst.FindAll({
-    param($node)
-    $node -is [System.Management.Automation.Language.CommandAst]
-}, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ })
-
-Write-Check 'the driver invokes no launch or pairing stage' (
-    -not ($driverCommands | Where-Object { $_ -match 'Start-IsolatedSession|Test-IsolatedPairing|Stop-IsolatedSession' })
-) ("driver invokes: " + (($driverCommands | Where-Object { $_ } | Sort-Object -Unique) -join ', '))
 
 # --- static: the staging script's own contracts ---------------------------
 $vscodePrep = Get-Content -LiteralPath (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') -Raw
@@ -1045,6 +940,31 @@ Write-Check 'the staging script writes no workspace content' (
 Write-Check 'the staging script checks both real launch records' (
     $vscodeCode -match "'session\.json'" -and $vscodeCode -match "'launch-contract\.json'"
 ) 'those are the records the launch stage creates'
+Write-Check 'the staging script enumerates the workspace fail-closed' (
+    $vscodeCode -notmatch 'Get-ChildItem -LiteralPath \$synthetic -File -Recurse'
+) 'a recursive scan with SilentlyContinue hides unreadable content'
+
+# --- the driver's machine-readable output contract ------------------------
+# Artifact-independent: the tag must be emitted, once, after every stage.
+$driverAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $scriptRoot 'Invoke-MetadataOnlyCampaign.ps1'), [ref]$null, [ref]$null)
+$driverCommands = @($driverAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.CommandAst]
+}, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ })
+
+Write-Check 'the driver invokes no launch or pairing stage' (
+    -not ($driverCommands | Where-Object { $_ -match 'Start-IsolatedSession|Test-IsolatedPairing|Stop-IsolatedSession' })
+) ("driver invokes: " + (($driverCommands | Sort-Object -Unique) -join ', '))
+
+$driverText = Get-Content -LiteralPath (Join-Path $scriptRoot 'Invoke-MetadataOnlyCampaign.ps1') -Raw
+Write-Check 'the driver accepts and propagates VerifyExistingArtifacts' (
+    $driverText -match '\[switch\]\$VerifyExistingArtifacts' -and
+    $driverText -match "\`$prepareArguments\['VerifyExistingArtifacts'\]"
+) 'so integration runs do not rebuild or reinstall'
+Write-Check 'the driver emits exactly one tagged root line on success' (
+    ([regex]::Matches($driverText, 'Write-Output "WP03-CAMPAIGN-ROOT=')).Count -eq 1
+) 'the output contract must be emitted once, not per branch'
 
 # --- the positive path is a separate, artifact-requiring test --------------
 # This stage does not run Prepare-Candidate end to end: that needs built

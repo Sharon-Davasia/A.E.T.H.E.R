@@ -237,6 +237,39 @@ if (Test-ReparsePointOnPath -Path $campaignFull) {
 $layout = Get-CampaignLayout -CampaignRoot $campaignFull
 Write-Observed "campaign root  $($layout.Root)"
 
+# --- 3-pre. The evidence directory, validated before anything is read -----
+#
+# artifacts.json is read below. Reading it through a junction would mean
+# verifying a record from outside the campaign, so the directory and the file
+# are both checked before either is opened.
+
+if (-not (Test-Path -LiteralPath $layout.Evidence -PathType Container)) {
+    Write-Fail "the campaign root has no evidence directory: $($layout.Evidence)"
+    Write-Fail 'this stage adopts a prepared root; run Prepare-Candidate.ps1 first.'
+    exit $exitBlocked
+}
+if ((Get-Item -LiteralPath $layout.Evidence -Force).Attributes -band
+    [System.IO.FileAttributes]::ReparsePoint) {
+    Write-Fail "the evidence directory is a reparse point: $($layout.Evidence)"
+    exit $exitBlocked
+}
+
+# Single-use staging. preparation.json is what THIS stage writes; its presence
+# means staging already ran here, and overwriting it would discard the record of
+# a prior attempt rather than reporting it.
+$existingPreparationRecord = Join-Path $layout.Root 'preparation.json'
+if (Test-Path -LiteralPath $existingPreparationRecord) {
+    $existingKind = if (Test-Path -LiteralPath $existingPreparationRecord -PathType Container) {
+        'a directory'
+    }
+    else {
+        'a file'
+    }
+    Write-Fail "this root has already been staged: $existingPreparationRecord is $existingKind"
+    Write-Fail 'staging is single-use; use a freshly prepared root.'
+    exit $exitBlocked
+}
+
 # --- 3a. Consume the real prepared artifact record -------------------------
 #
 # Prepare-Candidate.ps1 writes evidence\artifacts.json with schema
@@ -247,6 +280,16 @@ Write-Observed "campaign root  $($layout.Root)"
 # against the accepted identity before anything is staged.
 
 $preparedRecordPath = Join-Path $layout.Evidence 'artifacts.json'
+if (Test-Path -LiteralPath $preparedRecordPath -PathType Container) {
+    Write-Fail "the prepared artifact record is a directory, not a file: $preparedRecordPath"
+    exit $exitBlocked
+}
+if ((Test-Path -LiteralPath $preparedRecordPath) -and
+    ((Get-Item -LiteralPath $preparedRecordPath -Force).Attributes -band
+        [System.IO.FileAttributes]::ReparsePoint)) {
+    Write-Fail "the prepared artifact record is a reparse point: $preparedRecordPath"
+    exit $exitBlocked
+}
 if (-not (Test-Path -LiteralPath $preparedRecordPath -PathType Leaf)) {
     Write-Fail "no prepared artifact record: $preparedRecordPath"
     Write-Fail 'run Prepare-Candidate.ps1 against this root first; this stage does not prepare.'
@@ -374,30 +417,80 @@ if ($staleArtifacts.Count -gt 0) {
 }
 Write-Pass "all $($artifactPaths.Count) artifact hashes reproduce the prepared record"
 
-# Lockfile identities, where the record carries them. A lockfile change means the
-# dependency graph that produced these artifacts is not the one being reviewed,
-# so a recorded lockfile that no longer matches is fatal. An absent lockfiles
-# map is tolerated: an older record may predate it, and the recorded artifact
-# hashes above are the stronger claim.
-if ($null -ne $prepared.PSObject.Properties['lockfiles'] -and $null -ne $prepared.lockfiles) {
-    $lockChecked = 0
-    foreach ($lockProperty in $prepared.lockfiles.PSObject.Properties) {
-        $lockPath = Join-Path (Get-RepoRoot -ScriptRoot $PSScriptRoot) ([string]$lockProperty.Name)
-        if (-not (Test-Path -LiteralPath $lockPath -PathType Leaf)) {
-            Write-Fail "the lockfile '$($lockProperty.Name)' recorded by preparation is absent"
-            exit $exitBlocked
-        }
-        $lockActual = Get-Sha256 -Path $lockPath
-        if ($lockActual -ne [string]$lockProperty.Value) {
-            Write-Fail "the lockfile '$($lockProperty.Name)' is not the one preparation recorded"
-            Write-Fail "  recorded $($lockProperty.Value)"
-            Write-Fail "  on disk  $lockActual"
-            exit $exitBlocked
-        }
-        $lockChecked++
-    }
-    Write-Pass "$lockChecked recorded lockfile identities reproduce"
+# Lockfile identities. All three are required, by name, from a fixed mapping --
+# never from a path string the record supplies. A record is data; treating its
+# keys as filesystem paths would let it direct a hash comparison anywhere.
+#
+# An absent or empty lockfiles map is refused rather than tolerated: preparation
+# always records three (Prepare-Candidate.ps1:175-179), so its absence means the
+# record is not one this stage should trust.
+
+$requiredLockfiles = [ordered]@{
+    'apps\desktop\package-lock.json'          = 'desktop (npm)'
+    'apps\vscode-extension\package-lock.json' = 'vscode-extension (npm)'
+    'backend\uv.lock'                         = 'backend (uv)'
 }
+
+if ($null -eq $prepared.PSObject.Properties['lockfiles'] -or $null -eq $prepared.lockfiles) {
+    Write-Fail 'the prepared record carries no lockfiles map'
+    Write-Fail 'preparation always records three; this record cannot be verified.'
+    exit $exitBlocked
+}
+
+$recordedLockKeys = @($prepared.lockfiles.PSObject.Properties | ForEach-Object { [string]$_.Name })
+if ($recordedLockKeys.Count -ne $requiredLockfiles.Count) {
+    Write-Fail ("the prepared record carries $($recordedLockKeys.Count) lockfile identities; " +
+        "$($requiredLockfiles.Count) are required")
+    Write-Fail "  recorded: $($recordedLockKeys -join ', ')"
+    exit $exitBlocked
+}
+
+foreach ($lockName in $requiredLockfiles.Keys) {
+    if ($null -eq $prepared.lockfiles.PSObject.Properties[$lockName]) {
+        Write-Fail "the prepared record is missing the lockfile '$lockName'"
+        exit $exitBlocked
+    }
+    $recordedLockHash = [string]$prepared.lockfiles.$lockName
+    if ($recordedLockHash -notmatch '^[0-9a-f]{64}$') {
+        Write-Fail "the prepared record holds a malformed digest for the lockfile '$lockName'"
+        exit $exitBlocked
+    }
+
+    # Resolved from the fixed mapping, never from the record's key as a path.
+    $lockFull = Join-Path (Get-RepoRoot -ScriptRoot $PSScriptRoot) $lockName
+    if (-not (Test-Path -LiteralPath $lockFull -PathType Leaf)) {
+        Write-Fail "the lockfile '$lockName' is absent: $lockFull"
+        exit $exitBlocked
+    }
+    $lockActual = Get-Sha256 -Path $lockFull
+    if ($lockActual -ne $recordedLockHash) {
+        Write-Fail "the lockfile '$lockName' is not the one preparation recorded"
+        Write-Fail "  recorded $recordedLockHash"
+        Write-Fail "  on disk  $lockActual"
+        exit $exitBlocked
+    }
+}
+Write-Pass "all $($requiredLockfiles.Count) recorded lockfile identities reproduce"
+
+# The reviewed checkout must still be clean and still be the same candidate. A
+# tree that changed during this stage would mean the artifacts just verified no
+# longer correspond to what is about to be recorded as prepared.
+$dirtyNow = (Invoke-Checked -FilePath 'git' -Arguments @(
+    '-C', (Get-RepoRoot -ScriptRoot $PSScriptRoot), 'status', '--porcelain')).Trim()
+if ($dirtyNow.Length -ne 0) {
+    Write-Fail 'the working tree changed during staging:'
+    $dirtyNow -split "`n" | Where-Object { $_.Trim() } | ForEach-Object { Write-Fail "  $($_.TrimEnd())" }
+    exit $exitBlocked
+}
+$candidateNow = (Invoke-Checked -FilePath 'git' -Arguments @(
+    '-C', (Get-RepoRoot -ScriptRoot $PSScriptRoot), 'rev-parse', 'HEAD')).Trim()
+if ($candidateNow -ne $liveCandidate) {
+    Write-Fail 'the checkout moved to another commit during staging'
+    Write-Fail "  at start $liveCandidate"
+    Write-Fail "  now      $candidateNow"
+    exit $exitBlocked
+}
+Write-Pass 'the reviewed checkout is still clean and still this candidate'
 
 # --- 3a-ii. The archive's content digest, a different identity ------------
 #
@@ -440,8 +533,10 @@ Write-Pass 'the archive verifies against both the generated and reference invent
 
 $sessionRecord = Join-Path $layout.Evidence 'session.json'
 $contractRecord = Join-Path $layout.Evidence 'launch-contract.json'
+# Any presence counts, not only a leaf: a directory or a link at these paths is
+# still evidence that a launch stage has been here.
 $existingLaunchRecords = @(@($sessionRecord, $contractRecord) |
-    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+    Where-Object { Test-Path -LiteralPath $_ })
 if ($existingLaunchRecords.Count -gt 0) {
     Write-Fail "the campaign root has already been launched: $($layout.Root)"
     foreach ($existing in $existingLaunchRecords) { Write-Fail "  $existing" }
@@ -538,8 +633,55 @@ if (Test-Path -LiteralPath $synthetic -PathType Container) {
         exit $exitBlocked
     }
 
-    $existingFiles = @(Get-ChildItem -LiteralPath $synthetic -File -Recurse -ErrorAction SilentlyContinue)
+    # Fail-closed enumeration. -ErrorAction SilentlyContinue would turn an
+    # unreadable subdirectory into "no files found", which is the one answer that
+    # must never be inferred from an error: content we cannot see is content we
+    # cannot certify as permitted.
+    #
+    # Reparse descendants are rejected before descent, not followed and then
+    # described. Get-ChildItem -Recurse follows junctions on 5.1, so a junction
+    # inside the workspace would make the scan report files from outside the
+    # campaign entirely.
     $permitted = @('.txt', '.md')
+    $existingFiles = New-Object System.Collections.ArrayList
+    $enumerationProblem = $null
+
+    $pendingDirectories = New-Object System.Collections.Stack
+    $pendingDirectories.Push($synthetic)
+    while ($pendingDirectories.Count -gt 0) {
+        $current = [string]$pendingDirectories.Pop()
+        try {
+            $children = @(Get-ChildItem -LiteralPath $current -Force -ErrorAction Stop)
+        }
+        catch {
+            $enumerationProblem = "cannot enumerate ${current}: $($_.Exception.Message)"
+            break
+        }
+        foreach ($child in $children) {
+            if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                $enumerationProblem = "the workspace contains a reparse point: $($child.FullName)"
+                break
+            }
+            if ($child.Attributes -band [System.IO.FileAttributes]::Hidden) {
+                $enumerationProblem = "the workspace contains a hidden item: $($child.FullName)"
+                break
+            }
+            if ($child.PSIsContainer) {
+                $pendingDirectories.Push($child.FullName)
+            }
+            else {
+                [void]$existingFiles.Add($child)
+            }
+        }
+        if ($enumerationProblem) { break }
+    }
+
+    if ($enumerationProblem) {
+        Write-Fail $enumerationProblem
+        Write-Fail 'the workspace cannot be certified as metadata-only; nothing was modified.'
+        exit $exitBlocked
+    }
+
     $unexpected = @($existingFiles | Where-Object { $_.Extension.ToLowerInvariant() -notin $permitted })
     if ($unexpected.Count -gt 0) {
         Write-Fail ("the synthetic workspace contains files that are not permitted: " +
@@ -615,7 +757,15 @@ $record = [ordered]@{
         schema          = [string]$prepared.schema
         candidateCommit = [string]$prepared.candidateCommit
         canonicalSha256 = $preparedCanonical
-        inventorySha256 = $preparedInventory
+        # Two different identities, named so neither can be mistaken for the
+        # other. inventoryFileSha256 is the SHA-256 of the inventory JSON file as
+        # written, which is what a wp03-artifacts/1 record holds for this key.
+        # inventoryContentSha256 is the digest of JSON.stringify(entries), which
+        # the archive's content is verified against. They are not equal and must
+        # never be compared to each other.
+        inventoryFileSha256    = $preparedInventoryFileHash
+        inventoryContentSha256 = $script:ApprovedInventorySha256
+        entryCount             = $script:ApprovedEntryCount
     }
     isolation     = [ordered]@{
         ownerProfileUntouched = $true

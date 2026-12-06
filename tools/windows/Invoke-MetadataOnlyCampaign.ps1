@@ -229,6 +229,15 @@ Write-Host ''
 Write-Pass "owner decision recorded at $decisionPath"
 
 Write-Banner 'Campaign summary'
+# The machine-readable output contract, on the success stream and on one line.
+#
+# The driver captured the root stage's tagged line internally and then printed it
+# only as human prose, so a caller of THIS script could not obtain the root at
+# all -- it could see that a campaign had been prepared but not which one. The
+# tag is forwarded deliberately, once, and only after every stage has succeeded,
+# so an observer that finds no such line knows the invocation did not complete.
+Write-Output "WP03-CAMPAIGN-ROOT=$root"
+
 Write-Host ''
 Write-Host "  campaign root     $root" -ForegroundColor White
 Write-Host "  candidate commit  $CandidateCommit" -ForegroundColor White
