@@ -320,8 +320,18 @@ The capability set is unchanged from CP16 and deliberately retains
 | The acceptance scripts are structurally sound and statically guarded. | `tests/test_wp03_windows_acceptance_scripts.py` |
 | The harness is prepared and **not executed**. | `docs/engineering/WP03_WINDOWS_ACCEPTANCE_RUNBOOK.md` §"Not executed" |
 | The campaign never requires the channel listener before the owner pairing that creates it, so a correct system can pass. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_launch_stage_does_not_require_a_listener_before_pairing` |
+| The launch stage has no resume mode: it starts exactly one process and writes the session record exactly once, so a "resume" cannot relaunch. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_launch_stage_has_no_resume_path` |
+| Pairing verification is an observer: it cannot start a process, create storage or rewrite the session record. | `tests/test_wp03_windows_acceptance_scripts.py::test_pairing_verification_cannot_launch_a_second_instance` |
+| A missing, stale or unverifiable session is refused rather than repaired. | `tests/test_wp03_windows_acceptance_scripts.py::test_pairing_verification_requires_the_existing_session_identity` |
+| Evidence baselines are captured before launch and compared, never re-established, at every later checkpoint. | `tests/test_wp03_windows_acceptance_scripts.py::test_pairing_verification_never_rebaselines_the_evidence` |
+| Isolation, storage separation and workspace integrity are verified before the launch stage reports awaiting-pairing. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_launch_stage_verifies_isolation_before_reporting_awaiting_pairing` |
+| Shutdown compares the workspace against the launch-time baseline. | `tests/test_wp03_windows_acceptance_scripts.py::test_shutdown_verifies_the_original_workspace_baseline` |
+| The preparation driver stops unconditionally and cannot count down into a launch. | `tests/test_wp03_windows_acceptance_scripts.py::test_driver_cannot_count_down_into_a_launch` |
+| No stage reads, accepts, prints or records a pairing credential. | `tests/test_wp03_windows_acceptance_scripts.py::test_no_stage_records_a_pairing_credential` |
+| Every documented command carries the full 40-hex candidate; no printed command uses an abbreviation. | `tests/test_wp03_windows_acceptance_scripts.py::test_every_documented_command_carries_the_full_candidate` |
+| The owner procedure requires the isolated extension exchange for the extension-integration gate and states that an Electron-only run omits it. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_owner_procedure_states_the_required_native_exchange` |
 | Startup readiness is process and storage only; database creation is never treated as authenticated readiness. | `tests/test_wp03_windows_acceptance_scripts.py::test_startup_readiness_is_not_the_same_as_channel_readiness` |
-| The launch stage holds no pairing key and cannot pair on the owner's behalf. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_launch_stage_never_pairs_on_the_owner_behalf` |
+| The launch stage holds no pairing key and cannot pair on the owner's behalf. | `tests/test_wp03_windows_acceptance_scripts.py::test_no_campaign_stage_pairs_on_the_owner_behalf` |
 | Preparation can stop before any launch, and records which action the owner took. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_campaign_stops_at_a_real_owner_decision` |
 | Preparation enforces the approved identity: canonical digest, recomputed entry digests, undeclared-entry refusal, recomputed inventory digest. | `tests/test_wp03_windows_acceptance_scripts.py::test_preparation_enforces_the_accepted_identity` |
 | The metadata-only campaign is described as Electron, not native extension integration, and the executable pin is distinguished from the runtime trust pin. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_campaigns_are_described_distinctly` |

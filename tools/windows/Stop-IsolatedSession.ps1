@@ -366,6 +366,49 @@ if (-not [string]::IsNullOrWhiteSpace($isolatedDb) -and (Test-Path -LiteralPath 
     }
 }
 
+# The synthetic workspace baseline was captured before launch and persisted in
+# the launch contract, so this is the third and final comparison against the
+# ORIGINAL hashes. Nothing is re-baselined along the way: a drift introduced
+# after checkpoint 1 would otherwise be invisible here, and shutdown would
+# "verify" a workspace it had already accepted as changed.
+$workspaceBaseline = $null
+if (Test-Path -LiteralPath $contractPath) {
+    $workspaceContract = Read-JsonFile $contractPath
+    if ($null -ne $workspaceContract.PSObject.Properties['workspaceHashes']) {
+        $workspaceBaseline = $workspaceContract.workspaceHashes
+    }
+}
+if ($null -eq $workspaceBaseline) {
+    Write-Fail 'no launch-time workspace baseline; workspace integrity is UNVERIFIED'
+    $containmentOk = $false
+}
+else {
+    $workspaceDrift = New-Object System.Collections.Generic.List[string]
+    $workspaceCount = 0
+    foreach ($property in $workspaceBaseline.PSObject.Properties) {
+        $workspaceCount++
+        if (-not (Test-Path -LiteralPath $property.Name -PathType Leaf)) {
+            $workspaceDrift.Add("$($property.Name) disappeared")
+            continue
+        }
+        if ((Get-Sha256 -Path $property.Name) -ne [string]$property.Value) {
+            $workspaceDrift.Add("$($property.Name) content changed")
+        }
+    }
+    if ($workspaceCount -eq 0) {
+        Write-Fail 'the launch contract recorded no workspace files to verify'
+        $containmentOk = $false
+    }
+    elseif ($workspaceDrift.Count -eq 0) {
+        Write-Pass "the synthetic workspace baseline is unchanged ($workspaceCount file(s))"
+    }
+    else {
+        Write-Fail 'the synthetic workspace changed during the campaign'
+        foreach ($item in $workspaceDrift) { Write-Observed $item }
+        $containmentOk = $false
+    }
+}
+
 # --------------------------------------------------------------------------
 # 5. Verdict
 # --------------------------------------------------------------------------

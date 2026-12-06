@@ -31,19 +31,31 @@
     Required. Records that a human owner, not the repository, authorized
     this particular local run.
 
-.PARAMETER ObservationSeconds
-    How long to keep the isolated session running before shutdown. The
-    default is deliberately short: the launch is proven by process, port and
-    filesystem evidence, not by manual clicking.
+.PARAMETER PrepareOnly
+    Retained for compatibility. This script stops after preparation and before
+    any launch, unconditionally, so the switch no longer changes behaviour.
 
 .EXAMPLE
-    .\Invoke-MetadataOnlyCampaign.ps1 -CandidateCommit <sha> -Parent D:\aether-campaign `
-        -Label cp13 -AcknowledgeNotAuthorized
+    .\Invoke-MetadataOnlyCampaign.ps1 `
+        -CandidateCommit 0123456789abcdef0123456789abcdef01234567 `
+        -Parent D:\aether-campaign -Label metadata-only-01 -AcknowledgeNotAuthorized
+
+    Prepares the campaign and stops. Nothing is launched.
 
 .NOTES
+    This script PREPARES AND STOPS. It does not launch, does not observe and does
+    not shut down. Those are three separate owner invocations:
+
+        Start-IsolatedSession.ps1   launches and stops at checkpoint 1
+        Test-IsolatedPairing.ps1    observes the running session
+        Stop-IsolatedSession.ps1    shuts down and verifies cleanup
+
+    An earlier revision kept the session alive for a fixed ObservationSeconds and
+    then shut it down, and offered a countdown into an automatic launch. Both were
+    removed: a countdown is not a decision, and an automatic shutdown cannot
+    coexist with a human pairing step.
+
     Exit codes are those of the stage that failed; see each script's help.
-    A successful campaign exits 0 and prints a summary block that can be
-    pasted into the acceptance report.
 #>
 [CmdletBinding()]
 param(
@@ -51,19 +63,30 @@ param(
     [Parameter(Mandatory = $true)][string]$Parent,
     [Parameter(Mandatory = $true)][string]$Label,
     [Parameter(Mandatory = $true)][switch]$AcknowledgeNotAuthorized,
-    [int]$ObservationSeconds = 20,
     [switch]$SkipBuild,
-    [switch]$PrepareOnly,
-    [switch]$AwaitPairing
+    # End the invocation after preparation. Retained rather than removed: this
+    # script now ALWAYS stops before launch, so the switch no longer changes
+    # behaviour, but an operator or script that passes it must keep working.
+    [switch]$PrepareOnly
 )
 
 . "$PSScriptRoot\Wp03AcceptanceCommon.ps1"
 
 Write-Banner 'WP03 metadata-only Windows acceptance campaign'
 Write-Host '  PREPARED / NOT AUTHORIZED / NOT RUN' -ForegroundColor Yellow
-Write-Host '  This driver will: prepare, launch isolated, observe, stop, verify.' -ForegroundColor Gray
-Write-Host '  It will NOT: download models, execute project code, run Git effects,' -ForegroundColor Gray
-Write-Host '  activate Phase 3, or modify security settings.' -ForegroundColor Gray
+Write-Host '  This driver will: prepare a campaign root and STOP.' -ForegroundColor Gray
+Write-Host '  It will NOT launch, observe, shut down, download models, execute' -ForegroundColor Gray
+Write-Host '  project code, run Git effects, activate Phase 3, or change settings.' -ForegroundColor Gray
+
+# Full 40-hex only. The driver prints commands for the owner to copy, so an
+# abbreviated value here becomes an abbreviated value in the procedure, and a
+# prefix match accepts a different commit that shares the prefix.
+if ($CandidateCommit -notmatch '^[0-9a-fA-F]{40}$') {
+    Write-Fail ("-CandidateCommit must be the full 40-hex commit; got '" + $CandidateCommit + "'.")
+    Write-Fail 'An abbreviated SHA is refused: it cannot be compared for equality.'
+    exit 36
+}
+$CandidateCommit = $CandidateCommit.ToLowerInvariant()
 
 $root = $null
 $stageExitCodes = [ordered]@{}
@@ -132,106 +155,56 @@ Write-Host '  Verify these against the artifacts you independently reviewed.' -F
 Write-Host "  The canonical VSIX digest is $preparedCanonical" -ForegroundColor Yellow
 Write-Host ''
 
+# The action is always preparation-only now. The schema is kept at /1 and the
+# value is kept stable so an existing reader does not silently misread a new
+# record; 'prepared-and-launched' can no longer be produced by this script.
 $decision = [ordered]@{
     schema        = 'wp03-owner-decision/1'
     candidate     = $identity.candidateCommit
     at            = (Get-Date).ToUniversalTime().ToString('o')
     canonicalVsix = $preparedCanonical
     acceptedMatch = $true
-    action        = if ($PrepareOnly) { 'preparation-only' } else { 'prepared-and-launched' }
+    action        = 'preparation-only'
+    note          = 'this driver stops before launch; launching is a separate owner invocation'
 }
 $decisionPath = Join-Path (Join-Path $root 'evidence') 'owner-decision.json'
 $decision | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $decisionPath -Encoding UTF8
 
-if ($PrepareOnly) {
-    Write-Host '  -PrepareOnly: preparation is complete and this invocation stops here.' -ForegroundColor Yellow
-    Write-Host '  Nothing has been launched. To launch, run Start-IsolatedSession.ps1' -ForegroundColor Yellow
-    Write-Host '  against this campaign root after reviewing the digests above.' -ForegroundColor Yellow
-    Write-Host ''
-    Write-Pass "owner decision recorded at $decisionPath"
-    Write-Banner 'Preparation complete - nothing was launched'
-    exit 0
-}
+# --------------------------------------------------------------------------
+# Stop. Unconditionally.
+# --------------------------------------------------------------------------
+# There used to be a ten-second countdown here that fell through into the
+# launch. A countdown is not a decision: it converts "the operator reviewed the
+# artifacts" into "the operator did not press Ctrl+C in time", and it made the
+# review unobservable in the evidence. The launch is now a separate invocation
+# the owner runs after reviewing, and this script cannot reach it at all.
+Write-Host ''
+Write-Host '  Nothing has been launched, and this invocation cannot launch.' -ForegroundColor Yellow
+Write-Host '  Review the digests above, then run the launch stage yourself:' -ForegroundColor Yellow
+Write-Host ''
+Write-Host '    Start-IsolatedSession.ps1 `' -ForegroundColor White
+Write-Host "        -CampaignRoot $root `" -ForegroundColor White
+Write-Host "        -CandidateCommit $CandidateCommit `" -ForegroundColor White
+Write-Host '        -AcknowledgeNotAuthorized' -ForegroundColor White
+Write-Host ''
+Write-Host '  That stage launches the isolated session and stops at checkpoint 1,' -ForegroundColor Gray
+Write-Host '  waiting for you to pair. It does not resume, so do not run it twice.' -ForegroundColor Gray
+Write-Host ''
 
-Write-Host '  Proceeding to launch in 10 seconds. Ctrl+C now to stop.' -ForegroundColor Yellow
-Write-Host '  This window is the review: the digests above are the artifacts that will launch.' -ForegroundColor Gray
-Write-Host ''
-for ($remaining = 10; $remaining -gt 0; $remaining--) {
-    Write-Host ("
-  launching in {0,2}s " -f $remaining) -NoNewline -ForegroundColor Yellow
-    Start-Sleep -Seconds 1
-}
-Write-Host ''
 Write-Pass "owner decision recorded at $decisionPath"
 
-# The launch still stops at the pairing checkpoint unless -AwaitPairing is given,
-# because the channel listener does not exist until the owner pairs in the UI.
-
-# --------------------------------------------------------------------------
-# Stage 6-11: isolated launch
-# --------------------------------------------------------------------------
-$launchArguments = @{
-    CampaignRoot            = $root
-    CandidateCommit         = $CandidateCommit
-    AcknowledgeNotAuthorized = $true
-}
-if ($AwaitPairing) { $launchArguments['AwaitPairing'] = $true }
-& "$PSScriptRoot\Start-IsolatedSession.ps1" @launchArguments
-$stageExitCodes['launch'] = $LASTEXITCODE
-if ($LASTEXITCODE -ne 0) {
-    Write-Fail "launch failed (exit $LASTEXITCODE)"
-    # A failed launch may still have left a process behind; stop defensively.
-    if (Test-Path -LiteralPath (Join-Path (Join-Path $root 'evidence') 'session.json')) {
-        & "$PSScriptRoot\Stop-IsolatedSession.ps1" -CampaignRoot $root
-    }
-    exit $LASTEXITCODE
-}
-
-# --------------------------------------------------------------------------
-# Observation window
-# --------------------------------------------------------------------------
-Write-Banner "Observation window ($ObservationSeconds s)"
-Write-Host '  The isolated session is running. Do not interact with it.' -ForegroundColor Yellow
-Write-Host '  Evidence is collected from the process tree, the listener and the' -ForegroundColor Gray
-Write-Host '  filesystem; nothing is asserted from manual clicking.' -ForegroundColor Gray
-Start-Sleep -Seconds $ObservationSeconds
-
-# --------------------------------------------------------------------------
-# Stage 12-13: shutdown and verified cleanup
-# --------------------------------------------------------------------------
-& "$PSScriptRoot\Stop-IsolatedSession.ps1" -CampaignRoot $root
-$stageExitCodes['stop'] = $LASTEXITCODE
-
-# --------------------------------------------------------------------------
-# Report
-# --------------------------------------------------------------------------
 Write-Banner 'Campaign summary'
-
-$evidencePath = Join-Path (Join-Path $root 'evidence') 'campaign.jsonl'
-$records = @()
-if (Test-Path -LiteralPath $evidencePath) {
-    $records = @(Get-Content -LiteralPath $evidencePath -Encoding UTF8 | Where-Object { $_.Trim() } |
-        ForEach-Object { $_ | ConvertFrom-Json })
-}
-
+Write-Host ''
 Write-Host "  campaign root     $root" -ForegroundColor White
 Write-Host "  candidate commit  $CandidateCommit" -ForegroundColor White
-foreach ($stage in $stageExitCodes.Keys) {
-    $code = $stageExitCodes[$stage]
-    $colour = if ($code -eq 0) { 'Green' } else { 'Red' }
-    Write-Host ("  {0,-18} exit {1}" -f $stage, $code) -ForegroundColor $colour
-}
-Write-Host ''
-Write-Host "  evidence records  $($records.Count)" -ForegroundColor Gray
-Write-Host "  evidence file     $evidencePath" -ForegroundColor Gray
+Write-Host '  prepare           exit 0' -ForegroundColor Green
+Write-Host '  launch            NOT RUN (separate owner invocation)' -ForegroundColor Yellow
+Write-Host '  observation       NOT RUN (separate owner invocation)' -ForegroundColor Yellow
+Write-Host '  shutdown          NOT RUN (separate owner invocation)' -ForegroundColor Yellow
 Write-Host ''
 Write-Host '  The campaign remains PREPARED / NOT AUTHORIZED by the repository.' -ForegroundColor Yellow
-Write-Host '  A green run is local evidence only; it does not authorize anything.' -ForegroundColor Yellow
+Write-Host '  A green preparation is local evidence only; it does not authorize anything.' -ForegroundColor Yellow
 Write-Host ''
 
-$failed = $false
-foreach ($stage in $stageExitCodes.Keys) {
-    if ($stageExitCodes[$stage] -ne 0) { $failed = $true }
-}
-if ($failed) { exit 1 }
+Write-Banner 'Preparation complete - nothing was launched'
 exit 0

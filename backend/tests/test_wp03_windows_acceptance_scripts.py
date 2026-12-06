@@ -43,8 +43,9 @@ ROOT = TOOLS / "New-CampaignRoot.ps1"
 DRIVER = TOOLS / "Invoke-MetadataOnlyCampaign.ps1"
 VSCODE = TOOLS / "Prepare-VSCodeCampaign.ps1"
 VERIFY = TOOLS / "Test-CandidateVerification.ps1"
+PAIRING = TOOLS / "Test-IsolatedPairing.ps1"
 
-CAMPAIGN_SCRIPTS = (COMMON, PREPARE, LAUNCH, STOP, ROOT, DRIVER)
+CAMPAIGN_SCRIPTS = (COMMON, PREPARE, LAUNCH, STOP, ROOT, DRIVER, PAIRING)
 
 
 def read(path: Path) -> str:
@@ -434,12 +435,60 @@ def test_port_and_version_constants_match_repository_authority() -> None:
 
 
 def test_driver_stops_at_a_human_checkpoint_before_launch() -> None:
-    """Preparation must be separable from launch: the owner reads identities."""
+    """Preparation must be separable from launch, and must always end there.
+
+    The driver used to print the identities and then fall into a ten-second
+    countdown that launched the campaign. A countdown is not a decision: it
+    turns "the owner reviewed the artifacts" into "the owner did not press
+    Ctrl+C in time". This asserts the launch is unreachable from the driver.
+    """
+
     text = read(DRIVER)
-    prepare_at = text.find("Prepare-Candidate.ps1")
-    checkpoint_at = text.find("Checkpoint: review the prepared artifacts")
-    launch_at = text.find("Start-IsolatedSession.ps1")
-    assert -1 < prepare_at < checkpoint_at < launch_at
+    code = read_code(DRIVER)
+
+    prepare_at = _statement_index(text, "Prepare-Candidate.ps1")
+    checkpoint_at = _statement_index(text, "Checkpoint: review the prepared artifacts")
+    exit_at = _statement_index(text, "Preparation complete - nothing was launched")
+    assert -1 < prepare_at < checkpoint_at < exit_at, (
+        "the driver must prepare, report, and then stop"
+    )
+
+    # No path from the driver to a launch. The names may appear in prose that
+    # tells the owner what to run next; they must not appear as a call.
+    for forbidden in ("Start-Process", "Test-IsolatedPairing.ps1", "AwaitPairing"):
+        assert forbidden not in code, (
+            f"the driver must not perform {forbidden!r} itself"
+        )
+    assert "Start-IsolatedSession.ps1" in text, (
+        "the driver must still tell the owner which stage launches"
+    )
+    # Every mention of the launch script must be a printed instruction, never a
+    # call operator followed by the file name.
+    for match in re.finditer(r"Start-IsolatedSession\.ps1", code):
+        line_start = code.rfind("\n", 0, match.start()) + 1
+        line = code[line_start : code.find("\n", match.start())]
+        assert "&" not in line and "Write-Host" in line, (
+            f"the driver invokes the launch stage instead of instructing: {line.strip()!r}"
+        )
+
+
+def test_driver_cannot_count_down_into_a_launch() -> None:
+    """The countdown was the mechanism that made the checkpoint optional."""
+
+    code = read_code(DRIVER)
+    assert "Start-Sleep" not in code, (
+        "the driver must not wait and then continue: that is a countdown to launch"
+    )
+    assert "launching in" not in code.lower()
+    assert "ObservationSeconds" not in code, (
+        "the observation window moved to the pairing stage and must not be here"
+    )
+    # And it must not shut the session down either: an automatic shutdown cannot
+    # coexist with a human pairing step the driver cannot see.
+    assert "Stop-IsolatedSession.ps1" in read(DRIVER)  # still named for the owner
+    assert "& \"$PSScriptRoot\\Stop-IsolatedSession.ps1\"" not in code, (
+        "the driver must not run shutdown on the owner's behalf"
+    )
 
 
 def test_driver_reports_the_campaign_as_unauthorized() -> None:
@@ -585,20 +634,67 @@ def test_missing_database_is_failure_not_skip() -> None:
     assert "the launch is BLOCKED" in launch
 
 
+# ---------------------------------------------------------------------------
+# 6. Control flow of the campaign stages
+# ---------------------------------------------------------------------------
+# These tests read the scripts as PROGRAMS, not as text. Each one locates the
+# statements that would commit the campaign to an action -- starting a process,
+# writing a session record, or exiting -- and asserts their order. Asserting
+# that a string appears somewhere would pass on a script that also relaunches
+# on every invocation, which is exactly the defect these tests exist for.
+
+
+def _statement_index(text: str, needle: str) -> int:
+    """Offset of the first executable occurrence of `needle`.
+
+    Comments and block help are removed first, so prose that explains why an
+    action is forbidden cannot satisfy a check that the action is reached.
+    """
+    stripped = re.sub(r"<#.*?#>", "", text, flags=re.DOTALL)
+    stripped = "\n".join(
+        line for line in stripped.splitlines() if not line.lstrip().startswith("#")
+    )
+    position = stripped.find(needle)
+    assert position >= 0, f"expected statement not found: {needle!r}"
+    return position
+
+
+def _any_statement(text: str, needles: tuple[str, ...]) -> int:
+    """Offset of the earliest of several statements, or -1 when none appears."""
+    positions = []
+    for needle in needles:
+        try:
+            positions.append(_statement_index(text, needle))
+        except AssertionError:
+            continue
+    return min(positions) if positions else -1
+
+
 def test_startup_is_sustained_and_listener_ownership_is_verified() -> None:
+    """Startup still has to hold; transport readiness lives in the pairing stage."""
+
     launch = read(LAUNCH)
     # CP16: Wait-Until returned on the first true sample, so "sustained" proved
     # only that readiness happened once. It must now require every sample.
     assert "Test-Sustained" in launch
-    assert "$sustained.Held" in launch
-    assert "$sustained.Samples" in launch and "$sustained.Failures" in launch
+    assert "$startup.Held" in launch
+    assert "$startup.Samples" in launch and "$startup.Failures" in launch
     assert "startup did not remain healthy" not in launch, (
         "the replaced Wait-Until wording is back"
     )
-    assert "listener ownership" in launch.lower()
-    # The owner must be checked against the campaign tree.
-    assert "$ownedPids" in launch
-    assert "a foreign process owns the channel port" in launch or "outside the campaign" in launch
+
+    # Listener ownership and sustained WebSocket readiness now belong to the
+    # pairing stage, because they can only be true after the owner pairs.
+    pairing = read(PAIRING)
+    assert "$sustained.Held" in pairing
+    assert "$sustained.Samples" in pairing and "$sustained.Failures" in pairing
+    assert "$ownedTree" in pairing
+    assert "$foreign" in pairing and "outside the campaign" in pairing
+    clean_launch = read_code(LAUNCH)
+    clean_launch = re.sub(r"\$startup = Test-Sustained.*?\$startup\.Held\) \{", "", clean_launch, flags=re.DOTALL)
+    assert "sustained.Held" not in clean_launch, (
+        "the launch stage must not run a second sustained readiness gate"
+    )
 
 
 def test_workspace_hashes_are_verified_after_launch() -> None:
@@ -903,41 +999,67 @@ def test_the_launch_stage_does_not_require_a_listener_before_pairing() -> None:
     Production starts `CodingTransport` lazily inside `create_pairing_code()`, which
     is reached only when the owner clicks "Pair private VS Code companion". A
     readiness gate that requires a listener on 47652 before any interaction can
-    never pass, and it previously made every campaign fail at that point.
+    never pass. That gate now lives in Test-IsolatedPairing.ps1, which runs after
+    the owner has acted and cannot run before it.
     """
 
-    text = (TOOLS / "Start-IsolatedSession.ps1").read_text(encoding="utf-8")
+    launch = read(LAUNCH)
+    pairing = read(PAIRING)
 
-    assert "$AwaitPairing" in text, "the pairing checkpoint must be an explicit stage"
-    assert "awaiting-pairing" in text, "the stopped state must be named in evidence"
+    # The launch stage stops at the owner-pairing boundary and says so.
+    assert "awaiting-pairing" in launch, "the stopped state must be named in evidence"
+    assert "Test-ChannelEndpoint" not in read_code(LAUNCH), (
+        "the launch stage must not probe the channel endpoint: nothing listens yet"
+    )
+    assert "no listener on channel port" not in read_code(LAUNCH)
 
-    # In the non-AwaitPairing path the script must exit successfully with the
-    # session left running, rather than stopping the campaign.
-    stop_index = text.index("if (-not $AwaitPairing)")
-    exit_index = text.index("exit 0", stop_index)
-    resume_index = text.index("# --- C. Listener and sustained WebSocket readiness", stop_index)
-    assert stop_index < exit_index < resume_index, (
-        "the script must return before reaching the listener requirement"
+    # The pairing stage is where the listener requirement belongs.
+    assert "no listener on channel port" in pairing
+    assert "Test-ChannelEndpoint" in pairing
+
+
+def test_the_launch_stage_has_no_resume_path() -> None:
+    """A resume mode that launches is a second launch, not a resume.
+
+    Start-IsolatedSession.ps1 reached its port precheck, its Start-Process call
+    and its session.json write BEFORE it examined -AwaitPairing. The documented
+    "second invocation" therefore either refused at the port check or started a
+    second isolated instance and overwrote the first session's records.
+    """
+
+    text = read(LAUNCH)
+
+    assert "-AwaitPairing" not in text and "$AwaitPairing" not in text, (
+        "the resume parameter must be removed, not merely unreachable"
+    )
+    assert "PairingTimeoutSeconds" not in text
+
+    # Exactly one launch, one session record. A second Start-Process or a second
+    # session.json write would mean two live sessions can exist.
+    code = read_code(LAUNCH)
+    assert code.count("Start-Process -FilePath $electronExe") == 1, (
+        "the launch stage must start exactly one Electron process"
+    )
+    assert code.count("'session.json'") == 1, (
+        "the launch stage must write the session record exactly once"
     )
 
-    # The listener requirement must sit after that boundary, not before it.
-    listener_index = text.index("no listener on channel port", stop_index)
-    assert listener_index > resume_index, (
-        "the listener requirement must belong to the post-pairing checkpoint"
+    # And it must not tell the operator to run itself again.
+    assert "Start-IsolatedSession.ps1 -CampaignRoot" not in code, (
+        "the launch stage must not instruct a second invocation of itself"
     )
 
 
 def test_startup_readiness_is_not_the_same_as_channel_readiness() -> None:
     """Database creation must never be treated as authenticated readiness.
 
-    The startup window checks process and storage only. The listener and WebSocket
-    upgrade checks belong to the later sustained window, and the two must not be
-    collapsed: collapsing them is what made the gate unsatisfiable.
+    The startup window checks process and storage only. The listener and
+    WebSocket upgrade checks belong to the pairing stage's observation window.
+    Collapsing them is what made the original gate unsatisfiable.
     """
 
-    text = (TOOLS / "Start-IsolatedSession.ps1").read_text(encoding="utf-8")
-
-    startup = text[text.index("$startup = Test-Sustained") : text.index("if (-not $startup.Held)")]
+    launch = read(LAUNCH)
+    startup = launch[launch.index("$startup = Test-Sustained") : launch.index("if (-not $startup.Held)")]
     assert "Get-ListeningPortOwners" not in startup, (
         "startup readiness must not require a listener"
     )
@@ -946,68 +1068,66 @@ def test_startup_readiness_is_not_the_same_as_channel_readiness() -> None:
     )
     assert "-LiteralPath $fixtureDb" in startup, "startup readiness must check storage"
 
-    sustained = text[text.index("$sustained = Test-Sustained") : text.index("if (-not $sustained.Held)")]
+    pairing = read(PAIRING)
+    sustained = pairing[pairing.index("$sustained = Test-Sustained") : pairing.index("if (-not $sustained.Held)")]
     assert "Get-ListeningPortOwners" in sustained
     assert "Test-ChannelEndpoint" in sustained
 
 
-def test_the_launch_stage_never_pairs_on_the_owner_behalf() -> None:
-    """Automating pairing would fabricate the authorization the campaign observes."""
+def test_no_campaign_stage_pairs_on_the_owner_behalf() -> None:
+    """Automating pairing would fabricate the authorization the campaign observes.
 
-    import re as _re
+    Checked in code only: both scripts name `create_pairing_code()` in prose to
+    explain why the listener cannot exist yet, and quoted strings are messages
+    rather than actions.
+    """
 
-    text = (TOOLS / "Start-IsolatedSession.ps1").read_text(encoding="utf-8")
-    # Comments legitimately name create_pairing_code to explain why the listener
-    # cannot exist yet, so this judges code lines only: a comment cannot pair.
-    # The comment-based help block is documentation and is removed whole.
-    text = _re.sub(r"<#.*?#>", "", text, flags=_re.S)
-    code_lines = [
-        line for line in text.splitlines()
-        if not line.lstrip().startswith("#") and not line.lstrip().startswith("*")
-    ]
-    code = "\n".join(line.split("#", 1)[0] for line in code_lines)
-    # A quoted string is a message, not an action: this script legitimately prints
-    # the production function name to tell the owner what will create the listener.
-    code = _re.sub(r"'[^'\n]*'", "''", code)
-    code = _re.sub(r'"[^"\n]*"', '""', code)
-    for forbidden in (
-        "create_pairing_code",
-        "codingCreatePairing",
-        "desktop:vscode-pairing",
-    ):
-        assert forbidden not in code, (
-            f"the launch stage must not perform pairing itself (found {forbidden!r} in code)"
+    for path in (LAUNCH, PAIRING, DRIVER):
+        code = read_code(path)
+        code = re.sub(r"'[^'\n]*'", "''", code)
+        code = re.sub(r'"[^"\n]*"', '""', code)
+        for forbidden in (
+            "create_pairing_code",
+            "codingCreatePairing",
+            "desktop:vscode-pairing",
+        ):
+            assert forbidden not in code, (
+                f"{path.name} must not perform pairing itself (found {forbidden!r})"
+            )
+        assert "PairingCode" not in code, (
+            f"{path.name} must not request or handle a pairing code"
         )
-    assert "PairingCode" not in code.replace("$PairingTimeoutSeconds", ""), (
-        "the launch stage must not request or handle a pairing code"
+
+    # Each stage states the boundary where it applies.
+    assert "no pairing code is requested" in read(LAUNCH) or (
+        "does not do it for you" in read(LAUNCH)
     )
-    assert "no pairing code is requested" in text, (
-        "the script must state that it does not pair on the owner's behalf"
-    )
+    assert "holds no pairing key and requests no code" in read(PAIRING)
 
 
 def test_the_campaign_stops_at_a_real_owner_decision() -> None:
     """A checkpoint that cannot refuse is not a checkpoint.
 
-    The driver previously printed the artifact identities and continued into the
-    launch, so an operator who was not watching saw the same run as one who was.
+    The driver printed the artifact identities and continued into the launch, so
+    an operator who was not watching saw the same run as one who was.
     """
 
-    text = (TOOLS / "Invoke-MetadataOnlyCampaign.ps1").read_text(encoding="utf-8")
+    text = read(DRIVER)
+    code = read_code(DRIVER)
 
-    assert "$PrepareOnly" in text, "preparation must be separable from launch"
-    stop_index = text.index("if ($PrepareOnly)")
-    launch_index = text.index("Start-IsolatedSession.ps1", stop_index)
-    assert stop_index < launch_index, (
-        "the preparation-only return must precede any launch"
-    )
-    assert "owner-decision.json" in text, "the owner decision must be recorded"
-    assert text.count("exit 0", stop_index) >= 1
+    assert "owner-decision.json" in code, "the owner decision must be recorded"
+    assert "'preparation-only'" in code
+    # The launch value can no longer be produced, so a reader cannot find a
+    # record claiming this driver launched something.
+    assert "'prepared-and-launched'" not in code.replace(
+        "'prepared-and-launched' can no longer be produced by this script", ""
+    ), "the driver must not be able to record a launch it cannot perform"
 
     # And the driver must re-assert the accepted identity itself rather than
     # relying on a downstream stage to be the only guard.
     assert "WP03_VSIX_ARTIFACT_IDENTITY.json" in text
     assert "acceptedCanonical" in text
+    assert "full 40-hex" in text, "the driver must refuse an abbreviated candidate"
 
 
 def test_preparation_enforces_the_accepted_identity() -> None:
@@ -1027,6 +1147,206 @@ def test_preparation_enforces_the_accepted_identity() -> None:
         "an undescribed archive entry must fail"
     )
     assert "recomput" in text, "the inventory digest must be recomputed from its entries"
+
+
+def test_pairing_verification_cannot_launch_a_second_instance() -> None:
+    """Checkpoint 3 must be an observer. This is the defect it exists to fix.
+
+    A stage that can start a process is a stage that can produce a second
+    isolated session under the first one's campaign root, overwrite session.json
+    and replace the launch baselines. None of those may be reachable.
+    """
+
+    code = read_code(PAIRING)
+
+    for forbidden in (
+        "Start-Process",
+        "New-Item",
+        "Set-Content",
+        "Add-Content",
+        "Out-File",
+        "Remove-Item",
+        "New-Object System.IO.FileStream",
+    ):
+        assert forbidden not in code, (
+            f"the pairing stage must not {forbidden!r}: it observes, it does not build"
+        )
+
+    # It reads the existing records rather than writing them.
+    assert "session.json" in code and "launch-contract.json" in code
+    assert "Read-JsonFile" in code
+
+    # A missing session is refused, never created.
+    assert "This stage resumes an" in code
+    assert "it never starts one" in read(PAIRING)
+
+
+def test_pairing_verification_requires_the_existing_session_identity() -> None:
+    """Unverifiable is not verified. The stage must fail closed."""
+
+    code = read_code(PAIRING)
+
+    # The recorded process must be revalidated, not merely found by pid.
+    assert "Test-ProcessIdentity" in code
+    assert "$session.electronIdentity" in code
+
+    # All four refusal conditions are present and distinct.
+    for message in (
+        "no longer exists",
+        "does not match the recorded identity",
+        "the session record is for candidate",
+        "is not this campaign's",
+    ):
+        assert message in code, f"missing refusal: {message!r}"
+
+    # A foreign listener is a separate finding from "nothing answered".
+    assert "outside " in code and "the campaign tree" in code
+    assert "Code 48" in code and "Code 47" in code
+
+
+def test_pairing_verification_never_rebaselines_the_evidence() -> None:
+    """Recomputing a baseline and writing it back is how drift is laundered.
+
+    Both baselines are captured before launch and persisted in the launch
+    contract. Every later checkpoint compares against them; none may replace
+    them, or the campaign ends up grading itself.
+    """
+
+    contract_writer = read_code(LAUNCH)
+    assert "workspaceHashes  = $workspaceHashes" in contract_writer, (
+        "the launch contract must persist the workspace hashes for later checkpoints"
+    )
+
+    pairing = read_code(PAIRING)
+    # Both baselines are compared...
+    assert "$contract.storageBaseline" in pairing
+    assert "$contract.workspaceHashes" in pairing
+    # ...and the stage writes no file at all, so it cannot refresh either.
+    assert "Set-Content" not in pairing
+
+
+def test_the_launch_stage_verifies_isolation_before_reporting_awaiting_pairing() -> None:
+    """The owner was told "isolated" before profile and storage were examined.
+
+    Profile containment, storage separation and workspace integrity describe the
+    LAUNCH, not the transport, so they belong to checkpoint 1 -- and they must
+    all be evaluated before the stage announces it is awaiting pairing.
+    """
+
+    code = read_code(LAUNCH)
+
+    announce_at = _statement_index(read(LAUNCH), "Checkpoint 1 complete")
+    for check in (
+        "Test-CanonicalContainment -Parent $layout.Root -Child $campaignProfile",
+        "Test-CanonicalContainment -Parent $layout.Root -Child $fixtureDb",
+        "ordinary storage and campaign storage are not separated",
+        "synthetic workspace hashes are unchanged",
+    ):
+        position = _statement_index(read(LAUNCH), check)
+        assert position < announce_at, (
+            f"isolation check runs after the awaiting-pairing report: {check!r}"
+        )
+
+    # And the startup-stage workspace comparison exists in executable code.
+    assert "synthetic workspace hashes are unchanged" in code
+
+
+def test_shutdown_verifies_the_original_workspace_baseline() -> None:
+    """Shutdown compares against launch-time hashes, not a fresh snapshot."""
+
+    code = read_code(STOP)
+    assert "workspaceHashes" in code
+    assert "workspace baseline is unchanged" in code
+    assert "the synthetic workspace changed during the campaign" in code
+    # A shutdown that hashed the workspace and stored it would be a new baseline.
+    assert "workspaceHashes = " not in code
+
+
+def test_no_stage_records_a_pairing_credential() -> None:
+    """Credentials stay transient. This is checked across every stage.
+
+    The owner types the code into the isolated VS Code. No stage may read it,
+    accept it as a parameter, print it, or write it to evidence.
+    """
+
+    for path in (LAUNCH, PAIRING, DRIVER, PREPARE, STOP):
+        text = read(path)
+        # No parameter named for a code or key.
+        assert "-PairingCode" not in text, f"{path.name} accepts a pairing code"
+        assert "[string]$Code" not in text
+        assert "[string]$Key" not in text
+        # No evidence field for one.
+        for field in ("pairingCode", "pairing_code", "sessionKey", "pairingKey"):
+            code = read_code(path)
+            code = re.sub(r"'[^'\n]*'", "''", code)
+            code = re.sub(r'"[^"\n]*"', '""', code)
+            assert field not in code, f"{path.name} references a credential field {field!r}"
+
+    # The launch stage tells the owner explicitly not to record it.
+    launch = read(LAUNCH)
+    assert "Do NOT copy it into a terminal" in launch
+
+
+def test_every_documented_command_carries_the_full_candidate() -> None:
+    """A procedure that prints an abbreviated SHA teaches the operator to use one.
+
+    The owner copies these lines. `-CandidateCommit $($CandidateCommit.Substring(0,12))`
+    is an instruction to run the stage with a prefix, and a prefix match accepts
+    a different commit.
+    """
+
+    for path in (LAUNCH, PAIRING, DRIVER):
+        text = read(path)
+        assert "Substring(0,12)" not in text, (
+            f"{path.name} prints an abbreviated candidate in a command"
+        )
+
+    # The stages that take a candidate require the full form.
+    for path in (PAIRING, DRIVER):
+        text = read(path)
+        assert "[0-9a-fA-F]{40}" in text, (
+            f"{path.name} does not reject an abbreviated -CandidateCommit"
+        )
+
+    # The printed next-stage commands name the running root and the full SHA.
+    launch = read(LAUNCH)
+    assert "-CandidateCommit $CandidateCommit" in launch
+    assert "Test-IsolatedPairing.ps1" in launch
+
+
+def test_the_owner_procedure_states_the_required_native_exchange() -> None:
+    """A narrower Electron-only campaign may omit it; the gate may not.
+
+    The procedure must say plainly that the extension-integration gate needs a
+    real isolated VS Code exchange, and must give the installation, connection,
+    observation, disconnection and cleanup steps precisely enough to follow.
+    """
+
+    runbook = read(RUNBOOK)
+    procedure = read(NATIVE_PROCEDURE)
+
+    for text, name in ((runbook, "runbook"), (procedure, "procedure")):
+        flat = " ".join(text.split())
+        assert "launches Electron, not VS Code" in flat, (
+            f"the {name} must not imply the driver exercises an extension host"
+        )
+
+    flat = " ".join(procedure.split())
+    # The five steps of the exchange are each present.
+    for step in (
+        "--extensions-dir",
+        "--user-data-dir",
+        "--install-extension",
+        "Install into the isolated profile",
+        "disconnect",
+        "Shutdown and verified cleanup",
+    ):
+        assert step.lower() in flat.lower(), (
+            f"the procedure does not describe {step!r}"
+        )
+    # And the gate requirement is stated, not left to the reader.
+    assert "extension-integration gate" in flat
+    assert "NOT" in procedure.upper()
 
 
 def test_the_campaigns_are_described_distinctly() -> None:
@@ -1176,6 +1496,7 @@ def test_stop_documents_its_native_handle_race_limitations() -> None:
 # ---------------------------------------------------------------------------
 
 RUNBOOK = REPO / "docs" / "engineering" / "WP03_WINDOWS_ACCEPTANCE_RUNBOOK.md"
+NATIVE_PROCEDURE = REPO / "docs" / "engineering" / "WP03_NATIVE_METADATA_ONLY_PROCEDURE.md"
 
 
 def test_runbook_documents_the_metadata_only_contract() -> None:
@@ -1566,14 +1887,18 @@ def test_the_failing_sample_records_its_actual_reason() -> None:
     # And the first failure still prefers the sample's own detail.
     assert "if ($detail) { $detail }" in function
 
-    # The launcher must write to the carrier rather than to a lost parameter.
-    launch = read(LAUNCH)
-    sustained = launch[launch.index("Test-Sustained"):]
-    sustained = sustained[: sustained.index("if (-not $sustained.Held)")]
-    assert "$state.Detail" in sustained
-    assert not re.search(r"^\s*\$detail = ", sustained, re.MULTILINE), (
-        "the launcher still assigns a by-value parameter"
-    )
+    # Both sustained windows must write to the carrier rather than to a lost
+    # parameter: startup in the launch stage, transport in the pairing stage.
+    for path, marker in ((LAUNCH, "$startup.Held"), (PAIRING, "$sustained.Held")):
+        text = read(path)
+        window = text[text.index("Test-Sustained") :]
+        window = window[: window.index(marker)]
+        assert "$state.Detail" in window, (
+            f"{path.name} does not record why its sampling window failed"
+        )
+        assert not re.search(r"^\s*\$detail = ", window, re.MULTILINE), (
+            f"{path.name} still assigns a by-value parameter"
+        )
 
 
 def test_the_endpoint_probe_validates_the_accept_value() -> None:
@@ -1598,7 +1923,7 @@ def test_the_endpoint_probe_validates_the_accept_value() -> None:
 def test_the_endpoint_probe_stays_unauthenticated_transport_evidence() -> None:
     """HTTP 101 must never be reported as authenticated readiness."""
 
-    for text in (read(COMMON), read(LAUNCH)):
+    for text in (read(COMMON), read(PAIRING)):
         lowered = text.lower()
         # The prohibition is stated where it could be violated.
         assert "not authenticated readiness" in lowered or (
@@ -1612,6 +1937,11 @@ def test_the_endpoint_probe_stays_unauthenticated_transport_evidence() -> None:
         assert forbidden not in probe, (
             f"the endpoint probe must not fabricate authentication ({forbidden})"
         )
+
+    # The pairing stage records the scope of what it observed, in the evidence
+    # itself, so a reader of the record cannot mistake it for authentication.
+    pairing = read(PAIRING)
+    assert "authenticated  = $false" in pairing
 
 
 def test_verification_can_adopt_an_existing_isolated_worktree() -> None:

@@ -40,19 +40,26 @@ lazily inside `create_pairing_code()`
 companion** button. A campaign that demanded port 47652 before that click was
 asking to observe the consequence of a step it had not yet reached.
 
-| # | Checkpoint | Who | Evidence | Exit |
-| --- | --- | --- | --- | --- |
-| 1 | Isolated Electron and backend startup | script | process alive, database inside campaign root, no foreign listener | 22/23/24 |
-| 2 | Owner-authorized evidence-only pairing | **owner, in the UI** | `launch` evidence `awaiting-pairing`; `owner-decision.json` | 0 |
-| 3 | Listener ownership and sustained WebSocket readiness | script, `-AwaitPairing` | `channel-sustained` with sample counts | 24 |
-| 4 | Authenticated isolated VS Code metadata exchange | **owner, manually** | extension-side records | - |
-| 5 | Disconnect, invalidation, shutdown, verified cleanup | `Stop-IsolatedSession.ps1` | cleanup verification | 25+ |
+| # | Checkpoint | Who | Command | Evidence | Exit |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Isolated Electron and backend startup, plus profile containment, storage separation and workspace integrity | script | `Start-IsolatedSession.ps1` | process alive, database inside campaign root, ordinary storage and workspace baselines unchanged, no foreign listener | 22/23/24/25/32 |
+| 2 | Owner-authorized evidence-only pairing | **owner, in the UI** | *none* | `launch` evidence `awaiting-pairing` | 0 |
+| 3 | Listener ownership and sustained WebSocket readiness | script | `Test-IsolatedPairing.ps1` | `channel-sustained` with sample counts | 40–49 |
+| 4 | Authenticated isolated VS Code metadata exchange | **owner, manually** | *none* | extension-side records | - |
+| 5 | Disconnect, invalidation, shutdown, verified cleanup | script | `Stop-IsolatedSession.ps1` | cleanup verification | 30–35 |
 
-Without `-AwaitPairing` the campaign stops at checkpoint 2, leaves the session
-running and prints the exact owner instruction. Nothing automatic pairs, no
-context authorization is granted, and no additional mutation authority exists.
-`-AwaitPairing` does not pair on the owner's behalf; it resumes verification
-assuming the owner has acted.
+**Each checkpoint is a separate invocation, and only one of them launches.**
+`Start-IsolatedSession.ps1` has no resume mode: it reaches its port precheck, its
+`Start-Process` call and its `session.json` write before anything else could
+branch, so a second invocation used to either refuse at the port check or start a
+second isolated instance and overwrite the first session's records. The resume
+parameter is gone. Checkpoint 3 is `Test-IsolatedPairing.ps1`, which reads the
+existing `session.json` and `launch-contract.json`, revalidates the recorded
+process by creation time and executable digest, and starts nothing.
+
+Preparation is likewise a separate act: `Invoke-MetadataOnlyCampaign.ps1` prepares
+and stops unconditionally, with no countdown into a launch and no automatic
+shutdown. The owner invokes the launch stage after reviewing the digests.
 
 **Database creation is not authenticated readiness.** The isolated database is
 written by the first migration, which happens whether or not any channel exists.
