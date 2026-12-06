@@ -444,14 +444,19 @@ def test_the_contract_stage_deletes_only_its_own_scratch() -> None:
     campaign_roots = re.findall(
         r"^\s*(\$[A-Za-z][A-Za-z0-9_]*) = New-CampaignRoot", code, re.MULTILINE
     )
-    assert campaign_roots, "this check is vacuous unless the stage creates a campaign root"
-    for root_name in campaign_roots:
-        recursive = re.findall(
-            r"Remove-Item -LiteralPath .*" + re.escape(root_name) + r".* -Recurse", code
-        )
-        assert not recursive, (
-            f"the contract stage deletes a campaign root recursively: {recursive}"
-        )
+    # The contract stage no longer creates campaign roots at all: every runtime
+    # staging case moved to the integration harness, because none of them can be
+    # reached without the gitignored VSIX. The check still runs -- a root
+    # reappearing here must be checked -- but its absence is the expected state,
+    # not a vacuous test.
+    if campaign_roots:
+        for root_name in campaign_roots:
+            recursive = re.findall(
+                r"Remove-Item -LiteralPath .*" + re.escape(root_name) + r".* -Recurse", code
+            )
+            assert not recursive, (
+                f"the contract stage deletes a campaign root recursively: {recursive}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -2163,11 +2168,35 @@ def test_the_contract_stage_keeps_no_fabricated_records() -> None:
     )
     assert "'a' * 40" not in contract
     assert ("'1' * 64") not in contract
-    # The artifact-independent refusals remain.
-    assert "not a metadata-only root" in contract
-    assert "no evidence directory" in contract
-    assert "already been staged" in contract
-    assert "is a directory, not a file" in contract
+    # The artifact-independent classification checks remain. The staging
+    # refusals themselves -- missing evidence, already staged, artifacts.json is
+    # a directory -- do NOT remain here, because from a clean checkout they are
+    # all unreachable: production validates the executable, the VSIX and its
+    # inventory before it looks at the root, and the VSIX is gitignored. They
+    # moved to the integration harness, which has the artifacts.
+    # The message may still appear as a *quoted literal* inside the ordering
+    # check that proves it is unreachable. What must not appear is an invocation
+    # of the staging script, which is what would actually exercise it.
+    assert "& (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1')" not in contract, (
+        "every staging refusal needs the VSIX to reach; they belong in the harness"
+    )
+    # Get-CampaignLayout is the artifact-free layout helper and is exercised
+    # directly. The staging script is what must not be invoked: from a clean
+    # checkout it exits at the artifact checks, so a case written against it
+    # here could only ever assert an unrelated refusal.
+    # Reading the script for static analysis is fine; EXECUTING it is not.
+    assert "& (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1')" not in contract, (
+        "staging is invoked from the contract stage; every such call is unreachable "
+        "without the gitignored VSIX and belongs in Test-PreparationIntegration.ps1"
+    )
+    # And no fixture may be manufactured here to reach one.
+    assert "no evidence directory" not in contract
+    assert "already been staged" not in contract
+    assert "is a directory, not a file" not in contract
+    # What is left must be honestly described as artifact-independent.
+    assert "metadata-only campaign marker" in contract
+    assert "layout is incomplete" in contract
+    assert "validates artifacts before it looks at the root" in contract
 
 
 def test_the_integration_requires_a_reviewed_executable_digest() -> None:
@@ -3145,3 +3174,233 @@ def test_inventory_keeps_the_optional_gates_stated_as_off() -> None:
     assert "remain **unset**" in text or "remain unset" in text
     assert "UNAVAILABLE" in text
     assert "trusted runtime pin remains unset" in text
+
+
+# ---------------------------------------------------------------------------
+# 12. The preparation harness must be able to pass
+# ---------------------------------------------------------------------------
+
+
+def test_the_harness_workspace_baseline_is_captured_after_the_fixture() -> None:
+    """The baseline was captured before the fixture it was compared against.
+
+    A correct staging run was therefore compared against "absent" and always
+    reported a workspace change: the positive path could not pass, and the
+    success branch was never actually exercised.
+    """
+
+    harness = read_code(INTEGRATION)
+
+    create = harness.index("WriteAllText")
+    capture = harness.index("$workspaceBefore = Get-WorkspaceFingerprint")
+    stage = harness.index("'Prepare-VSCodeCampaign.ps1'", capture)
+
+    assert create < capture < stage, (
+        "the fixture must exist before its baseline is captured, and the baseline "
+        "must be captured immediately before staging"
+    )
+    # The old shape captured $null for an absent workspace. That variable must
+    # be gone: the baseline is now always a real fingerprint string.
+    assert "$workspaceBefore = $null" not in harness, (
+        "a null baseline compares against nothing; capture a fingerprint instead"
+    )
+
+
+def test_the_harness_compares_the_baseline_it_captured() -> None:
+    """Both workspace cases are exercised, and the comparison is exact."""
+
+    harness = read_code(INTEGRATION)
+
+    # Present case: fingerprint before and after, compared for equality.
+    assert harness.count("Get-WorkspaceFingerprint") >= 2
+    assert "$workspaceBefore -eq $workspaceAfter" in harness
+    # Absent case, as a real staging run rather than an assumption.
+    assert "'3c. Staging with no workspace present'" in harness
+    assert "the record says the workspace was absent" in harness
+    # Absence and emptiness are different answers.
+    assert "'ABSENT'" in harness and "'EMPTY'" in harness
+    # Ordinal ordering: Sort-Object is culture-aware even with -CaseSensitive.
+    assert "StringComparer]::Ordinal" in harness
+
+
+def test_fixture_content_is_never_overwritten() -> None:
+    """Creating the fixture must refuse an existing file, not replace it."""
+
+    harness = read_code(INTEGRATION)
+    assert "was absent before the fixture" in harness
+    assert "this test refuses to overwrite existing content" in harness
+    # And no fixture directory is created with -Force.
+    for line in harness.splitlines():
+        if "New-Item -ItemType Directory" in line:
+            assert " -Force" not in line, f"fixture creation overwrites: {line.strip()}"
+
+
+def test_the_staging_helper_binds_the_producer_representation() -> None:
+    """Get-CampaignLayout returns PSCustomObject; IDictionary does not convert.
+
+    The parameter was declared as System.Collections.IDictionary, so the call
+    failed at parameter binding and no negative case ever ran.
+    """
+
+    harness = read_code(INTEGRATION)
+
+    assert "function Invoke-StagingExpecting" in harness
+    signature = harness[harness.index("function Invoke-StagingExpecting") :]
+    signature = signature[: signature.index("if ($Mutate)")]
+
+    assert "[System.Collections.IDictionary]$Layout" not in signature, (
+        "PSCustomObject does not convert to IDictionary, so the call cannot bind"
+    )
+    assert "[psobject]$Layout" in signature, (
+        "the parameter must be typed to what Get-CampaignLayout actually returns"
+    )
+    # And the producer really does return PSCustomObject.
+    common = read_code(COMMON)
+    layout = common[common.index("function Get-CampaignLayout") :]
+    assert "return [pscustomobject]@{" in layout[: layout.index("\nfunction ", 1)]
+
+
+def test_every_negative_case_asserts_nothing_was_written() -> None:
+    """A refusal that has already staged something is not a refusal."""
+
+    harness = read_code(INTEGRATION)
+    helper = harness[harness.index("function Invoke-StagingExpecting") :]
+    # read_code removes comments, so slice on the next real statement instead.
+    helper = helper[: helper.index("$candidateLayout = New-GenuineRoot")]
+
+    # A before/after state comparison, not an assertion that the paths are free:
+    # several cases deliberately place an object at the staged destination and
+    # the requirement is that the refusal preserved it, not that it is absent.
+    assert "Get-StagingState" in helper
+    assert "$stateAfter -eq $stateBefore" in helper
+    assert "the refusal wrote nothing" in helper
+    assert "the refused fixture is preserved" in helper
+    # The snapshot is taken after the mutation and before staging.
+    assert helper.index("& $Mutate $Layout") < helper.index("$stateBefore = Get-StagingState")
+    assert helper.index("$stateBefore = Get-StagingState") < helper.index("'Prepare-VSCodeCampaign.ps1'")
+
+
+def test_the_integration_has_the_artifacts_the_contract_stage_cannot() -> None:
+    """Every staging refusal needs the gitignored VSIX to reach its boundary."""
+
+    contract = read_code(CONTRACT_TEST)
+    harness = read_code(INTEGRATION)
+
+    # The contract stage cannot execute staging at all.
+    assert "& (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1')" not in contract
+    # The artifact-dependent refusals live in the harness, each named exactly.
+    for reason in (
+        "no evidence directory",
+        "already been staged",
+        "already been launched",
+        "a file occupies a path this stage must use as a directory",
+        "already holds a staged archive",
+        "not permitted",
+        "reparse point",
+        "different candidate",
+        "not the accepted identity",
+        "lockfile identities",
+    ):
+        assert reason in harness, f"the harness does not exercise '{reason}'"
+
+
+def test_the_missing_evidence_fixture_is_built_not_deleted() -> None:
+    """The fixture must have the marker and layout, and no evidence from the start."""
+
+    harness = read_code(INTEGRATION)
+
+    # Built with the campaign marker, without evidence, in one pass.
+    assert "AETHER-Phase2-MetadataOnly-noevidence-" in harness
+    assert "the no-evidence fixture has the marker and layout but no evidence" in harness
+    # No campaign script deletes, and neither does this harness.
+    assert "Remove-Item" not in harness, (
+        "campaign evidence is never deleted; a fixture is built in the state it tests"
+    )
+
+
+def test_both_launch_records_are_exercised() -> None:
+    """Testing only session.json leaves the other branch unexercised."""
+
+    harness = read_code(INTEGRATION)
+    assert "foreach ($launchRecord in @('session.json', 'launch-contract.json'))" in harness
+    assert "the refused $launchRecord is preserved byte for byte" in harness
+
+
+def test_the_staging_record_is_validated_not_merely_found() -> None:
+    """Existence is not evidence. Every field a consumer reads is checked."""
+
+    harness = read_code(INTEGRATION)
+
+    for field in (
+        "$prep.schema",
+        "$prep.status",
+        "$prep.root",
+        "$prep.preparedRecord.inventoryFileSha256",
+        "$prep.preparedRecord.inventoryContentSha256",
+        "$prep.preparedRecord.entryCount",
+        "$prep.preparedRecord.candidateCommit",
+        "$prep.preparedRecord.canonicalSha256",
+        "$prep.vscode.reviewedSha256",
+        "$prep.vscode.hashWasVerified",
+        "$prep.workspace.state",
+        "$prep.workspace.untouched",
+        "$prep.vsix.sha256",
+    ):
+        assert field in harness, f"the harness does not read {field}"
+
+    # The two identities are compared against each other as well, so one
+    # substituted for the other cannot pass.
+    assert "$recordedFileHash -ne $recordedContentHash" in harness
+
+
+def test_positive_staging_must_succeed_before_the_rest_runs() -> None:
+    """A later assertion measured against a failed premise proves nothing."""
+
+    harness = read_code(INTEGRATION)
+    stage_check = harness.index("Write-Check 'staging exits 0'")
+    stop = harness.index("Stop-IfFailed 'positive staging with a permitted workspace'")
+    driver = harness.index("Invoke-MetadataOnlyCampaign.ps1') `")
+
+    assert stage_check < stop < driver, (
+        "the harness must fail fast before the driver and negative sections"
+    )
+
+
+def test_source_artifacts_are_verified_unchanged() -> None:
+    """The harness stages a copy and must not modify what it read."""
+
+    harness = read_code(INTEGRATION)
+    before = harness.index("$sourceHashesBefore = [ordered]@{}")
+    notrun = harness.index("Write-NotRun")
+    assert notrun < before, (
+        "the baseline must be captured after the presence gate, or an absent "
+        "artifact throws instead of reporting NOT RUN"
+    )
+    assert "the source artifact '$name' is unchanged" in harness
+
+
+def test_the_harness_parent_is_outside_the_user_profile() -> None:
+    """The OS temp directory is usually inside %USERPROFILE%, which staging refuses."""
+
+    harness = read_code(INTEGRATION)
+    assert "the campaign parent is outside the user profile" in harness
+    # It must be a precondition, not a failure discovered inside staging.
+    assert harness.index("the campaign parent is outside the user profile") < harness.index(
+        "'Prepare-Candidate.ps1') `"
+    )
+
+
+def test_the_contract_stage_does_not_discard_unresolved_invocations() -> None:
+    """GetCommandName() is $null for dynamic invocation; that is not 'safe'."""
+
+    contract = read_code(CONTRACT_TEST)
+
+    assert "GetCommandName()" in contract
+    assert "every driver command invocation has a resolvable name" in contract, (
+        "an unresolved command name must be reported, not filtered away"
+    )
+    # The old shape discarded them.
+    assert "ForEach-Object { $_.GetCommandName() } | Where-Object { $_ })" not in contract
+    # And the launch check refuses to pass when a name is unresolved.
+    driver_check = contract[contract.index("the driver invokes no launch or pairing stage") :]
+    assert "$unresolved.Count -eq 0" in driver_check[:400]

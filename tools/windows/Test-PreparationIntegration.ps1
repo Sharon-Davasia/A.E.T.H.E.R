@@ -125,6 +125,15 @@ if ($missing.Count -gt 0) {
 }
 Write-Pass "all $($requiredArtifacts.Count) required artifacts are present"
 
+# Every source artifact is hashed before anything runs and again at the end. The
+# harness stages a copy; it must never modify what it read. Captured only after
+# the presence check above, so an absent artifact reports NOT RUN rather than
+# throwing on a missing file.
+$sourceHashesBefore = [ordered]@{}
+foreach ($name in $requiredArtifacts.Keys) {
+    $sourceHashesBefore[$name] = Get-Sha256 -Path (Join-Path $repo $requiredArtifacts[$name])
+}
+
 # The canonical archive must already be the accepted artifact. If it is not,
 # everything downstream measures the wrong thing and the failure would be
 # reported at the staging stage instead of here.
@@ -162,8 +171,31 @@ if ($failures -gt 0) {
 }
 
 if (-not $Parent) {
+    # The default must not be inside %USERPROFILE%. On Windows the OS temp path
+    # is usually %LOCALAPPDATA%\Temp, which IS under the profile, and staging
+    # refuses a campaign root there (exit 36). A harness that defaults to a path
+    # its own subject refuses would fail every run for a reason that is not a
+    # defect. It is also the exact reason the owner procedure now requires an
+    # explicit parent.
     $Parent = Join-Path ([System.IO.Path]::GetTempPath()) ("wp03-integration-" + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $Parent -Force | Out-Null
+    New-Item -ItemType Directory -Path $Parent -ErrorAction Stop | Out-Null
+}
+
+# Stated as a precondition rather than left to fail inside staging: an operator
+# who passes a parent under their profile should be told so before anything is
+# created under it.
+$parentFull = [System.IO.Path]::GetFullPath($Parent)
+$profileFull = [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd([char[]]@('\', '/'))
+Write-Check 'the campaign parent is outside the user profile' (
+    -not $parentFull.StartsWith($profileFull + [System.IO.Path]::DirectorySeparatorChar,
+        [System.StringComparison]::OrdinalIgnoreCase)
+) "$parentFull"
+if ($failures -gt 0) {
+    Write-Host '' -ForegroundColor Red
+    Write-Host '  Pass -Parent with a directory outside your user profile, e.g.' -ForegroundColor Red
+    Write-Host '    -Parent D:\aether-campaigns' -ForegroundColor Red
+    Write-Host '  Staging refuses a campaign root under the profile, so every case would fail.' -ForegroundColor Red
+    exit 1
 }
 Write-Host "     roots under  $Parent" -ForegroundColor DarkGray
 
@@ -251,24 +283,71 @@ Write-Check 'the supplied executable is the reviewed one' (
 ) "on disk $vscodeActualSha; reviewed $vscodeSha256"
 Stop-IfFailed 'reviewed executable identity'
 
-$workspaceBefore = $null
 $workspacePath = Join-Path $layout.Project $script:CampaignWorkspaceName
-if (Test-Path -LiteralPath $workspacePath -PathType Container) {
-    $workspaceBefore = @(Get-ChildItem -LiteralPath $workspacePath -File -Recurse |
-        Sort-Object FullName |
-        ForEach-Object { "$($_.FullName)=$(Get-Sha256 -Path $_.FullName)" }) -join "`n"
-}
-
 $directoriesBefore = @(Get-ChildItem -LiteralPath $Parent -Directory).Count
 
-# A pre-existing workspace with permitted content, created before staging so the
-# success path is exercised rather than assumed. Two .md files, CRLF, which is
-# what Start-IsolatedSession writes.
-New-Item -ItemType Directory -Path $workspacePath -Force | Out-Null
-[System.IO.File]::WriteAllText((Join-Path $workspacePath 'notes.md'), "# pre-existing`r`n",
-    (New-Object System.Text.UTF8Encoding($false)))
-[System.IO.File]::WriteAllText((Join-Path $workspacePath 'metadata.txt'), "pre-existing`r`n",
-    (New-Object System.Text.UTF8Encoding($false)))
+# A SHA-256 of every file under a directory, plus the directory list, so two
+# states can be compared exactly. Absent and empty are different answers and are
+# reported differently: "$null" for absent, "" for present but empty.
+function Get-WorkspaceFingerprint {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return 'ABSENT' }
+    # Ordinal, not Sort-Object: Sort-Object is culture-aware even with
+    # -CaseSensitive, so two runs under different cultures could order the same
+    # files differently and report a change that did not happen.
+    $files = @(Get-ChildItem -LiteralPath $Path -File -Recurse -Force |
+        ForEach-Object { "$($_.FullName)=$(Get-Sha256 -Path $_.FullName)" })
+    if ($files.Count -eq 0) { return 'EMPTY' }
+    [string[]]$ordered = $files
+    [System.Array]::Sort($ordered, [System.StringComparer]::Ordinal)
+    return ($ordered -join "`n")
+}
+
+# --- 3a. The permitted-present workspace ------------------------------------
+# The fixture is created FIRST and its baseline captured immediately before
+# staging. The previous revision captured the baseline before creating the
+# fixture, so a correct staging run was compared against "absent" and always
+# reported a change: the assertion could not pass, and the success path was
+# never actually exercised.
+#
+# Three permitted files, CRLF, which is what Start-IsolatedSession writes. They
+# are written with .NET so nothing is appended to an existing file: if the path
+# already holds content, this fails rather than overwriting it.
+Write-Host ''
+Write-Host '3a. Staging with a permitted pre-existing workspace' -ForegroundColor White
+
+New-Item -ItemType Directory -Path $workspacePath -ErrorAction Stop | Out-Null
+# Flat on purpose: the record stores each entry's base name, not its relative
+# path, so a nested fixture could not be matched back to what was written. That
+# is a limitation of the record, and this test must not depend on it either way.
+$fixtureFiles = [ordered]@{
+    'notes.md'      = "# pre-existing note`r`n"
+    'metadata.txt'  = "pre-existing metadata`r`n"
+    'review-01.md'  = "# pre-existing review`r`n"
+}
+foreach ($relative in $fixtureFiles.Keys) {
+    $target = Join-Path $workspacePath $relative
+    if (Test-Path -LiteralPath $target) {
+        Write-Check "the fixture file '$relative' was absent before the fixture" $false (
+            'this test refuses to overwrite existing content')
+        Stop-IfFailed 'workspace fixture creation'
+    }
+    [System.IO.File]::WriteAllText($target, [string]$fixtureFiles[$relative],
+        (New-Object System.Text.UTF8Encoding($false)))
+}
+Write-Check 'the permitted workspace fixture is in place' (
+    @(Get-ChildItem -LiteralPath $workspacePath -File -Recurse).Count -eq $fixtureFiles.Count
+) "$($fixtureFiles.Count) files expected under $workspacePath"
+
+# Baseline captured here -- immediately before staging, after the fixture exists.
+$workspaceBefore = Get-WorkspaceFingerprint -Path $workspacePath
+$fixtureHashesBefore = [ordered]@{}
+foreach ($relative in $fixtureFiles.Keys) {
+    $fixtureHashesBefore[$relative] = Get-Sha256 -Path (Join-Path $workspacePath $relative)
+}
+Write-Check 'the baseline was captured with the fixture present' (
+    $workspaceBefore -ne 'ABSENT' -and $workspaceBefore -ne 'EMPTY'
+) 'a baseline captured before the fixture exists compares against nothing'
 
 $stageOutput = & (Join-Path $PSScriptRoot 'Prepare-VSCodeCampaign.ps1') `
     -CampaignRoot $root -VSCodeExe $vscodeExe -VsixPath $vsixForStaging `
@@ -276,6 +355,7 @@ $stageOutput = & (Join-Path $PSScriptRoot 'Prepare-VSCodeCampaign.ps1') `
 $stageExit = $LASTEXITCODE
 $stageText = ($stageOutput | ForEach-Object { [string]$_ }) -join "`n"
 Write-Check 'staging exits 0' ($stageExit -eq 0) "exit $stageExit`n$stageText"
+Stop-IfFailed 'positive staging with a permitted workspace'
 
 # The staged archive must be byte-identical to the approved one.
 $stagedVsix = Join-Path $layout.VSCodeExt (Split-Path -Leaf $vsixForStaging)
@@ -288,24 +368,150 @@ Write-Check 'staging retained the same campaign root' (
     @(Get-ChildItem -LiteralPath $Parent -Directory).Count -eq $directoriesBefore
 ) "directories before $directoriesBefore; after $(@(Get-ChildItem -LiteralPath $Parent -Directory).Count)"
 
-# The workspace must be untouched, or still absent.
-$workspaceAfter = $null
-if (Test-Path -LiteralPath $workspacePath -PathType Container) {
-    $workspaceAfter = @(Get-ChildItem -LiteralPath $workspacePath -File -Recurse |
-        Sort-Object FullName |
-        ForEach-Object { "$($_.FullName)=$(Get-Sha256 -Path $_.FullName)" }) -join "`n"
-}
+# The workspace must be byte-identical, not merely still present.
+$workspaceAfter = Get-WorkspaceFingerprint -Path $workspacePath
 Write-Check 'staging changed no workspace content' ($workspaceBefore -eq $workspaceAfter) (
     "before: $workspaceBefore`nafter:  $workspaceAfter")
+foreach ($relative in $fixtureFiles.Keys) {
+    $now = Join-Path $workspacePath $relative
+    Write-Check "the permitted file '$relative' is byte-identical after staging" (
+        (Test-Path -LiteralPath $now -PathType Leaf) -and
+        ((Get-Sha256 -Path $now) -eq $fixtureHashesBefore[$relative])
+    ) $now
+}
+
+# --- 3b. The record staging wrote -------------------------------------------
+# Existence is not evidence. The record is read and every field a consumer reads
+# is checked against what this run actually used.
+$stagingRecord = Join-Path $layout.Root 'preparation.json'
+$hasRecord = Test-Path -LiteralPath $stagingRecord -PathType Leaf
+Write-Check 'staging wrote its own record' $hasRecord $stagingRecord
+Stop-IfFailed 'staging wrote no record'
+
+$prep = Get-Content -LiteralPath $stagingRecord -Raw | ConvertFrom-Json
+Write-Check 'the record has schema wp03-vscode-prep/1' (
+    [string]$prep.schema -eq 'wp03-vscode-prep/1'
+) ([string]$prep.schema)
+Write-Check 'the record is prepared, not authorized, not run' (
+    [string]$prep.status -eq 'PREPARED-NOT-AUTHORIZED-NOT-RUN'
+) ([string]$prep.status)
+Write-Check 'the record names the exact campaign root' (
+    [string]$prep.root -eq $layout.Root
+) "record $([string]$prep.root); root $($layout.Root)"
+
+# The two inventory identities, checked separately and against their own source.
+$recordedFileHash = [string]$prep.preparedRecord.inventoryFileSha256
+$recordedContentHash = [string]$prep.preparedRecord.inventoryContentSha256
+Write-Check 'the record carries the inventory FILE hash from the artifact record' (
+    $recordedFileHash -eq [string]$record.artifacts.'extension/vsix/inventory'
+) "record $recordedFileHash; artifact record $([string]$record.artifacts.'extension/vsix/inventory')"
+Write-Check 'the record carries the inventory CONTENT digest, not the file hash' (
+    $recordedContentHash -eq $script:ApprovedInventorySha256
+) "record $recordedContentHash; approved $($script:ApprovedInventorySha256)"
+Write-Check 'the two identities in the record are distinct' (
+    $recordedFileHash -ne $recordedContentHash -and $recordedFileHash -and $recordedContentHash
+) 'one identity substituted for the other would pass every comparison for the wrong reason'
+Write-Check 'the record carries the archive entry count' (
+    [int]$prep.preparedRecord.entryCount -eq $script:ApprovedEntryCount
+) ([string]$prep.preparedRecord.entryCount)
+Write-Check 'the record names this exact candidate' (
+    [string]$prep.preparedRecord.candidateCommit -eq $CandidateCommit
+) ([string]$prep.preparedRecord.candidateCommit)
+Write-Check 'the record names the accepted canonical identity' (
+    [string]$prep.preparedRecord.canonicalSha256 -eq $script:ApprovedCanonicalSha256
+) ([string]$prep.preparedRecord.canonicalSha256)
+
+# The executable digest, and that it was actually verified rather than observed.
+Write-Check 'the record carries the reviewed executable digest' (
+    [string]$prep.vscode.reviewedSha256 -eq $vscodeSha256.ToLowerInvariant()
+) ([string]$prep.vscode.reviewedSha256)
+Write-Check 'the record marks the executable digest as verified' (
+    $prep.vscode.hashWasVerified -eq $true
+) ([string]$prep.vscode.hashWasVerified)
+Write-Check 'the record carries the observed executable digest' (
+    [string]$prep.vscode.sha256 -eq $vscodeSha256.ToLowerInvariant()
+) ([string]$prep.vscode.sha256)
+
+# The workspace state must describe the workspace that was there.
+Write-Check "the record says the workspace was present" (
+    [string]$prep.workspace.state -eq 'present'
+) ([string]$prep.workspace.state)
+Write-Check 'the record lists exactly the permitted files' (
+    @($prep.workspace.files).Count -eq $fixtureFiles.Count
+) "$(@($prep.workspace.files).Count) recorded; $($fixtureFiles.Count) on disk"
+foreach ($entry in @($prep.workspace.files)) {
+    $name = [string]$entry.name
+    Write-Check "the record carries the hash of '$name'" (
+        $fixtureHashesBefore.Contains($name) -and
+        [string]$entry.sha256 -eq $fixtureHashesBefore[$name]
+    ) "$name -> $([string]$entry.sha256)"
+}
+Write-Check 'the record marks the workspace untouched' (
+    $prep.workspace.untouched -eq $true
+) ([string]$prep.workspace.untouched)
+
+Write-Check 'the record carries the staged archive digest' (
+    [string]$prep.vsix.sha256 -eq $script:ApprovedCanonicalSha256
+) ([string]$prep.vsix.sha256)
 
 Write-Check 'no launch record exists after staging' (
     -not (Test-Path -LiteralPath (Join-Path $layout.Evidence 'session.json')) -and
     -not (Test-Path -LiteralPath (Join-Path $layout.Evidence 'launch-contract.json'))
 ) 'session.json and launch-contract.json must both be absent'
 
-# Write-PreparationRecord writes <root>\preparation.json (Prepare-VSCodeCampaign.ps1:64).
-$stagingRecord = Join-Path $layout.Root 'preparation.json'
-Write-Check 'staging wrote its own record' (Test-Path -LiteralPath $stagingRecord -PathType Leaf) $stagingRecord
+# --- 3c. The absent workspace ----------------------------------------------
+# The other half of the contract: a root with no synthetic workspace must stage
+# successfully and record the absence, rather than failing or inventing one.
+Write-Host ''
+Write-Host '3c. Staging with no workspace present' -ForegroundColor White
+
+$absentRootLine = & (Join-Path $PSScriptRoot 'New-CampaignRoot.ps1') -Parent $Parent -Label 'absentws' *>&1
+Write-Check 'a second campaign root was created for the absent case' (
+    $LASTEXITCODE -eq 0
+) "exit $LASTEXITCODE"
+$absentRoots = @($absentRootLine | Where-Object { $_ -is [string] -and $_ -match '^WP03-CAMPAIGN-ROOT=' })
+$absentRoot = ''
+if ($absentRoots.Count -eq 1) {
+    $absentRoot = ([string]$absentRoots[0]).Substring('WP03-CAMPAIGN-ROOT='.Length).Trim()
+}
+Write-Check 'the absent-case root is unambiguous' ($absentRoots.Count -eq 1) "$($absentRoots.Count) root lines"
+Stop-IfFailed 'absent-workspace root creation'
+
+$absentPrepare = & (Join-Path $PSScriptRoot 'Prepare-Candidate.ps1') `
+    -CandidateCommit $CandidateCommit -CampaignRoot $absentRoot -VerifyExistingArtifacts *>&1
+Write-Check 'the absent-case root is prepared' ($LASTEXITCODE -eq 0) (
+    ($absentPrepare | ForEach-Object { [string]$_ }) -join "`n")
+Stop-IfFailed 'absent-case preparation'
+
+$absentLayout = Get-CampaignLayout -CampaignRoot $absentRoot
+$absentWorkspace = Join-Path $absentLayout.Project $script:CampaignWorkspaceName
+Write-Check 'no workspace exists before the absent-case staging' (
+    -not (Test-Path -LiteralPath $absentWorkspace)
+) $absentWorkspace
+
+$absentOutput = & (Join-Path $PSScriptRoot 'Prepare-VSCodeCampaign.ps1') `
+    -CampaignRoot $absentRoot -VSCodeExe $vscodeExe -VsixPath $vsixForStaging `
+    -RecordedVSCodeSha256 $vscodeSha256 *>&1
+Write-Check 'staging with no workspace exits 0' ($LASTEXITCODE -eq 0) (
+    ($absentOutput | ForEach-Object { [string]$_ }) -join "`n")
+Stop-IfFailed 'staging with an absent workspace'
+
+Write-Check 'staging did not create the workspace' (
+    -not (Test-Path -LiteralPath $absentWorkspace)
+) 'the launch stage creates it; preparation records the absence'
+$absentRecordPath = Join-Path $absentLayout.Root 'preparation.json'
+if (Test-Path -LiteralPath $absentRecordPath -PathType Leaf) {
+    $absentRecord = Get-Content -LiteralPath $absentRecordPath -Raw | ConvertFrom-Json
+    Write-Check 'the record says the workspace was absent' (
+        [string]$absentRecord.workspace.state -eq 'absent'
+    ) ([string]$absentRecord.workspace.state)
+    Write-Check 'the absent record still carries the accepted canonical identity' (
+        [string]$absentRecord.preparedRecord.canonicalSha256 -eq $script:ApprovedCanonicalSha256
+    ) ([string]$absentRecord.preparedRecord.canonicalSha256)
+}
+else {
+    Write-Check 'the absent case wrote a record' $false $absentRecordPath
+}
 
 # --- 4. The combined driver on a fresh root ---------------------------------
 Write-Host ''
@@ -413,14 +619,45 @@ function New-GenuineRoot {
     return (Get-CampaignLayout -CampaignRoot $freshRoot)
 }
 
+# What staging would write, described so two observations can be compared. Only
+# the paths this stage is allowed to create are included; a refusal must leave
+# every one of them exactly as it found it.
+function Get-StagingState {
+    param([psobject]$Layout)
+    $stagedName = Split-Path -Leaf $vsixForStaging
+    $parts = foreach ($target in @(
+            (Join-Path $Layout.VSCodeExt $stagedName),
+            (Join-Path $Layout.Root 'preparation.json'))) {
+        if (-not (Test-Path -LiteralPath $target)) {
+            "$target=ABSENT"
+        }
+        elseif (Test-Path -LiteralPath $target -PathType Container) {
+            "$target=DIRECTORY"
+        }
+        else {
+            "$target=FILE:$(Get-Sha256 -Path $target)"
+        }
+    }
+    return ($parts -join '|')
+}
+
+# Get-CampaignLayout returns [pscustomobject]. Declaring this parameter as
+# IDictionary did not merely weaken the check -- PSCustomObject does not convert
+# to IDictionary, so the call failed at parameter binding and no case ever ran.
+# The parameter is typed to the actual producer representation.
 function Invoke-StagingExpecting {
     param(
-        [System.Collections.IDictionary]$Layout,
+        [Parameter(Mandatory = $true)][psobject]$Layout,
         [string]$Because,
         [string]$MustMatch,
+        [string]$Fixture = '',
         [scriptblock]$Mutate = $null
     )
     if ($Mutate) { & $Mutate $Layout }
+
+    # Snapshot after the mutation and before staging: whatever this case put in
+    # place is the baseline the refusal must preserve.
+    $stateBefore = Get-StagingState -Layout $Layout
 
     $output = & (Join-Path $PSScriptRoot 'Prepare-VSCodeCampaign.ps1') `
         -CampaignRoot $Layout.Root -VSCodeExe $vscodeExe -VsixPath $vsixForStaging `
@@ -430,6 +667,25 @@ function Invoke-StagingExpecting {
     Write-Check $Because (
         $exitCode -ne 0 -and $text -match $MustMatch
     ) "exit $exitCode; expected a match for '$MustMatch'"
+
+    # The refusal must not be accompanied by a partial write.
+    #
+    # This is a before/after comparison rather than an assertion that these paths
+    # are absent. Some cases deliberately put something there -- a directory
+    # occupying the archive destination, a prior preparation.json -- and the
+    # requirement is that the refusal left it exactly as it was, not that the
+    # path is free. Asserting absence would fail those cases for being correct.
+    $stateAfter = Get-StagingState -Layout $Layout
+    Write-Check "$Because - the refusal wrote nothing" (
+        $stateAfter -eq $stateBefore
+    ) "before: $stateBefore`nafter:  $stateAfter"
+
+    # And a path supplied by the caller must survive the refusal intact.
+    if ($Fixture) {
+        Write-Check "$Because - the refused fixture is preserved" (
+            Test-Path -LiteralPath $Fixture
+        ) $Fixture
+    }
 }
 
 # --- a record from another candidate -------------------------------------
@@ -476,16 +732,113 @@ Invoke-StagingExpecting -Layout $lockLayout `
             (New-Object System.Text.UTF8Encoding($false)))
     }
 
-# --- a root carrying a real launch record --------------------------------
-$launchedLayout = New-GenuineRoot -Label 'neglaunched'
-Invoke-StagingExpecting -Layout $launchedLayout `
-    -Because 'a root carrying session.json is refused as already launched' `
-    -MustMatch 'already been launched' `
+# --- both real launch records, exercised separately ----------------------
+# Production refuses either one. Testing only session.json would leave the
+# launch-contract.json branch unexercised, and a regression there is a root that
+# can be staged twice.
+foreach ($launchRecord in @('session.json', 'launch-contract.json')) {
+    $launchLabel = 'neglassed-' + ($launchRecord -replace '[^a-z]', '')
+    $launchedLayout = New-GenuineRoot -Label $launchLabel
+    $launchPath = Join-Path $launchedLayout.Evidence $launchRecord
+    Invoke-StagingExpecting -Layout $launchedLayout `
+        -Because "a root carrying $launchRecord is refused as already launched" `
+        -MustMatch 'already been launched' `
+        -Fixture $launchPath `
+        -Mutate {
+            param($Layout)
+            [System.IO.File]::WriteAllText($launchPath, '{"schema":"probe"}',
+                (New-Object System.Text.UTF8Encoding($false)))
+        }
+    Write-Check "the refused $launchRecord is preserved byte for byte" (
+        (Test-Path -LiteralPath $launchPath -PathType Leaf) -and
+        ((Get-Content -LiteralPath $launchPath -Raw) -eq '{"schema":"probe"}')
+    ) $launchPath
+}
+
+# --- a prior preparation record ------------------------------------------
+$priorLayout = New-GenuineRoot -Label 'negprior'
+$priorRecord = Join-Path $priorLayout.Root 'preparation.json'
+Invoke-StagingExpecting -Layout $priorLayout `
+    -Because 'a root already carrying preparation.json is refused as staged' `
+    -MustMatch 'already been staged' `
+    -Fixture $priorRecord `
     -Mutate {
         param($Layout)
-        [System.IO.File]::WriteAllText((Join-Path $Layout.Evidence 'session.json'), '{"schema":"probe"}',
+        [System.IO.File]::WriteAllText((Join-Path $Layout.Root 'preparation.json'), '{"schema":"prior"}',
             (New-Object System.Text.UTF8Encoding($false)))
     }
+Write-Check 'the prior preparation record is preserved unmodified' (
+    (Get-Content -LiteralPath $priorRecord -Raw) -eq '{"schema":"prior"}'
+) 'staging must not repair or overwrite an earlier attempt'
+
+# --- an evidence directory that is missing altogether --------------------
+# Built with the correct marker and the layout directories that must exist, and
+# with evidence absent from the start. Creating evidence and then deleting it
+# would exercise nothing this stage does, and no campaign script deletes.
+$noEvidenceRoot = Join-Path $Parent ('AETHER-Phase2-MetadataOnly-noevidence-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $noEvidenceRoot -ErrorAction Stop | Out-Null
+foreach ($required in @('project', 'storage')) {
+    New-Item -ItemType Directory -Path (Join-Path $noEvidenceRoot $required) -ErrorAction Stop | Out-Null
+}
+Write-Check 'the no-evidence fixture has the marker and layout but no evidence' (
+    (Split-Path -Leaf $noEvidenceRoot) -like 'AETHER-Phase2-MetadataOnly-*' -and
+    (Test-Path -LiteralPath (Join-Path $noEvidenceRoot 'project') -PathType Container) -and
+    (Test-Path -LiteralPath (Join-Path $noEvidenceRoot 'storage') -PathType Container) -and
+    -not (Test-Path -LiteralPath (Join-Path $noEvidenceRoot 'evidence'))
+) $noEvidenceRoot
+
+$noEvidenceDirsBefore = @(Get-ChildItem -LiteralPath $noEvidenceRoot -Directory).Count
+$noEvidenceOutput = & (Join-Path $PSScriptRoot 'Prepare-VSCodeCampaign.ps1') `
+    -CampaignRoot $noEvidenceRoot -VSCodeExe $vscodeExe -VsixPath $vsixForStaging `
+    -RecordedVSCodeSha256 $vscodeSha256 *>&1
+Write-Check 'a campaign root with no evidence directory is refused for that reason' (
+    $LASTEXITCODE -ne 0 -and
+    ((($noEvidenceOutput | ForEach-Object { [string]$_ }) -join "`n") -match 'no evidence directory')
+) "exit $LASTEXITCODE"
+Write-Check 'the no-evidence refusal created nothing' (
+    @(Get-ChildItem -LiteralPath $noEvidenceRoot -Directory).Count -eq $noEvidenceDirsBefore -and
+    -not (Test-Path -LiteralPath (Join-Path $noEvidenceRoot 'vscode-extensions'))
+) "$noEvidenceDirsBefore directories before and after; no vscode-extensions"
+Write-Check 'the no-evidence fixture is preserved' (
+    (Test-Path -LiteralPath (Join-Path $noEvidenceRoot 'project') -PathType Container) -and
+    (Test-Path -LiteralPath (Join-Path $noEvidenceRoot 'storage') -PathType Container)
+) $noEvidenceRoot
+
+# --- an object occupying the staged archive destination ------------------
+# A directory where the archive must go. Production must refuse before creating
+# the extension directory or copying anything.
+$occupadoLayout = New-GenuineRoot -Label 'negoccupied'
+$occupiedTarget = Join-Path $occupadoLayout.VSCodeExt (Split-Path -Leaf $vsixForStaging)
+Invoke-StagingExpecting -Layout $occupadoLayout `
+    -Because 'a directory occupying the staged archive path is refused' `
+    -MustMatch 'already holds a staged archive' `
+    -Fixture $occupiedTarget `
+    -Mutate {
+        param($Layout)
+        New-Item -ItemType Directory -Path $Layout.VSCodeExt -ErrorAction Stop | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $Layout.VSCodeExt (Split-Path -Leaf $vsixForStaging)) -ErrorAction Stop | Out-Null
+    }
+Write-Check 'the occupying directory still holds no archive' (
+    (Test-Path -LiteralPath $occupiedTarget -PathType Container) -and
+    @(Get-ChildItem -LiteralPath $occupiedTarget -Force).Count -eq 0
+) $occupiedTarget
+
+# --- a file where a required directory must go --------------------------
+$blockedLayout = New-GenuineRoot -Label 'negblocked'
+$blockedPath = Join-Path $blockedLayout.Root 'vscode-user-data'
+Invoke-StagingExpecting -Layout $blockedLayout `
+    -Because 'a file occupying a required directory path is refused' `
+    -MustMatch 'a file occupies a path this stage must use as a directory' `
+    -Fixture $blockedPath `
+    -Mutate {
+        param($Layout)
+        [System.IO.File]::WriteAllText((Join-Path $Layout.Root 'vscode-user-data'), 'not a directory',
+            (New-Object System.Text.UTF8Encoding($false)))
+    }
+Write-Check 'the blocking file is preserved' (
+    (Test-Path -LiteralPath $blockedPath -PathType Leaf) -and
+    ((Get-Content -LiteralPath $blockedPath -Raw) -eq 'not a directory')
+) $blockedPath
 
 # --- a workspace holding a non-permitted file ---------------------------
 $execLayout = New-GenuineRoot -Label 'negexec'
@@ -496,7 +849,9 @@ Invoke-StagingExpecting -Layout $execLayout `
     -Mutate {
         param($Layout)
         $workspace = Join-Path $Layout.Project $script:CampaignWorkspaceName
-        New-Item -ItemType Directory -Path $workspace -Force | Out-Null
+        if (-not (Test-Path -LiteralPath $workspace -PathType Container)) {
+            New-Item -ItemType Directory -Path $workspace -ErrorAction Stop | Out-Null
+        }
         [System.IO.File]::WriteAllText($execFile, 'not a real binary',
             (New-Object System.Text.UTF8Encoding($false)))
     }
@@ -510,7 +865,10 @@ Write-Check 'the refused workspace file was not deleted' (
 # created the boundary cannot be tested and is reported as a skip, not a pass.
 $reparseLayout = New-GenuineRoot -Label 'negreparse'
 $junctionPath = Join-Path (Join-Path $reparseLayout.Project $script:CampaignWorkspaceName) 'junction'
-New-Item -ItemType Directory -Path (Split-Path -Parent $junctionPath) -Force | Out-Null
+$junctionWorkspace = Split-Path -Parent $junctionPath
+if (-not (Test-Path -LiteralPath $junctionWorkspace -PathType Container)) {
+    New-Item -ItemType Directory -Path $junctionWorkspace -ErrorAction Stop | Out-Null
+}
 $junctionCreated = $false
 try {
     New-Item -ItemType Junction -Path $junctionPath -Target $Parent -ErrorAction Stop | Out-Null
@@ -528,6 +886,16 @@ if ($junctionCreated) {
     Write-Check 'a reparse descendant in the workspace is refused before descent' (
         $reparseExit -ne 0 -and $reparseText -match 'reparse point'
     ) "exit $reparseExit"
+}
+
+# --- Every source artifact is unchanged ------------------------------------
+Write-Host ''
+Write-Host '6. Source artifacts' -ForegroundColor White
+foreach ($name in $requiredArtifacts.Keys) {
+    $nowHash = Get-Sha256 -Path (Join-Path $repo $requiredArtifacts[$name])
+    Write-Check "the source artifact '$name' is unchanged" (
+        $nowHash -eq $sourceHashesBefore[$name]
+    ) "before $($sourceHashesBefore[$name]); now $nowHash"
 }
 
 # --- Verdict ----------------------------------------------------------------

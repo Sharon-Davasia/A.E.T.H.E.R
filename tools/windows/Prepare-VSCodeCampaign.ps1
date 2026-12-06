@@ -584,14 +584,37 @@ foreach ($existingTarget in @(
     }
 }
 $stagedTarget = Join-Path $layout.VSCodeExt (Split-Path -Leaf $VsixPath)
-if (Test-Path -LiteralPath $stagedTarget -PathType Leaf) {
-    # Replacing an existing archive would silently discard what was staged
-    # before, and an existing staged file means this stage already ran here.
-    Write-Fail "the extension directory already holds a staged archive: $stagedTarget"
+# Any object here is a refusal, not only a file. Copy-Item would fail on a
+# directory at this path anyway, but it would fail *after* the directories have
+# been created, and the point of 3c is that a refusal changes nothing. A
+# directory occupying the archive destination is also evidence that something
+# other than this stage has been writing here.
+if (Test-Path -LiteralPath $stagedTarget) {
+    $stagedKind = if (Test-Path -LiteralPath $stagedTarget -PathType Container) {
+        'a directory'
+    }
+    elseif (Test-Path -LiteralPath $stagedTarget -PathType Leaf) {
+        'a file'
+    }
+    else {
+        'an object this stage does not recognise'
+    }
+    Write-Fail "the extension directory already holds a staged archive: $stagedTarget is $stagedKind"
     Write-Fail 'refusing to overwrite it; stage into a freshly prepared root.'
     exit $exitBlocked
 }
-Write-Pass 'the staging paths are free of reparse points and hold no prior archive'
+
+# A file where a directory must go would make the directory creation below fail
+# after earlier directory creations had already happened. Checked here, with the
+# other preconditions, so the refusal precedes the first write.
+foreach ($requiredDirectory in @($layout.VSCodeData, $layout.VSCodeExt)) {
+    if ((Test-Path -LiteralPath $requiredDirectory) -and
+        -not (Test-Path -LiteralPath $requiredDirectory -PathType Container)) {
+        Write-Fail "a file occupies a path this stage must use as a directory: $requiredDirectory"
+        exit $exitBlocked
+    }
+}
+Write-Pass 'the staging paths hold no prior archive, no file where a directory must go, and no reparse point'
 
 # --- 3d. Validate the workspace, still before anything is written ----------
 #
@@ -705,16 +728,31 @@ else {
 
 # --- 3e. Create only the directories that must exist, after every refusal -
 
+# -Force is omitted deliberately. It would create the missing parents, but it
+# would also overwrite anything that appeared between the checks in 3c and this
+# point. A directory that is already there is left alone; one that is not must be
+# creatable, and if it is not, that is an I/O failure rather than a precondition
+# refusal -- by here the preconditions have all passed.
 foreach ($dir in @($layout.VSCodeData, $layout.VSCodeExt)) {
     if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        try {
+            New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+        }
+        catch {
+            Write-Fail "could not create $dir : $($_.Exception.Message)"
+            Write-Fail 'the preconditions passed, so this is an execution failure, not a refusal.'
+            exit $exitBlocked
+        }
     }
 }
 
 # --- 5. Place the exact VSIX in the isolated extension directory -----------
 
 $installedVsix = Join-Path $layout.VSCodeExt (Split-Path -Leaf $VsixPath)
-Copy-Item -LiteralPath $VsixPath -Destination $installedVsix -Force
+# No -Force. 3c refused every existing object at this path, so an archive
+# appearing now is a race or an operator action, and either way it is not this
+# stage's to overwrite.
+Copy-Item -LiteralPath $VsixPath -Destination $installedVsix -ErrorAction Stop
 $installedHash = Get-Sha256 -Path $installedVsix
 if ($installedHash -ne $vsixHash) {
     Write-Fail 'the copied VSIX does not match the source; preparation is invalid'

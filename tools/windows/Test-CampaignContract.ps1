@@ -850,75 +850,70 @@ try {
         (Split-Path -Leaf $probeRoot) -like 'AETHER-Phase2-MetadataOnly-*'
     ) (Split-Path -Leaf $probeRoot)
 
-    # --- a root that is not a campaign root is refused ---------------------
-    # No preparation record is involved, so this is artifact-independent.
-    $notCampaign = Join-Path $prepTmp 'not-a-campaign-root'
-    New-Item -ItemType Directory -Path $notCampaign -Force | Out-Null
+    # --- the marker check, which is reachable without artifacts -------------
+    # Production validates the executable, the archive and its inventory in
+    # stages 1-2, before it looks at the root at all. A clean checkout has no
+    # canonical VSIX -- it is gitignored -- so every root-shaped refusal below
+    # 3 is UNREACHABLE from here, however the fixture is built. Those cases run
+    # in Test-PreparationIntegration.ps1, which has the real artifacts and can
+    # therefore reach the boundary it names.
+    #
+    # What is left here is artifact-independent and must be reachable from a
+    # clean checkout: the layout helper itself, and the refusal of a root whose
+    # name lacks the metadata-only marker. Both are pure classification and
+    # neither reads an artifact.
     $beforeDirs = @(Get-ChildItem -LiteralPath $prepTmp -Directory).Count
 
-    $notCampaignOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
-        -CampaignRoot $notCampaign `
-        -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
-        -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') *>&1
-    $notCampaignExit = $LASTEXITCODE
-    $notCampaignText = ($notCampaignOutput | ForEach-Object { [string]$_ }) -join "`n"
-    $afterDirs = @(Get-ChildItem -LiteralPath $prepTmp -Directory).Count
+    $notCampaign = Join-Path $prepTmp 'not-a-campaign-root'
+    New-Item -ItemType Directory -Path $notCampaign -ErrorAction Stop | Out-Null
+    $markerRefused = $false
+    $markerMessage = ''
+    try {
+        Get-CampaignLayout -CampaignRoot $notCampaign | Out-Null
+    }
+    catch {
+        $markerRefused = $true
+        $markerMessage = $_.Exception.Message
+    }
+    Write-Check 'a directory without the campaign marker is not a campaign layout' (
+        $markerRefused -and $markerMessage -match 'metadata-only campaign marker'
+    ) $markerMessage
 
-    Write-Check 'a directory without the campaign marker is refused' (
-        $notCampaignExit -ne 0 -and $notCampaignText -match 'not a metadata-only root'
-    ) "exit $notCampaignExit"
-    Write-Check 'the refusal creates nothing' (
-        $afterDirs -eq $beforeDirs
-    ) "$beforeDirs directories before, $afterDirs after"
+    # A correctly named root that is missing a required directory is refused by
+    # the layout helper rather than adopted halfway.
+    $partialRoot = Join-Path $prepTmp ('AETHER-Phase2-MetadataOnly-partial-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path (Join-Path $partialRoot 'project') -ErrorAction Stop | Out-Null
+    $partialRefused = $false
+    $partialMessage = ''
+    try {
+        Get-CampaignLayout -CampaignRoot $partialRoot | Out-Null
+    }
+    catch {
+        $partialRefused = $true
+        $partialMessage = $_.Exception.Message
+    }
+    Write-Check 'a campaign root missing a required directory is refused' (
+        $partialRefused -and $partialMessage -match 'layout is incomplete'
+    ) $partialMessage
+    Write-Check 'neither layout refusal created anything' (
+        @(Get-ChildItem -LiteralPath $prepTmp -Directory).Count -eq $beforeDirs + 2
+    ) "$beforeDirs before, plus the two fixtures this stage created"
 
-    # --- a campaign root with no evidence directory is refused ------------
-    # $prepTmp is this stage's own GUID-named scratch directory, and it carries
-    # no evidence/ child. Using it directly exercises "campaign root without an
-    # evidence directory" without creating -- and then deleting -- campaign
-    # content, which no stage in this file is permitted to do. The name does not
-    # carry the metadata-only marker, so the marker check is exercised first.
-    $emptyRoot = $prepTmp
-    $emptyOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
-        -CampaignRoot $emptyRoot `
-        -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
-        -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') *>&1
-    $emptyExit = $LASTEXITCODE
-    $emptyText = ($emptyOutput | ForEach-Object { [string]$_ }) -join "`n"
-    Write-Check 'a root with no evidence directory is refused' (
-        $emptyExit -ne 0 -and $emptyText -match 'no evidence directory'
-    ) "exit $emptyExit"
-
-    # --- an existing preparation.json is refused as already staged --------
-    $stagedRoot = New-CampaignRoot -Parent $prepTmp -Label 'alreadystaged'
-    $stagedLayout = Get-CampaignLayout -CampaignRoot $stagedRoot
-    [System.IO.File]::WriteAllText((Join-Path $stagedLayout.Root 'preparation.json'), '{}',
-        (New-Object System.Text.UTF8Encoding($false)))
-    $stagedOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
-        -CampaignRoot $stagedRoot `
-        -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
-        -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') *>&1
-    $stagedExit = $LASTEXITCODE
-    $stagedText = ($stagedOutput | ForEach-Object { [string]$_ }) -join "`n"
-    Write-Check 'a root already staged is refused rather than overwritten' (
-        $stagedExit -ne 0 -and $stagedText -match 'already been staged'
-    ) "exit $stagedExit"
-    Write-Check 'the refused preparation.json is left intact' (
-        (Test-Path -LiteralPath (Join-Path $stagedLayout.Root 'preparation.json') -PathType Leaf)
-    ) 'a refusal must preserve what it refused'
-
-    # --- an artifacts.json that is a directory is refused -----------------
-    $dirRecordRoot = New-CampaignRoot -Parent $prepTmp -Label 'dirrecord'
-    $dirRecordLayout = Get-CampaignLayout -CampaignRoot $dirRecordRoot
-    New-Item -ItemType Directory -Path (Join-Path $dirRecordLayout.Evidence 'artifacts.json') -Force | Out-Null
-    $dirRecordOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
-        -CampaignRoot $dirRecordRoot `
-        -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
-        -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') *>&1
-    $dirRecordExit = $LASTEXITCODE
-    $dirRecordText = ($dirRecordOutput | ForEach-Object { [string]$_ }) -join "`n"
-    Write-Check 'an artifacts.json that is a directory is refused by type' (
-        $dirRecordExit -ne 0 -and $dirRecordText -match 'is a directory, not a file'
-    ) "exit $dirRecordExit"
+    # --- every staging refusal is gated on real artifacts -------------------
+    # Stated as a check rather than a comment because it is the reason this
+    # section holds no runtime staging cases at all: a test that cannot reach
+    # its boundary is worse than no test, because it reports a pass.
+    $stageSource = Get-Content -LiteralPath (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') -Raw
+    $artifactChecks = @(
+        'the VS Code executable does not exist',
+        'the VSIX does not exist',
+        'the inventory is not the approved inventory'
+    )
+    $firstRootCheck = $stageSource.IndexOf('the campaign root is not a metadata-only root')
+    Write-Check 'staging validates artifacts before it looks at the root' (
+        $firstRootCheck -gt 0 -and
+        @($artifactChecks | Where-Object { $stageSource.IndexOf($_) -lt 0 -or $stageSource.IndexOf($_) -gt $firstRootCheck }).Count -eq 0
+    ) 'so root refusals cannot be reached from a checkout without artifacts'
 }
 finally {
     Remove-Item -LiteralPath $prepTmp -Recurse -Force -ErrorAction SilentlyContinue
@@ -948,14 +943,29 @@ Write-Check 'the staging script enumerates the workspace fail-closed' (
 # Artifact-independent: the tag must be emitted, once, after every stage.
 $driverAst = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $scriptRoot 'Invoke-MetadataOnlyCampaign.ps1'), [ref]$null, [ref]$null)
-$driverCommands = @($driverAst.FindAll({
+$driverCommandAsts = @($driverAst.FindAll({
     param($node)
     $node -is [System.Management.Automation.Language.CommandAst]
-}, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ })
+}, $true))
+
+# GetCommandName() returns $null when the command name is not a literal -- a
+# variable, an expression, a splatted string. Filtering those away meant a launch
+# reached through `& $someVariable` was invisible to this check and the test
+# reported a clean driver. An unresolved name is now recorded as exactly that,
+# and treated as a violation, because "I could not tell" is not "it is safe".
+$driverCommands = @($driverCommandAsts | ForEach-Object { $_.GetCommandName() })
+$resolved = @($driverCommands | Where-Object { $_ })
+$unresolved = @($driverCommandAsts | Where-Object { -not $_.GetCommandName() } |
+    ForEach-Object { $_.Extent.Text.Trim() })
+
+Write-Check 'every driver command invocation has a resolvable name' (
+    $unresolved.Count -eq 0
+) ("unresolved invocations: " + $(if ($unresolved.Count) { $unresolved -join '; ' } else { 'none' }))
 
 Write-Check 'the driver invokes no launch or pairing stage' (
-    -not ($driverCommands | Where-Object { $_ -match 'Start-IsolatedSession|Test-IsolatedPairing|Stop-IsolatedSession' })
-) ("driver invokes: " + (($driverCommands | Sort-Object -Unique) -join ', '))
+    $unresolved.Count -eq 0 -and
+    -not ($resolved | Where-Object { $_ -match 'Start-IsolatedSession|Test-IsolatedPairing|Stop-IsolatedSession' })
+) ("driver invokes: " + (($resolved | Sort-Object -Unique) -join ', '))
 
 $driverText = Get-Content -LiteralPath (Join-Path $scriptRoot 'Invoke-MetadataOnlyCampaign.ps1') -Raw
 Write-Check 'the driver accepts and propagates VerifyExistingArtifacts' (

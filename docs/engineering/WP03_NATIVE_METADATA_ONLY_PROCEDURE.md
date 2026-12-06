@@ -155,7 +155,15 @@ comparison pass for the wrong reason, and is prohibited.
 Staging is single-use: a root that already carries `preparation.json`, either
 launch record (`session.json`, `launch-contract.json`), an
 `evidence\artifacts.json` that is not a file, or staging targets that disagree
-with the expected layout is refused before the first directory is created. A
+with the expected layout is refused before the first directory is created.
+
+Every write precondition is checked in that same pre-write region, including the
+path *types*: a directory or any other object occupying the staged archive
+destination is refused, and a file occupying a path this stage must use as a
+directory is refused. What remains is created without `-Force` and copied
+without `-Force`, so nothing that appeared after the checks is overwritten — a
+failure at that point is reported as an execution failure, not as a refusal.
+Refused fixtures are preserved; nothing is repaired or overwritten. A
 refused fixture is left in place for review; nothing is overwritten and no
 scratch content is removed from the campaign root.
 
@@ -184,10 +192,30 @@ scratch content is removed from the campaign root.
    prepared record to a fresh isolated root and modifies only the field or path
    under test.
 
-The negative cases are `negcandidate`, `negidentity`, `neglock`, `neglaunched`,
-`negexec` and `negreparse` (skipped only if the host cannot create a junction).
-Every case must be refused with the specific message, and the refused fixture
-must still be present afterwards.
+The negative cases are `negcandidate`, `negidentity`, `neglock`, both launch
+records (`session.json` and `launch-contract.json`, exercised separately), a
+prior `preparation.json`, `negexec`, an object occupying the staged archive
+destination, a file occupying a required directory, and `negreparse` (skipped
+only if the host cannot create a junction). Every case must be refused with the
+specific message **and** must prove it wrote nothing: no staged archive, no
+`preparation.json`, and the refused fixture still present with its bytes intact.
+
+The workspace is exercised in both states: **absent**, and **permitted-present**
+with three `.md`/`.txt` files. For the present case the fixture is created
+first and its exact fingerprint captured immediately before staging. An earlier
+revision captured the baseline before creating the fixture, so a correct run was
+compared against "absent" and always reported a change — the positive path could
+not pass. The fixture is never overwritten: if a file already exists at a
+fixture path, the harness refuses rather than replacing it.
+
+`preparation.json` is validated field by field — schema `wp03-vscode-prep/1`,
+status, exact root, both inventory identities against their own sources and
+against each other, entry count, candidate, canonical digest, the observed and
+reviewed executable digests, and the workspace state with a per-file hash. File
+existence is not treated as evidence anywhere.
+
+Every source artifact is hashed before the run and again at the end, and must be
+unchanged: the harness stages a copy and must not modify what it read.
 
 It builds nothing, packages nothing, installs no dependencies and launches
 nothing. The harness stops at the first failed prerequisite or stage
@@ -295,10 +323,73 @@ PowerShell and can only read the scripts as text.
 
 ## Step 2 — Preparation (cannot launch)
 
+Choose an explicit campaign parent first. It must **already exist**, must be an
+absolute path, and must be **outside `%USERPROFILE%`**. The default temporary
+directory is usually inside `%USERPROFILE%` (`%LOCALAPPDATA%\Temp`), so it is
+not a safe default for this stage: preparation refuses a root under the user
+profile and exits 36. Create the parent deliberately:
+
+```powershell
+$parent = 'D:\aether-campaigns'          # NOT under C:\Users\<you>
+New-Item -ItemType Directory -Path $parent -ErrorAction Stop
+```
+
+Confirm it is outside the profile before continuing:
+
+```powershell
+if ([System.IO.Path]::GetFullPath($parent).StartsWith(
+        [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\') + '\',
+        [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "the campaign parent must be outside USERPROFILE: $parent"
+}
+```
+
+The approved artifacts must already exist in the checkout. **Do not rebuild to
+obtain them.** If any is missing, stop and report which paths are absent — a
+rebuild produces different bytes and the whole point of this step is that the
+bytes were reviewed:
+
+```powershell
+cd <REPO>
+$aetherRequired = @(
+    'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix',
+    'apps\vscode-extension\aether-private-companion-0.1.0.inventory.json',
+    'apps\vscode-extension\aether-private-companion-0.1.0.vsix',
+    'apps\desktop\dist\index.html',
+    'apps\desktop\dist-electron\electron\main.js',
+    'apps\desktop\dist-electron\electron\backend-client.js',
+    'apps\vscode-extension\dist\src\extension.js'
+)
+$aetherMissing = @($aetherRequired | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+if ($aetherMissing.Count -gt 0) {
+    "STOP. These approved artifacts are absent; do not rebuild, report them:" | Write-Host -ForegroundColor Red
+    $aetherMissing | ForEach-Object { "  $_" }
+    return
+}
+```
+
+Then run the preparation, which stages a copy and **stops**. This is the exact
+non-launch invocation, with the reviewed candidate and the executable digest
+**you independently reviewed** (not one read from the tree):
+
 ```powershell
 cd <REPO>\tools\windows
-.\Invoke-MetadataOnlyCampaign.ps1 -CandidateCommit <SHA> -Parent D:\campaigns -Label metadata-only-01 -AcknowledgeNotAuthorized
+.\Invoke-MetadataOnlyCampaign.ps1 `
+    -CandidateCommit 8e51843ca8db78b38244462ebeb3560371aa2533 `
+    -Parent $parent `
+    -Label metadata-only-01 `
+    -AcknowledgeNotAuthorized
 ```
+
+Before that step, record the executable digest you reviewed. Computing it here
+only tells you what is on disk; the review is the act of comparing it to a value
+you obtained separately:
+
+```powershell
+Get-FileHash -Algorithm SHA256 'C:\Program Files\Microsoft VS Code\Code.exe'
+```
+
+Supply it back to any stage that verifies it, with `-RecordedVSCodeSha256`.
 
 Prepares, verifies and **stops**. The driver has no launch path: no countdown, no
 `Start-Process`, no automatic shutdown. It writes `evidence\owner-decision.json`
