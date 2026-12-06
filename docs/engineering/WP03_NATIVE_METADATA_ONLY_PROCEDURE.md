@@ -958,6 +958,37 @@ to exit on its own; if it has not, its identity is revalidated through
 cleanup failure is reported and exits 3. **No kernel-enforced containment is
 claimed.**
 
+### A launcher process is not the backend (turn AP)
+
+On Windows a virtual environment's `python.exe` is frequently a *launcher*: it
+starts the real interpreter as a child and waits. That matters for the
+diagnostic, because the process the helper holds a `Process` object for is the
+one `Popen` created -- and on such an install that process is the launcher, not
+the backend. Terminating it does not, by itself, establish that the backend is
+gone.
+
+What this means, stated plainly so no later step overstates it:
+
+* **Absence is established by bounded, identity-aware observation, never by one
+  exit.** The helper waits for its own child within `terminate_timeout`, and the
+  campaign separately re-observes for surviving processes by *identity* --
+  executable, start time and pid together -- over a bounded window. A pid is
+  never signalled on its own, and nothing is ever terminated by image name.
+* **One launcher exiting does not prove the backend exited.** Where the
+  interpreter is a launcher, a clean helper result says the launcher stopped. It
+  is not evidence about a descendant, and the procedure does not present it as
+  such. `absence-unobserved` (36) exists precisely because "the process I
+  watched ended" and "nothing from this campaign survives" are different claims.
+* **No kernel containment is claimed.** There is no job object, no cgroup and no
+  AppContainer boundary around the backend in this procedure. The
+  `Test-CanonicalContainment` checks are *data* containment (the database lives
+  under the campaign root), not process containment, and must not be read as the
+  latter.
+* **Uncertainty is reported, not resolved by assumption.** If the identity
+  cannot be re-established, the verdict is `cleanup-uncertain` (34) or
+  `ownership-unverified` (35) rather than a success, and the process is left
+  running rather than killed on a guess.
+
 ### The shutdown verdict could claim force that was never used
 
 `Stop-IsolatedSession.ps1` had three defects in the graceful-close path.
@@ -1040,6 +1071,15 @@ directory as the working directory, matching the resolver. The campaign root
 comes from the validated metadata-only factory, is genuinely fresh, and a
 reparse point anywhere on the storage path refuses the run.
 
+The wrapper must only call helpers that exist. It called `Write-Note` at four
+places and nothing defined it -- not the wrapper, not the common file -- so under
+PS 5.1 it would have failed at its first informational line, after the campaign
+root had already been created. Those calls are now `Write-Observed`, and a guard
+resolves every custom command in every script under `tools/windows` against the
+common helpers and the built-in cmdlets. The guard is scoped to the whole
+directory rather than the campaign sequence, because the wrapper was outside that
+sequence: that is how the defect survived.
+
 The wrapper validates before it creates. `New-CampaignRoot` throws for a missing
 or relative parent, which used to surface as an unhandled exception before any
 evidence existed; the parent's existence, absoluteness and reparse-free path are
@@ -1100,6 +1140,28 @@ termination failure are each a controlled outcome with its own code
 holds the campaign's storage, so no other conclusion is safe, and no exit code of
 0 can be produced. A regression covers a child writing 600 KB to stderr before
 its stdout frame: the frame still arrives, intact, in milliseconds.
+
+The reader's memory is bounded too. It accumulates at most one length prefix
+plus one maximum frame (`4 + protocol.MAX_FRAME`), which is the largest buffer
+that could still become a valid first frame; anything past that is counted and
+dropped. Once a complete frame has been handed to the classifier the thread stops
+storing entirely and only drains, so a child that keeps writing after its frame
+cannot grow the buffer — the earlier version appended every byte it read and
+would have grown without bound against a chatty child. Reported separately:
+`frameBytes` (the frame), `bytesReceived` (what was buffered when it was
+recognised, which can include trailing bytes from the same read),
+`bytesDiscardedBeyondFrame`, and `readerStopped` / `stderrStopped` so a thread
+that failed to finish is visible rather than assumed clean.
+
+Termination is raise-safe. `terminate()` and `kill()` raise when the OS refuses
+them — a `PermissionError` against an exiting process on Windows, a
+`ProcessLookupError` against one that has gone — and an exception from the
+cleanup path would escape the `finally` that clears the session secrets and
+closes the pipes, replacing a reportable verdict with a traceback. Each attempt
+is now wrapped, a refusal means "this did not stop it", and pipes are closed on
+every path through a single `finally`. The forced `kill()` fallback is covered on
+its own: a process that refuses both primitives yields `cleanup-failed` and exit
+17, never 0.
 
 **What a `refused` result establishes, and what it does not.** It reproduces the
 framed non-envelope refusal `{"reason":"campaign_storage_unavailable"}` and

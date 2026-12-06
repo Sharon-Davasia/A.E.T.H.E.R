@@ -1097,6 +1097,10 @@ Write-Host '       report what it shows. Do NOT pair, and do not create or edit 
 Write-Host '       readiness file: a hand-written record is not evidence.' -ForegroundColor Yellow
 Write-Host '    3. Stop and wait for review. This procedure does not tell you to pair.' -ForegroundColor Yellow
 Write-Host ''
+Write-Host '  WHEN pairing is authorized, it produces a one-time code. Type it only into' -ForegroundColor Yellow
+Write-Host '  the isolated VS Code when it prompts. Do NOT copy it into a terminal, a' -ForegroundColor Yellow
+Write-Host '  chat, a log or this repository: it is a session credential.' -ForegroundColor Yellow
+Write-Host ''
 Write-Host '  No pairing command is printed here on purpose. Pairing is a separate,' -ForegroundColor Gray
 Write-Host '  authorized step after readiness evidence has been reviewed:' -ForegroundColor Gray
 Write-Host '    Test-IsolatedPairing.ps1 -CampaignRoot <this campaign> -CandidateCommit <candidate>' -ForegroundColor Gray

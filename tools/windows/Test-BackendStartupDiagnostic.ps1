@@ -165,7 +165,7 @@ while ($walk) {
 
 $campaignRoot = New-CampaignRoot -Parent $parentPath -Label 'startup-diag'
 $layout = Get-CampaignLayout -CampaignRoot $campaignRoot
-Write-Note "disposable root  $($layout.Root)"
+Write-Observed "disposable root  $($layout.Root)"
 
 # A genuinely fresh root, asserted rather than assumed: the factory refuses to
 # reuse an existing directory, and the database must not exist yet.
@@ -274,7 +274,7 @@ if ($exitCode -eq 0 -and $report.Count -eq 0) {
 Write-Banner 'Classification'
 foreach ($line in $report) {
     $trimmed = ([string]$line).Trim()
-    if ($trimmed.Length -gt 0) { Write-Note $trimmed }
+    if ($trimmed.Length -gt 0) { Write-Observed $trimmed }
 }
 
 # The helper's own exit code is the classification. It is echoed rather than
@@ -300,8 +300,8 @@ switch ($exitCode) {
     }
     4 {
         Write-Observed 'a bounded pre-hello refusal was received, not a channel.hello'
-        Write-Note 'this confirms the client misclassifies a refusal as a malformed frame;'
-        Write-Note 'it does not establish the cause of the native startup failure'
+        Write-Observed 'this confirms the client misclassifies a refusal as a malformed frame;'
+        Write-Observed 'it does not establish the cause of the native startup failure'
     }
     15 { Write-Fail 'reading the backend child stdout failed' }
     12 {

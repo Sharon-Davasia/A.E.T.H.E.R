@@ -151,14 +151,31 @@ class _BoundedFrameReader:
     #: How long the reader thread may take to finish once EOF has been reached.
     JOIN_GRACE_SECONDS = 1.0
 
+    #: The largest buffer worth keeping: the length prefix plus the largest frame
+    #: the production decoder will accept. Anything past this cannot be part of a
+    #: valid first frame, so it is counted and dropped rather than stored.
+    #:
+    #: The prefix width is 4 because protocol.read_frame reads one byte and then
+    #: read_exact(stream, 3). That is stated here rather than imported, because
+    #: the protocol module does not name the constant -- and it is verified
+    #: against the real decoder by a test rather than assumed.
+    MAX_BUFFER = 4 + protocol.MAX_FRAME
+
     def __init__(self, stream: object) -> None:
         import threading
 
         self._stream = stream
         self._condition = threading.Condition()
         self._buffer = bytearray()
+        #: Bytes read that did not fit in a possible frame. Counted, never stored.
+        self._discarded = 0
         self._eof = False
         self._error: str | None = None
+        #: Set once a frame has been handed to the caller. The thread then keeps
+        #: draining the pipe -- so the child never blocks on a full stdout -- but
+        #: stops storing anything. This is what stops a child that keeps writing
+        #: after its first frame from growing the buffer without bound.
+        self._frame_delivered = False
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:
@@ -171,7 +188,16 @@ class _BoundedFrameReader:
                 if not chunk:
                     break
                 with self._condition:
-                    self._buffer.extend(chunk)
+                    if self._frame_delivered:
+                        # Nothing further can affect the classification, but the
+                        # pipe must still be emptied or the child blocks.
+                        self._discarded += len(chunk)
+                    else:
+                        room = self.MAX_BUFFER - len(self._buffer)
+                        if room > 0:
+                            self._buffer.extend(chunk[:room])
+                            chunk = chunk[room:]
+                        self._discarded += len(chunk)
                     self._condition.notify_all()
         except (OSError, ValueError) as exc:
             # The stream failed rather than ended. That is a reader failure and
@@ -205,6 +231,11 @@ class _BoundedFrameReader:
                 # error: it means more is still coming, or the child stopped.
                 outcome = _try_frame(bytes(self._buffer))
                 if outcome is not None:
+                    if outcome.kind == "frame":
+                        # A complete frame has been handed over. Nothing later can
+                        # change the classification, so the thread switches to
+                        # drain-and-discard and the buffer stops growing.
+                        self._frame_delivered = True
                     return outcome
 
                 remaining = deadline - time.monotonic()
@@ -233,8 +264,38 @@ class _BoundedFrameReader:
             return FrameOutcome(kind="eof-partial-header", received=received)
         return FrameOutcome(kind="eof-partial-body", received=received)
 
+    @property
+    def bytes_discarded(self) -> int:
+        """Bytes read but not stored, because they could not be part of the frame."""
+
+        with self._condition:
+            return self._discarded
+
+    @property
+    def buffered(self) -> int:
+        with self._condition:
+            return len(self._buffer)
+
     def join(self, timeout: float) -> None:
         self._thread.join(timeout=timeout)
+
+    def release(self, timeout: float) -> bool:
+        """End the reader's lifecycle and report whether the thread stopped.
+
+        The thread is a daemon, so a stuck one cannot keep the process alive, but
+        a live thread still holding the pipe is a resource leak and is reported
+        rather than assumed harmless. Closing the stream first is what unblocks a
+        read parked on a pipe the child no longer writes to.
+        """
+
+        try:
+            self._stream.close()  # type: ignore[attr-defined]
+        except (OSError, ValueError):
+            # Already closed by _terminate, or the child's handle is gone. Either
+            # way the read below cannot still be waiting on it.
+            pass
+        self._thread.join(timeout=timeout)
+        return not self._thread.is_alive()
 
 
 @dataclass(frozen=True)
@@ -539,6 +600,9 @@ class _StderrSink:
     def join(self, timeout: float) -> None:
         self._thread.join(timeout=timeout)
 
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
 
 def run_diagnostic(
     python_executable: str,
@@ -638,6 +702,9 @@ def run_diagnostic(
     stderr_sink.start()
 
     classification = "unexpected"
+    # Declared here so the finally block can release it on every exit path,
+    # including one where the bootstrap write or the read itself raised.
+    reader: _BoundedFrameReader | None = None
     try:
         assert process.stdin is not None and process.stdout is not None
         body = None
@@ -658,16 +725,17 @@ def run_diagnostic(
             # classification instead of blocking this process.
             reader = _BoundedFrameReader(process.stdout)
             reader.start()
-            try:
-                outcome = reader.read_frame(hello_timeout)
-            finally:
-                reader.join(timeout=_BoundedFrameReader.JOIN_GRACE_SECONDS)
+            outcome = reader.read_frame(hello_timeout)
             measurements["frameOutcome"] = FRAME_OUTCOME_CLASSES.get(
                 outcome.kind, outcome.kind
             )
             measurements["bytesReceived"] = outcome.received
             if outcome.body is not None:
                 body = outcome.body
+                # bytesReceived is what was buffered when the frame was
+                # recognised, which includes any trailing bytes that arrived in
+                # the same read. frameBytes is the frame itself.
+                measurements["frameBytes"] = len(outcome.body) + 4
             elif outcome.kind == "malformed":
                 classification = "malformed"
             elif outcome.kind == "reader-error":
@@ -689,9 +757,30 @@ def run_diagnostic(
     finally:
         measurements["elapsedMs"] = int((time.monotonic() - started) * 1000)
 
+        # The child is terminated FIRST. Its reader thread is parked in a
+        # blocking read on the child's stdout, and that read only returns when
+        # the child's end of the pipe closes -- which is what terminating the
+        # child does. Releasing the reader before terminating leaves it blocked
+        # for the full grace period and reports a leak that is not one.
+        #
+        # _terminate closes the pipes on every path, including its own failure
+        # paths, so the release below is unblocked even when termination failed.
         terminated = _terminate(process, terminate_timeout)
         measurements["terminated"] = terminated
+
+        if reader is not None:
+            reader_stopped = reader.release(_BoundedFrameReader.JOIN_GRACE_SECONDS)
+            measurements["readerStopped"] = reader_stopped
+            measurements["bytesDiscardedBeyondFrame"] = reader.bytes_discarded
+            # A reader thread still alive after its stream was closed is a
+            # resource leak, and is reported rather than assumed harmless.
+            reader_problem = not reader_stopped
+        else:
+            measurements["readerStopped"] = True
+            reader_problem = False
         stderr_sink.join(timeout=terminate_timeout)
+        # The sink thread ends at EOF, which closing the child's handle guarantees.
+        measurements["stderrStopped"] = not stderr_sink.is_alive()
         measurements["stderrBytesDiscarded"] = stderr_sink.bytes_discarded
         measurements["stderrBytesDrained"] = stderr_sink.bytes_drained
 
@@ -699,7 +788,7 @@ def run_diagnostic(
         # classified, a live orphan may still be holding the campaign's storage.
         # So a cleanup failure replaces the classification rather than being
         # reported beside a success.
-        if not terminated:
+        if not terminated or reader_problem:
             classification = "cleanup-failed"
 
         # The ephemeral secrets are overwritten once verification is over. This
@@ -720,33 +809,75 @@ def run_diagnostic(
 def _terminate(process: subprocess.Popen[bytes], timeout: float) -> bool:
     """Stop the child and report whether it actually stopped.
 
-    A child that ignores termination is a failure of this diagnostic and is
-    reported as one; it is never swallowed into a success.
+    Every failure mode here is a result, never an exception. ``terminate`` and
+    ``kill`` both raise when the OS refuses them -- on Windows a
+    ``PermissionError`` from an already-exiting process, a ``ProcessLookupError``
+    from one that has gone -- and an exception raised here would propagate out of
+    the ``finally`` block that calls it. That would skip the secret clearing and
+    the caller's stream cleanup, and replace a reportable classification with a
+    traceback.
+
+    So each attempt is wrapped, and a refusal means "this did not stop it".
+    ``False`` is the answer in every such case: the diagnostic then reports
+    ``cleanup-failed``, which is the honest verdict when termination was not
+    achieved.
     """
 
     if process.poll() is not None:
+        _close_streams(process)
         return True
-    process.terminate()
+
     try:
-        process.wait(timeout=timeout)
-        return True
-    except subprocess.TimeoutExpired:
-        process.kill()
+        try:
+            process.terminate()
+        except OSError:
+            # The polite request could not even be made. Fall through to the
+            # forced attempt rather than giving up: the kill may still work.
+            pass
+
+        try:
+            process.wait(timeout=timeout)
+            return True
+        except subprocess.TimeoutExpired:
+            pass
+
+        # Forced termination. This is the fallback, and it can fail too -- that
+        # is exactly the case the caller must hear about.
+        try:
+            process.kill()
+        except OSError:
+            return False
+
         try:
             process.wait(timeout=timeout)
             return True
         except subprocess.TimeoutExpired:
             return False
     finally:
-        for stream in (process.stdin, process.stdout, process.stderr):
-            if stream is None:
-                continue
-            try:
-                stream.close()
-            except (OSError, ValueError):
-                # Closing an already-broken pipe is not a finding about the
-                # backend; the termination result above is what is reported.
-                continue
+        # One finally over every path above, so the pipes are closed even when
+        # terminate or kill raised. Closing the child's stdout is also what
+        # unblocks the reader thread: this is deliberately ordered before the
+        # reader is joined.
+        _close_streams(process)
+
+
+def _close_streams(process: subprocess.Popen[bytes]) -> None:
+    """Close every pipe the child holds, ignoring handles that are already gone.
+
+    Split out of ``_terminate`` so it is reachable on its own: the earlier version
+    only closed the streams on the path that entered its ``finally``, which an
+    exception from ``terminate`` bypassed entirely.
+    """
+
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            # Closing an already-broken pipe is not a finding about the backend;
+            # the termination result is what is reported.
+            continue
 
 
 #: Every classification and its exit code. Nothing outside this table can be

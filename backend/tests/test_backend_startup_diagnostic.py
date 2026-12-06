@@ -26,10 +26,12 @@ Windows-only step that is still NOT RUN.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -788,10 +790,16 @@ def test_a_launch_failure_exits_nonzero_through_main(tmp_path: Path, capsys) -> 
     code = 0
     diag.subprocess.Popen = failing_popen  # type: ignore[assignment]
     try:
-        code = diag.main([
-            "--python", sys.executable, "--expect-python", "3.12.10",
-            "--campaign-root", str(root),
-        ])
+        code = diag.main(
+            [
+                "--python",
+                sys.executable,
+                "--expect-python",
+                "3.12.10",
+                "--campaign-root",
+                str(root),
+            ]
+        )
     finally:
         diag.subprocess.Popen = original_popen  # type: ignore[assignment]
 
@@ -799,3 +807,297 @@ def test_a_launch_failure_exits_nonzero_through_main(tmp_path: Path, capsys) -> 
     out = capsys.readouterr()
     assert "launch-failed" in out.out
     assert "Permission denied" not in out.out + out.err
+
+
+# ---------------------------------------------------------------------------
+# B: bounded accumulation, and a child that keeps writing after its frame
+# ---------------------------------------------------------------------------
+
+
+def test_the_buffer_cannot_grow_past_one_frame() -> None:
+    """The reader must hold at most a length prefix plus one maximum frame.
+
+    The prefix width is not assumed: it is measured from the production decoder,
+    which is the only thing that decides what a frame is.
+    """
+
+    import io
+
+    # A prefix is as wide as the smallest header read_frame accepts: it reads one
+    # byte, then three more. Feed it 3 bytes and it must still be waiting; 4 and
+    # it has a length.
+    for width in (1, 2, 3):
+        with pytest.raises(EOFError):
+            diag.protocol.read_frame(io.BytesIO(b"\x00" * width))
+    # 4 bytes is a complete header; a length of 0 is refused as out of bounds,
+    # which proves the header was fully read.
+    with pytest.raises(ValueError):
+        diag.protocol.read_frame(io.BytesIO(b"\x00\x00\x00\x00"))
+
+    assert diag._BoundedFrameReader.MAX_BUFFER == 4 + diag.protocol.MAX_FRAME
+
+
+def test_a_child_flooding_past_one_frame_is_bounded() -> None:
+    """Two megabytes of stdout must not become two megabytes of buffer."""
+
+    import io
+
+    maximum = diag._BoundedFrameReader.MAX_BUFFER
+    # A well-formed header claiming 4 bytes, then that body, then a flood.
+    stream = io.BytesIO(b"\x00\x00\x00\x04WXYZ" + b"Z" * (2 * 1024 * 1024))
+
+    reader = diag._BoundedFrameReader(stream)
+    reader.start()
+    outcome = reader.read_frame(30.0)
+    reader.join(5.0)
+    stopped = reader.release(5.0)
+
+    assert outcome.kind == "frame", outcome
+    assert outcome.body == b"WXYZ"
+    # The buffer never exceeded one frame, and the excess was counted only.
+    assert reader.buffered <= maximum
+    assert reader.bytes_discarded > 0
+    assert stopped, "the reader thread must end after its stream is released"
+
+
+class _FeedableStream:
+    """A stream whose reads block until the test hands it more bytes.
+
+    This makes the "what happens after the frame is delivered" question
+    deterministic, which a real pipe does not: there, whether trailing bytes
+    arrive before or after the caller observes the frame is a race.
+    """
+
+    def __init__(self) -> None:
+        import threading
+
+        self._lock = threading.Lock()
+        self._queue: list[bytes] = []
+        self._closed = False
+
+    def feed(self, data: bytes) -> None:
+        with self._lock:
+            self._queue.append(data)
+
+    def read(self, size: int = -1) -> bytes:
+        import time
+
+        while True:
+            with self._lock:
+                if self._closed:
+                    return b""
+                if self._queue:
+                    head = self._queue[0]
+                    if size < 0 or size >= len(head):
+                        return self._queue.pop(0)
+                    # Keep the remainder: a stream that dropped it would lose
+                    # bytes a real pipe delivers, and the test would measure
+                    # its own defect instead of the reader's.
+                    self._queue[0] = head[size:]
+                    return head[:size]
+            time.sleep(0.005)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+
+
+def test_accumulation_stops_once_the_frame_is_delivered() -> None:
+    """After a complete frame, later bytes are counted, never buffered.
+
+    The buffer clamp alone would bound memory; this checks the stronger rule that
+    the reader stops *storing* at all once the answer is known. Without it the
+    buffer still creeps up to its maximum on a chatty child.
+    """
+
+    stream = _FeedableStream()
+    stream.feed(b"\x00\x00\x00\x04WXYZ")
+    reader = diag._BoundedFrameReader(stream)
+    reader.start()
+    try:
+        outcome = reader.read_frame(5.0)
+        assert outcome.kind == "frame"
+        assert outcome.body == b"WXYZ"
+        at_delivery = reader.buffered
+
+        # Now flood the pipe. Nothing further can be part of the first frame.
+        for _ in range(64):
+            stream.feed(b"Z" * 8192)
+        import time
+
+        # Wait for the drain rather than sampling once: the point under test is
+        # that the bytes are consumed, not how fast the thread wakes.
+        deadline = time.monotonic() + 10.0
+        while reader.bytes_discarded < 64 * 8192 and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        assert reader.bytes_discarded >= 64 * 8192, "the flood was not drained"
+        assert reader.buffered == at_delivery, (
+            "the reader kept storing bytes after the frame was delivered"
+        )
+    finally:
+        reader.release(5.0)
+
+
+def test_a_child_writing_after_its_complete_frame_does_not_grow_the_buffer() -> None:
+    """The frame has been delivered; later output is drained, not stored."""
+
+    script = (
+        "import sys,time\n"
+        "body = b'hello-frame'\n"
+        "sys.stdout.buffer.write(len(body).to_bytes(4,'big') + body)\n"
+        "sys.stdout.buffer.flush()\n"
+        # Keep writing long after the first frame is complete.
+        "sent = 0\n"
+        "while sent < 2_000_000:\n"
+        "    sys.stdout.buffer.write(b'y' * 65536)\n"
+        "    sys.stdout.buffer.flush()\n"
+        "    sent += 65536\n"
+        "    time.sleep(0.001)\n"
+        "time.sleep(60)\n"
+    )
+    result, elapsed = _run_against_child(script, hello_timeout=10.0)
+
+    assert result.measurements["frameOutcome"] == "complete", result.measurements
+    # The frame itself is exactly what the child sent.
+    assert result.measurements["frameBytes"] == len(b"hello-frame") + 4
+    # bytesReceived is what was buffered when the frame was recognised: the frame
+    # plus whatever trailing bytes arrived in the same read. It stays inside one
+    # frame's worth, which is the property that matters.
+    assert result.measurements["bytesReceived"] <= diag._BoundedFrameReader.MAX_BUFFER
+    # And the flood beyond the frame was counted, not stored.
+    assert result.measurements["bytesDiscardedBeyondFrame"] > 0
+    assert elapsed < 15.0, f"the drain blocked: {elapsed}"
+    assert result.measurements["terminated"] is True
+
+
+def test_the_reader_lifecycle_ends_on_every_outcome() -> None:
+    """Every classification shape must leave no live reader thread."""
+
+    cases = {
+        "silent": ("import time; time.sleep(60)", 0.5),
+        "partial-header": (
+            "import sys,time; sys.stdout.buffer.write(b'\\x00\\x00'); "
+            "sys.stdout.buffer.flush(); time.sleep(60)",
+            0.5,
+        ),
+        "eof": ("pass", 1.0),
+        "complete": (
+            "import sys,time\n"
+            "sys.stdout.buffer.write(b'\\x00\\x00\\x00\\x02hi')\n"
+            "sys.stdout.buffer.flush()\n"
+            "time.sleep(60)\n",
+            5.0,
+        ),
+        "malformed": (
+            "import sys,time; sys.stdout.buffer.write(b'\\x00\\x00\\x00\\x01'); "
+            "sys.stdout.buffer.flush(); time.sleep(60)",
+            5.0,
+        ),
+    }
+    for name, (script, timeout) in cases.items():
+        result, _ = _run_against_child(script, hello_timeout=timeout)
+        assert result.measurements["readerStopped"] is True, (
+            f"{name}: a reader thread was left running"
+        )
+        assert result.measurements["stderrStopped"] is True, (
+            f"{name}: a stderr thread was left running"
+        )
+
+
+# ---------------------------------------------------------------------------
+# C: termination failures are controlled outcomes
+# ---------------------------------------------------------------------------
+
+
+class _FakeProcess:
+    """A Process whose termination primitives can be made to fail."""
+
+    def __init__(self, *, terminate_raises=False, kill_raises=False, never_dies=False):
+        self.terminate_raises = terminate_raises
+        self.kill_raises = kill_raises
+        self.never_dies = never_dies
+        self.stdin = None
+        self.stdout = io.BytesIO()
+        self.stderr = io.BytesIO()
+        self.terminate_attempted = False
+        self.kill_attempted = False
+
+    def poll(self):  # type: ignore[no-untyped-def]
+        return None
+
+    def terminate(self):  # type: ignore[no-untyped-def]
+        self.terminate_attempted = True
+        if self.terminate_raises:
+            raise PermissionError("access is denied")
+
+    def kill(self):  # type: ignore[no-untyped-def]
+        self.kill_attempted = True
+        if self.kill_raises:
+            raise ProcessLookupError("no such process")
+
+    def wait(self, timeout=None):  # type: ignore[no-untyped-def]
+        if self.never_dies:
+            raise subprocess.TimeoutExpired("child", timeout)
+        return 0
+
+
+def test_terminate_never_raises_and_reports_the_truth() -> None:
+    """Each failure mode is an answer, not an exception.
+
+    ``terminate`` and ``kill`` raise when the OS refuses them. An exception from
+    here would escape the caller's ``finally`` and skip the secret clearing.
+    """
+
+    cases = [
+        # (kwargs, expected, why)
+        ({}, True, "the polite request works"),
+        ({"terminate_raises": True}, True, "terminate refused, kill works"),
+        ({"never_dies": True}, False, "the child ignores both signals"),
+        ({"never_dies": True, "kill_raises": True}, False, "the forced kill is refused"),
+        (
+            {"never_dies": True, "terminate_raises": True, "kill_raises": True},
+            False,
+            "both primitives are refused",
+        ),
+    ]
+    for kwargs, expected, why in cases:
+        process = _FakeProcess(**kwargs)
+        got = diag._terminate(process, 0.05)  # type: ignore[arg-type]
+        assert got is expected, f"{why}: got {got}"
+        # Streams are closed on every path, including the failing ones.
+        assert process.stdout.closed and process.stderr.closed, f"{why}: the pipes were left open"
+
+
+def test_a_refused_termination_becomes_cleanup_failed() -> None:
+    """The classification replaces whatever was reached, and never returns 0."""
+
+    original_popen = diag.subprocess.Popen
+
+    def stubborn_popen(*args, **kwargs):  # type: ignore[no-untyped-def]
+        process = _FakeProcess(never_dies=True, kill_raises=True)
+        # Provide the attributes run_diagnostic drives.
+        process.stdin = io.BytesIO()  # type: ignore[assignment]
+        return process
+
+    diag.subprocess.Popen = stubborn_popen  # type: ignore[assignment]
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / f"{diag.METADATA_ONLY_MARKER}stub"
+            (root / "storage").mkdir(parents=True)
+            root.chmod(0o700)
+            (root / "storage").chmod(0o700)
+            result = diag.run_diagnostic(
+                sys.executable,
+                sys.version.split()[0],
+                root,
+                hello_timeout=0.2,
+                terminate_timeout=0.05,
+            )
+    finally:
+        diag.subprocess.Popen = original_popen  # type: ignore[assignment]
+
+    assert result.classification == "cleanup-failed", result.measurements
+    assert result.exit_code == 17
+    assert result.exit_code != 0
+    assert result.measurements["terminated"] is False

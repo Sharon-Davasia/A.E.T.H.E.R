@@ -459,6 +459,7 @@ expected to differ between builds and is not an identity.
 | 30 | graceful shutdown did not complete; tree was terminated |
 | 34 | cleanup uncertain: a process could not be proven campaign-owned and was left running |
 | 35 | ownership unverified: the root identity could not be re-established before shutdown |
+| 36 | absence unobserved: every identity checked out cleanly, but nothing established that the processes had actually gone |
 | 31 | a listener survived cleanup |
 | 32 | data containment breach |
 | 33 | no session record to stop |

@@ -73,6 +73,86 @@ def read_code(path: Path) -> str:
 # 1. Structure
 # ---------------------------------------------------------------------------
 
+# The functions the acceptance scripts may call without defining them: the
+# shared output/utility helpers in Wp03AcceptanceCommon.ps1, plus PowerShell's own
+# cmdlets. Anything else is a command that resolves only if a human happens to
+# have it loaded -- which on the owner's machine means the script dies at that
+# line, partway through a procedure that has already changed state.
+COMMON_HELPERS = (
+    "Assert-SourceContract", "Compare-StorageFingerprint", "Compare-WorkspaceInventory",
+    "Format-StorageDifferences", "Get-CampaignLayout", "Get-InventoryDigest",
+    "Get-ListeningPortOwners", "Get-OwnedProcessSet", "Get-ProcessIdentity",
+    "Get-ProcessTree", "Get-RepoRoot", "Get-Sha256", "Get-StorageFingerprint",
+    "Get-StorageSuffixes", "Get-StringSha256", "Get-WorkspaceEntries", "Invoke-Checked",
+    "New-CampaignRoot", "Read-JsonFile", "Stop-Campaign", "Test-ArtifactIdentity",
+    "Test-CanonicalContainment", "Test-ChannelEndpoint", "Test-CommandAvailable",
+    "Test-ProcessIdentity", "Test-ReparsePointOnPath", "Test-StorageFingerprintShape",
+    "Test-StorageRecordType", "Test-Sustained", "Wait-Until", "Write-Banner",
+    "Write-Evidence", "Write-Fail", "Write-Observed", "Write-Pass", "Write-Skip",
+    "Write-Step",
+)
+
+BUILTIN_CMDLETS = (
+    "Add-Content", "Add-Type", "Clear-Host", "ConvertTo-Json", "Copy-Item", "ForEach-Object",
+    "Get-Acl", "Get-ChildItem", "Get-CimInstance", "Get-Command", "Get-Content", "Get-Date",
+    "Get-EventLog", "Get-FileHash", "Get-Host", "Get-Item", "Get-ItemProperty", "Get-Job",
+    "Get-Location", "Get-NetTCPConnection", "Get-Process", "Get-Random", "Get-Variable",
+    "Get-WinEvent", "Invoke-WebRequest", "Join-Path", "Measure-Object", "Move-Item",
+    "New-Item", "New-Object", "New-TemporaryFile", "Out-File", "Out-String", "Pop-Location",
+    "Push-Location", "Read-Host", "Receive-Job", "Remove-Item", "Remove-Job", "Rename-Item",
+    "Resolve-Path", "Select-Object", "Select-String", "Set-Acl", "Set-Content",
+    "Set-Location", "Set-StrictMode", "Set-Variable", "Sort-Object", "Split-Path",
+    "Start-Job", "Start-Process", "Start-Sleep", "Stop-Process", "Test-Connection",
+    "Test-NetConnection", "Test-Path", "Wait-Job", "Wait-Process", "Where-Object",
+    "Write-Debug", "Write-Error", "Write-Host", "Write-Information", "Write-Output",
+    "Write-Progress", "Write-Verbose", "Write-Warning",
+)
+
+
+def _function_names(text: str) -> set[str]:
+    return set(re.findall(r"^function\s+([A-Za-z][\w-]*)", text, re.MULTILINE))
+
+
+# Deliberately every script in tools/windows, not just CAMPAIGN_SCRIPTS: the
+# wrapper under test was outside that tuple, which is exactly how an undefined
+# helper survived in it. A file that is native-executed belongs here whether or
+# not it is part of the campaign sequence.
+ALL_WINDOWS_SCRIPTS = tuple(sorted(TOOLS.glob("*.ps1")))
+
+
+@pytest.mark.parametrize("script", ALL_WINDOWS_SCRIPTS, ids=lambda p: p.name)
+def test_every_custom_command_resolves(script: Path) -> None:
+    """No acceptance script may call a helper that does not exist.
+
+    This is a native-execution blocker, not a style rule. ``Test-BackendStartup
+    Diagnostic.ps1`` called ``Write-Note`` at four places; nothing defines it, so
+    the wrapper would have failed at its first informational line under PS 5.1 --
+    after the campaign root was created.
+    """
+
+    text = read(script)
+    available = set(COMMON_HELPERS) | set(BUILTIN_CMDLETS) | _function_names(text)
+    # Functions extracted from another script and dot-sourced via a scriptblock
+    # are legitimately called without a local definition.
+    available |= set(re.findall(r"Get-FunctionText\b[\s\S]{0,80}?Name\s+'([A-Za-z][\w-]*)'", text))
+    available |= {"Get-FunctionText"}
+
+    # Comments and strings are stripped: prose naming a command is not a call.
+    code = re.sub(r"<#[\s\S]*?#>", " ", text)
+    code = re.sub(r"(?m)^\s*#.*$", " ", code)
+    code = re.sub(r'"(?:`.|[^"`])*"', '""', code)
+    code = re.sub(r"'(?:''|[^'])*'", "''", code)
+
+    calls = set(
+        re.findall(
+            r"\b((?:Write|Stop|Get|New|Resolve|Format|Test|Invoke|Remove|Set|Start|Read|"
+            r"Assert|Add|Clear|Select|Send|Wait|Compare|Show)-[A-Za-z]+)\b",
+            code,
+        )
+    )
+    undefined = sorted(calls - available)
+    assert not undefined, f"{script.name} calls undefined command(s): {undefined}"
+
 
 def test_campaign_scripts_exist() -> None:
     for script in CAMPAIGN_SCRIPTS:
@@ -264,8 +344,20 @@ def test_stop_treats_forced_termination_as_failure() -> None:
     text = read(STOP)
     # A graceful-quit timeout must produce a non-zero verdict.
     assert "forced-termination" in text
-    assert re.search(r"\$exitCode\s*=\s*30", text)
     assert "graceful shutdown did not complete" in text
+
+    # The verdict is now built by Get-ShutdownVerdict, which pairs each status
+    # with its exit code. Both halves are asserted: a status carrying the wrong
+    # code reports a failure under a name that means something else.
+    assert re.search(r"\$status\s*=\s*'forced-termination'", text), (
+        "the forced-termination verdict must still be produced"
+    )
+    verdict = text[text.index("function Get-ShutdownVerdict"):]
+    forced = verdict[verdict.index("$status = 'forced-termination'"):]
+    forced = forced[:forced.index("}")]
+    assert re.search(r"\$code\s*=\s*30\b", forced), (
+        "forced termination must exit 30 (a failure), not 0"
+    )
 
 
 def test_stop_never_terminates_by_image_name() -> None:
@@ -1389,9 +1481,13 @@ def test_no_stage_records_a_pairing_credential() -> None:
             code = re.sub(r'"[^"\n]*"', '""', code)
             assert field not in code, f"{path.name} references a credential field {field!r}"
 
-    # The launch stage tells the owner explicitly not to record it.
+    # The launch stage tells the owner explicitly not to record it. This line was
+    # dropped when the launch stage stopped instructing pairing, and with it the
+    # only place the procedure said what to do with the code -- a credential
+    # mishandled in a terminal, a chat or a log is disclosed.
     launch = read(LAUNCH)
     assert "Do NOT copy it into a terminal" in launch
+    assert "it is a session credential" in launch
 
 
 def test_every_documented_command_carries_the_full_candidate() -> None:
@@ -1415,12 +1511,22 @@ def test_every_documented_command_carries_the_full_candidate() -> None:
             f"{path.name} does not reject an abbreviated -CandidateCommit"
         )
 
-    # The printed next-stage commands name the running root and the full SHA.
-    # They are single-line format strings now, so the candidate appears as a
-    # format argument rather than an interpolated literal.
+    # No printed command may narrow the candidate to a prefix. The launch stage
+    # stops printing a runnable pairing command at all now -- pairing is a
+    # separately authorized step -- so the check is that the placeholder it does
+    # print keeps the full commit as the candidate, and that no format argument
+    # abbreviates it.
     launch = read(LAUNCH)
-    assert "Test-IsolatedPairing.ps1 -CampaignRoot {0} -CandidateCommit {1}" in launch
-    assert "-f $layout.Root, $CandidateCommit" in launch
+    assert not re.search(r"CandidateCommit\s*\$\{?\s*\w+\.Substring", launch)
+    assert "-CandidateCommit <candidate>" in launch
+    assert "Do not run it from this output" in launch
+    # Every printed pairing command elsewhere keeps the full SHA as a token.
+    for path in (PAIRING, DRIVER):
+        printed = read(path)
+        for match in re.finditer(r"-CandidateCommit\s+(\S+)", printed):
+            assert "Substring" not in match.group(1), (
+                f"{path.name} prints an abbreviated candidate: {match.group(1)}"
+            )
 
 
 def test_the_owner_procedure_states_the_required_native_exchange() -> None:
@@ -2531,11 +2637,20 @@ def test_legacy_session_without_identity_cannot_close_a_window() -> None:
     assert "-not $identityKnown" not in text, (
         "an identity-absent session must not be able to reach CloseMainWindow()"
     )
-    assert re.search(r"\$verified\s*=\s*\$identityKnown\s*-and", text), (
-        "verification must require a known identity, not treat its absence as a pass"
+    # Verification is now one expression ANDing three independent facts: the
+    # signalling gate, a known identity, and the identity test itself. The
+    # operand order changed; what must not change is that every operand is
+    # required, so an absent or mismatched identity cannot be a pass.
+    assert re.search(
+        r"\$verified\s*=\s*\(Test-MaySignalProcesses\)\s*-and\s*\$identityKnown\s*-and\s*\(",
+        text,
+    ), (
+        "verification must require a known identity and gate on may-signal, "
+        "not treat absence as a pass"
     )
-    # The anonymous-function-or-placeholder form would defeat the check above.
-    assert not re.search(r"\$verified\s*=\s*\$identityKnown\s*-or", text)
+    verified_block = text[text.index("$verified = "):]
+    verified_block = verified_block[:verified_block.index("\n    }")]
+    assert " -or " not in verified_block, "the verification must not be an OR"
     assert not re.search(r"\$verified\s*=\s*\$true", text)
 
 
@@ -2589,9 +2704,22 @@ def test_missing_identity_is_refused_rather_than_assumed_absent() -> None:
         "the legacy-record case must still be reported"
     )
     assert "'session record predates process-identity capture'" in text
-    assert re.search(r"\$identityKnown\s*=\s*\$null\s+-ne\s+\$session\.PSObject\.Properties\['electronIdentity'\]", text), (
+    # Presence is tested on the property object, not on a value that could be
+    # falsy yet present. That gate now lives in Get-SessionField, which every
+    # field read goes through, so it is asserted where it is defined and then
+    # that the identity read actually uses it.
+    assert re.search(r"\$property\s*=\s*\$Session\.PSObject\.Properties\[\$Name\]", text), (
+        "field presence must be tested on the property object"
+    )
+    assert re.search(r"if \(\$null -eq \$property\) \{ return \$null \}", text)
+    assert re.search(
+        r"\$sessionIdentity\s*=\s*Get-SessionField\s+-Session\s+\$session\s+-Name\s+'electronIdentity'",
+        text,
+    ), "identity must be read through the property-aware accessor"
+    assert re.search(r"\$identityKnown\s*=\s*\$null\s+-ne\s+\$sessionIdentity", text), (
         "identity presence must be tested on the property, not on a truthy value"
     )
+    assert re.search(r"\$identityKnown\s*=\s*\$false", text)
 
 
 def test_stop_documents_its_native_handle_race_limitations() -> None:
@@ -2643,7 +2771,10 @@ def test_runbook_exit_codes_match_the_scripts() -> None:
 
     text = RUNBOOK.read_text(encoding="utf-8")
     table = text[text.index("| Code | Meaning |"):]
-    for code in ("22", "23", "24", "25", "26", "30", "33", "34", "35"):
+    # 36 is the newest verdict. It was added to the script and this test was not
+    # told, so it went undocumented -- an operator reading the table would have
+    # had no way to interpret the code the script had just printed.
+    for code in ("22", "23", "24", "25", "26", "30", "33", "34", "35", "36"):
         assert re.search(rf"\|\s*{code}\s*\|", table), (
             f"exit code {code} is not documented in the runbook"
         )
@@ -2651,9 +2782,13 @@ def test_runbook_exit_codes_match_the_scripts() -> None:
     # And every documented code must be reachable in a script, so the table
     # cannot accumulate codes that nothing returns.
     scripts = "\n".join(p.read_text(encoding="utf-8") for p in TOOLS.glob("*.ps1"))
-    for code in (23, 24, 25, 26, 34, 35):
+    # The verdict function assigns $code rather than $exitCode, so that form is
+    # included; without it every verdict code would look unreachable.
+    for code in (23, 24, 25, 26, 34, 35, 36):
         assert re.search(
-            rf"\$?exitCode\s*=\s*{code}\b|\bexit\s+{code}\b|\bCode\s+{code}\b", scripts
+            rf"\$?exitCode\s*=\s*{code}\b|\bexit\s+{code}\b|"
+            rf"\bCode\s+{code}\b|\$code\s*=\s*{code}\b",
+            scripts,
         ), (
             f"exit code {code} is documented but no script returns it"
         )
