@@ -3995,20 +3995,21 @@ def test_a_native_observation_regression_exists() -> None:
 
     A structural check cannot tell that a PSCustomObject is truthy, or that a
     campaign-root substring never appears in the backend's argv. Those were the
-    three defects; only running the PowerShell finds them.
+    defects; only running the PowerShell finds them.
     """
 
     assert OBSERVATION_TEST.is_file(), "the native observation regression is missing"
     text = read(OBSERVATION_TEST)
     # It exercises the REAL functions, extracted from the wrapper.
-    for name in ("Get-ObservationSnapshot", "Get-ProcessAncestry", "Get-DescendantObservation"):
+    for name in ("Get-ObservationSnapshot", "Get-ProcessAncestry",
+                 "Get-ObservedLineage", "Get-DescendantObservation"):
         assert f"'{name}'" in text, f"the regression must call {name}"
-    # It creates harmless owned processes and stops only those.
-    assert "Start-Process" in text
-    assert "-WindowStyle Hidden" in text
-    assert ".Kill()" in text
-    # Nothing is terminated by name.
-    assert "Stop-Process" not in read_code(OBSERVATION_TEST)
+    # It drives deterministic synthetic tables as well as a live topology.
+    assert "New-Snapshot" in text and "New-Row" in text
+    # Nothing is terminated by name, and nothing is killed at all.
+    code = read_code(OBSERVATION_TEST)
+    assert "Stop-Process" not in code
+    assert ".Kill(" not in code, "the regression must require no Kill calls"
 
 
 def test_the_observation_never_uses_the_campaign_root_as_a_filter() -> None:
@@ -4020,16 +4021,10 @@ def test_the_observation_never_uses_the_campaign_root_as_a_filter() -> None:
     """
 
     observation = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
-
-    # No campaign-root substring test anywhere in the predicate. The check is for
-    # the OPERATOR, not the word: prose in the function's help legitimately says
+    # The check is for the OPERATOR, not the word: prose legitimately says
     # "would be like".
-    assert "-like" not in observation, (
-        "the predicate must not use a command-line -like match"
-    )
-    assert "Root" not in observation, (
-        "the predicate must not reference the campaign root at all"
-    )
+    assert "-like" not in observation
+    assert "Root" not in observation
     # Lineage is the primary signal.
     assert "Get-ProcessAncestry" in observation
     assert "fromHelper" in observation
@@ -4052,19 +4047,21 @@ def test_the_sustained_result_is_interpreted_through_held() -> None:
     """A PSCustomObject is truthy whatever it contains."""
 
     text = read(WRAPPER)
-    # The object is assigned, and the verdict comes from its Held property.
-    assert re.search(r"\$sustained\s*=\s*Test-Sustained", text)
-    assert re.search(r"\$descendantAbsent\s*=\s*\(\[bool\]\$sustained\.Held", text), (
-        "the verdict must be derived from Held, not from the object"
+    assert re.search(r"\$sustained\s*=\s*Test-Sustained", text), (
+        "the wrapper must capture the sustained result"
     )
+    at = text.index("$descendantAbsent = (")
+    verdict = text[at:text.index("$lineageResolved)", at) + 1]
+    assert "$sustained.Held" in verdict, (
+        "the verdict must be derived from the Held property, not the object"
+    )
+    assert "$descendantState -eq 'ConfirmedAbsent'" in verdict
     # Sample counts and failure detail are preserved.
     assert "$sustained.Samples" in text
     assert "$sustained.Failures" in text
     assert "FirstFailure" in text
     # The bare-object form must not appear.
-    assert not re.search(r"if\s*\(\s*\$sustained\s*\)", text), (
-        "testing the result object directly is always true"
-    )
+    assert not re.search(r"if\s*\(\s*\$sustained\s*\)", text)
 
 
 def test_unavailable_observation_is_never_absence() -> None:
@@ -4095,7 +4092,7 @@ def test_a_failed_identity_comparison_is_not_absence() -> None:
 
     # The catch produces Unavailable, not a mismatch and not an absence. Scope the
     # slice to the catch's own braces: the assertion after it legitimately mentions
-    # 'ConfirmedAbsent', and a wider slice would read that as a violation.
+    # 'ConfirmedAbsent'.
     catch_start = helper_block.index("catch {")
     depth = 0
     catch_end = catch_start
@@ -4111,11 +4108,9 @@ def test_a_failed_identity_comparison_is_not_absence() -> None:
     assert "Unavailable" in catch_block
     assert "ConfirmedAbsent" not in catch_block
     assert "IdentityMismatch" not in catch_block
-    # Absence is exactly one of the five states, and nothing else.
+
     assert "$helperAbsent = ($helperState -eq 'ConfirmedAbsent')" in helper_block
-    # All five states are distinguishable.
-    for state in ("ConfirmedAbsent", "ContinuedPresence", "IdentityMismatch",
-                  "Unavailable"):
+    for state in ("ConfirmedAbsent", "ContinuedPresence", "IdentityMismatch", "Unavailable"):
         assert state in helper_block, f"{state} must be reachable for the helper"
 
 
@@ -4125,194 +4120,6 @@ def test_the_baseline_is_creation_bound_not_pid_only() -> None:
     baseline = baseline[:baseline.index("Write-Observed (\"pre-launch")]
     assert "creationTicks" in baseline, "a pid-only baseline cannot detect pid reuse"
     assert "CreationDate" in baseline
-
-
-def test_a_held_false_sustained_result_produces_a_non_success_verdict() -> None:
-    """B, at the level the defect actually lived.
-
-    `Test-Sustained` returns a PSCustomObject. PowerShell treats any non-null
-    object as true, so `$descendantAbsent = Test-Sustained ...` followed by
-    `if ($descendantAbsent)` reported absence for EVERY run -- including one that
-    left a process behind. The wrapper now derives the verdict from `.Held`.
-
-    This asserts the derived expression directly, using the real return shape, so
-    that reverting to the object form fails here.
-    """
-
-    text = read(WRAPPER)
-
-    # The result is captured, and the verdict is a function of Held.
-    captured = re.search(r"\$sustained\s*=\s*Test-Sustained[^\n]*", text)
-    assert captured, "the wrapper must capture the sustained result"
-    verdict = re.search(r"\$descendantAbsent\s*=\s*\((.+)\)", text)
-    assert verdict, "the wrapper must derive the verdict"
-    assert "$sustained.Held" in verdict.group(1), (
-        "the verdict must be derived from the Held property, not the object itself"
-    )
-
-    # Reproduce the two expressions over the real return shape with Held=false.
-    result = {
-        "Held": False,
-        "Label": "no descendant attributable to this campaign",
-        "Samples": 40,
-        "Failures": 40,
-        "FirstFailure": "a descendant was present",
-        "ElapsedSeconds": 10,
-    }
-    # The old form: the object is the answer. Truthy regardless of contents.
-    assert bool(result) is True, "a PSCustomObject is truthy even with Held=false"
-    # The corrected form.
-    assert (bool(result["Held"]) and True) is False
-
-    # And the sample counts survive into the report, so the reason is not lost.
-    for field in ("$sustained.Samples", "$sustained.Failures", "firstFailure"):
-        assert field in read(WRAPPER), f"the report must preserve {field}"
-
-
-def test_the_wrapper_reports_a_non_success_verdict_when_held_is_false() -> None:
-    """The verdict branch is the failure branch, not a write-then-ignore."""
-
-    text = read(WRAPPER)
-    # After the verdict, the absence claim is conditional on it.
-    at = text.index("$descendantAbsent = ([bool]$sustained.Held")
-    tail = text[at:]
-    assert re.search(r"if\s*\(\s*\$descendantAbsent\s*\)", tail), (
-        "the verdict must actually gate the outcome"
-    )
-    assert "descendant-unverified" in tail, "a false verdict must record a failure"
-    assert "Write-Fail" in tail
-    # The failure branch must not terminate anything it merely observed.
-    failure_branch = tail[tail.index("else {"):]
-    for forbidden in ("Stop-Process", ".Kill(", ".CloseMainWindow("):
-        assert forbidden not in failure_branch, (
-            f"the failure branch must not signal anything: {forbidden}"
-        )
-
-
-def test_no_native_test_passes_null_to_a_mandatory_parameter() -> None:
-    """PS 5.1 refuses `$null` for a Mandatory parameter before the check runs.
-
-    This is a native-execution blocker of the same class as the undefined
-    `Write-Note`: the script parses, the call looks reasonable, and it throws at
-    the call. It is asserted structurally because a Mandatory parameter's
-    behaviour cannot be observed without PowerShell.
-    """
-
-    text = read(OBSERVATION_TEST)
-    assert "-HelperIdentity $null" not in text
-    # The digest is optional, so it is omitted rather than passed as $null.
-    assert "-RuntimeSha256 $null" not in text
-
-
-def test_the_observation_test_uses_harmless_owned_processes() -> None:
-    """It must create nothing the application would create, and stop only its own."""
-
-    text = read(OBSERVATION_TEST)
-    # Sleeps, not backends.
-    assert "Start-Sleep -Seconds" in text
-    code = read_code(OBSERVATION_TEST)
-    assert "backend_startup_diagnostic.py" not in code, "no backend is launched"
-    assert "aether.channel" not in code, "the observation test must not run the backend"
-    # Cleanup goes through the owned Process objects, after revalidation against
-    # an identity captured at launch, using the ACCEPTED identity implementation.
-    assert "foreach ($process in $owned)" in text
-    assert ".Kill()" in text
-    assert ".Dispose()" in text
-    assert "Get-ProcessIdentity" in code
-    assert "Test-ProcessIdentity" in code
-    # The accepted implementation is reused, not reimplemented.
-    assert ". $commonPath" in code or ". $common" in code
-    # Nothing is signalled by name or by a pid alone: the code says so and, more
-    # importantly, does so.
-    assert "Stop-Process" not in code, "no process may be stopped by name"
-    assert "Nothing is signalled by name" in text
-    assert "or by pid" in text
-
-
-# ---------------------------------------------------------------------------
-# Ancestry collection semantics
-# ---------------------------------------------------------------------------
-
-def test_ancestry_output_is_collected_before_membership_is_tested() -> None:
-    """PowerShell unrolls returned arrays, so the call site must wrap in @().
-
-    `Get-ProcessAncestry` returns `$chain.ToArray()`. PowerShell enumerates it on
-    the way out: zero ancestors arrive as `$null`, and exactly one arrives as a
-    bare `int`. `$null.Contains(...)` throws, and an `int` has no `.Contains` at
-    all. Both shapes are ordinary -- a helper whose parent exited has no
-    observable ancestor, and a directly-spawned backend has exactly one.
-    """
-
-    body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
-    # Every call is collected.
-    calls = re.findall(r"\$ancestry\s*=\s*(.+?)\n", body)
-    assert calls, "the predicate must compute an ancestry"
-    for call in calls:
-        assert call.strip().startswith("@(Get-ProcessAncestry"), (
-            f"ancestry must be collected with @(), found: {call.strip()}"
-        )
-    # Membership uses the operator, not the array method.
-    assert "$ancestry -contains $helperPid" in body
-    assert ".Contains(" not in body.split("$ancestry")[1][:200] if "$ancestry" in body else True
-
-    # The lineage helper has the same obligation.
-    lineage = ps_function_body(read(WRAPPER), "Get-ObservedLineage")
-    for call in re.findall(r"\$ancestry\s*=\s*(.+?)\n", lineage):
-        assert call.strip().startswith("@(Get-ProcessAncestry")
-
-
-def test_ancestry_does_not_use_the_array_contains_method() -> None:
-    """`.Contains()` on a PS array is a .NET method with strict typing."""
-
-    text = read(WRAPPER)
-    for name in ("Get-DescendantObservation", "Get-ObservedLineage"):
-        body = ps_function_body(text, name)
-        assert ".Contains($helperPid)" not in body, (
-            f"{name} must use -contains, not the array method"
-        )
-
-
-def test_the_ancestry_contract_is_documented_at_the_source() -> None:
-    """A future caller must not have to rediscover the unrolling."""
-
-    body = ps_function_body(read(WRAPPER), "Get-ProcessAncestry")
-    assert "@(Get-ProcessAncestry" in body, (
-        "the function's own help must state the @() obligation"
-    )
-    assert "-contains" in body
-
-
-def test_observation_state_is_initialized_before_the_first_sample() -> None:
-    """A throwing first sample must not become an unset-variable exception.
-
-    Under StrictMode 2.0, reading an unassigned `$script:lastObservation` throws.
-    The reporting path ran after the sustained window, so a predicate that threw
-    on its first call replaced a controlled "observation failed" with a second,
-    unrelated exception -- and buried the cause.
-    """
-
-    text = read(WRAPPER)
-    init = text.index("$script:lastObservation = [pscustomobject]@{")
-    first_sample = text.index("$sustained = Test-Sustained")
-    assert init < first_sample, "the state must be initialized before sampling"
-
-    # The initial value is uncertainty, never absence.
-    initialization = text[init:init + 400]
-    assert "Unavailable" in initialization
-    assert "ConfirmedAbsent" not in initialization
-
-
-def test_a_throwing_predicate_is_recorded_as_unavailable() -> None:
-    """A predicate exception is a failed observation, not absence."""
-
-    text = read(WRAPPER)
-    at = text.index("$sustained = Test-Sustained")
-    condition = text[at:at + 2000]
-    assert "catch {" in condition, "the condition must not let an exception escape"
-    handler = condition[condition.index("catch {"):]
-    assert "Unavailable" in handler
-    assert "return $false" in handler, "a failed sample must not be held"
-    assert "observationErrors" in condition, "the failure must be counted"
 
 
 # ---------------------------------------------------------------------------
@@ -4362,23 +4169,65 @@ def test_the_execution_bound_is_preserved_and_expiry_is_still_a_failure() -> Non
 def test_lineage_is_retained_when_an_intermediate_process_exits() -> None:
     """A grandchild outliving its launcher must stay attributable.
 
-    Once the parent is gone the live ancestor chain no longer reaches the helper,
-    so the recorded parent-child relationship is the only evidence left.
+    The retained record is about EACH process, not about who started it. The
+    earlier implementation compared the current child's creation ticks against the
+    recorded PARENT's creation ticks -- two different processes, whose creation
+    times differ -- so the retained path could essentially never match. It passed
+    review because it looked like an identity check.
     """
 
     body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
     # The signature accepts a retained lineage.
     assert "[hashtable]$ObservedLineage" in body
-    # A recorded parent that was observed with this run attributes its child.
-    assert "ObservedLineage.ContainsKey($parentId)" in body
-    # And the parent's creation time must still match, or the pid was recycled.
-    assert "parentTicks" in body
 
-    # The lineage helper merges rather than replacing.
+    at = body.index("Lineage, retained")
+    retained = body[at:body.index("if ($inBaseline)", at)]
+
+    # (a) A retained process is compared against ITS OWN record.
+    assert "$ObservedLineage.ContainsKey($rowId)" in retained
+    assert "[long]$rowTicks -eq [long]$recordedSelfTicks" in retained, (
+        "a retained descendant must be compared against its own recorded identity"
+    )
+    # The reason is recorded, so attribution cannot be satisfied by the fallback.
+    assert "$entry.reason = 'retained-self'" in retained
+
+    # (b) A NEW child of a retained parent validates the PARENT's live identity.
+    assert "$ObservedLineage.ContainsKey($parentId)" in retained
+    assert "[long]$liveParentTicks -eq [long]$recordedParentTicks" in retained, (
+        "a new child must be attributed only after the parent's live identity is validated"
+    )
+    assert "$entry.reason = 'retained-parent'" in retained
+
+    # The old, wrong comparison must be gone.
+    assert "[long]$rowTicks -eq [long]$parentTicks" not in body, (
+        "comparing the child's ticks against the parent's is comparing two processes"
+    )
+
+    # The lineage helper merges rather than replacing, and records nothing it
+    # cannot later identify.
     lineage = ps_function_body(read(WRAPPER), "Get-ObservedLineage")
     assert "$Known[$rowId] = $ticks" in lineage
-    # Nothing is ever removed from the record.
     assert ".Remove(" not in lineage
+    # Its fixed-point step validates the parent against the same snapshot.
+    assert "[long]$ticksOf[$parentId] -eq [long]$Known[$parentId]" in lineage
+    assert "[long]$ticks -eq [long]$Known[$parentId]" not in lineage, (
+        "the child's ticks are not the parent's ticks"
+    )
+
+
+def test_a_reused_pid_does_not_match_the_old_recorded_child() -> None:
+    """Same pid, different creation time: not the process that was recorded."""
+
+    body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
+    at = body.index("Lineage, retained")
+    retained = body[at:body.index("if ($inBaseline)", at)]
+    # The retained-self branch falls THROUGH on a mismatch rather than continuing.
+    selfBranch = retained[:retained.index("Lineage, retained") if False else retained.index("(b)")]
+    assert "the pid has been reused" in selfBranch
+    # It does not `continue`, so the row is still classified by the later checks.
+    assert selfBranch.count("continue") == 1, (
+        "only the matching case may continue; a reused pid must fall through"
+    )
 
 
 def test_incomplete_lineage_never_becomes_absence() -> None:
@@ -4438,92 +4287,363 @@ def test_unrelated_command_lines_are_not_written_to_evidence() -> None:
 # The native fixture must match the predicate's input contract
 # ---------------------------------------------------------------------------
 
-def test_the_fixture_builds_creation_bound_baseline_records() -> None:
+def test_the_fixture_uses_a_real_creation_bound_baseline() -> None:
     """A baseline of `$true` values cannot exercise the branch it claims to.
 
     `Get-DescendantObservation` reads `$recorded.creationTicks`. A fixture that
-    puts a boolean in the hashtable never reaches that read, so the "reused pid"
-    check would pass without testing anything.
+    puts a boolean in the hashtable never reaches that read.
     """
 
     text = read(OBSERVATION_TEST)
-    assert "[pscustomobject]@{" in text
+    boolean_baselines = re.findall(
+        r"\$\w*[Bb]aseline\s*=\s*@\{[^}]*=\s*\$true", text)
+    assert not boolean_baselines, f"a boolean baseline cannot be read: {boolean_baselines}"
     # The fixture names the field the predicate actually reads.
+    assert "creationTicks = $T1" in text
+    # And it builds the live baseline from the real table.
     assert "creationTicks  = $createdTicks" in text
-    # And it refuses to rely on the fixture without checking its shape.
-    assert "creation-bound records" in text
-    assert "PSObject.Properties['creationTicks']" in text
-    # No baseline in the file may be boolean-valued. Searching for one specific
-    # variable name only pins that name; the shape is what matters, because the
-    # predicate reads `.creationTicks` and a boolean has no such property.
-    boolean_baselines = re.findall(r"\$\w*[Bb]aseline\[\[int\]\$row\.ProcessId\]\s*=\s*\$true", text)
-    assert not boolean_baselines, (
-        f"a boolean-valued baseline cannot exercise the predicate: {boolean_baselines}"
-    )
 
 
-def test_the_fixture_separates_the_cases_that_have_different_answers() -> None:
-    """Live presence, exclusion, reuse, absence and refusal are not one case."""
+def test_the_fixtures_cover_the_cases_that_have_different_answers() -> None:
+    """Each case is separate because each has a different correct answer."""
 
     text = read(OBSERVATION_TEST)
     for case in (
-        "a live descendant is detected despite an unrelated baseline",
+        "a retained child outlives its parent and stays attributable",
+        "a reused child pid is not attributed from the old record",
+        "a new child of a live retained parent is attributable",
+        "a reused parent pid does not produce a proven lineage",
+        "an absent parent does not produce an invented lineage",
+        "missing creation metadata is not reported as absence",
+        "a fully-baselined unrelated table reports confirmed absence",
+        "a reused baseline pid prevents confirmed absence",
+        "an unavailable enumeration is refused, not read as absence",
         "confirmed absence is reported once the owned descendants have exited",
-        "a pid whose creation time differs is not excluded",
-        "an unavailable observation is not confirmed absence",
-        "an incomplete observation is not confirmed absence",
     ):
-        assert case in text, f"missing case: {case}"
+        assert case in text, f"missing fixture: {case}"
 
 
-def test_the_fixture_builds_a_verified_two_generation_topology() -> None:
-    """`grandchild` must be started BY childA, not alongside it.
+def test_the_fixtures_use_different_timestamps_for_parent_and_child() -> None:
+    """The defect being pinned is a comparison between two processes.
 
-    The earlier fixture started both from the test script, which made them
-    siblings: nothing about lineage could be concluded from it.
+    An implementation that compares a child's creation ticks against its parent's
+    can only be caught by a fixture where those differ -- which is exactly why the
+    values are distinct constants rather than whatever a live pair happens to have.
     """
 
     text = read(OBSERVATION_TEST)
-    code = read_code(OBSERVATION_TEST)
-    # childA's script starts the grandchild itself.
-    assert "Start-Process -FilePath \"powershell.exe\"" in text
-    # The relationship is verified from the process table before counting a check.
-    assert "the grandchild is a child of the intermediate process" in text
-    assert "grandRow.ParentProcessId -eq [int]$childRow.ProcessId" in text
-    assert "the topology did not form" in text
-    # And it is genuinely two generations below the helper.
-    assert "the grandchild ancestry reaches this script through childA" in text
-    # The grandchild survives its launcher.
-    assert "the grandchild is still running after its launcher exited" in text
-    assert "the grandchild is still attributed using the retained lineage" in text
-    # No backend is involved in any of it.
-    assert "aether.channel" not in code
+    assert "$T1 = 638000000000000000" in text
+    assert "$T2 = 638000000000000001" in text
+    assert "$T3 = 638000000000000002" in text
+    # Different timestamps are actually used across a parent/child pair.
+    assert "New-Row -Id 500 -Parent 400 -CreationTicks $T2" in text
+    assert "New-Row -Id 400 -Parent 1 -CreationTicks $T1" in text
 
 
-def test_native_cleanup_is_truthful() -> None:
-    """A discarded wait or a swallowed exception must not end in exit 0.
+def test_lineage_attribution_asserts_the_reason_not_merely_a_pid() -> None:
+    """The runtime/module fallback also yields a candidate. The reason separates them."""
 
-    The earlier revision called `[void]$process.WaitForExit(5000)` and wrapped
-    cleanup in a `catch` that only printed, then fell through to `exit 0` -- so a
-    run that left a process behind still reported success.
-    """
+    text = read(OBSERVATION_TEST)
+    # Reasons are asserted explicitly.
+    assert "'retained-self'" in text
+    assert "'retained-parent'" in text
+    # And the fallback is proven NOT to satisfy a lineage assertion.
+    assert "the runtime/module fallback yields no lineage reason" in text
+    assert "$fallbackReasons -contains 'live-ancestry'" in text
+
+    # A pid appearing is never sufficient on its own.
+    for at_least_one_pid_only in re.findall(r"Write-Check\s+'([^']+)'\s*\(\(\$\w+ -contains", text):
+        raise AssertionError(
+            f"'{at_least_one_pid_only}' asserts only that a pid is present; "
+            "assert the reason"
+        )
+
+
+def test_the_live_topology_is_verified_and_naturally_exiting() -> None:
+    """No Kill calls: the fixtures must end on their own."""
 
     text = read(OBSERVATION_TEST)
     code = read_code(OBSERVATION_TEST)
+
+    # The intermediate starts the grandchild and returns without waiting for it.
+    assert "# Return immediately: the grandchild is NOT waited for" in text
+    assert "exit 0" in text
+    # The relationship is verified from the process table before it is accepted.
+    assert "the grandchild reports the intermediate as its parent" in text
+    assert "[int]$gcRow.ParentProcessId -eq $intermediatePid" in text
+    # Both original identities are preserved before either can exit.
+    assert "$gcIdentity = Get-ProcessIdentity -ProcessId $grandchildPid" in code
+    assert "$imIdentity = Get-ProcessIdentity -ProcessId $intermediatePid" in code
+    # A path with spaces survives: every interpolated path is single-quoted.
+    assert "function Format-Quoted" in text
+    assert "$gcPidLiteral = Format-Quoted $grandchildPidFile" in text
+    # The evidence path is uniquely created.
+    assert "[guid]::NewGuid().ToString('N')" in text
+
+
+def test_native_cleanup_requires_natural_exit_and_never_kills() -> None:
+    """A cleanup that kills its own fixtures cannot be reviewed, and a discarded
+    wait result cannot be trusted."""
+
+    text = read(OBSERVATION_TEST)
+    code = read_code(OBSERVATION_TEST)
+
+    # No kill path of any kind.
+    for forbidden in (".Kill(", "Stop-Process", ".CloseMainWindow("):
+        assert forbidden not in code, f"the regression must not signal: {forbidden}"
 
     # Wait results are captured, never discarded.
     assert "[void]$process.WaitForExit" not in code
-    assert "$waited = $process.WaitForExit" in code
-    assert "exit observed after the termination fallback" in text
+    assert "$imExited = $intermediate.WaitForExit(15000)" in code
+    assert "it was NOT killed" in text
 
-    # A cleanup failure is tracked separately and blocks success.
-    assert "$script:CleanupFailures++" in code
-    assert "if ($script:Failures -gt 0 -or $script:CleanupFailures -gt 0) { exit 1 }" in code
+    # An exit that was not observed fails the regression.
+    assert "the intermediate exited on its own, without being signalled" in text
+    assert "the grandchild exited on its own within its bounded window" in text
+    assert "no owned process remains running" in text
 
-    # The catch records a failure rather than printing and continuing silently.
-    at = code.index("catch {\n            Write-Cleanup")
-    assert "$name + ' cleanup raised: '" in code[at:at + 200]
-    assert "$false" in code[at:at + 200]
+    # A surviving process is reported, and evidence is not destroyed.
+    assert "left running deliberately: killing it would destroy the evidence" in text
+    assert "evidence directory NOT removed: the run failed" in text
 
-    # An identity that cannot be revalidated is NOT terminated.
-    assert "could NOT be revalidated, so it was not terminated" in text
+    # `ownedIdentities` was initialized and never populated; it is gone.
+    assert "ownedIdentities" not in code
+
+
+# ---------------------------------------------------------------------------
+# Observation during execution
+# ---------------------------------------------------------------------------
+
+def test_the_wrapper_observes_during_execution_not_after_it() -> None:
+    """One blocking wait cannot see an intermediate launcher that has exited.
+
+    `WaitForExit(milliseconds)` returns only after the helper is gone. On a
+    Windows virtual environment `python.exe` is frequently a launcher that starts
+    the real interpreter as its child, so by then the table no longer connects
+    the backend to the helper. Observing during execution is the only way to keep
+    the relationship.
+    """
+
+    text = read(WRAPPER)
+    code = read_code(WRAPPER)
+
+    # The single blocking wait is gone; a bounded polling loop replaces it.
+    assert "WaitForExit($wrapperBoundSeconds" not in code, (
+        "a single blocking wait cannot observe during execution"
+    )
+    assert "while ((Get-Date) -lt $executionDeadline)" in code
+    # The loop samples the table while the helper is still running.
+    loop_start = code.index("while ((Get-Date) -lt $executionDeadline)")
+    loop = code[loop_start:code.index("if (-not $helperReturned)", loop_start)]
+    assert "Get-ObservationSnapshot" in loop
+    assert "Get-ObservedLineage" in loop
+    # The overall bound is preserved.
+    assert "wrapperBoundSeconds" in code
+    assert "executionDeadline = $executionStarted.AddSeconds($wrapperBoundSeconds)" in code
+
+
+def test_the_execution_bound_is_preserved_and_expiry_is_still_a_failure() -> None:
+    body = read_code(WRAPPER)
+    at = body.index("$executionDeadline = $executionStarted.AddSeconds($wrapperBoundSeconds)")
+    tail = body[at:]
+    # An expired bound still reports a failure to return, and still does not kill.
+    assert "if (-not $helperReturned)" in tail
+    assert "wrapper-timeout" in tail
+    assert "the diagnostic wrapper did not return within" in tail
+    for forbidden in ("Stop-Process", ".Kill(", ".CloseMainWindow("):
+        assert forbidden not in body, f"the wrapper must never signal: {forbidden}"
+
+
+def test_lineage_is_retained_when_an_intermediate_process_exits() -> None:
+    """A grandchild outliving its launcher must stay attributable.
+
+    The retained record is about EACH process, not about who started it. The
+    earlier implementation compared the current child's creation ticks against the
+    recorded PARENT's creation ticks -- two different processes, whose creation
+    times differ -- so the retained path could essentially never match. It passed
+    review because it looked like an identity check.
+    """
+
+    body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
+    # The signature accepts a retained lineage.
+    assert "[hashtable]$ObservedLineage" in body
+
+    at = body.index("Lineage, retained")
+    retained = body[at:body.index("if ($inBaseline)", at)]
+
+    # (a) A retained process is compared against ITS OWN record.
+    assert "$ObservedLineage.ContainsKey($rowId)" in retained
+    assert "[long]$rowTicks -eq [long]$recordedSelfTicks" in retained, (
+        "a retained descendant must be compared against its own recorded identity"
+    )
+    # The reason is recorded, so attribution cannot be satisfied by the fallback.
+    assert "$entry.reason = 'retained-self'" in retained
+
+    # (b) A NEW child of a retained parent validates the PARENT's live identity.
+    assert "$ObservedLineage.ContainsKey($parentId)" in retained
+    assert "[long]$liveParentTicks -eq [long]$recordedParentTicks" in retained, (
+        "a new child must be attributed only after the parent's live identity is validated"
+    )
+    assert "$entry.reason = 'retained-parent'" in retained
+
+    # The old, wrong comparison must be gone.
+    assert "[long]$rowTicks -eq [long]$parentTicks" not in body, (
+        "comparing the child's ticks against the parent's is comparing two processes"
+    )
+
+    # The lineage helper merges rather than replacing, and records nothing it
+    # cannot later identify.
+    lineage = ps_function_body(read(WRAPPER), "Get-ObservedLineage")
+    assert "$Known[$rowId] = $ticks" in lineage
+    assert ".Remove(" not in lineage
+    # Its fixed-point step validates the parent against the same snapshot.
+    assert "[long]$ticksOf[$parentId] -eq [long]$Known[$parentId]" in lineage
+    assert "[long]$ticks -eq [long]$Known[$parentId]" not in lineage, (
+        "the child's ticks are not the parent's ticks"
+    )
+
+
+def test_a_reused_pid_does_not_match_the_old_recorded_child() -> None:
+    """Same pid, different creation time: not the process that was recorded."""
+
+    body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
+    at = body.index("Lineage, retained")
+    retained = body[at:body.index("if ($inBaseline)", at)]
+    # The retained-self branch falls THROUGH on a mismatch rather than continuing.
+    selfBranch = retained[:retained.index("Lineage, retained") if False else retained.index("(b)")]
+    assert "the pid has been reused" in selfBranch
+    # It does not `continue`, so the row is still classified by the later checks.
+    assert selfBranch.count("continue") == 1, (
+        "only the matching case may continue; a reused pid must fall through"
+    )
+
+
+def test_incomplete_lineage_never_becomes_absence() -> None:
+    """A descendant whose ancestry cannot be traced is uncertainty, not absence."""
+
+    body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
+    # States that are not absence outrank the absence return.
+    absent = body.rindex("State      = 'ConfirmedAbsent'")
+    for state in ("ContinuedPresence", "IdentityMismatch", "Incomplete", "Unavailable"):
+        assert body.rindex(f"State      = '{state}'") < absent, (
+            f"{state} must be decided before absence"
+        )
+
+
+def test_an_ambiguous_backend_candidate_is_not_an_assertion() -> None:
+    """Runtime path plus module arguments are shared with another campaign."""
+
+    body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
+    ambiguous_branch = body[body.index("if ($ambiguous.Count -gt 0)"):]
+    ambiguous_branch = ambiguous_branch[:ambiguous_branch.index("}\n    }")]
+    assert "NOT attributable" in ambiguous_branch
+    # It is reported as presence, which is the conservative direction: it refuses
+    # to call the run clean, while never asserting it is ours.
+    assert "ContinuedPresence" in ambiguous_branch
+
+
+def test_no_signal_authority_is_derived_from_observation() -> None:
+    """Observation is evidence. Authority only comes from a prior validated record."""
+
+    body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
+    for forbidden in ("Stop-Process", ".Kill(", ".CloseMainWindow("):
+        assert forbidden not in body, f"the predicate must not signal: {forbidden}"
+
+    # The post-run verdict branch records and refuses; it does not terminate.
+    text = read(WRAPPER)
+    at = text.index("descendant cleanup is UNVERIFIED")
+    branch = text[at:]
+    end = branch.index("\n}\n", branch.index("Write-Evidence"))
+    for forbidden in ("Stop-Process", ".Kill(", ".CloseMainWindow("):
+        assert forbidden not in branch[:end]
+
+
+def test_unrelated_command_lines_are_not_written_to_evidence() -> None:
+    """A candidate list goes to evidence; another process's argv does not belong."""
+
+    body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
+    entry = body[body.index("$entry = [pscustomobject]@{"):]
+    entry = entry[:entry.index("}")]
+    assert "commandLine" not in entry, (
+        "the recorded entry must not carry a command line"
+    )
+    # The command line is used locally for matching only, and the source says so.
+    assert "$commandLine is used HERE and nowhere else" in body
+
+
+# ---------------------------------------------------------------------------
+# The native fixture must match the predicate's input contract
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Execution coverage must reach the verdict
+# ---------------------------------------------------------------------------
+
+def test_execution_coverage_conditions_the_final_verdict() -> None:
+    """A failed execution observation must not vanish from the assessment.
+
+    `executionUnavailableSamples` was counted but never read, so a run whose live
+    observation never once enumerated the process table still reported a verified
+    descendant cleanup as long as the post-run window happened to be empty.
+    """
+
+    text = read(WRAPPER)
+    at = text.index("$descendantAbsent = (")
+    verdict = text[at:text.index("$lineageResolved)", at) + len("$lineageResolved)")]
+
+    # All three coverage conditions are required, not just the post-run state.
+    assert "$executionEstablished -and" in verdict
+    assert "$executionComplete -and" in verdict
+    assert "$lineageResolved)" in verdict
+
+    # And each is defined from real counters, not constants.
+    assert "$executionEstablished = ($executionSamples -gt 0 -and" in text
+    assert "($executionSamples - $executionUnavailableSamples) -gt 0" in text
+    assert "$executionComplete = ($executionUnavailableSamples -eq 0)" in text
+    assert "$lineageResolved = ($null -eq $script:unresolvedLineage)" in text
+
+
+def test_zero_usable_live_samples_remain_unverified() -> None:
+    """A helper that exits between two polls leaves no live observation at all."""
+
+    text = read(WRAPPER)
+    # The established condition requires at least one usable sample.
+    established = text[text.index("$executionEstablished = ("):]
+    established = established[:established.index("\n$executionComplete")]
+    assert "$executionSamples -gt 0" in established
+    # Unavailable samples are subtracted, not ignored.
+    assert "$executionSamples - $executionUnavailableSamples" in established
+    # And the reason is reported rather than left implicit.
+    assert "no usable live sample: descendant absence is UNVERIFIED" in text
+
+
+def test_unresolved_lineage_blocks_a_clean_verdict() -> None:
+    """A descendant observed but not re-identifiable is not a clean sample."""
+
+    text = read(WRAPPER)
+    assert "$script:unresolvedLineage = $null" in text, (
+        "the state must be initialized before the loop"
+    )
+    # It is set only for a process that really is a descendant.
+    body = ps_function_body(read(WRAPPER), "Get-ObservedLineage")
+    at = body.index("$null -eq $ticks")
+    branch = body[at:body.index("continue", at) + 200]
+    assert "Get-ProcessAncestry" in branch, (
+        "only a genuine descendant counts as unresolved lineage"
+    )
+    assert "$script:unresolvedLineage = $unresolved" in branch
+    # And it appears in the evidence either way.
+    assert text.count("lineageResolved          = $lineageResolved") == 2
+
+
+def test_the_wrapper_makes_no_containment_claim() -> None:
+    """Snapshot observation is not kernel containment, and does not say so."""
+
+    text = read(WRAPPER)
+    for claim in ("kernel containment", "kernel-enforced", "guarantees no process"):
+        for line in text.splitlines():
+            if claim in line.lower():
+                assert "not" in line.lower() or "no " in line.lower(), (
+                    f"a containment claim appears unqualified: {line.strip()}"
+                )

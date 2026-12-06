@@ -1073,12 +1073,32 @@ interpreter as its child. By the time such a wait returns, the launcher may have
 exited and been reaped, and the process table no longer connects the backend to
 the helper — so the descendant is unattributable precisely when it matters most.
 The wrapper therefore polls the table on a short interval *during* execution and
-merges what it sees into a retained record of pid → creation ticks. Entries are
-never removed: a grandchild that outlives its parent keeps its recorded parent
-relationship, and the parent's recorded creation time proves the pid has not been
-recycled in the meantime. The overall bound is unchanged — the loop ends at the
-same deadline the single wait used, and an expired deadline is still a failure to
-return, not a slow success.
+merges what it sees into a retained record of pid → creation ticks. The overall
+bound is unchanged — the loop ends at the same deadline the single wait used, and
+an expired deadline is still a failure to return, not a slow success.
+
+**The retained record is per process, not per relationship.** An earlier version
+compared the *current child's* creation ticks against the *recorded parent's*
+creation ticks. Those are different processes, so their creation times differ and
+the comparison could essentially never hold: the retained path was dead code that
+read like an identity check, and nothing caught it because no test had ever seen a
+parent and child whose timestamps were known to differ. There are two separate
+comparisons now, and they answer two separate questions:
+
+- *Is this row a process that was already observed?* Its own live pid and creation
+  ticks are compared against **its own** record. This is what keeps a child
+  attributable after its parent has exited — the record is about the child.
+- *Is this row a new child of a process that was already observed?* The **parent**
+  must be present in the same snapshot *and* carry the creation ticks it was
+  recorded under. A parent that has exited cannot be validated, so no lineage is
+  invented for its orphans; a parent pid that has been recycled fails the same
+  test. Reusing the child's ticks for this, which is what the previous form did,
+  proves nothing about the parent at all.
+
+Every attribution carries a `reason` (`live-ancestry`, `retained-self`,
+`retained-parent`). The weaker runtime/module fallback yields presence *without* a
+lineage reason, so a test that only looked for a candidate pid could be satisfied
+by the fallback instead of by lineage. The fixtures assert the reason.
 
 ### Two PowerShell collection semantics that look like style and are not
 
@@ -1121,6 +1141,27 @@ returns no rows, and reading that as "no processes found" turns an observation
 failure into proof of a clean cleanup. The same rule applies to the helper, where
 a failed `Test-ProcessIdentity` comparison previously produced
 `$stillMatches = $false` and therefore "the helper is gone".
+
+**The execution-side coverage is part of the verdict, not a statistic.** The
+wrapper counted samples it could not take and then decided the outcome from the
+post-run window alone, so a run whose live observation never once enumerated the
+process table — or never recorded a descendant while the helper was demonstrably
+running — still reported a verified cleanup, because the post-run window happened
+to be empty. The verdict now requires three further conditions:
+
+| Condition | Meaning |
+| --- | --- |
+| `executionEstablished` | at least one live sample actually enumerated the table |
+| `executionComplete` | no live sample failed to enumerate it |
+| `lineageResolved` | no descendant was observed that could not be re-identified |
+
+`executionEstablished` is the one that matters most: a helper that exits between
+two polls leaves *no* live observation at all, and that is missing coverage rather
+than a clean result. `lineageResolved` covers the subtler case of a descendant
+whose creation time could not be read — it may be a process this run started, and
+it cannot be re-identified later, so it is recorded as unresolved lineage and
+blocks a clean verdict rather than being skipped. All three appear in the evidence
+whichever way the verdict goes.
 
 Absence is claimed only when `ConfirmedAbsent` holds across a sustained window,
 because one empty sample is equally consistent with a process that is still
@@ -1190,44 +1231,43 @@ token, so the two cannot drift apart while both keep passing.
 
 `Test-DescendantObservation.ps1` follows the same pattern for the diagnostic's
 observation. It extracts `Get-ObservationSnapshot`, `Get-ProcessAncestry`,
-`Get-ObservedLineage` and `Get-DescendantObservation` from the wrapper and runs
-them against harmless, short-lived, naturally-exiting processes, none of whose
-command lines contains a campaign root.
+`Get-ObservedLineage` and `Get-DescendantObservation` from the wrapper and calls
+them for real. It has two halves, kept apart on purpose:
 
-Its topology is a real two-generation chain, **verified before any check is
-counted**:
+**Deterministic fixtures.** Synthetic process tables passed to the real predicate.
+These are the only checks that can pin the identity arithmetic exactly, because a
+fixture can give a parent and a child deliberately different creation ticks — no
+live pair of processes reliably will, which is why the retained-lineage defect
+survived a live test. The fixtures cover: zero, one and multiple ancestors; a
+retained child outliving its parent; that child's pid reused; a new child of a
+live retained parent; a reused parent pid; an absent parent; missing creation
+metadata; a fully-baselined unrelated table (absence); the same table with one
+reused pid (not absence); unavailable enumeration; and a runtime/module match that
+must yield presence *without* a lineage reason.
 
-    test script (helper) -> childA -> grandchild
+**A live integration case.** A real two-generation chain, used only to confirm the
+predicate behaves on a real table. The intermediate starts the grandchild, writes
+both pids to a uniquely created temporary evidence directory, and returns
+immediately — so it ends on its own while the grandchild is still running. The
+grandchild sleeps briefly and exits by itself. The relationship is verified from
+the process table before it is accepted, and both original identities are captured
+while both are alive.
 
-`grandchild` is started *by* childA and reports its own pid to a file, so the
-relationship is confirmed from the process table rather than assumed; an earlier
-fixture started both from the test script, which made them siblings and tested
-nothing about lineage. The cases are kept separate, because they have different
-correct answers:
+**No process is killed, anywhere.** There is no `Kill`, no `Stop-Process` and no
+`CloseMainWindow` in the file. A regression that force-terminates its own fixtures
+reintroduces the very signalling question the diagnostic exists to answer, and a
+cleanup that kills its evidence cannot be reviewed: the reviewer has no surviving
+process to look at. Every process here is bounded by a timeout and allowed to
+exit; a process that does not exit is a **failed check**, reported with its pid and
+left running, and the evidence directory is retained rather than deleted so the
+investigation has something to work from.
 
-- a live descendant is detected despite an *unrelated* baseline (lineage wins);
-- a pre-existing unrelated process is excluded;
-- a pid whose recorded creation time differs is a different process, so the
-  baseline does not exclude it;
-- `ConfirmedAbsent` is reported only after the owned descendants have actually
-  exited, over a quiet window;
-- `Unavailable` and `Incomplete` snapshots are refused rather than read as absence.
-
-The grandchild surviving its launcher is exercised directly: the lineage is
-recorded while both processes are present, childA is allowed to go, and the
-grandchild must still be attributed from the retained record. That is the case a
-post-run-only observation cannot see, and it is why observation moved into the
-execution loop.
-
-**Cleanup is part of the verdict, not a footnote.** The earlier revision
-discarded its `WaitForExit` results and swallowed cleanup exceptions with a
-`catch` that then let the script exit 0. Now every owned process is stopped
-through the object the script created, after revalidation against an identity
-captured at launch with the accepted `Get-ProcessIdentity` / `Test-ProcessIdentity`
-pair — no new identity algorithm, and no signal by name or by pid alone. The wait
-result is required, not discarded, and an unresolved process or an exception
-prevents a successful run: success needs every assertion to pass *and* every owned
-process to be observed exiting.
+Earlier revisions did the opposite on both counts: they called `Kill` on the
+intermediate and the grandchild, discarded the `WaitForExit` results, reacquired
+the grandchild by pid, captured a fresh identity immediately before terminating,
+and carried an `ownedIdentities` map that was initialized and never populated. None
+of that is repaired by adding more kill paths; the fixtures simply no longer need
+one.
 
 Native execution of both is reported separately and is **not** implied by the
 managed test suite. On a host where PowerShell is unavailable the native results

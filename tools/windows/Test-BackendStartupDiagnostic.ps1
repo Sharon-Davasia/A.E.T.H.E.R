@@ -499,26 +499,57 @@ function Get-DescendantObservation {
             matchesModule   = $matchesModule
             inBaseline      = $inBaseline
             pidReused       = $pidReused
+            # Why this process was attributed, or $null when it was not. Reported
+            # so a caller can require lineage SPECIFICALLY: the weaker
+            # runtime/module fallback also yields ContinuedPresence, and a test
+            # that only looked at a pid could be satisfied by that instead.
+            reason          = $null
         }
 
         if ($fromHelper) {
+            $entry.reason = 'live-ancestry'
             $lineage += $entry
             continue
         }
 
-        # 2. Lineage, remembered: a recorded parent that was observed with this
-        # run is evidence even after that parent has exited. The parent's recorded
-        # creation time must still match, or the pid has been reused and the
-        # relationship is broken.
+        # 2. Lineage, retained. Two SEPARATE comparisons; conflating them was a
+        #    real defect. An earlier version compared THIS ROW's creation ticks
+        #    against the RECORDED PARENT's creation ticks. Those are different
+        #    processes, so their creation times differ and the comparison could
+        #    essentially never hold -- the retained path was dead code that looked
+        #    plausible, and only a fixture with different timestamps shows it.
         if ($ObservedLineage.Count -gt 0) {
+            # (a) Is this row ITSELF a previously observed descendant? Compare its
+            #     own recorded identity against its own live identity. This is what
+            #     keeps a child attributable after its parent has exited: the
+            #     record is about the child, not about who started it.
+            if ($ObservedLineage.ContainsKey($rowId)) {
+                $recordedSelfTicks = $ObservedLineage[$rowId]
+                if ($null -ne $recordedSelfTicks -and $null -ne $rowTicks -and
+                    [long]$rowTicks -eq [long]$recordedSelfTicks) {
+                    $entry.reason = 'retained-self'
+                    $lineage += $entry
+                    continue
+                }
+                # Same pid, different creation time: the recorded child is gone and
+                # the pid has been reused. It is NOT the old child.
+            }
+
+            # (b) Is this row a NEW child of a retained parent? The relationship is
+            #     usable only if the parent CURRENTLY VISIBLE is the same process
+            #     that was recorded, so the parent's live identity is what gets
+            #     validated -- never the child's. A parent that has exited cannot be
+            #     validated at all, and inventing a lineage for it would be exactly
+            #     the mistake this check exists to prevent.
             $parentId = [int]$row.ParentProcessId
             if ($ObservedLineage.ContainsKey($parentId)) {
-                $parentTicks = $ObservedLineage[$parentId]
-                if ($null -ne $parentTicks -and $null -ne $rowTicks -and
-                    [long]$rowTicks -eq [long]$parentTicks) {
-                    # The parent's creation time matching proves this row IS the
-                    # process that parent started, not a later process that
-                    # inherited the pid.
+                $recordedParentTicks = $ObservedLineage[$parentId]
+                $liveParentTicks = $null
+                if ($createTicksOf.ContainsKey($parentId)) { $liveParentTicks = $createTicksOf[$parentId] }
+                if ($null -ne $recordedParentTicks -and $null -ne $liveParentTicks -and
+                    [long]$liveParentTicks -eq [long]$recordedParentTicks -and
+                    $null -ne $rowTicks) {
+                    $entry.reason = 'retained-parent'
                     $lineage += $entry
                     continue
                 }
@@ -643,7 +674,21 @@ function Get-ObservedLineage {
             if ($Known.ContainsKey($rowId)) { continue }
 
             $ticks = $ticksOf[$rowId]
-            if ($null -eq $ticks) { continue }
+            if ($null -eq $ticks) {
+                # This process may be a descendant, but without its creation time
+                # it cannot be re-identified later. Skipping it silently would let
+                # an unidentifiable descendant pass as "nothing observed".
+                if (@(Get-ProcessAncestry -ProcessId $rowId -ParentOf $parentOf) -contains $HelperProcessId) {
+                    $unresolved = [pscustomobject]@{
+                        processId = $rowId
+                        reason    = 'a descendant was observed but its creation time is unreadable'
+                    }
+                    if ($null -eq $script:unresolvedLineage) {
+                        $script:unresolvedLineage = $unresolved
+                    }
+                }
+                continue
+            }
 
             $isDescendant = $false
             $ancestry = @(Get-ProcessAncestry -ProcessId $rowId -ParentOf $parentOf)
@@ -651,10 +696,16 @@ function Get-ObservedLineage {
                 $isDescendant = $true
             }
             else {
+                # The parent must be a KNOWN descendant that is PRESENT IN THIS
+                # SNAPSHOT with the creation time it was recorded under. Comparing
+                # the child's ticks against the parent's -- the previous form --
+                # compares two different processes and never matched.
                 $parentId = [int]$row.ParentProcessId
                 if ($Known.ContainsKey($parentId) -and
                     $null -ne $Known[$parentId] -and
-                    [long]$ticks -eq [long]$Known[$parentId]) {
+                    $ticksOf.ContainsKey($parentId) -and
+                    $null -ne $ticksOf[$parentId] -and
+                    [long]$ticksOf[$parentId] -eq [long]$Known[$parentId]) {
                     $isDescendant = $true
                 }
             }
@@ -757,6 +808,9 @@ $executionDeadline = $executionStarted.AddSeconds($wrapperBoundSeconds)
 $observedLineage = @{}
 $executionSamples = 0
 $executionUnavailableSamples = 0
+# Set when the retained lineage contains an entry whose creation time could not be
+# read, which means a descendant may have been observed but cannot be re-identified.
+$script:unresolvedLineage = $null
 $helperReturned = $false
 
 while ((Get-Date) -lt $executionDeadline) {
@@ -1039,8 +1093,42 @@ $descendantDetail = [string]$script:lastObservation.Detail
 $descendantCandidates = @($script:lastObservation.Candidates)
 
 # The Result OBJECT is not the answer; its Held property is.
-$descendantAbsent = ([bool]$sustained.Held -and $descendantState -eq 'ConfirmedAbsent')
+# The verdict has THREE conditions, not one. The earlier form asked only "did
+# the post-run window see nothing", which silently discarded  the execution-side
+# coverage: a run whose live observation never once enumerated the process table,
+# or never recorded a single descendant while the helper was demonstrably running,
+# had no basis for calling the descendant cleanup verified -- and still reported
+# success because the post-run window happened to be empty.
+#
+#   established  -- at least one live sample actually enumerated the table
+#   complete     -- nothing attributed to this run is present now
+#   resolved     -- no lineage was left unresolved
+#
+# "Zero usable samples" is the important one: a helper that exits between two
+# polls leaves no live observation at all, and that is missing coverage rather
+# than a clean result.
+$executionEstablished = ($executionSamples -gt 0 -and
+    ($executionSamples - $executionUnavailableSamples) -gt 0)
+$executionComplete = ($executionUnavailableSamples -eq 0)
+$lineageResolved = ($null -eq $script:unresolvedLineage)
 
+$descendantAbsent = ([bool]$sustained.Held -and
+    $descendantState -eq 'ConfirmedAbsent' -and
+    $executionEstablished -and
+    $executionComplete -and
+    $lineageResolved)
+
+Write-Observed ('execution coverage: ' + $executionSamples + ' sample(s), ' +
+    $executionUnavailableSamples + ' unavailable')
+if (-not $executionEstablished) {
+    Write-Observed 'no usable live sample: descendant absence is UNVERIFIED, not established'
+}
+elseif (-not $executionComplete) {
+    Write-Observed 'some live samples could not enumerate the process table: coverage is incomplete'
+}
+if (-not $lineageResolved) {
+    Write-Observed ('the retained lineage has an unresolved entry: ' + $script:unresolvedLineage)
+}
 Write-Observed ('post-run observation: ' + $descendantState +
     ' (samples ' + $sustained.Samples + ', failures ' + $sustained.Failures + ')')
 if ($sustained.FirstFailure) { Write-Observed ('first failing sample: ' + $sustained.FirstFailure) }
@@ -1059,6 +1147,11 @@ if ($descendantAbsent) {
         observedLineage          = $observedLineage
         observedLineageCount     = $observedLineage.Count
         observationErrors        = $script:observationErrors
+        executionSamples         = $executionSamples
+        executionUnavailable     = $executionUnavailableSamples
+        executionEstablished     = $executionEstablished
+        executionComplete        = $executionComplete
+        lineageResolved          = $lineageResolved
     }
 }
 else {
@@ -1081,6 +1174,11 @@ else {
         observedLineage          = $observedLineage
         observedLineageCount     = $observedLineage.Count
         observationErrors        = $script:observationErrors
+        executionSamples         = $executionSamples
+        executionUnavailable     = $executionUnavailableSamples
+        executionEstablished     = $executionEstablished
+        executionComplete        = $executionComplete
+        lineageResolved          = $lineageResolved
         note = ('observed but not terminated: identity was not established from a prior ' +
             'capture, so no signal authority exists. Owner review required.')
     }

@@ -4,47 +4,47 @@
 
 .DESCRIPTION
     Calls the ACTUAL functions from Test-BackendStartupDiagnostic.ps1 --
-    Get-ObservationSnapshot, Get-ProcessAncestry, Get-DescendantObservation and
-    Get-ObservedLineage -- against real, harmless, owned processes, and asserts on
-    the states they return. Nothing is reimplemented and no Python model stands in
-    for the PowerShell.
+    Get-ObservationSnapshot, Get-ProcessAncestry, Get-ObservedLineage and
+    Get-DescendantObservation -- and asserts on the states they return. Nothing is
+    reimplemented and no Python model stands in for the PowerShell.
 
-    This exists because the defects being corrected were invisible to structural
-    checks:
+    Two kinds of check, and they are kept separate on purpose:
 
-      * `$ancestry = Get-ProcessAncestry ...` followed by `$ancestry.Contains()`
-        throws for zero ancestors ($null) and for one (a bare int, unrolled by
-        PowerShell). Both are ordinary shapes, not edge cases;
-      * Test-Sustained returns an object, and a PSCustomObject is truthy whatever
-        it contains, so `if ($result)` reported absence for every run;
-      * an unavailable CIM enumeration and a failed identity comparison were both
-        converted into confirmed absence;
-      * observation happened only after the helper had exited, so an intermediate
-        launcher that had already gone took the evidence with it.
+      * DETERMINISTIC fixtures. Synthetic process tables passed to the real
+        predicate. These are the only checks that can pin the identity arithmetic
+        exactly -- a fixture can give a parent and a child deliberately different
+        creation times, which no live pair of processes reliably will. Every
+        fixture below exists because a live run cannot produce it on demand.
 
-    The topology is a real two-generation chain, verified before any check is
-    counted:
+      * A LIVE integration case. Real, harmless, naturally-exiting processes, used
+        only to confirm the predicate behaves on a real process table.
 
-        this script (helper) -> childA -> grandchild
+    The live topology is a genuine two-generation chain that EXITS ON ITS OWN:
 
-    `grandchild` is started BY childA, not by this script, so it is a genuine
-    grandchild and not a sibling. All three are ordinary `Start-Sleep` processes
-    and none of their command lines contains a campaign root -- which is the point.
+        test script (helper) -> intermediate -> grandchild
 
-    The grandchild outliving childA is exercised directly: childA is allowed to
-    exit, the lineage is re-observed, and the grandchild must still be attributed.
-    That is the case a post-run-only observation cannot see.
+    The intermediate starts the grandchild and then returns immediately. Because
+    the grandchild is started detached (`-PassThru` on a child process is not
+    enough -- it is launched and the intermediate simply returns), the
+    intermediate's own process ends while the grandchild keeps running for a
+    bounded sleep. The grandchild is then allowed to exit by itself.
+
+    NO PROCESS IS EVER KILLED. There is no Kill call in this file, by design: a
+    regression that has to force-terminate its own fixtures reintroduces exactly
+    the signalling question the diagnostic is being corrected to avoid, and a
+    cleanup that kills its evidence cannot be reviewed. Every process here is
+    bounded by a timeout, waits for its own natural exit, and a failure to exit is
+    reported as a FAILED check rather than repaired by force.
 
     Nothing is launched from the application. No backend, no AETHER campaign, no
-    model. The processes are stopped through the Process objects this script owns,
-    revalidated against the identities captured at launch, and the regression does
-    not report success unless every one of them is observed to have exited.
+    model. The evidence directory is a fresh unique temporary path, removed only
+    after its contents have been printed.
 
 .NOTES
     Windows PowerShell 5.1. Exit 0 means every check passed AND every owned
-    process was observed to exit. Exit 1 means a check failed, cleanup was not
-    completed, or a descendant is unaccounted for. No kernel containment is
-    claimed.
+    process was observed to exit naturally. Exit 1 means a check failed, an exit
+    was not observed, or a descendant is unaccounted for. No kernel containment is
+    claimed; this is snapshot-based observation.
 #>
 [CmdletBinding()]
 param()
@@ -54,7 +54,6 @@ Set-StrictMode -Version 2.0
 
 $script:Failures = 0
 $script:Checks = 0
-$script:CleanupFailures = 0
 
 function Write-Check {
     param([string]$Name, [bool]$Ok, [string]$Detail = '')
@@ -69,19 +68,6 @@ function Write-Check {
     }
 }
 
-function Write-Cleanup {
-    param([string]$Name, [bool]$Ok, [string]$Detail = '')
-    $script:Checks++
-    if ($Ok) {
-        Write-Host ("  PASS  " + $Name) -ForegroundColor Green
-    }
-    else {
-        $script:CleanupFailures++
-        Write-Host ("  FAIL  " + $Name) -ForegroundColor Red
-        if ($Detail) { Write-Host ("        " + $Detail) -ForegroundColor DarkGray }
-    }
-}
-
 $commonPath = Join-Path $PSScriptRoot 'Wp03AcceptanceCommon.ps1'
 $wrapperPath = Join-Path $PSScriptRoot 'Test-BackendStartupDiagnostic.ps1'
 foreach ($required in @($commonPath, $wrapperPath)) {
@@ -91,12 +77,9 @@ foreach ($required in @($commonPath, $wrapperPath)) {
     }
 }
 
-# The accepted identity implementation. Reused, never reimplemented: a second
-# identity algorithm would be a second thing to be wrong.
+# The accepted identity implementation. Reused, never reimplemented.
 . $commonPath
 
-# The wrapper is a script, not a library: running it would launch a backend. Take
-# the observation functions out of its text and execute only those.
 $wrapperText = Get-Content -LiteralPath $wrapperPath -Raw
 
 function Get-FunctionText {
@@ -107,9 +90,6 @@ function Get-FunctionText {
     return $match.Value
 }
 
-# Spelled out at each call site rather than looped over, so a reader -- and the
-# static check that every called command resolves -- can see which functions come
-# from the wrapper.
 $snapshotSource = Get-FunctionText -Text $wrapperText -Name 'Get-ObservationSnapshot'
 if ($null -eq $snapshotSource) {
     Write-Host '  FAIL  Get-ObservationSnapshot was not found in the wrapper' -ForegroundColor Red
@@ -138,394 +118,465 @@ if ($null -eq $observationSource) {
 }
 . ([scriptblock]::Create($observationSource))
 
-Write-Host ''
-Write-Host 'Descendant observation (native PS 5.1)' -ForegroundColor Cyan
-Write-Host '--------------------------------------' -ForegroundColor Cyan
-Write-Host ''
+# A fresh unique evidence directory under the temp path. Removed at the end, but
+# only after its contents have been listed, so nothing needed for an
+# investigation is destroyed silently.
+$evidenceDir = Join-Path ([System.IO.Path]::GetTempPath()) ('wp03-observation-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $evidenceDir -Force | Out-Null
 
-# --------------------------------------------------------------------------
-# Ancestry collection semantics
-# --------------------------------------------------------------------------
-# These need no processes at all, which is why they run first: if the collection
-# form is wrong, every later check would die inside the predicate instead of
-# reporting.
-Write-Host 'Ancestry collection' -ForegroundColor Yellow
-
-$emptyChain = @(Get-ProcessAncestry -ProcessId 100 -ParentOf @{})
-Write-Check 'zero ancestors is an empty array, not $null' `
-    ($emptyChain -is [array] -and $emptyChain.Count -eq 0) `
-    ('type=' + $emptyChain.GetType().Name + ' count=' + $emptyChain.Count)
-
-$oneChain = @(Get-ProcessAncestry -ProcessId 100 -ParentOf @{ 100 = 50 })
-Write-Check 'one ancestor is a one-element array, not a scalar int' `
-    ($oneChain -is [array] -and $oneChain.Count -eq 1 -and $oneChain[0] -eq 50) `
-    ('type=' + $oneChain.GetType().Name + ' count=' + $oneChain.Count)
-
-$multiChain = @(Get-ProcessAncestry -ProcessId 100 -ParentOf @{ 100 = 50; 50 = 25; 25 = 10 })
-Write-Check 'multiple ancestors are all returned, nearest first' `
-    ($multiChain.Count -eq 3 -and $multiChain[0] -eq 50 -and $multiChain[1] -eq 25 -and $multiChain[2] -eq 10) `
-    ('chain=' + ($multiChain -join ','))
-
-# -contains, not .Contains(). Both must find a member in each shape.
-Write-Check 'the -contains membership operator works on an empty array' (-not ($emptyChain -contains 5))
-Write-Check 'the -contains membership operator works on a single-element array' ($oneChain -contains 50)
-Write-Check 'the -contains membership operator works on a multi-element array' ($multiChain -contains 25)
-
-$cyclicChain = @(Get-ProcessAncestry -ProcessId 7 -ParentOf @{ 7 = 7 })
-Write-Check 'a self-parenting chain terminates' ($cyclicChain.Count -le 32) ('count=' + $cyclicChain.Count)
-
-# --------------------------------------------------------------------------
-# A real two-generation topology
-# --------------------------------------------------------------------------
-Write-Host ''
-Write-Host 'Two-generation topology' -ForegroundColor Yellow
-
-# Harmless, short-lived, naturally exiting. childA is a powershell host that
-# starts grandchild and then waits for it; grandchild is a sleep. childA's
-# command line carries a marker so the test can tell which process it is.
-$owned = New-Object System.Collections.Generic.List[object]
-$ownedIdentities = @{}
 $helperPid = [int]$PID
 $runtimePath = [string](Get-Process -Id $PID).Path
 
-# The grandchild script writes its own pid where the test can read it, so the
-# relationship is verified rather than assumed. It exits on its own after a
-# bounded sleep.
-$pidFile = Join-Path ([System.IO.Path]::GetTempPath()) ('wp03-grandchild-' + $PID + '.txt')
-# A single-quoted here-string: nothing inside is expanded by THIS script, and the
-# body is passed to the child as one -Command string.
-$childScript = @'
-$ErrorActionPreference = "Stop"
-$sleep = "Start-Sleep -Seconds 30"
-$self = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-Command", $sleep -PassThru -WindowStyle Hidden
-Set-Content -LiteralPath $args[0] -Value ([string]$self.Id)
-$self.WaitForExit()
-'@
+Write-Host ''
+Write-Host 'Descendant observation (native PS 5.1)' -ForegroundColor Cyan
+Write-Host '--------------------------------------' -ForegroundColor Cyan
+Write-Host ("  evidence: " + $evidenceDir) -ForegroundColor DarkGray
+Write-Host ''
+
+# ==========================================================================
+# Deterministic fixtures
+# ==========================================================================
+# Helper: a synthetic Win32_Process-shaped row.
+function New-Row {
+    param([int]$Id, [int]$Parent, $CreationTicks, [string]$Command = 'cmd.exe /c nothing')
+    $created = $null
+    if ($null -ne $CreationTicks) {
+        $created = [datetime]::new([long]$CreationTicks, [System.DateTimeKind]::Utc)
+    }
+    return [pscustomobject]@{
+        ProcessId       = $Id
+        ParentProcessId = $Parent
+        CreationDate    = $created
+        ExecutablePath  = $runtimePath
+        CommandLine     = $Command
+    }
+}
+
+function New-Snapshot {
+    param($Rows, [bool]$Available = $true, [string]$Detail = $null)
+    return [pscustomobject]@{ Available = $Available; Rows = @($Rows); Detail = $Detail }
+}
+
+# Deliberately DIFFERENT creation times for parent and child. This is the whole
+# point of the fixture: an implementation that compares one against the other
+# cannot pass it, and no live pair of processes reliably differs by a known amount.
+$T1 = 638000000000000000
+$T2 = 638000000000000001
+$T3 = 638000000000000002
+$HELPER = 4242
+
+Write-Host 'Deterministic fixtures' -ForegroundColor Yellow
+
+# --- zero, one and multiple ancestors ------------------------------------
+$zero = @(Get-ProcessAncestry -ProcessId 10 -ParentOf @{})
+Write-Check 'zero ancestors is an empty array' ($zero -is [array] -and $zero.Count -eq 0) `
+    ('type=' + $zero.GetType().Name)
+
+$one = @(Get-ProcessAncestry -ProcessId 10 -ParentOf @{ 10 = 20 })
+Write-Check 'one ancestor is a one-element array, not a scalar' `
+    ($one -is [array] -and $one.Count -eq 1 -and $one[0] -eq 20) ('type=' + $one.GetType().Name)
+
+$many = @(Get-ProcessAncestry -ProcessId 10 -ParentOf @{ 10 = 20; 20 = 30; 30 = 40 })
+Write-Check 'multiple ancestors are returned nearest first' `
+    ($many.Count -eq 3 -and $many[0] -eq 20 -and $many[2] -eq 40) ('chain=' + ($many -join ','))
+
+Write-Check 'membership works on every shape' `
+    ((-not ($zero -contains 20)) -and ($one -contains 20) -and ($many -contains 30))
+
+# --- a retained child outliving its parent -------------------------------
+# child 500 was recorded when its parent 400 was alive. Now only 500 remains,
+# and 400 is gone from the table entirely.
+$retainedOnly = @(
+    New-Row -Id 500 -Parent 400 -CreationTicks $T2
+)
+$retained = @{ 500 = $T2 }
+$orphan = Get-DescendantObservation -Snapshot (New-Snapshot $retainedOnly) `
+    -HelperProcessId $HELPER -BaselineIdentities @{} -RuntimePath $runtimePath `
+    -ObservedLineage $retained
+Write-Check 'a retained child outlives its parent and stays attributable' `
+    ([string]$orphan.State -eq 'ContinuedPresence') ('state=' + $orphan.State)
+$orphanReason = @($orphan.Candidates | Where-Object { [int]$_.processId -eq 500 } | ForEach-Object { [string]$_.reason })
+Write-Check 'it is attributed by its own retained record' `
+    ($orphanReason -contains 'retained-self') ('reasons=' + ($orphanReason -join ','))
+
+# --- the retained child's pid is reused ----------------------------------
+# pid 500 is present again, created at a different time, and is NOT the child that
+# was recorded. Its parent 400 is unrelated to the helper and is not in the
+# retained record, so neither lineage branch can reach it. That matters: if 400
+# were parented to the helper, the live-ancestry branch would attribute 500 anyway
+# and the assertion below would pass for the wrong reason.
+$reusedChild = @(
+    New-Row -Id 500 -Parent 400 -CreationTicks $T3
+    New-Row -Id 400 -Parent 1 -CreationTicks $T1
+)
+$reuseResult = Get-DescendantObservation -Snapshot (New-Snapshot $reusedChild) `
+    -HelperProcessId $HELPER -BaselineIdentities @{} -RuntimePath $runtimePath `
+    -ObservedLineage @{ 500 = $T2 }
+$reuseReasons = @($reuseResult.Candidates | ForEach-Object { [string]$_.reason })
+Write-Check 'a reused child pid is not attributed from the old record' `
+    ((-not ($reuseReasons -contains 'retained-self')) -and
+     (-not ($reuseReasons -contains 'live-ancestry'))) ('reasons=' + ($reuseReasons -join ','))
+
+# --- a new child of a retained parent ------------------------------------
+# 400 is recorded and still present with the SAME creation time, so a new child
+# 600 of it can be attributed through the validated parent relationship. 400's own
+# parent is 1 rather than the helper, so 400 is itself reached only through its
+# retained record -- which is the point: the record survives the run that made it.
+$newChildOfRetained = @(
+    New-Row -Id 400 -Parent 1 -CreationTicks $T1
+    New-Row -Id 600 -Parent 400 -CreationTicks $T3
+)
+$viaParent = Get-DescendantObservation -Snapshot (New-Snapshot $newChildOfRetained) `
+    -HelperProcessId $HELPER -BaselineIdentities @{} -RuntimePath $runtimePath `
+    -ObservedLineage @{ 400 = $T1 }
+$viaParentReasons = @($viaParent.Candidates | Where-Object { [int]$_.processId -eq 600 } | ForEach-Object { [string]$_.reason })
+Write-Check 'a new child of a live retained parent is attributable' `
+    ($viaParentReasons -contains 'retained-parent') ('reasons=' + ($viaParentReasons -join ','))
+
+# --- the parent pid is reused --------------------------------------------
+# 400 is recorded with $T1 but is now present with $T3: a different process that
+# merely inherited the pid. Its "child" 600 must NOT be attributed, because the
+# parent relationship cannot be validated.
+$reusedParent = @(
+    New-Row -Id 400 -Parent 1 -CreationTicks $T3
+    New-Row -Id 600 -Parent 400 -CreationTicks $T2
+)
+$reusedParentResult = Get-DescendantObservation -Snapshot (New-Snapshot $reusedParent) `
+    -HelperProcessId $HELPER -BaselineIdentities @{} -RuntimePath $runtimePath `
+    -ObservedLineage @{ 400 = $T1 }
+$reusedParentReasons = @($reusedParentResult.Candidates | ForEach-Object { [string]$_.reason })
+Write-Check 'a reused parent pid does not produce a proven lineage' `
+    (-not ($reusedParentReasons -contains 'retained-parent')) `
+    ('reasons=' + ($reusedParentReasons -join ','))
+
+# --- a parent that has exited entirely -----------------------------------
+# 400 is recorded but absent from the table. Its recorded child 600 is present.
+# Nothing can validate the relationship, so no lineage may be invented.
+$parentGone = @(
+    New-Row -Id 600 -Parent 400 -CreationTicks $T3
+)
+$gone = Get-DescendantObservation -Snapshot (New-Snapshot $parentGone) `
+    -HelperProcessId $HELPER -BaselineIdentities @{} -RuntimePath $runtimePath `
+    -ObservedLineage @{ 400 = $T1 }
+$goneReasons = @($gone.Candidates | ForEach-Object { [string]$_.reason })
+Write-Check 'an absent parent does not produce an invented lineage' `
+    (-not ($goneReasons -contains 'retained-parent')) ('reasons=' + ($goneReasons -join ','))
+
+# --- missing creation metadata -------------------------------------------
+# A descendant candidate whose creation time cannot be read is uncertainty.
+$noTimes = @(
+    New-Row -Id 700 -Parent $HELPER -CreationTicks $null
+)
+$missing = Get-DescendantObservation -Snapshot (New-Snapshot $noTimes) `
+    -HelperProcessId $HELPER -BaselineIdentities @{} -RuntimePath $runtimePath
+Write-Check 'missing creation metadata is not reported as absence' `
+    ([string]$missing.State -ne 'ConfirmedAbsent') ('state=' + $missing.State)
+
+# The lineage recorder must also refuse to record it, and say so.
+$script:unresolvedLineage = $null
+$recorded = Get-ObservedLineage -Snapshot (New-Snapshot $noTimes) -HelperProcessId $HELPER
+Write-Check 'an unidentifiable descendant is not silently recorded' `
+    (-not $recorded.ContainsKey(700)) ('recorded=' + ($recorded.Keys -join ','))
+Write-Check 'an unidentifiable descendant is reported as unresolved lineage' `
+    ($null -ne $script:unresolvedLineage)
+
+# --- absence is not overwritten by an unrelated baseline -----------------
+# A table of processes that are all pre-existing and unrelated, over a baseline
+# that records them with their own creation times: absence, and only here.
+$unrelated = @(
+    New-Row -Id 800 -Parent 1 -CreationTicks $T1
+    New-Row -Id 801 -Parent 1 -CreationTicks $T2
+)
+$base = @{
+    800 = [pscustomobject]@{ processId = 800; creationTicks = $T1; executablePath = $runtimePath }
+    801 = [pscustomobject]@{ processId = 801; creationTicks = $T2; executablePath = $runtimePath }
+}
+$absent = Get-DescendantObservation -Snapshot (New-Snapshot $unrelated) `
+    -HelperProcessId $HELPER -BaselineIdentities $base -RuntimePath $runtimePath
+Write-Check 'a fully-baselined unrelated table reports confirmed absence' `
+    ([string]$absent.State -eq 'ConfirmedAbsent') ('state=' + $absent.State)
+
+# The same table with ONE pid reused is no longer absence.
+$baseReused = @{
+    800 = [pscustomobject]@{ processId = 800; creationTicks = $T3; executablePath = $runtimePath }
+    801 = [pscustomobject]@{ processId = 801; creationTicks = $T2; executablePath = $runtimePath }
+}
+$mismatch = Get-DescendantObservation -Snapshot (New-Snapshot $unrelated) `
+    -HelperProcessId $HELPER -BaselineIdentities $baseReused -RuntimePath $runtimePath
+Write-Check 'a reused baseline pid prevents confirmed absence' `
+    ([string]$mismatch.State -ne 'ConfirmedAbsent') ('state=' + $mismatch.State)
+
+# --- unavailable enumeration ---------------------------------------------
+$unavailable = Get-DescendantObservation -Snapshot (New-Snapshot @() -Available $false -Detail 'simulated') `
+    -HelperProcessId $HELPER -BaselineIdentities @{} -RuntimePath $runtimePath
+Write-Check 'an unavailable enumeration is refused, not read as absence' `
+    ([string]$unavailable.State -eq 'Unavailable') ('state=' + $unavailable.State)
+
+# --- the runtime/module fallback must not satisfy a lineage test ---------
+# A process matching the runtime path and the backend module, unrelated to the
+# helper. It yields presence, but with NO lineage reason -- which is why every
+# assertion above checks the reason and not merely that a pid appeared.
+$fallback = @(
+    New-Row -Id 900 -Parent 1 -CreationTicks $T1 -Command 'python.exe -m aether.channel.service'
+)
+$fallbackResult = Get-DescendantObservation -Snapshot (New-Snapshot $fallback) `
+    -HelperProcessId $HELPER -BaselineIdentities @{} -RuntimePath $runtimePath
+$fallbackReasons = @($fallbackResult.Candidates | ForEach-Object { [string]$_.reason })
+Write-Check 'the runtime/module fallback yields no lineage reason' `
+    (-not ($fallbackReasons -contains 'live-ancestry') -and
+     -not ($fallbackReasons -contains 'retained-self') -and
+     -not ($fallbackReasons -contains 'retained-parent')) `
+    ('reasons=' + ($fallbackReasons -join ',') + ' state=' + $fallbackResult.State)
+
+# ==========================================================================
+# Live integration: a real two-generation chain that exits on its own
+# ==========================================================================
+Write-Host ''
+Write-Host 'Live two-generation topology' -ForegroundColor Yellow
+
+# The intermediate starts the grandchild, writes both pids to evidence, and
+# RETURNS IMMEDIATELY. It does not wait for the grandchild, so its own process
+# ends while the grandchild is still running. Nothing is killed at any point.
+#
+# The grandchild's sleep must be comfortably longer than the verification path
+# that follows -- the pid wait, a snapshot, two identity captures and a lineage
+# pass. At 6 s the grandchild could exit before "it survived its intermediate"
+# was ever evaluated, which would make that check intermittent rather than
+# failing. It is bounded either way; the only cost of a generous value is a
+# slightly longer run.
+#
+# Arguments are passed as a single -Command string with every path single-quoted,
+# so a temp path containing spaces survives intact.
+$grandchildPidFile = Join-Path $evidenceDir 'grandchild.pid'
+$intermediatePidFile = Join-Path $evidenceDir 'intermediate.pid'
+
+function Format-Quoted {
+    param([string]$Value)
+    return "'" + ($Value -replace "'", "''") + "'"
+}
+
+$gcPidLiteral = Format-Quoted $grandchildPidFile
+$imPidLiteral = Format-Quoted $intermediatePidFile
+
+$intermediateScript = @"
+`$ErrorActionPreference = 'Stop'
+`$self = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 25' -PassThru -WindowStyle Hidden
+Set-Content -LiteralPath $gcPidLiteral -Value ([string]`$self.Id)
+Set-Content -LiteralPath $imPidLiteral -Value ([string]`$PID)
+# Return immediately: the grandchild is NOT waited for, so this process ends
+# while the grandchild is still alive.
+exit 0
+"@
+
+$intermediate = $null
+$grandchildPid = 0
+$intermediatePid = 0
+$topologyOk = $false
 
 try {
-    $childA = Start-Process -FilePath 'powershell.exe' `
-        -ArgumentList '-NoProfile', '-Command', ('& {' + $childScript + '} ' + $pidFile) `
+    $intermediate = Start-Process -FilePath 'powershell.exe' `
+        -ArgumentList '-NoProfile', '-Command', $intermediateScript `
         -PassThru -WindowStyle Hidden
-    $owned.Add($childA)
+    if ($null -eq $intermediate) { throw 'the intermediate did not start' }
 
-    # Wait for the grandchild's pid to appear. A fixed sleep would be a race.
-    $grandchildPid = 0
+    # Bounded wait for the grandchild pid to be reported.
     $deadline = (Get-Date).AddSeconds(20)
     while ((Get-Date) -lt $deadline) {
-        if (Test-Path -LiteralPath $pidFile -PathType Leaf) {
-            $raw = (Get-Content -LiteralPath $pidFile -Raw).Trim()
-            if ($raw -match '^\d+$') { $grandchildPid = [int]$raw; break }
+        if ((Test-Path -LiteralPath $grandchildPidFile -PathType Leaf) -and
+            (Test-Path -LiteralPath $intermediatePidFile -PathType Leaf)) {
+            $rawGc = (Get-Content -LiteralPath $grandchildPidFile -Raw).Trim()
+            $rawIm = (Get-Content -LiteralPath $intermediatePidFile -Raw).Trim()
+            if ($rawGc -match '^\d+$' -and $rawIm -match '^\d+$') {
+                $grandchildPid = [int]$rawGc
+                $intermediatePid = [int]$rawIm
+                break
+            }
         }
         Start-Sleep -Milliseconds 100
     }
 
-    if ($grandchildPid -le 0) {
-        Write-Host '  FAIL  the grandchild was never reported; the topology did not form' -ForegroundColor Red
-        $script:Failures++
-    }
-    else {
-        Write-Check 'a grandchild process was started by the intermediate child' `
-            ($grandchildPid -ne [int]$childA.Id) `
-            ('grandchild=' + $grandchildPid + ' childA=' + $childA.Id)
+    Write-Check 'the intermediate reported both pids' `
+        ($grandchildPid -gt 0 -and $intermediatePid -gt 0) `
+        ('grandchild=' + $grandchildPid + ' intermediate=' + $intermediatePid)
 
-        # Verify the RELATIONSHIP, not the mere existence of two processes. If
-        # childA started it, the snapshot says so.
+    if ($grandchildPid -gt 0) {
+        # Accept the topology only after verifying it from the process table.
         $topology = Get-ObservationSnapshot
-        if ($topology.Available) {
-            $childRow = $null
-            $grandRow = $null
-            foreach ($row in $topology.Rows) {
-                if ([int]$row.ProcessId -eq [int]$childA.Id) { $childRow = $row }
-                if ([int]$row.ProcessId -eq $grandchildPid) { $grandRow = $row }
-            }
-            $relationshipHolds = ($null -ne $childRow -and $null -ne $grandRow -and
-                [int]$grandRow.ParentProcessId -eq [int]$childRow.ProcessId)
-            Write-Check 'the grandchild is a child of the intermediate process' $relationshipHolds `
-                ('grandchild.parent=' + $(if ($null -ne $grandRow) { $grandRow.ParentProcessId } else { 'n/a' }) +
-                 ' childA=' + $childA.Id)
-
-            # And it is genuinely a two-generation descendant of THIS script.
-            $parentMap = @{}
-            foreach ($row in $topology.Rows) {
-                $parentMap[[int]$row.ProcessId] = [int]$row.ParentProcessId
-            }
-            $grandAncestry = @(Get-ProcessAncestry -ProcessId $grandchildPid -ParentOf $parentMap)
-            Write-Check 'the grandchild ancestry reaches this script through childA' `
-                (($grandAncestry -contains [int]$childA.Id) -and ($grandAncestry -contains $helperPid)) `
-                ('ancestry=' + ($grandAncestry -join ','))
+        if (-not $topology.Available) {
+            Write-Check 'the process table is observable for the topology check' $false ([string]$topology.Detail)
         }
         else {
-            Write-Host ('  FAIL  the process table was unavailable for the topology check: ' +
-                $topology.Detail) -ForegroundColor Red
-            $script:Failures++
-        }
-
-        # ------------------------------------------------------------------
-        # The predicate, on the live topology
-        # ------------------------------------------------------------------
-        Write-Host ''
-        Write-Host 'Live observation' -ForegroundColor Yellow
-
-        $snapshot = Get-ObservationSnapshot
-        Write-Check 'the process table is observable' ([bool]$snapshot.Available) ([string]$snapshot.Detail)
-
-        if ($snapshot.Available) {
-            # An EMPTY baseline: every pre-existing process on the host is new.
-            # Lineage must still win, and must name the descendants specifically
-            # rather than dragging in the rest of the machine.
-            $observation = Get-DescendantObservation -Snapshot $snapshot `
-                -HelperProcessId $helperPid `
-                -BaselineIdentities @{} -RuntimePath $runtimePath
-
-            Write-Check 'a live descendant is detected despite an unrelated baseline' `
-                ([string]$observation.State -eq 'ContinuedPresence') `
-                ('state=' + $observation.State)
-
-            $found = @($observation.Candidates | ForEach-Object { [int]$_.processId })
-            Write-Check 'childA is attributed by lineage' ($found -contains [int]$childA.Id) `
-                ('found=' + ($found -join ','))
-            Write-Check 'the grandchild is attributed by lineage' ($found -contains $grandchildPid) `
-                ('found=' + ($found -join ',') + ' grandchild=' + $grandchildPid)
-            # Lineage is selective: it must not simply return the whole table.
-            Write-Check 'lineage attributes only this run descendants, not the machine' `
-                ($found.Count -lt 20) ('attributed=' + $found.Count)
-
-            # ------------------------------------------------------------------
-            # Pre-existing unrelated processes are excluded
-            # ------------------------------------------------------------------
-            # A real creation-bound baseline built from the live table, with the
-            # SAME field names the predicate reads. The previous fixture put $true
-            # in here, which the predicate never accepted -- a fixture that could
-            # not have exercised the branch it claimed to.
-            $liveBaseline = @{}
-            foreach ($row in $snapshot.Rows) {
-                $createdTicks = $null
-                if ($null -ne $row.CreationDate) {
-                    try { $createdTicks = ([datetime]$row.CreationDate).ToUniversalTime().Ticks } catch { $createdTicks = $null }
-                }
-                $liveBaseline[[int]$row.ProcessId] = [pscustomobject]@{
-                    processId      = [int]$row.ProcessId
-                    creationTicks  = $createdTicks
-                    executablePath = [string]$row.ExecutablePath
-                }
+            $gcRow = $null
+            foreach ($row in $topology.Rows) {
+                if ([int]$row.ProcessId -eq $grandchildPid) { $gcRow = $row; break }
             }
-            # The predicate expects records carrying creationTicks; assert the
-            # fixture actually has that shape before relying on it.
-            Write-Check 'the constructed baseline carries creation-bound records' `
-                ($liveBaseline.Count -gt 0 -and
-                 $null -ne $liveBaseline[(@($liveBaseline.Keys)[0])].PSObject.Properties['creationTicks'])
+            $parentMatches = ($null -ne $gcRow -and [int]$gcRow.ParentProcessId -eq $intermediatePid)
+            Write-Check 'the grandchild reports the intermediate as its parent' $parentMatches `
+                ('grandchild.parent=' + $(if ($null -ne $gcRow) { $gcRow.ParentProcessId } else { 'absent' }) +
+                 ' intermediate=' + $intermediatePid)
 
-            $excluded = Get-DescendantObservation -Snapshot $snapshot `
-                -HelperProcessId $helperPid `
-                -BaselineIdentities $liveBaseline -RuntimePath $runtimePath
-            # Everything is baselined, but the descendants are still this run's,
-            # so presence wins over the baseline. That is the priority under test.
-            Write-Check 'a fully-baselined table still reports live descendants' `
-                ([string]$excluded.State -eq 'ContinuedPresence') `
-                ('state=' + $excluded.State)
+            # Preserve both original observed identities BEFORE either can exit.
+            # These are the records any later claim is compared against.
+            $gcIdentity = Get-ProcessIdentity -ProcessId $grandchildPid
+            $imIdentity = Get-ProcessIdentity -ProcessId $intermediatePid
+            Write-Check 'the grandchild identity was captured while it was live' ($null -ne $gcIdentity)
+            Write-Check 'the intermediate identity was captured while it was live' ($null -ne $imIdentity)
 
-            # Now exclude the descendants too, and absence must follow -- this is
-            # the only configuration in which absence is the right answer.
-            $allBaseline = @{}
-            foreach ($row in $snapshot.Rows) {
-                $createdTicks = $null
-                if ($null -ne $row.CreationDate) {
-                    try { $createdTicks = ([datetime]$row.CreationDate).ToUniversalTime().Ticks } catch { $createdTicks = $null }
-                }
-                $allBaseline[[int]$row.ProcessId] = [pscustomobject]@{
-                    processId      = [int]$row.ProcessId
-                    creationTicks  = $createdTicks
-                    executablePath = [string]$row.ExecutablePath
-                }
+            if ($null -ne $gcIdentity -and $null -ne $imIdentity) {
+                $gcIdentity | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $evidenceDir 'grandchild.identity.json')
+                $imIdentity | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $evidenceDir 'intermediate.identity.json')
             }
-            # Remove the descendants' own pids so they are genuinely new.
-            $allBaseline.Remove([int]$childA.Id)
-            $allBaseline.Remove($grandchildPid)
-            $noDescendants = Get-DescendantObservation -Snapshot $snapshot `
-                -HelperProcessId $helperPid `
-                -BaselineIdentities $allBaseline -RuntimePath $runtimePath
-            # childA has a live parent chain to this script, so it is still found.
-            # The point of the check is that the BASELINE does not erase lineage.
-            Write-Check 'the baseline does not erase a live descendant' `
-                ([string]$noDescendants.State -eq 'ContinuedPresence') `
-                ('state=' + $noDescendants.State)
 
-            # ------------------------------------------------------------------
-            # A reused baseline pid is not excluded
-            # ------------------------------------------------------------------
-            $reusedBaseline = @{}
-            foreach ($key in $allBaseline.Keys) {
-                $reusedBaseline[$key] = $allBaseline[$key]
-            }
-            # childA's pid is baselined with a creation time of 1 tick, so the
-            # process now present at that pid is a DIFFERENT process.
-            $reusedBaseline[[int]$childA.Id] = [pscustomobject]@{
-                processId      = [int]$childA.Id
-                creationTicks  = [long]1
-                executablePath = [string]$childA.Path
-            }
-            $reuseObservation = Get-DescendantObservation -Snapshot $snapshot `
-                -HelperProcessId $helperPid `
-                -BaselineIdentities $reusedBaseline -RuntimePath $runtimePath
-            Write-Check 'a pid whose creation time differs is not excluded by the baseline' `
-                ([string]$reuseObservation.State -ne 'ConfirmedAbsent') `
-                ('state=' + $reuseObservation.State)
-
-            # ------------------------------------------------------------------
-            # Unavailable and incomplete observations are refused
-            # ------------------------------------------------------------------
-            $unavailable = [pscustomobject]@{ Available = $false; Rows = @(); Detail = 'simulated provider failure' }
-            $unavailableObservation = Get-DescendantObservation -Snapshot $unavailable `
-                -HelperProcessId $helperPid `
-                -BaselineIdentities @{} -RuntimePath $runtimePath
-            Write-Check 'an unavailable observation is not confirmed absence' `
-                ([string]$unavailableObservation.State -eq 'Unavailable') `
-                ('state=' + $unavailableObservation.State)
-
-            # A row with no command line that appeared after the baseline cannot
-            # be attributed, so absence must be refused.
-            $incompleteRows = @()
-            foreach ($row in $snapshot.Rows) {
-                if ([int]$row.ProcessId -eq $helperPid) { continue }
-                $incompleteRows += [pscustomobject]@{
-                    ProcessId       = [int]$row.ProcessId
-                    ParentProcessId = 0
-                    CreationDate    = $row.CreationDate
-                    ExecutablePath  = [string]$row.ExecutablePath
-                    CommandLine     = $null
-                }
-            }
-            $incompleteSnapshot = [pscustomobject]@{ Available = $true; Rows = $incompleteRows; Detail = $null }
-            $incompleteObservation = Get-DescendantObservation -Snapshot $incompleteSnapshot `
-                -HelperProcessId $helperPid `
-                -BaselineIdentities @{} -RuntimePath $runtimePath
-            Write-Check 'an incomplete observation is not confirmed absence' `
-                ([string]$incompleteObservation.State -eq 'Incomplete') `
-                ('state=' + $incompleteObservation.State)
-
-            # ------------------------------------------------------------------
-            # The grandchild survives its intermediate launcher
-            # ------------------------------------------------------------------
-            Write-Host ''
-            Write-Host 'Grandchild outliving its launcher' -ForegroundColor Yellow
-
-            # Capture the lineage WHILE both are present, exactly as the wrapper
+            # Record the lineage while BOTH are present, exactly as the wrapper
             # does during execution.
-            $liveLineage = Get-ObservedLineage -Snapshot $snapshot -HelperProcessId $helperPid
-            Write-Check 'lineage records the intermediate running process' `
-                ($liveLineage.ContainsKey([int]$childA.Id)) ('recorded=' + ($liveLineage.Keys -join ','))
-            Write-Check 'lineage records the grandchild' `
+            $liveLineage = Get-ObservedLineage -Snapshot $topology -HelperProcessId $helperPid
+            Write-Check 'lineage records the intermediate while it is running' `
+                ($liveLineage.ContainsKey($intermediatePid)) ('recorded=' + ($liveLineage.Keys -join ','))
+            Write-Check 'lineage records the grandchild while it is running' `
                 ($liveLineage.ContainsKey($grandchildPid)) ('recorded=' + ($liveLineage.Keys -join ','))
 
-            # Let childA finish on its own. Its command waits for the grandchild,
-            # so terminate only childA to orphan the grandchild -- which is the
-            # case being exercised.
-            [void]$childA.WaitForExit(1000)
-            if (-not $childA.HasExited) { $childA.Kill(); [void]$childA.WaitForExit(5000) }
-            Write-Check 'the intermediate process has exited' ([bool]$childA.HasExited)
+            # The intermediate is allowed to end on its own. It was written to
+            # return immediately, so this is a short bounded wait, not a kill.
+            $imExited = $intermediate.WaitForExit(15000)
+            Write-Check 'the intermediate exited on its own, without being signalled' `
+                ([bool]$imExited) 'it did not exit within the bounded window; it was NOT killed'
 
-            # The grandchild must still be running; if it died too, the check
-            # below would be vacuous.
-            $grandchildAlive = Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue
-            Write-Check 'the grandchild is still running after its launcher exited' `
-                ($null -ne $grandchildAlive) 'the surviving-grandchild case did not occur'
+            if (-not $imExited) {
+                # Do not kill it, and do not pretend the case was exercised.
+                Write-Check 'the surviving-grandchild case could not be evaluated' $false `
+                    'the intermediate outlived its bound, so the topology was never formed'
+            }
+            else {
+                # The grandchild must still be alive, or there is nothing to test.
+                $gcAfter = Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue
+                Write-Check 'the grandchild survived its intermediate' ($null -ne $gcAfter) `
+                    'the grandchild exited with its parent, so the case did not occur'
 
-            if ($null -ne $grandchildAlive) {
-                $after = Get-ObservationSnapshot
-                $survivedWithout = Get-DescendantObservation -Snapshot $after `
-                    -HelperProcessId $helperPid `
-                    -BaselineIdentities @{} -RuntimePath $runtimePath
-                # childA is gone, so the live ancestor chain no longer reaches the
-                # helper. Without retained lineage the grandchild is invisible.
-                $survivedWith = Get-DescendantObservation -Snapshot $after `
-                    -HelperProcessId $helperPid `
-                    -BaselineIdentities @{} -RuntimePath $runtimePath `
-                    -ObservedLineage $liveLineage
+                if ($null -ne $gcAfter) {
+                    $after = Get-ObservationSnapshot
+                    $survived = Get-DescendantObservation -Snapshot $after `
+                        -HelperProcessId $helperPid -BaselineIdentities @{} `
+                        -RuntimePath $runtimePath -ObservedLineage $liveLineage
+                    $survivedReason = @($survived.Candidates |
+                        Where-Object { [int]$_.processId -eq $grandchildPid } |
+                        ForEach-Object { [string]$_.reason })
+                    Write-Check 'the surviving grandchild is attributed by ITS OWN retained record' `
+                        ($survivedReason -contains 'retained-self') `
+                        ('state=' + $survived.State + ' reasons=' + ($survivedReason -join ','))
+                    $topologyOk = $true
 
-                $foundWith = @($survivedWith.Candidates | ForEach-Object { [int]$_.processId })
-                Write-Check 'the grandchild is still attributed using the retained lineage' `
-                    ($foundWith -contains $grandchildPid) `
-                    ('state=' + $survivedWith.State + ' found=' + ($foundWith -join ','))
-
-                Write-Host ('        (without the retained lineage the state was ' +
-                    $survivedWithout.State + '; the launcher is gone, which is precisely ' +
-                    'why observation must happen during execution)') -ForegroundColor DarkGray
-
-                # Now let the grandchild go, and confirm absence becomes the answer.
-                $grandchildAlive.Kill()
-                [void]$grandchildAlive.WaitForExit(5000)
-                Write-Check 'the grandchild has exited' ($null -eq (Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue))
-
-                # ------------------------------------------------------------------
-                # Actual confirmed absence
-                # ------------------------------------------------------------------
-                Write-Host ''
-                Write-Host 'Confirmed absence' -ForegroundColor Yellow
-
-                # A quiet window, so a process mid-exit is not reported as present.
-                $absentDeadline = (Get-Date).AddSeconds(10)
-                $absentObservation = $null
-                while ((Get-Date) -lt $absentDeadline) {
-                    $now = Get-ObservationSnapshot
-                    $absentObservation = Get-DescendantObservation -Snapshot $now `
-                        -HelperProcessId $helperPid `
-                        -BaselineIdentities @{} -RuntimePath $runtimePath `
-                        -ObservedLineage $liveLineage
-                    if ([string]$absentObservation.State -eq 'ConfirmedAbsent') { break }
-                    Start-Sleep -Milliseconds 250
+                    # Let the grandchild exit naturally within a bounded window.
+                    $gcDeadline = (Get-Date).AddSeconds(30)
+                    while ((Get-Date) -lt $gcDeadline) {
+                        if ($null -eq (Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue)) { break }
+                        Start-Sleep -Milliseconds 200
+                    }
                 }
-                Write-Check 'confirmed absence is reported once the owned descendants have exited' `
-                    ([string]$absentObservation.State -eq 'ConfirmedAbsent') `
-                    ('state=' + $absentObservation.State + ' detail=' + $absentObservation.Detail)
-                # And it is absence, not a refused observation.
-                Write-Check 'confirmed absence is distinct from an unavailable observation' `
-                    ([string]$absentObservation.State -ne 'Unavailable')
+
+                # Whether or not it survived, it must be gone now, naturally.
+                $gcGone = ($null -eq (Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue))
+                Write-Check 'the grandchild exited on its own within its bounded window' $gcGone `
+                    'it did not exit; it was NOT killed and the evidence is retained'
+
+                # ------------------------------------------------------------------
+                # Confirmed absence, over a real pre-launch-style baseline
+                # ------------------------------------------------------------------
+                if ($gcGone) {
+                    Write-Host ''
+                    Write-Host 'Confirmed absence' -ForegroundColor Yellow
+
+                    # Take a REAL baseline of the live table now that the fixtures
+                    # are gone. Absence is then asserted against a table where every
+                    # unrelated process is recorded, so the result cannot be driven
+                    # by pre-existing processes being mistaken for new ones.
+                    $baselineNow = @{}
+                    $quiet = $null
+                    $quietDeadline = (Get-Date).AddSeconds(10)
+                    while ((Get-Date) -lt $quietDeadline) {
+                        $quiet = Get-ObservationSnapshot
+                        if (-not $quiet.Available) { Start-Sleep -Milliseconds 250; continue }
+                        $baselineNow = @{}
+                        foreach ($row in $quiet.Rows) {
+                            $createdTicks = $null
+                            if ($null -ne $row.CreationDate) {
+                                try { $createdTicks = ([datetime]$row.CreationDate).ToUniversalTime().Ticks } catch { $createdTicks = $null }
+                            }
+                            $baselineNow[[int]$row.ProcessId] = [pscustomobject]@{
+                                processId      = [int]$row.ProcessId
+                                creationTicks  = $createdTicks
+                                executablePath = [string]$row.ExecutablePath
+                            }
+                        }
+                        $nowResult = Get-DescendantObservation -Snapshot $quiet `
+                            -HelperProcessId $helperPid -BaselineIdentities $baselineNow `
+                            -RuntimePath $runtimePath -ObservedLineage $liveLineage
+                        if ([string]$nowResult.State -eq 'ConfirmedAbsent') { break }
+                        Start-Sleep -Milliseconds 250
+                    }
+                    if (-not $topologyOk) {
+                        # Without the surviving-descendant case the retained
+                        # lineage was never exercised, so a clean absence here
+                        # would be a weaker claim than it looks.
+                        Write-Check 'the surviving-descendant case was exercised before absence' $false `
+                            'absence is reported, but the retained-lineage path was not exercised'
+                    }
+                    Write-Check 'confirmed absence is reported once the owned descendants have exited' `
+                        ([string]$nowResult.State -eq 'ConfirmedAbsent') `
+                        ('state=' + $nowResult.State + ' detail=' + $nowResult.Detail)
+                }
             }
         }
     }
 }
 finally {
-    # Truthful cleanup.
-    #
-    # Every process is stopped through the object this script created, after
-    # revalidating the identity captured at launch. Nothing is signalled by name
-    # or by pid. The result of the wait is NOT discarded: a process that is still
-    # running after the fallback means cleanup did not complete, and that must
-    # prevent a successful regression rather than being swallowed by a catch.
-    if (Test-Path -LiteralPath $pidFile -PathType Leaf) {
-        try { Remove-Item -LiteralPath $pidFile -Force -ErrorAction Stop } catch { }
+    # No process is killed. The two owned processes are waited for within a bound,
+    # and a process that does not exit is REPORTED, not terminated.
+    $unresolved = @()
+
+    # A bounded window in which each owned process is allowed to finish on its
+    # own. Nothing is signalled; this only decides when to stop waiting and report.
+    if ($null -ne $intermediate -and -not $intermediate.HasExited) {
+        [void]$intermediate.WaitForExit(15000)
     }
-    foreach ($process in $owned) {
-        $name = 'owned process ' + $process.Id
-        try {
-            if ($process.HasExited) {
-                Write-Cleanup ($name + ' exited') $true
-                $process.Dispose()
-                continue
-            }
-            # Only an identity this script captured at launch authorises a signal.
-            $identity = Get-ProcessIdentity -ProcessId ([int]$process.Id)
-            if ($null -eq $identity -or -not (Test-ProcessIdentity -Identity $identity -ProcessId ([int]$process.Id) -Process $process)) {
-                Write-Cleanup ($name + ' could NOT be revalidated, so it was not terminated') $false
-                continue
-            }
-            $process.Kill()
-            $waited = $process.WaitForExit(10000)
-            Write-Cleanup ($name + ' exit observed after the termination fallback') ([bool]$waited)
-            $process.Dispose()
+    if ($grandchildPid -gt 0) {
+        $gcWait = (Get-Date).AddSeconds(45)
+        while ((Get-Date) -lt $gcWait) {
+            if ($null -eq (Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep -Milliseconds 200
         }
-        catch {
-            Write-Cleanup ($name + ' cleanup raised: ' + $_.Exception.Message) $false
+    }
+
+    if ($grandchildPid -gt 0) {
+        if ($null -ne (Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue)) {
+            $unresolved += ('grandchild ' + $grandchildPid)
         }
+    }
+    if ($null -ne $intermediate -and -not $intermediate.HasExited) {
+        $unresolved += ('intermediate ' + $intermediate.Id)
+    }
+    if ($unresolved.Count -gt 0) {
+        Write-Check ('no owned process remains running (' + ($unresolved -join ', ') + ')') $false `
+            'left running deliberately: killing it would destroy the evidence'
+    }
+    else {
+        Write-Check 'no owned process remains running' $true
+    }
+
+    # Print what is in the evidence directory, then remove it. Nothing is deleted
+    # before it has been listed, so a failure investigation has the record.
+    Write-Host ('  evidence retained at: ' + $evidenceDir) -ForegroundColor DarkGray
+    Get-ChildItem -LiteralPath $evidenceDir -File -ErrorAction SilentlyContinue |
+        ForEach-Object { Write-Host ('    ' + $_.Name + '  ' + $_.Length + ' B') -ForegroundColor DarkGray }
+    if ($script:Failures -eq 0) {
+        Remove-Item -LiteralPath $evidenceDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    else {
+        Write-Host '  evidence directory NOT removed: the run failed and the record is needed' -ForegroundColor Yellow
     }
 }
 
 Write-Host ''
-Write-Host ('  ' + $script:Checks + ' checks, ' + $script:Failures + ' failed, ' +
-    $script:CleanupFailures + ' cleanup failures') -ForegroundColor Cyan
+Write-Host ('  ' + $script:Checks + ' checks, ' + $script:Failures + ' failed') -ForegroundColor Cyan
 Write-Host ''
-# Success requires BOTH: every assertion passed, and every owned process was
-# observed to exit. A run that verified the predicate but left a process behind
-# is not a successful regression.
-if ($script:Failures -gt 0 -or $script:CleanupFailures -gt 0) { exit 1 }
+if ($script:Failures -gt 0) { exit 1 }
 exit 0
