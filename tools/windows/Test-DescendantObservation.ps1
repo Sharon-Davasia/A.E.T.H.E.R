@@ -642,7 +642,13 @@ try {
                 Write-Check 'the grandchild exited on its own within its bound' `
                     ($gcExitObserved -and $gcGone) `
                     'it did not exit, or its exit was not observed; it was NOT killed and the evidence is retained'
-                try { if ($null -ne $gcProcess) { $gcProcess.Dispose() } } catch { }
+
+                # The handle is deliberately NOT disposed here. This is not the end
+                # of its life: the finally block still observes the exit through it,
+                # and disposing now made that observation run against a released
+                # object -- which throws, so the last check would have reported an
+                # exception instead of an exit. It is disposed exactly once, at the
+                # very end of finally, after every observation is complete.
 
                 # --- confirmed absence, from the SAME pre-launch baseline ----
                 if ($gcGone -and $topologyOk) {
@@ -747,18 +753,31 @@ finally {
         # closed. That is an exit we did not observe, which is not the same claim.
         Write-Host ('  (the intermediate exited after its wait window closed)') -ForegroundColor DarkGray
     }
-    try { if ($null -ne $gcProcess) { $gcProcess.Dispose() } } catch { }
     if ($gcUnverified) {
         Write-Check 'the grandchild exit was observed' $false `
             'no verified handle, or the wait failed: this is an incomplete observation, not a cleanup'
     }
-    if ($unresolved.Count -gt 0) {
+
+    # The success claim needs BOTH conditions. With only the unresolved collection
+    # tested, a run that failed to observe the grandchild's exit -- and therefore
+    # added nothing to $unresolved -- printed a failure and then "no owned process
+    # remains running", which is the one sentence the run must never get wrong.
+    if ($gcUnverified) {
+        Write-Check 'no owned process remains running' $false `
+            'the grandchild exit was not observed, so its absence is not established'
+    }
+    elseif ($unresolved.Count -gt 0) {
         Write-Check ('no owned process remains running (' + ($unresolved -join ', ') + ')') $false `
             'left running deliberately: killing it would destroy the evidence'
     }
     else {
         Write-Check 'no owned process remains running' $true
     }
+
+    # Disposed exactly once, here, after EVERY observation and every verdict is
+    # complete. Disposing earlier released a handle the finally block still had to
+    # wait on.
+    try { if ($null -ne $gcProcess) { $gcProcess.Dispose() } } catch { }
 
     # The evidence directory is NEVER removed, on any path.
     #
