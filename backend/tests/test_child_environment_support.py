@@ -240,56 +240,183 @@ def test_windir_is_accepted_when_systemroot_is_absent(tmp_path: Path) -> None:
     assert system["SYSTEMROOT"] == str(root)
 
 
+#: Sites that build a replacement environment by hand but supply the Windows
+#: system root at that same site.  Keyed by (path relative to the repository
+#: root, exact source line) so an entry cannot silently cover a *different*
+#: construction added to the same module later -- which is the weakness of a
+#: file-wide exemption.  Each entry is re-validated on every run: the system-root
+#: supply must still be present within ``ROOT_SUPPLY_WINDOW`` lines below the
+#: site, or the exemption lapses and the site is reported as an offender.
+JUSTIFIED_EXPLICIT_ENVIRONMENTS: dict[tuple[str, str], str] = {
+    (
+        "backend/tests/test_phase3_controlled_channel.py",
+        '    env: dict[str, str] = {"PATH": os.environ.get("PATH", "")}',
+    ): (
+        "builds its own allowlist immediately below, guarded by an os.name == 'nt' "
+        "branch that copies SYSTEMROOT/WINDIR plus a fixed set of location "
+        "variables; this predates the helper and the test passes on Windows"
+    ),
+}
+
+#: How far below a site the system-root supply may appear.
+ROOT_SUPPLY_WINDOW = 40
+
+
+def find_unguarded_environment_sites(roots: list[Path]) -> list[str]:
+    """Paths and line numbers that build a child environment unsafely.
+
+    Judged per line, not per file.  A file-wide "does it mention the helper
+    anywhere" test is defeated by the helper appearing once in a module that
+    also hand-builds an environment elsewhere -- which is exactly how the
+    original omission survived in a module that already called the helper.
+
+    ``roots`` are scanned recursively for ``test_*.py``.  The scan is a pure
+    function of the files so the mutation test can drive it with a synthetic
+    module.
+    """
+
+    self_path = Path(__file__).resolve()
+    repository_root = BACKEND_ROOT.parent
+    offenders: list[str] = []
+
+    for root in roots:
+        for path in sorted(root.rglob("test_*.py")):
+            if path.resolve() == self_path:
+                # This module contains the literals it looks for; its own
+                # construction is exercised behaviourally by the tests above.
+                continue
+            lines = path.read_text(encoding="utf-8").splitlines()
+            try:
+                relative = str(path.resolve().relative_to(repository_root))
+            except ValueError:
+                # A synthetic module outside the repository (mutation test).
+                relative = path.name
+
+            for number, line in enumerate(lines, 1):
+                hand_built = '"PATH": os.path.dirname' in line or '"PATH": os.environ' in line
+                if not hand_built or "path=os.path.dirname" in line:
+                    continue
+                if _site_supplies_root(lines, number, relative, line):
+                    continue
+                offenders.append(f"{relative}:{number}")
+    return offenders
+
+
+def _site_supplies_root(
+    lines: list[str], number: int, relative: str, line: str
+) -> bool:
+    """Does *this* site establish the Windows system root?
+
+    Two ways to qualify, both checked at the site rather than for the module:
+
+    * an explicit, justified entry whose system-root supply is still present in
+      the following window; or
+    * the site itself is followed closely by a root supply, recognised
+      structurally.
+    """
+
+    window = "\n".join(lines[number - 1 : number - 1 + ROOT_SUPPLY_WINDOW])
+    supplies_nearby = '"SYSTEMROOT"' in window or "'SYSTEMROOT'" in window
+
+    justification = JUSTIFIED_EXPLICIT_ENVIRONMENTS.get((relative, line))
+    if justification is not None:
+        # The exemption is only valid while the construction still supplies a
+        # root.  Delete that block and the site becomes an offender again.
+        return supplies_nearby
+
+    return supplies_nearby and 'os.name == "nt"' in window
+
+
 def test_every_replacement_environment_site_is_covered() -> None:
     """The concrete call sites must not rebuild an environment by hand.
 
     This is a content assertion over the suite rather than a behavioural one,
     because the failure mode is *omission*: a new test that hand-builds
     ``{"PATH": ...}`` on Windows reintroduces exactly this defect, and no
-    in-process assertion would notice until a Windows run. The check is narrow:
-    it looks for the hand-built base literal, not for the helper's name.
+    in-process assertion would notice until a Windows run.
 
-    Both suites are scanned. The desktop channel tests are the reason: they
+    Both suites are scanned.  The desktop channel tests are the reason: they
     launched a real ``aether.channel.service`` child with a hand-built
     ``{"PATH": os.environ.get("PATH")}`` environment for months, and because
     that literal was spelled with ``os.environ.get`` rather than
     ``os.path.dirname`` it slipped past the original version of this check --
-    which scanned only ``backend/tests``. A guard that exempts a directory the
+    which scanned only ``backend/tests``.  A guard that exempts a directory the
     defect actually lived in is not a guard.
     """
 
-    # Judged per line, not per file. A file-wide "does it mention the helper
-    # anywhere" test is defeated by the helper appearing once in a module that
-    # also hand-builds an environment elsewhere -- which is exactly how the
-    # original omission survived in a module that already called the helper.
-    scanned = [
-        BACKEND_ROOT / "tests",
-        BACKEND_ROOT.parent / "apps" / "desktop" / "tests",
-    ]
-    # This module necessarily contains the literals it looks for, so it cannot
-    # judge itself; its own construction is exercised behaviourally by the
-    # tests above.
-    self_path = Path(__file__).resolve()
-    offenders: list[str] = []
-    for root in scanned:
-        for path in sorted(root.rglob("test_*.py")):
-            if path.resolve() == self_path:
-                continue
-            source = path.read_text(encoding="utf-8")
-            # A module that supplies SYSTEMROOT itself has met the requirement,
-            # whether or not it does so through the helper. This recognises the
-            # pre-existing explicit Windows branches rather than demanding a
-            # rewrite of tests that already pass on Windows.
-            supplies_root = '"SYSTEMROOT"' in source or "'SYSTEMROOT'" in source
-            for number, line in enumerate(source.splitlines(), 1):
-                hand_built = '"PATH": os.path.dirname' in line or (
-                    '"PATH": os.environ' in line
-                )
-                if hand_built and "path=os.path.dirname" not in line and not supplies_root:
-                    offenders.append(f"{path.relative_to(BACKEND_ROOT.parent)}:{number}")
+    offenders = find_unguarded_environment_sites(
+        [BACKEND_ROOT / "tests", BACKEND_ROOT.parent / "apps" / "desktop" / "tests"]
+    )
     assert not offenders, (
         "these modules build a child environment without the shared helper, so "
         f"they omit SYSTEMROOT on Windows: {offenders}"
+    )
+
+
+def test_a_module_with_one_unsafe_site_is_still_reported(tmp_path: Path) -> None:
+    """A valid construction must not excuse an invalid one in the same module.
+
+    This is the mutation check for the exemption mechanism.  It exists because a
+    file-wide exemption would pass this module and miss the second site -- the
+    exact failure the per-line judging was introduced to prevent.
+    """
+
+    module = tmp_path / "test_mixed_module.py"
+    module.write_text(
+        "\n".join(
+            [
+                "import os",
+                "from child_env_support import restricted_child_env",
+                "",
+                "",
+                "def good(interpreter: str) -> dict[str, str]:",
+                "    return restricted_child_env({}, runtime_dir=interpreter)",
+                "",
+                "",
+                "def bad() -> dict[str, str]:",
+                '    return {"PATH": os.environ.get("PATH", "")}',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    offenders = find_unguarded_environment_sites([tmp_path])
+
+    assert len(offenders) == 1, (
+        "the valid construction must not excuse the invalid one; "
+        f"reported: {offenders}"
+    )
+    assert offenders[0].endswith(":10"), (
+        f"the invalid site is the one that must be named; reported: {offenders}"
+    )
+
+
+def test_an_exemption_lapses_when_the_system_root_supply_is_removed(tmp_path: Path) -> None:
+    """A justified entry must not survive deletion of what justified it."""
+
+    relative = "backend/tests/test_phase3_controlled_channel.py"
+    line = '    env: dict[str, str] = {"PATH": os.environ.get("PATH", "")}'
+    assert (relative, line) in JUSTIFIED_EXPLICIT_ENVIRONMENTS, (
+        "the exemption this test exercises is gone; update or remove this test"
+    )
+
+    without_root = tmp_path / "test_no_root.py"
+    without_root.write_text(
+        "\n".join([line, '    env["AETHER_X"] = "1"', ""]), encoding="utf-8"
+    )
+    # Rename so the scan sees the exempted relative path.
+    target = tmp_path / "backend" / "tests"
+    target.mkdir(parents=True)
+    (target / "test_phase3_controlled_channel.py").write_text(
+        without_root.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+
+    offenders = find_unguarded_environment_sites([target.parent.parent])
+
+    assert offenders, (
+        "the site builds an environment with no SYSTEMROOT supply, so its "
+        "exemption must not apply"
     )
 
 

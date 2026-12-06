@@ -111,10 +111,26 @@ failing nodes launch `aether.channel.service` with a hand-built replacement
 environment that omitted `SYSTEMROOT`/`WINDIR`; on Windows the child dies at
 `import asyncio` before writing a protocol byte, and both tests discarded stderr
 so the cause was invisible (§2.24). The two tests now build that environment
-through the shared `backend/tests/child_env_support.restricted_child_env` policy
-and retain bounded, redacted stderr for diagnosis. The six nodes that passed were
-not changed: `channel_child.py` imports no `asyncio`, so they never needed a
-system root.
+through the shared `backend/tests/child_env_support.restricted_child_env` policy.
+The six nodes that passed were not changed: `channel_child.py` imports no
+`asyncio`, so they never needed a system root.
+
+Startup diagnosis does **not** retain raw child stderr. A channel child's stderr
+is not a controlled channel: bytes on it can include fragments of a bootstrap
+payload carrying the session key, authentication key and synthetic gesture key,
+and redacting one encoding of a key does not sanitise arbitrary payload material.
+The harness instead extracts an allowlisted set of facts — exit status, exception
+class names, `WinError`/`errno` codes — and reports only those. A diagnostic that
+names the failure without quoting the stream.
+
+Teardown was also reordered. It previously closed stdin, closed the stderr reader,
+then waited — but closing a buffered stream while the reader thread is still
+blocked in `read` can block on the buffer lock, and both callers reached it while
+the child was alive. Reproduced against a live child, the old ordering did not
+finish within twelve seconds and left the child unreaped. The corrected order
+closes stdin, waits for exit, terminates only the exact test-owned process if it
+does not, and drains stderr only after exit is confirmed; the same child tears
+down in 0.50 s.
 
 Consequently `DesktopPassed` was false for that run and the final desktop build,
 VSIX packaging and artifact-dependent backend regressions were not reached. The

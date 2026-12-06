@@ -21,8 +21,12 @@ from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "backend"))
 
-from desktop_child_support import ChildDiagnostics, child_environment
-from test_channel_child import encode, read_frame, sign, wait_and_close
+from desktop_child_support import (
+    ChildDiagnostics,
+    child_environment,
+    shutdown_child_preserving_failure,
+)
+from test_channel_child import encode, read_frame, sign
 
 BACKEND_ROOT = Path(__file__).resolve().parents[3] / "backend"
 
@@ -154,10 +158,10 @@ class SimulatedPhase3ChannelTests(unittest.TestCase):
             self.assertEqual(receipt["payload"]["taskState"], "COMPLETED")
             self.assertEqual(receipt["payload"]["uiAttempts"][0]["receipt_status"], "SUCCEEDED")
         finally:
-            if process.stdin:
-                process.stdin.close()
-            diagnostics.close()
-            wait_and_close(process)
+            # The child is stopped and reaped before stderr is closed: closing a
+            # buffered pipe while the reader thread is still blocked in read can
+            # block, and the previous order assumed an exit that had not happened.
+            shutdown_child_preserving_failure(process, diagnostics)
 
 
 if __name__ == "__main__":

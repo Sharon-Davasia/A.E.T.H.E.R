@@ -13,8 +13,12 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from desktop_child_support import ChildDiagnostics, child_environment
-from test_channel_child import encode, read_frame, sign, wait_and_close
+from desktop_child_support import (
+    ChildDiagnostics,
+    child_environment,
+    shutdown_child_preserving_failure,
+)
+from test_channel_child import encode, read_frame, sign
 
 BACKEND_ROOT = Path(__file__).resolve().parents[3] / "backend"
 
@@ -115,10 +119,10 @@ class Phase3ChannelTests(unittest.TestCase):
             response2 = read_frame(process.stdout)
             self.assertEqual(response2.get("kind"), "phase3.error")
         finally:
-            if process.stdin:
-                process.stdin.close()
-            diagnostics.close()
-            wait_and_close(process)
+            # The child is stopped and reaped before stderr is closed: closing a
+            # buffered pipe while the reader thread is still blocked in read can
+            # block, and the previous order assumed an exit that had not happened.
+            shutdown_child_preserving_failure(process, diagnostics)
 
     def _tmp(self) -> str:
         import tempfile

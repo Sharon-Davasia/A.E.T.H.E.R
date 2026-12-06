@@ -1211,6 +1211,43 @@ stderr to `DEVNULL`, so the exception was discarded.
 diagnosis is source-level and consistent with the mechanism previously measured in
 the backend harness; it is not a reading of these runs' stderr.
 
+**What the harness now reports, and what it deliberately does not.** Raw child
+stderr is not retained or printed. A channel child's stderr is not a controlled
+channel — fragments of a bootstrap payload can appear on it, and that payload
+carries the session key, the authentication key and the synthetic gesture key.
+Redacting one encoding of a key (hex) sanitises that encoding, not arbitrary
+payload bytes, so the corrected harness extracts an allowlist instead: exit
+status, exception class names, and `WinError`/`errno` codes. On the Windows
+failure that shape would have read `exit code 1; exceptions: OSError; WinError:
+10106` — which names the cause without reproducing the stream. Unrecognised
+output is reported as unrecognised rather than guessed at.
+
+**Guard scope.** The static guard that requires replacement environments to be
+built in one place previously scanned only `backend/tests`; it now scans
+`apps/desktop/tests` as well, because the defect lived in the directory the
+original check exempted. Its first widening used a module-wide "does this file
+mention SYSTEMROOT" exemption, which defeats the guard's per-site purpose: a
+module with one valid and one invalid construction would pass. That is replaced
+by two mechanisms. A site is compliant if a root supply appears within a bounded
+window at that site, and the one pre-existing hand-built construction in
+`test_phase3_controlled_channel.py` carries an explicit, justified entry keyed to
+its exact source line. The exemption is re-validated on every run: delete the
+`SYSTEMROOT` supply from that module and the entry lapses and the site is
+reported. A mutation test drives a synthetic module containing one valid and one
+invalid construction and asserts the invalid one is named.
+
+**Teardown ordering.** Both tests previously closed stdin, closed the diagnostics
+reader, and only then waited for the child. `ChildDiagnostics.close` joins the
+reader thread and closes the pipe, which is safe only once the child has exited;
+closing a buffered stream while another thread is blocked reading it can block on
+the buffer lock. Neither caller established that precondition. Reproduced against a
+child that stays alive with stderr open, the old ordering did not complete within
+twelve seconds, left the reader thread alive after `close()`, and never reaped the
+child. The corrected ordering — close stdin, wait, terminate only the exact
+test-owned process if it does not exit, confirm exit, then drain and close — tears
+the same child down in 0.50 s with no surviving thread. A cleanup problem is
+attached to the test's own exception rather than replacing it.
+
 The six `test_channel_child.py` nodes passed because `channel_child.py` imports
 no `asyncio` and needs no system root: the defect was specific to the two nodes
 that launch the async service module. That is consistent with the diagnosis

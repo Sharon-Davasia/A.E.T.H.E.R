@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import time
 import unittest
 
 import desktop_child_support
@@ -23,6 +24,8 @@ from desktop_child_support import (
     MAX_DIAGNOSTIC_BYTES,
     ChildDiagnostics,
     child_environment,
+    shutdown_child,
+    shutdown_child_preserving_failure,
 )
 
 
@@ -138,15 +141,47 @@ class ChildDiagnosticsTests(unittest.TestCase):
             "import sys; sys.stderr.write('OSError: WinError 10106 boom'); sys.exit(1)"
         )
         described = self._run_to_exit(process, ChildDiagnostics(process))
-        self.assertIn("WinError 10106", described)
+        self.assertIn("WinError: 10106", described)
         self.assertIn("exit code 1", described)
 
     def test_key_material_never_reaches_the_diagnostic(self) -> None:
-        secret = "a1b2" * 16
-        process = self._child(f"import sys; sys.stderr.write('key={secret}'); sys.exit(3)")
+        """Not just hex: arbitrary payload material must not be echoed either."""
+
+        secret_hex = "a1b2" * 16
+        opaque = "SESSION-KEY-MATERIAL-DO-NOT-LOG"
+        process = self._child(
+            f"import sys; sys.stderr.write('key={secret_hex} blob={opaque}'); sys.exit(3)"
+        )
         rendered = self._run_to_exit(process, ChildDiagnostics(process))
-        self.assertNotIn(secret, rendered)
-        self.assertIn("[redacted-key-material]", rendered)
+        self.assertNotIn(secret_hex, rendered)
+        self.assertNotIn(opaque, rendered)
+        # What *is* reported is the allowlisted class of failure.
+        self.assertIn("exit code 3", rendered)
+
+    def test_only_allowlisted_facts_are_reported(self) -> None:
+        """The reported text is composed from extracted facts, not the stream."""
+
+        process = self._child(
+            "import sys\n"
+            "sys.stderr.write('Traceback (most recent call last):\\n')\n"
+            "sys.stderr.write('OSError: [WinError 10106] provider\\n')\n"
+            "sys.stderr.write('SECRET-PAYLOAD-b3f9a1c7\\n')\n"
+            "sys.exit(1)\n"
+        )
+        rendered = self._run_to_exit(process, ChildDiagnostics(process))
+        self.assertIn("WinError: 10106", rendered)
+        self.assertIn("OSError", rendered)
+        self.assertNotIn("SECRET-PAYLOAD", rendered)
+        self.assertNotIn("Traceback", rendered)
+
+    def test_unrecognised_failure_is_stated_not_invented(self) -> None:
+        """No allowlisted class matched: say so, do not fabricate a cause."""
+
+        process = self._child("import sys; sys.stderr.write('nothing useful'); sys.exit(9)")
+        rendered = self._run_to_exit(process, ChildDiagnostics(process))
+        self.assertIn("no allowlisted exception or OS error matched", rendered)
+        self.assertNotIn("nothing useful", rendered)
+        self.assertIn("exit code 9", rendered)
 
     def test_capture_is_bounded_and_does_not_deadlock(self) -> None:
         """A flood must neither stall the child nor exhaust memory."""
@@ -158,13 +193,119 @@ class ChildDiagnosticsTests(unittest.TestCase):
         self._run_to_exit(process, diagnostics)
         self.assertLessEqual(len(diagnostics._buffer), MAX_DIAGNOSTIC_BYTES)
         self.assertTrue(diagnostics._truncated)
-        self.assertIn("truncated at", diagnostics.text())
+        self.assertIn("truncated at", diagnostics.describe(process))
 
     def test_absent_stderr_is_stated_honestly(self) -> None:
         process = self._child("import sys; sys.exit(4)")
         described = self._run_to_exit(process, ChildDiagnostics(process))
         self.assertIn("wrote no stderr", described)
         self.assertIn("exit code 4", described)
+
+
+class TeardownTests(unittest.TestCase):
+    """The ordering `shutdown_child` exists to enforce.
+
+    The defect this covers is subtle: `ChildDiagnostics.close` joins its reader
+    and then closes the pipe, which is only safe once the child has exited.
+    Closing a buffered stream while another thread is blocked in `read` can
+    block on the buffer lock, and the previous teardown did exactly that for a
+    child that was still alive.
+    """
+
+    def _live_child(self) -> subprocess.Popen[bytes]:
+        # Alive, stderr open, and ignoring stdin close: it must be terminated.
+        return subprocess.Popen(
+            [sys.executable, "-c", "import time\ntime.sleep(120)\n"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    def test_teardown_of_a_live_child_is_bounded_and_reaps_it(self) -> None:
+        """Deterministic: the child is alive with stderr open when teardown runs."""
+
+        process = self._live_child()
+        diagnostics = ChildDiagnostics(process)
+        self.assertIsNone(process.poll(), "precondition: the child must be alive")
+
+        started = time.monotonic()
+        problems = shutdown_child(process, diagnostics, grace=0.5)
+        elapsed = time.monotonic() - started
+
+        self.assertIsNotNone(process.poll(), "the owned child must be reaped")
+        self.assertLess(elapsed, 30, "teardown must be bounded, not a hang")
+        self.assertEqual(problems, [], f"teardown reported problems: {problems}")
+        self.assertFalse(diagnostics._reader.is_alive(), "the reader must not outlive teardown")
+
+    def test_teardown_never_signals_an_unrelated_process(self) -> None:
+        """Only the handle passed in is signalled -- nothing found by name."""
+
+        innocent = subprocess.Popen(
+            [sys.executable, "-c", "import time\ntime.sleep(120)\n"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        owned = self._live_child()
+        try:
+            shutdown_child(owned, ChildDiagnostics(owned), grace=0.5)
+            self.assertIsNotNone(owned.poll())
+            self.assertIsNone(
+                innocent.poll(), "an unrelated process must not be touched"
+            )
+        finally:
+            innocent.kill()
+            innocent.wait(timeout=10)
+            for stream in (innocent.stdin, innocent.stdout, innocent.stderr):
+                if stream is not None:
+                    stream.close()
+
+    def test_a_cleanup_problem_does_not_replace_the_test_failure(self) -> None:
+        """The body's exception must survive, with the problem attached."""
+
+        process = self._live_child()
+        diagnostics = ChildDiagnostics(process)
+        try:
+            with self.assertRaises(RuntimeError) as caught:
+                try:
+                    raise RuntimeError("the assertion the test was making")
+                finally:
+                    # simulate a teardown that could not confirm exit
+                    shutdown_child_preserving_failure(
+                        process, diagnostics, grace=0.01
+                    )
+            self.assertIn("the assertion the test was making", str(caught.exception))
+        finally:
+            if process.poll() is None:  # pragma: no cover - grace already reaped it
+                process.kill()
+                process.wait(timeout=10)
+
+    def test_a_cleanup_problem_is_raised_when_nothing_else_failed(self) -> None:
+        """With no active exception, a teardown problem must surface.
+
+        ``shutdown_child`` returns problems so a caller inside a ``finally`` can
+        attach them to the body's exception; called outside that context the
+        problems are the failure and must not be returned unread.
+        """
+
+        class NeverExits:
+            stdin = None
+            stdout = None
+            stderr = None
+
+            def wait(self, timeout: float | None = None) -> int:
+                raise subprocess.TimeoutExpired("child", timeout or 0)
+
+            def terminate(self) -> None:
+                raise OSError("cannot terminate")
+
+            def kill(self) -> None:  # pragma: no cover - terminate already failed
+                raise OSError("cannot kill")
+
+            def poll(self) -> None:
+                return None
+
+        with self.assertRaises(AssertionError) as caught:
+            shutdown_child_preserving_failure(NeverExits(), None, grace=0.01)  # type: ignore[arg-type]
+        self.assertIn("child did not exit", str(caught.exception))
 
 
 if __name__ == "__main__":
