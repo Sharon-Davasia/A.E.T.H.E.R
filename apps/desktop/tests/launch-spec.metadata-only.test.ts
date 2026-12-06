@@ -19,7 +19,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
@@ -174,9 +174,17 @@ test('the resolver refuses fixture storage and non-campaign paths', () => {
 });
 
 test('an ordinary launch is unchanged and holds no metadata-only marker', () => {
-  const spec = resolveBackendLaunchSpec(context());
+  // The expected database path is derived the same way production derives it,
+  // from a platform-native absolute userDataPath, rather than from a POSIX
+  // literal. A hardcoded '/home/someone/...' cannot equal what `join` produces
+  // on Windows, so the assertion would fail there for a reason unrelated to the
+  // property under test -- that an ordinary launch gains no metadata-only
+  // marker and falls through to ordinary per-user storage.
+  const userDataPath = join(tmpdir(), 'aether-ordinary-userdata');
+  assert.ok(isAbsolute(userDataPath), 'userDataPath must be absolute');
+  const spec = resolveBackendLaunchSpec(context({ userDataPath }));
   assert.equal(spec.env[METADATA_ONLY_ENV], undefined);
-  assert.equal(spec.env.AETHER_APP_DB, '/home/someone/.config/aether/aether/tasks.sqlite3');
+  assert.equal(spec.env.AETHER_APP_DB, join(userDataPath, 'aether', 'tasks.sqlite3'));
 });
 
 // ---------------------------------------------------------------------------
@@ -252,8 +260,19 @@ test('a metadata-only launch permits observation and refuses mutation', async ()
     await client.ping();
 
     // Allowed: the paired channel and its observation kinds still work.
-    const pairing = await client.codingCreatePairing();
-    assert.equal((pairing as { status?: string }).status, 'ready');
+    //
+    // The payload is surfaced whole on failure. A bare equality against
+    // `.status` reports only "expected ready, got unavailable" and discards the
+    // backend's own refusal reason, which is the one piece of information that
+    // distinguishes a pairing-authority refusal from a transport that never
+    // bound. Those two need different fixes, so the diagnostic has to say which
+    // one happened.
+    const pairing = (await client.codingCreatePairing()) as { status?: string; reason?: string };
+    assert.equal(
+      pairing.status,
+      'ready',
+      `pairing creation did not become ready: ${JSON.stringify(pairing)}`,
+    );
 
     // Refused: authority-bearing kinds answer with the metadata-only reason.
     // Reaching these through the *application client* is the point - CP14

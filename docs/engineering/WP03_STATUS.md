@@ -50,16 +50,51 @@ results above are focused regressions: none is a full-suite run, none carries to
 a different candidate, and the `2a4246f` failure is not retroactively marked as
 passed — it is superseded by a separate result on later bytes.
 
-**A full Windows suite has now completed once, at `d86ebb3`, and it did not
-pass.** 1751 collected, **1715 passed, 1 failed, 35 skipped**, 0 errors, 209.70 s,
-complete execution with no interruption. The single failure was
-`test_retention_does_not_expire_a_snapshot_a_receipt_references`, caused by a
-real-clock assumption in the test rather than a vault defect (§2.16f of the
-evidence document). `FullBackendPassed` and `AcceptanceGranted` are both false.
+**The Windows backend suite passed at `28ea5bf`**: 1751 collected, **1716
+passed, 35 skipped, 0 failed, 0 errors**, 274.11 s, complete execution.
+`FullBackendPassed: true`. Every previously identified Windows backend failure is
+closed (§2.16g of the evidence document).
 
-An earlier run at `9da906a` was interrupted after 1402 outcomes (1361 passed, 12
-failed, 29 skipped) against a collection of 1730; its 29 skips came from an
-incomplete suite and are not a baseline for the 35 measured on a complete run.
+The immediately preceding run at `d86ebb3` failed exactly one node
+(1715 passed, 1 failed, 35 skipped); that node was
+`test_retention_does_not_expire_a_snapshot_a_receipt_references`, a real-clock
+assumption in the test rather than a vault defect, corrected in `28ea5bf`. The
+one outcome that changed between the two runs is that node moving into the passed
+column; the skip count is unchanged.
+
+An earlier run at `9da906a` was interrupted after 1402 outcomes against a
+collection of 1730, so its 29 skips were never a baseline for the 35 measured on
+a complete run.
+
+**Backend verification passing is not Phase 4 acceptance.** Desktop and VSIX
+verification have not run at these bytes, two skips are artifact-dependent and
+await extension compilation and VSIX packaging, the native runner remains
+UNAVAILABLE and the trusted runtime pin remains unset.
+
+**Desktop verification has run twice and is incomplete, not unexecuted.** The
+first run reported 180 outcomes with 15 failures. Three environment mechanisms
+were identified and each accounted for a measured group — extension dependencies
+missing before the desktop tests load `rpcClient`, a bare `python` rather than an
+explicit interpreter, and synthetic roots created under protected `AppData` (the
+last being the protected-path predicate working correctly). The remaining two
+live-workflow and five Stage 3 failures stopped failing after the environment
+change but were **never separately diagnosed**; they are not classified as
+conclusively environmental.
+
+The corrected second run reported **194 total, 191 passed, 3 failed**. Two of
+those three — the pairing-dependent nodes — have since **passed individually and
+sequentially**, which supports test-process contention over the fixed loopback
+endpoint 47652 (§2.16k). The bind exception itself remains unmeasured. The third,
+node 49, is a confirmed test portability defect awaiting Windows execution.
+
+The desktop harness now runs with `--test-concurrency=1`, preserving the complete
+test inventory and all concurrency internal to individual integration tests. No
+production transport, port, authentication or pairing behaviour was changed, and
+no test was deleted or newly skipped.
+
+**Two dependency advisories are recorded, not fixed** — `cross-spawn` (high) and
+`minimatch` (low), both transitive and dev-only via ESLint, neither reachable from
+the two production dependencies. See `docs/security/DESKTOP_DEPENDENCY_ADVISORY.md`.
 
 The 12 failures are recorded in §2.16 of the evidence document. All twelve now
 have confirmed tracebacks. **Ten are corrected** in this tree — child environment

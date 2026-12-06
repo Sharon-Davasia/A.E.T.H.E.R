@@ -796,6 +796,208 @@ when cleanup stops removing expired records. `test_maintenance_errors_stay_fail_
 reads `cleanup_expired` but asserts a corruption error, not expiry, and has no
 timing dependency. `test_phase3_world_state` passes an explicit `now=`.
 
+### 2.16g Windows backend verification PASSED at `28ea5bf`
+
+The owner-host Windows run of the full backend suite passed.
+
+| Field | Value |
+| --- | --- |
+| Candidate | `28ea5bfbe3bfefdf369a02e23c2bd9eaac779817` |
+| Tree | `e8a59f6a174974f2acc9cd10cffe121b9f399b3a` |
+| Timestamp | 2026-12-06T04:39:13.126113+00:00 |
+| Collection | **1751** |
+| Passed | **1716** |
+| Skipped | **35** |
+| Failed | **0** |
+| Errors | **0** |
+| Warnings | 3 |
+| Pytest duration | 274.11 s |
+| Wrapper duration | 275.89 s |
+| Interrupted | false |
+
+`1716 + 35 = 1751`, so the accounting is complete. Against the previous run at
+`d86ebb3` (1715 passed, **1 failed**, 35 skipped) exactly one outcome changed: the
+vault retention failure moved into the passed column. The skip count is
+unchanged at 35, which is consistent with the vault correction touching no gate.
+
+Supporting checks, all on the same bytes: Ruff passed; mypy passed with 163
+source files; **45** installed dependencies compatible and unchanged; all three
+lockfiles and all eleven fixture-tree files verified before and after;
+`FullBackendPassed: true`; `CandidateClean: true`; `OriginalCheckoutPreserved:
+true`; `Failure: null`; `IntegrityError: null`.
+
+Both corrected vault regressions passed **independently and inside the full
+suite**, and all 84 previously successful focused regressions passed again.
+
+**Every previously identified Windows backend failure is now closed.** That
+statement is bounded by what was measured: it covers the backend suite at these
+bytes. It is not a statement about the desktop host, the VS Code extension, or
+any native capability.
+
+#### What this does not establish
+
+- **Not Phase 4 acceptance.** `AcceptanceGranted` was not claimed by the owner and
+  is not claimed here. Backend verification is one of the gates.
+- **Not native evidence.** The native runner remains UNAVAILABLE and the trusted
+  runtime pin remains unset. Nothing here exercises AppContainer, a native
+  application campaign, or real-model inference.
+- **Not a resolved skip set.** The 35 skips were measured and individually
+  reviewed, and two are artifact-dependent: they will be rerun after extension
+  compilation and VSIX packaging. Until those reruns land, the skip list is
+  closed for the backend suite *as executed*, not for every configuration.
+
+#### Open items carried forward
+
+- Desktop and VSIX verification have not run at these bytes. This record is
+  documentation only and is deliberately **unpublished** pending those results,
+  so one commit can describe the whole verification rather than half of it.
+
+### 2.16h Desktop verification at `28ea5bf`: environment, not product
+
+The Windows desktop run reached npm ci, lint, typecheck and the renderer build,
+then reported **180 outcomes: 165 passed, 15 failed, 0 skipped**, with **three
+modules failing during loading**. Extension build and VSIX preparation were not
+reached.
+
+Independent review attributed these to the **verification environment**, not to
+the desktop product:
+
+| Cause | Symptom |
+| --- | --- |
+| Desktop tests import extension `rpcClient` before extension dependencies are installed | 3 modules fail to load: `Cannot find module 'ws'` |
+| `pipe.integration.test.ts` selects `AETHER_DEV_PYTHON` or a bare `python` | 4 failures: `spawnSync python ENOENT` |
+| `coding-observation-interop.test.ts` creates synthetic roots via `os.tmpdir()` | roots land under `AppData`, which the protected-path predicate correctly refuses |
+
+**The third item is the correct behaviour of a security control.** Windows places
+`os.tmpdir()` under `AppData`; `is_protected_path` names `appdata` as protected, so
+the predicate refuses those roots. A fixture that builds workspace roots in a
+protected location is testing the restriction, not the feature. The remedy is a
+fresh disposable `TEMP`/`TMP`/`TMPDIR` outside protected AppData — **not** relaxing
+the predicate.
+
+**Two live-workflow failures and five Stage 3 review-channel failures are
+unattributed.** Their causes cannot be established until the environment is
+corrected, and no cause is proposed for them here. Guessing at a fix would risk
+changing production behaviour to satisfy a harness defect.
+
+The rerun will use: extension locked installation before desktop tests, an
+explicit candidate Python interpreter, and a disposable temp directory outside
+AppData. Production restrictions remain unchanged.
+
+### 2.16i Two dependency advisories, recorded not fixed
+
+`npm ci` reported one **high** and one **low** dependency vulnerability in the
+desktop lockfile: `cross-spawn` (GHSA-w3gc-668g-rf8f) and `minimatch`
+(GHSA-3924-r96c-gp9w). Both are transitive and **dev-only**, reached only through
+ESLint; the package declares exactly two production dependencies, `react` and
+`react-dom`, and no shipped source imports either package.
+
+Assessment, dependency chains and runtime applicability are recorded in
+`docs/security/DESKTOP_DEPENDENCY_ADVISORY.md`. **No lockfile was modified, no
+`npm audit fix` was run, and no dependency was upgraded.** Rebuilding the lockfile
+would change the bytes under verification and invalidate the lockfile-identity
+checks the Windows run relies on.
+
+### 2.16j Desktop rerun at `28ea5bf`: 191/194, three failures left
+
+The corrected environment worked. Extension `npm ci` reported **zero**
+vulnerabilities and the extension suite passed **8/8**; desktop `npm ci`, lint,
+typecheck and renderer build all passed; desktop tests reported **194 total, 191
+passed, 3 failed, 0 skipped**. All six coding crash/restart tests passed, as did
+the pinned CPython 3.12.10 prerequisite. VSIX packaging was not reached.
+
+**Not all fifteen original failures were conclusively attributed to the
+environment.** Three mechanisms were identified and each accounted for a measured
+group (module-loading: 3 modules, interpreter selection: 4 tests, protected
+temporary roots: a fixture class). The remainder — two live-workflow failures and
+five Stage 3 review-channel failures — were corrected by the same environment
+change and did not reproduce, but their individual causes were never separately
+established. They stopped failing; they were not each diagnosed.
+
+Three failures remain, of which **one is diagnosed** and two are not:
+
+| Node | Test | Status |
+| ---: | --- | --- |
+| 49 | `launch-spec.metadata-only.test.ts:179` | **diagnosed**: hardcoded POSIX path vs Windows-native `join` |
+| 51 | `launch-spec.metadata-only.test.ts:256` | unattributed: pairing `unavailable`; refusal reason discarded by the assertion |
+| 33 | `coding-execution.integration.test.ts:250` | unattributed: `coding_transport_bind_failed` |
+
+**Node 49 is a test defect.** Production derives the database path as
+`join(userDataPath, 'aether', 'tasks.sqlite3')`; the test compared that against a
+`/home/someone/...` literal, which cannot equal a Windows-native join. The
+correction supplies an absolute platform-native `userDataPath` and derives the
+expectation with the same `join` call the production resolver uses, so the
+assertion tests the property it names — that an ordinary launch gains no
+metadata-only marker — rather than the separator style. The marker-absence
+assertion is unchanged, and no production launch-spec resolution was modified.
+
+**Node 51's diagnostic was the actual problem.** The assertion read only
+`.status`, so a pairing refusal and a transport that never bound both reported as
+"expected ready, got unavailable". Those need different fixes. It now surfaces the
+whole bounded payload, including `reason`, so the next run distinguishes them.
+
+**Three nodes failed in the corrected run**, not four. Two of them — node 51 and
+node 33 — are pairing-dependent and have since **passed individually and
+sequentially** on Windows (§2.16k). Node 49 remains the confirmed portability
+correction awaiting Windows execution.
+
+#### Transport contention: strongly supported, bind exception still unmeasured
+
+`CodingTransport` defaults to `127.0.0.1:47652`. Several desktop integration
+modules launch independent backend processes and request pairing, so concurrent
+file-level execution contending for one fixed port explains the pattern.
+
+Two pieces of evidence support it. Both pairing-dependent nodes passed when run
+individually and sequentially (5490.543 ms and 501.7502 ms, exit 0), all four
+exclusive loopback bind probes passed, and no listening process was reported on
+port 47652 before or after. **The original bind exception itself remains
+unmeasured** — the diagnosis rests on the failures disappearing under
+serialization, not on a captured error.
+
+No fallback port, address reuse, weaker authentication or process termination is
+proposed. Those would change production behaviour to fit a harness.
+
+### 2.16k Serial pairing diagnostics passed; harness serialized
+
+Two pairing-dependent nodes were re-run **individually and sequentially** on
+Windows and both passed:
+
+| Node | Result |
+| --- | --- |
+| `supplemental development-interpreter coding flow: authenticated proposal, approval, receipts and Undo` | passed, 5490.543 ms, exit 0 |
+| `a metadata-only launch permits observation and refuses mutation` | passed, 501.7502 ms, exit 0 |
+
+All four exclusive loopback bind probes passed, and no existing or final listening
+process was reported on port 47652. Candidate and all three lockfiles were
+verified before and after; diagnostic exit code 0.
+
+**What this establishes.** The failures are order- and concurrency-dependent, not
+product defects. **What it does not establish:** the underlying bind exception was
+never captured. The conclusion rests on the failures disappearing under
+serialization, which is strong evidence for contention but is not a measurement of
+the contention itself.
+
+**The correction is harness-only:** `--test-concurrency=1` on the desktop test
+script. The complete test inventory is preserved; nothing is skipped, renamed or
+removed. Concurrency *inside* individual integration tests is untouched, because
+that concurrency is part of what those tests exercise. Production
+`CodingTransport`, the fixed port, authentication, address reuse, backend
+shutdown and pairing authority are all unmodified.
+
+**The flag was verified to work, not merely accepted.** Timing alone was
+inconclusive, because the available-parallelism default on the verification host
+already yields serial file execution — so "no flag" and "flag" looked identical.
+Driving the value explicitly settles it:
+
+| `--test-concurrency` | Max test files running simultaneously |
+| ---: | ---: |
+| 1 | **1** |
+| 4 | **4** |
+
+Measured by timestamped spans written from inside the tests. This is also why the
+defect was latent: on a host whose parallelism default is 1, the suite looks
+serial whether or not the flag is set.
+
 ### 2.17 What will not be done to reduce the Windows skip count
 
 The run recorded **29 skips**, against 9 on Linux. The difference is expected:
