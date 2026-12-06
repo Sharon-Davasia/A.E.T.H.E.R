@@ -423,6 +423,10 @@ $intermediatePid = 0
 $grandchildPid = 0
 $gcIdentity = $null
 $imIdentity = $null
+# The verified grandchild handle. Its absence is an incomplete observation, never
+# evidence that the process exited.
+$gcProcess = $null
+$gcHandleVerified = $false
 $topologyOk = $false
 $liveLineage = @{}
 $releasePublished = $false
@@ -523,6 +527,35 @@ try {
                 $heldUsable = ($null -ne $gcIdentity -and $null -ne $imIdentity)
                 Write-Check 'both original identities were captured while alive' $heldUsable
 
+                # A HANDLE to the grandchild, verified against that identity while
+                # the topology is held. Exit is later observed through this object.
+                #
+                # Test-ProcessIdentity is a fail-closed IDENTITY predicate: it
+                # returns false for an exited process, for a recycled pid, for a
+                # malformed record and for a handle it cannot read. Negating it
+                # therefore does not mean "the process is gone" -- it means "this
+                # is not provably our process", which is a different statement and
+                # a weaker one. Only a Process object can report an actual exit.
+                $gcProcess = $null
+                $gcHandleVerified = $false
+                if ($heldUsable) {
+                    $gcProcess = Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue
+                    if ($null -ne $gcProcess) {
+                        try {
+                            # -Process makes the comparison include the object we
+                            # will later wait on, so the handle is proven to be the
+                            # process the identity describes.
+                            $gcHandleVerified = Test-ProcessIdentity -Identity $gcIdentity `
+                                -ProcessId $grandchildPid -Process $gcProcess
+                        }
+                        catch {
+                            $gcHandleVerified = $false
+                        }
+                    }
+                }
+                Write-Check 'the grandchild handle was verified against the original identity' `
+                    $gcHandleVerified 'without a verified handle, no exit can be observed'
+
                 if ($heldUsable) {
                     $gcIdentity | ConvertTo-Json -Depth 4 |
                         Set-Content -LiteralPath (Join-Path $evidenceDir 'grandchild.identity.json')
@@ -581,23 +614,35 @@ try {
                 }
 
                 # --- 7: the grandchild exits naturally in its own bound ------
-                $gcDeadline = (Get-Date).AddSeconds(60)
-                while ((Get-Date) -lt $gcDeadline) {
-                    $stillThere = $true
-                    try { $stillThere = Test-ProcessIdentity -Identity $gcIdentity -ProcessId $grandchildPid }
-                    catch { $stillThere = $false }
-                    if (-not $stillThere) { break }
-                    Start-Sleep -Milliseconds 200
+                # Exit is observed from the VERIFIED HANDLE, not inferred from a
+                # failed identity test. WaitForExit returns true only when the
+                # process has actually terminated; a timeout returns false and is
+                # reported as an exit that was not observed.
+                $gcGone = $false
+                $gcExitObserved = $false
+                if ($gcHandleVerified -and $null -ne $gcProcess) {
+                    try {
+                        $gcExitObserved = [bool]$gcProcess.WaitForExit(60000)
+                    }
+                    catch {
+                        # The wait itself failed. That is an observation failure,
+                        # not an exit, and it must not become one.
+                        Write-Check 'the grandchild exit could be observed' $false `
+                            ('WaitForExit raised: ' + $_.Exception.Message)
+                        $gcExitObserved = $false
+                    }
+                    if ($gcExitObserved) {
+                        try { $gcGone = [bool]$gcProcess.HasExited } catch { $gcGone = $false }
+                    }
                 }
-                $gcGone = $true
-                try {
-                    $gcGone = -not (Test-ProcessIdentity -Identity $gcIdentity -ProcessId $grandchildPid)
+                else {
+                    Write-Check 'the grandchild exit could be observed' $false `
+                        'no verified handle was available, so the exit was never observed'
                 }
-                catch {
-                    $gcGone = $true
-                }
-                Write-Check 'the grandchild exited on its own within its bound' $gcGone `
-                    'it did not exit; it was NOT killed and the evidence is retained'
+                Write-Check 'the grandchild exited on its own within its bound' `
+                    ($gcExitObserved -and $gcGone) `
+                    'it did not exit, or its exit was not observed; it was NOT killed and the evidence is retained'
+                try { if ($null -ne $gcProcess) { $gcProcess.Dispose() } } catch { }
 
                 # --- confirmed absence, from the SAME pre-launch baseline ----
                 if ($gcGone -and $topologyOk) {
@@ -657,34 +702,42 @@ finally {
     if ($null -ne $intermediate -and -not $intermediate.HasExited) {
         $imWaitExited = [bool]$intermediate.WaitForExit(20000)
     }
+    # The grandchild's state is decided by EXIT, not by a failed identity test.
+    #
+    # Test-ProcessIdentity is fail-closed: it is false for an exited process, for a
+    # recycled pid, for a malformed record, and for an observation it cannot make.
+    # Treating `-not Test-ProcessIdentity` as "it exited" therefore reports a clean
+    # cleanup for a process that is still running but no longer identifiable, and
+    # a `catch { $false }` around it turns a failed observation into success.
+    # Only a verified handle can report an actual exit.
+    $gcUnverified = $false
     if ($grandchildPid -gt 0) {
-        $gcWait = (Get-Date).AddSeconds(60)
-        while ((Get-Date) -lt $gcWait) {
-            # The captured identity decides, not the pid: a recycled pid is not
-            # the process this test started.
-            $stillOurs = $false
-            if ($null -ne $gcIdentity) {
-                try { $stillOurs = Test-ProcessIdentity -Identity $gcIdentity -ProcessId $grandchildPid }
-                catch { $stillOurs = $false }
+        if ($gcHandleVerified -and $null -ne $gcProcess) {
+            $gcExit = $false
+            try {
+                $gcExit = [bool]$gcProcess.WaitForExit(60000)
+                if (-not $gcExit) { $gcExit = [bool]$gcProcess.HasExited }
             }
-            else {
-                $stillOurs = ($null -ne (Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue))
+            catch {
+                # A failed wait is not an exit.
+                $gcUnverified = $true
+                Write-Host ('  (the grandchild exit could not be observed: ' +
+                    $_.Exception.Message + ')') -ForegroundColor Yellow
             }
-            if (-not $stillOurs) { break }
-            Start-Sleep -Milliseconds 200
-        }
-    }
-
-    if ($grandchildPid -gt 0) {
-        $gcRemains = $false
-        if ($null -ne $gcIdentity) {
-            try { $gcRemains = Test-ProcessIdentity -Identity $gcIdentity -ProcessId $grandchildPid }
-            catch { $gcRemains = $false }
+            if ($gcExit) {
+                # It exited; if the pid is now in use, it is a different process.
+                Write-Host ('  (the grandchild exited; handle disposed)') -ForegroundColor DarkGray
+            }
+            elseif (-not $gcUnverified) {
+                $unresolved += ('grandchild ' + $grandchildPid)
+            }
         }
         else {
-            $gcRemains = ($null -ne (Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue))
+            # No verified handle was ever obtained, so this test cannot say the
+            # process exited. That is an incomplete observation, and it is reported
+            # as one rather than assumed away.
+            $gcUnverified = $true
         }
-        if ($gcRemains) { $unresolved += ('grandchild ' + $grandchildPid) }
     }
     if ($null -ne $intermediate -and -not $intermediate.HasExited) {
         $unresolved += ('intermediate ' + $intermediate.Id)
@@ -694,6 +747,11 @@ finally {
         # closed. That is an exit we did not observe, which is not the same claim.
         Write-Host ('  (the intermediate exited after its wait window closed)') -ForegroundColor DarkGray
     }
+    try { if ($null -ne $gcProcess) { $gcProcess.Dispose() } } catch { }
+    if ($gcUnverified) {
+        Write-Check 'the grandchild exit was observed' $false `
+            'no verified handle, or the wait failed: this is an incomplete observation, not a cleanup'
+    }
     if ($unresolved.Count -gt 0) {
         Write-Check ('no owned process remains running (' + ($unresolved -join ', ') + ')') $false `
             'left running deliberately: killing it would destroy the evidence'
@@ -702,21 +760,22 @@ finally {
         Write-Check 'no owned process remains running' $true
     }
 
-    # Print what is in the evidence directory, then remove it. Nothing is deleted
-    # before it has been listed, so a failure investigation has the record.
-    Write-Host ('  evidence retained at: ' + $evidenceDir) -ForegroundColor DarkGray
-    Get-ChildItem -LiteralPath $evidenceDir -File -ErrorAction SilentlyContinue |
+    # The evidence directory is NEVER removed, on any path.
+    #
+    # It holds the pid files, the release marker and the original identity records
+    # for both processes. Deleting it on success destroys the only record of what
+    # was observed, and a regression whose purpose is to prove an observation
+    # happened cannot also be the thing that erases the proof. It is printed here
+    # so the location survives in the run output either way.
+    Write-Host ''
+    Write-Host ('  EVIDENCE PRESERVED: ' + $evidenceDir) -ForegroundColor Cyan
+    Get-ChildItem -LiteralPath $evidenceDir -Force -ErrorAction SilentlyContinue |
         ForEach-Object { Write-Host ('    ' + $_.Name + '  ' + $_.Length + ' B') -ForegroundColor DarkGray }
-    if ($script:Failures -eq 0) {
-        Remove-Item -LiteralPath $evidenceDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    else {
-        Write-Host '  evidence directory NOT removed: the run failed and the record is needed' -ForegroundColor Yellow
-    }
 }
 
 Write-Host ''
 Write-Host ('  ' + $script:Checks + ' checks, ' + $script:Failures + ' failed') -ForegroundColor Cyan
+Write-Host ('  evidence: ' + $evidenceDir) -ForegroundColor Cyan
 Write-Host ''
 if ($script:Failures -gt 0) { exit 1 }
 exit 0

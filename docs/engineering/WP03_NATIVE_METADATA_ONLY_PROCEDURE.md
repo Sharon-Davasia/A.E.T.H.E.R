@@ -1268,7 +1268,26 @@ finite deadline on each:
 7. the grandchild exits on its own within its own bound.
 
 A matching pid is not proof of the surviving grandchild: the pid could have been
-recycled, so `Test-ProcessIdentity` against the captured record decides. The
+recycled, so `Test-ProcessIdentity` against the captured record decides.
+
+**Exit is observed from a verified handle, not inferred from a failed identity
+test.** `Test-ProcessIdentity` is fail-closed: it is false for an exited process,
+for a recycled pid, for a malformed record, and for an observation it cannot make.
+Negating it therefore says "this is not provably our process", which is not the
+same statement as "the process is gone" — and a `catch` that mapped an exception to
+"gone" turned a failed observation into a successful cleanup. While the topology is
+held, the regression now obtains a `Process` object for the grandchild, verifies it
+against the original captured identity with `Test-ProcessIdentity -Process`, and
+keeps that handle. Exit is `WaitForExit` on that handle, and a timeout is reported
+as an exit that was not observed rather than as a pass. If the handle or the
+identity cannot be established, the outcome is an incomplete observation, reported
+as a failed check.
+
+**Evidence is preserved unconditionally.** The evidence directory holds the pid
+files, release marker and both original identity records. It was previously deleted
+on success, which is backwards for a regression whose purpose is to prove an
+observation happened: the run would erase the only record of it. It is now never
+removed, on any path, and its location is printed in the final report. The
 intermediate's reported pid is also checked against the process object returned at
 launch. Every wait is finite, so a failure at any step ends in a reported check
 rather than a hang, and the release marker is published even when capture fails so

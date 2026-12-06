@@ -4411,9 +4411,12 @@ def test_native_cleanup_requires_natural_exit_and_never_kills() -> None:
     assert "the grandchild exited on its own within its bound" in text
     assert "no owned process remains running" in text
 
-    # A surviving process is reported, and evidence is not destroyed.
+    # A surviving process is reported, and evidence is never destroyed.
     assert "left running deliberately: killing it would destroy the evidence" in text
-    assert "evidence directory NOT removed: the run failed" in text
+    # Evidence is preserved unconditionally now: not "only on failure".
+    assert "evidence directory NOT removed: the run failed" not in text
+    assert "EVIDENCE PRESERVED: " in text
+    assert "Remove-Item -LiteralPath $evidenceDir" not in code
 
     # `ownedIdentities` was initialized and never populated; it is gone.
     assert "ownedIdentities" not in code
@@ -4779,3 +4782,97 @@ def test_the_live_claim_is_scoped_not_a_containment_claim() -> None:
     text = read(OBSERVATION_TEST)
     assert "this is not a containment claim" in text
     assert "the owned topology is absent from the pre-launch baseline view" in text
+
+
+def test_grandchild_exit_is_observed_from_a_verified_handle() -> None:
+    """Test-ProcessIdentity is a fail-closed identity predicate, not an absence one.
+
+    It returns false for an exited process, a recycled pid, a malformed record and
+    an observation it cannot make. Negating it therefore reports "not provably
+    ours", not "gone", and a `catch { $true }` around it turns a failed observation
+    into a successful cleanup.
+    """
+
+    text = read(OBSERVATION_TEST)
+    code = read_code(OBSERVATION_TEST)
+
+    # No negation of the identity predicate is used as proof of absence.
+    assert "-not (Test-ProcessIdentity" not in code
+    assert "catch { $gcGone = $true }" not in code
+    assert "catch { $gcRemains = $false }" not in code
+
+    # A real handle is obtained and verified against the captured identity.
+    assert "$gcProcess = Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue" in code
+    assert "Test-ProcessIdentity -Identity $gcIdentity" in code
+    assert "-ProcessId $grandchildPid -Process $gcProcess" in code
+    assert "the grandchild handle was verified against the original identity" in text
+
+    # Exit is observed from that handle, and a timeout is not an exit.
+    assert "[bool]$gcProcess.WaitForExit(60000)" in code
+    assert "the grandchild exited on its own within its bound" in text
+    # An unavailable observation fails rather than passing as cleanup.
+    assert "the grandchild exit could be observed" in text
+    assert "no verified handle was available, so the exit was never observed" in text
+    assert "the grandchild exit was observed" in text
+
+    # The no-handle path must SET the unverified flag, not clear it. Asserting the
+    # message alone cannot tell the two apart.
+    # Site 1 (the live check): no handle means an explicit FAILED check, never a
+    # passing one, because the exit was never observed.
+    marker = code.index("no verified handle was available")
+    no_handle = code[max(0, marker - 300):marker + 120]
+    assert "Write-Check 'the grandchild exit could be observed' $false" in no_handle
+
+    # Site 2 (the finally block): no handle, or a failed wait, must set the
+    # unverified flag so the run cannot report success.
+    # read_code() strips comments, so the explanatory comment lives only in
+    # `text`. Locate the branch in the raw source, then assert on the code span.
+    finally_raw = text[text.index("finally {"):]
+    at = finally_raw.index("No verified handle was ever obtained")
+    # Search from the comment backwards; ``at`` is already past the `else {`.
+    brace = finally_raw.rindex("else {", 0, at)
+    depth, end = 0, brace
+    for k in range(brace, len(finally_raw)):
+        if finally_raw[k] == "{":
+            depth += 1
+        elif finally_raw[k] == "}":
+            depth -= 1
+            if depth == 0:
+                end = k + 1
+                break
+    no_handle_finally = finally_raw[brace:end]
+    assert "$gcUnverified = $true" in no_handle_finally, (
+        "an absent handle must be recorded as unverified, not as a clean exit"
+    )
+    assert "$gcUnverified = $false" not in no_handle_finally
+
+    # And a failed wait must also set it, never treat the failure as an exit.
+    # Read the raw block: read_code() strips the comments that delimit it.
+    wait_at = finally_raw.index("$gcExit = [bool]$gcProcess.WaitForExit(60000)")
+    handler = finally_raw[wait_at:wait_at + 500]
+    catch_at = handler.index("catch {")
+    depth, end = 0, catch_at
+    for k in range(catch_at, len(handler)):
+        if handler[k] == "{":
+            depth += 1
+        elif handler[k] == "}":
+            depth -= 1
+            if depth == 0:
+                end = k + 1
+                break
+    handler = handler[catch_at:end]
+    assert "$gcUnverified = $true" in handler, (
+        "a failed wait is an observation failure, not an exit"
+    )
+    assert "$gcExit = $true" not in handler
+
+
+def test_evidence_is_preserved_unconditionally() -> None:
+    """A regression proving an observation happened must not erase its own record."""
+
+    text = read(OBSERVATION_TEST)
+    code = read_code(OBSERVATION_TEST)
+    assert "Remove-Item -LiteralPath $evidenceDir" not in code
+    assert "EVIDENCE PRESERVED: " in text
+    # The location is printed in the final report as well.
+    assert "Write-Host ('  evidence: ' + $evidenceDir)" in text
