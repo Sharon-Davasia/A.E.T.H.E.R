@@ -1165,13 +1165,19 @@ function Get-ProcessIdentity {
     #
     # This is the value that gets COMPARED, so it must come from the same
     # interface that produces the live value at verification time. CIM's
-    # CreationDate and Process.StartTime do not agree: measured on Windows they
-    # differ by hundreds of ticks to tens of thousands of ticks (0.827 ms to
-    # 16.94 ms in the owner's four samples) because CIM reports it as a FILETIME
-    # converted through WMI while .NET reads it from the process object. The two
-    # are the same instant expressed through different pipelines, so comparing
-    # one against the other refused every process -- which is exactly what the
-    # native shutdown run reported, four times, before terminating anything.
+    # CreationDate and Process.StartTime do not agree: in the owner's four native
+    # samples they differed by +8, +8, +1 and +3 ticks -- 0.8, 0.8, 0.1 and 0.3
+    # microseconds -- because CIM reports FILETIME through WMI while .NET reads
+    # the process object. The two are the same instant through different
+    # pipelines, so comparing one against the other refused every process, which
+    # is exactly what the native shutdown run reported, four times, before
+    # signalling anything.
+    #
+    # The deltas are TINY. That is the point: they are far below any threshold a
+    # tolerance could sensibly use, and two of them are a single tick. A
+    # tolerance wide enough to admit +1 would admit a recycled pid that started a
+    # tick away, so the fix is to remove the cross-interface comparison, not to
+    # widen it.
     #
     # StartTime is read from a pid-opened handle. A pid that has since been
     # reused therefore yields the NEW process's start time, which will not match
@@ -1183,15 +1189,24 @@ function Get-ProcessIdentity {
     }
     catch { $startTicks = $null }
 
-    return [ordered]@{
-        processId       = [int]$row.ProcessId
-        parentProcessId = [int]$row.ParentProcessId
+    # [pscustomobject], not [ordered]@{}, for the same reason spelled out at
+    # Get-StorageFingerprint: an OrderedDictionary exposes its *dictionary
+    # infrastructure* through PSObject.Properties -- Count, Keys, Values,
+    # IsReadOnly -- and not its keys. Test-ProcessIdentity probes
+    # PSObject.Properties['startTimeTicks'] to tell "field absent" from "field
+    # null", so a live OrderedDictionary would look like a record with no field
+    # at all and be refused. A deserialized record is already a PSCustomObject,
+    # so emitting PSCustomObject here makes the live and persisted shapes the
+    # same shape. The serialized form is unchanged.
+    return [pscustomobject]@{
+        processId        = [int]$row.ProcessId
+        parentProcessId  = [int]$row.ParentProcessId
         # Compared value: .NET, full resolution, same source as the live check.
-        startTimeTicks  = $startTicks
+        startTimeTicks   = $startTicks
         # Independent corroboration only. Retained so a record can be
         # cross-checked against another interface, never used for comparisons.
-        creationTicks   = $createdTicks
-        executablePath  = $path
+        creationTicks    = $createdTicks
+        executablePath   = $path
         executableSha256 = $digest
     }
 }

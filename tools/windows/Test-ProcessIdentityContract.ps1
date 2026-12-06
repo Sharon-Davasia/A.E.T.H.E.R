@@ -1,53 +1,59 @@
 <#
 .SYNOPSIS
-    Native regression for the process identity measurement contract.
+    Native regression for the process identity implementation.
 
 .DESCRIPTION
-    This is the procedure that must pass BEFORE the next AETHER launch. The
-    native shutdown run refused all four processes because the recorded creation
-    time came from CIM while the live value came from .NET Process.StartTime;
-    the two interfaces disagree by hundreds to tens of thousands of ticks for the
-    same instant. This script establishes, on the actual machine, that the
-    corrected contract compares like with like.
+    Runs the ACTUAL production helpers -- Get-ProcessIdentity and
+    Test-ProcessIdentity from Wp03AcceptanceCommon.ps1 -- against one harmless
+    process this script creates and owns. Nothing is reimplemented here: if the
+    helpers change, this procedure tests the change.
 
-    It uses ONE harmless process that this script creates and owns: a
-    PowerShell process sleeping for a short fixed time. It never launches
-    AETHER, Electron, VS Code, a model or a runner. It signals nothing that it
-    did not start, and it terminates only its own child, by object, after
-    re-verifying that object.
+    Background: the native shutdown refused all four campaign processes because
+    the recorded creation time came from CIM while the live value came from .NET
+    Process.StartTime. In the owner's four samples those differed by +8, +8, +1
+    and +3 ticks -- 0.8, 0.8, 0.1 and 0.3 MICROSECONDS. The deltas are
+    sub-microsecond, and two of them are one tick. That is why a tolerance was
+    not the fix: no tolerance admits a 1-tick agreement while still rejecting a
+    recycled pid that started a tick away.
 
-    What it proves:
-      * Get-ProcessIdentity records a .NET start time, and that value equals the
-        live .NET start time of the same process exactly;
-      * the CIM creation time is retained as independent evidence AND differs
-        from the .NET value by a measurable amount on this machine, which is the
-        observation that makes the old contract wrong rather than merely odd;
-      * a record lacking the field is refused, so an old session record cannot
-        acquire termination authority;
-      * pid, creation time, executable path and digest each refuse
-        independently.
+    What this establishes, all through the real helpers:
+      * a freshly recorded identity verifies against its own live process,
+        including the exact Process object and a JSON round trip matching how
+        the session record is persisted;
+      * a record missing startTimeTicks is refused (old schema);
+      * a wrong pid, a wrong startTimeTicks (including ONE tick), a wrong
+        executable path and a wrong digest are each refused;
+      * an exited process is refused;
+      * missing or null identity fields are refused rather than throwing.
+
+    The CIM-versus-.NET delta is reported as an OBSERVATION. It is not asserted:
+    whether the two interfaces differ on a given machine is a property of that
+    machine, and requiring a nonzero delta would make the procedure fail on a
+    host where the measurement happens to agree.
 
     What it does NOT prove: kernel-enforced process containment. Identity
-    verification is a check-then-act sequence over Windows process APIs. There
-    is no Job Object here and none is claimed.
-
-.PARAMETER KeepChildRunning
-    Leave the owned child process stopped for inspection. It is still
-    terminated before the script exits unless -KeepChildRunning is combined with
-    -Force, which is refused. Present only so the default is explicit.
+    verification is a check-then-act sequence over Windows process APIs. There is
+    no Job Object here and none is claimed.
 
 .NOTES
-    PowerShell 5.1. Exit 0 means every check passed. Exit 1 means at least one
-    failed and the output names which.
+    Windows PowerShell 5.1. Exit 0 means every check passed and the owned child
+    was cleaned up. Exit 1 means a check failed. Exit 3 means the child could not
+    be cleaned up, or could not be proven ours at cleanup time -- that is a
+    failure of this procedure and is reported, never suppressed.
 #>
 [CmdletBinding()]
-param()
+param(
+    # Seconds the owned child should live. Kept well above the duration of the
+    # checks so the process exits on its own rather than needing a kill.
+    [int]$ChildLifetimeSeconds = 120
+)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
 $script:Failures = 0
 $script:Checks = 0
+$script:CleanupProblem = $null
 
 function Write-Check {
     param([string]$Name, [bool]$Ok, [string]$Detail = '')
@@ -62,157 +68,254 @@ function Write-Check {
     }
 }
 
-function Get-Sha256Hex {
-    param([string]$Path)
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
-}
-
-# The same measurement Get-ProcessIdentity performs, kept in step with it by
-# the structural guard in the test suite rather than by sharing code across
-# scripts, because this procedure must be runnable on its own.
-function Get-MeasuredIdentity {
-    param([int]$ProcessId)
-
-    $row = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction SilentlyContinue
-    if ($null -eq $row) { return $null }
-
-    $createdTicks = $null
-    if ($null -ne $row.CreationDate) {
-        try { $createdTicks = ([datetime]$row.CreationDate).ToUniversalTime().Ticks } catch { $createdTicks = $null }
-    }
-
-    $startTicks = $null
-    try {
-        $live = Get-Process -Id $ProcessId -ErrorAction Stop
-        $startTicks = $live.StartTime.ToUniversalTime().Ticks
-    }
-    catch { $startTicks = $null }
-
-    $path = [string]$row.ExecutablePath
-    return [ordered]@{
-        processId       = [int]$row.ProcessId
-        parentProcessId = [int]$row.ParentProcessId
-        startTimeTicks  = $startTicks
-        creationTicks   = $createdTicks
-        executablePath  = $path
-        executableSha256 = (Get-Sha256Hex -Path $path)
-    }
-}
-
-Write-Host ''
-Write-Host 'Process identity measurement contract (native PS 5.1)' -ForegroundColor Cyan
-Write-Host '-------------------------------------------------------' -ForegroundColor Cyan
-Write-Host ''
-
-# --------------------------------------------------------------------------
-# Own a harmless child. Nothing else is created, and nothing else is signalled.
-# --------------------------------------------------------------------------
-Write-Host '  starting one owned child process (powershell -Command Start-Sleep)' -ForegroundColor DarkGray
-$psExe = Join-Path $PSHOME 'powershell.exe'
-if (-not (Test-Path -LiteralPath $psExe -PathType Leaf)) {
-    $psExe = (Get-Process -Id $PID).Path
-}
-$child = Start-Process -FilePath $psExe `
-    -ArgumentList '-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 120' `
-    -PassThru -WindowStyle Hidden
-if ($null -eq $child) {
-    Write-Host '  FAIL  could not start the owned child; the contract cannot be measured' -ForegroundColor Red
+# The real helpers. Dot-sourcing is the documented use of this file and it is
+# definition-only, so nothing executes as a side effect.
+$commonPath = Join-Path $PSScriptRoot 'Wp03AcceptanceCommon.ps1'
+if (-not (Test-Path -LiteralPath $commonPath -PathType Leaf)) {
+    Write-Host ("  FAIL  the production helpers are missing: " + $commonPath) -ForegroundColor Red
     exit 1
 }
-Write-Host ("  owned child pid " + $child.Id) -ForegroundColor DarkGray
+. $commonPath
+
+foreach ($required in @('Get-ProcessIdentity', 'Test-ProcessIdentity', 'Get-Sha256')) {
+    if (-not (Get-Command -Name $required -CommandType Function -ErrorAction SilentlyContinue)) {
+        Write-Host ("  FAIL  the production helper " + $required + " is not available") -ForegroundColor Red
+        exit 1
+    }
+}
+
+# A clone of a record, so a test can corrupt one field without touching the
+# original. Built through JSON so the clone is the same SHAPE a persisted record
+# has after ConvertFrom-Json, which is the shape Test-ProcessIdentity actually
+# sees at shutdown.
+function Copy-RecordLikePersisted {
+    param($Record)
+    return (ConvertTo-Json -InputObject $Record -Depth 8 -Compress | ConvertFrom-Json)
+}
+
+function Set-RecordField {
+    param($Record, [string]$Name, $Value)
+    $copy = Copy-RecordLikePersisted -Record $Record
+    # Under StrictMode 2.0 a missing member would throw inside the pipeline, so
+    # the absence is reported rather than left to surface as an uncontrolled
+    # exception that aborts the whole procedure.
+    $property = $copy.PSObject.Properties[$Name]
+    if ($null -eq $property) { throw ("the record has no field '" + $Name + "' to replace") }
+    $property.Value = $Value
+    return $copy
+}
+
+function Remove-RecordField {
+    param($Record, [string]$Name)
+    $copy = Copy-RecordLikePersisted -Record $Record
+    $copy.PSObject.Properties.Remove($Name)
+    return $copy
+}
+
+Write-Host ''
+Write-Host 'Process identity implementation (native PS 5.1, real helpers)' -ForegroundColor Cyan
+Write-Host '------------------------------------------------------------' -ForegroundColor Cyan
+Write-Host ''
+
+# --------------------------------------------------------------------------
+# One owned, harmless child. It sleeps a fixed time and exits by itself; the
+# preferred cleanup is to let it do exactly that.
+# --------------------------------------------------------------------------
+$psExe = Join-Path $PSHOME 'powershell.exe'
+if (-not (Test-Path -LiteralPath $psExe -PathType Leaf)) { $psExe = (Get-Process -Id $PID).Path }
+
+Write-Host '  starting one owned child (powershell -Command Start-Sleep)' -ForegroundColor DarkGray
+$child = Start-Process -FilePath $psExe `
+    -ArgumentList '-NoProfile', '-NonInteractive', '-Command', ("Start-Sleep -Seconds " + $ChildLifetimeSeconds) `
+    -PassThru -WindowStyle Hidden
+if ($null -eq $child) {
+    Write-Host '  FAIL  could not start the owned child' -ForegroundColor Red
+    exit 1
+}
+$childProcessId = [int]$child.Id
+Write-Host ("  owned child pid " + $childProcessId) -ForegroundColor DarkGray
 Write-Host ''
 
 try {
-    # Settle: StartTime is available immediately, but CIM can lag the process.
-    $deadline = (Get-Date).AddSeconds(10)
-    $identity = $null
+    # Settle: StartTime is available at once, but CIM can lag a new process.
+    $deadline = (Get-Date).AddSeconds(15)
+    $recorded = $null
     do {
         Start-Sleep -Milliseconds 200
-        $identity = Get-MeasuredIdentity -ProcessId $child.Id
-    } while (($null -eq $identity -or $null -eq $identity.startTimeTicks) -and (Get-Date) -lt $deadline)
+        $recorded = Get-ProcessIdentity -ProcessId $childProcessId
+    } while (($null -eq $recorded -or $null -eq $recorded.startTimeTicks) -and (Get-Date) -lt $deadline)
 
-    if ($null -eq $identity -or $null -eq $identity.startTimeTicks) {
-        Write-Host '  FAIL  the owned child has no measurable .NET start time' -ForegroundColor Red
-        exit 1
+    if ($null -eq $recorded -or $null -eq $recorded.startTimeTicks) {
+        Write-Check 'the owned child has a measurable identity' $false 'no start time was recorded'
+        throw 'cannot continue without an identity'
     }
 
-    # ---- 1. same-source comparison -------------------------------------
-    $live = Get-MeasuredIdentity -ProcessId $child.Id
-    Write-Check 'the recorded .NET start time equals the live .NET start time exactly' (
-        [long]$identity.startTimeTicks -eq [long]$live.startTimeTicks
-    ) ("recorded " + $identity.startTimeTicks + "; live " + $live.startTimeTicks)
+    # ---- 1. valid recorded/live identity, via the real predicate -------
+    Write-Check 'a freshly recorded identity verifies against its own process' (
+        Test-ProcessIdentity -Identity $recorded -ProcessId $childProcessId
+    ) 'Test-ProcessIdentity refused a process it had just recorded'
 
-    # ---- 2. CIM is independent evidence, and it differs ----------------
-    $delta = $null
-    if ($null -ne $identity.creationTicks) {
-        $delta = [long]$identity.startTimeTicks - [long]$identity.creationTicks
+    # ---- 2. the exact Process object --------------------------------
+    Write-Check 'the identity verifies with the exact Process object about to be signalled' (
+        Test-ProcessIdentity -Identity $recorded -ProcessId $childProcessId -Process $child
+    ) 'the object-bound check refused the process the object refers to'
+
+    # ---- 3. JSON round trip, as persisted and reloaded --------------
+    $reloaded = Copy-RecordLikePersisted -Record $recorded
+    Write-Check 'an identity survives a JSON round trip and still verifies' (
+        Test-ProcessIdentity -Identity $reloaded -ProcessId $childProcessId -Process $child
+    ) 'a deserialized record did not verify'
+    Write-Check 'the round trip preserves startTimeTicks exactly' (
+        [long]$reloaded.startTimeTicks -eq [long]$recorded.startTimeTicks
+    ) ("recorded " + $recorded.startTimeTicks + "; reloaded " + $reloaded.startTimeTicks)
+
+    # ---- 4. missing startTimeTicks (old schema) ---------------------
+    $noField = Remove-RecordField -Record $reloaded -Name 'startTimeTicks'
+    Write-Check 'a record with no startTimeTicks is refused' (
+        -not (Test-ProcessIdentity -Identity $noField -ProcessId $childProcessId)
+    ) 'a record lacking the field was accepted'
+
+    # ---- 5. null startTimeTicks -------------------------------------
+    $nullField = Set-RecordField -Record $reloaded -Name 'startTimeTicks' -Value $null
+    Write-Check 'a record with a null startTimeTicks is refused' (
+        -not (Test-ProcessIdentity -Identity $nullField -ProcessId $childProcessId)
+    ) 'a record with a null start time was accepted'
+
+    # ---- 6. incorrect pid -------------------------------------------
+    Write-Check 'an identity recorded for another pid is refused' (
+        -not (Test-ProcessIdentity -Identity $reloaded -ProcessId ($childProcessId + 1))
+    ) 'a mismatched pid was accepted'
+
+    # ---- 7. incorrect startTimeTicks, including ONE tick ------------
+    $oneTick = Set-RecordField -Record $reloaded -Name 'startTimeTicks' -Value ([long]$reloaded.startTimeTicks + 1)
+    Write-Check 'a one-tick difference in startTimeTicks is refused' (
+        -not (Test-ProcessIdentity -Identity $oneTick -ProcessId $childProcessId -Process $child)
+    ) 'a one-tick difference was accepted; a tolerance has been introduced'
+    $bigSkew = Set-RecordField -Record $reloaded -Name 'startTimeTicks' -Value ([long]$reloaded.startTimeTicks + 600000000)
+    Write-Check 'a large difference in startTimeTicks is refused' (
+        -not (Test-ProcessIdentity -Identity $bigSkew -ProcessId $childProcessId -Process $child)
+    ) 'a large skew was accepted'
+
+    # ---- 8. incorrect executable path -------------------------------
+    $otherPath = Set-RecordField -Record $reloaded -Name 'executablePath' -Value ([string]$reloaded.executablePath + '.not-this-one')
+    Write-Check 'a mismatched executable path is refused' (
+        -not (Test-ProcessIdentity -Identity $otherPath -ProcessId $childProcessId -Process $child)
+    ) 'a different executable path was accepted'
+
+    # ---- 9. incorrect digest ----------------------------------------
+    $otherDigest = Set-RecordField -Record $reloaded -Name 'executableSha256' -Value ('0' * 64)
+    Write-Check 'a mismatched executable digest is refused' (
+        -not (Test-ProcessIdentity -Identity $otherDigest -ProcessId $childProcessId -Process $child)
+    ) 'a different digest was accepted'
+    $noDigest = Set-RecordField -Record $reloaded -Name 'executableSha256' -Value $null
+    Write-Check 'a missing executable digest is refused' (
+        -not (Test-ProcessIdentity -Identity $noDigest -ProcessId $childProcessId -Process $child)
+    ) 'an absent digest was accepted'
+
+    # ---- 10. observation, not a prerequisite ------------------------
+    # The two interfaces are reported so the operator can see them. Whether they
+    # differ is a property of this host; the check above already proves the
+    # comparison is same-source, so a zero delta is not a failure.
+    # StrictMode 2.0 raises on a missing property, so presence is checked
+    # explicitly rather than being read optimistically.
+    if ($null -ne $recorded.PSObject.Properties['creationTicks'] -and
+        $null -ne $recorded.creationTicks) {
+        $delta = [long]$recorded.startTimeTicks - [long]$recorded.creationTicks
+        Write-Host ("        observation: CIM " + $recorded.creationTicks +
+            " | .NET " + $recorded.startTimeTicks + " | delta " + $delta + " ticks (0.1 us per tick)") -ForegroundColor DarkGray
+        Write-Host '        (a nonzero delta is expected but NOT required by this procedure)' -ForegroundColor DarkGray
     }
-    Write-Check 'the CIM creation time is retained as independent evidence' (
-        $null -ne $identity.creationTicks
-    ) 'creationTicks was null'
-    Write-Check 'CIM and .NET disagree for the same instant, which is why they must not be compared' (
-        $null -ne $delta -and $delta -ne 0
-    ) ("delta was " + $delta + " ticks; a reusable comparison would not be affected by magnitude")
-
-    # ---- 3. the measured deltas are sub-millisecond to low-millisecond --
-    if ($null -ne $delta) {
-        Write-Host ("        measured delta: " + $delta + " ticks (" + [math]::Round($delta / 10000.0, 4) + " ms)") -ForegroundColor DarkGray
+    else {
+        Write-Host '        observation: CIM creation time unavailable on this host' -ForegroundColor DarkGray
     }
 
-    # ---- 4. an old record is refused -----------------------------------
-    $legacy = [ordered]@{
-        processId        = [int]$identity.processId
-        parentProcessId  = [int]$identity.parentProcessId
-        creationTicks    = $identity.creationTicks
-        executablePath   = $identity.executablePath
-        executableSha256 = $identity.executableSha256
-    }
-    $legacyHasField = $null -ne $legacy.PSObject.Properties['startTimeTicks']
-    Write-Check 'a record without startTimeTicks has no comparable value and must be refused' (
-        -not $legacyHasField
-    ) 'the legacy record unexpectedly carried the field'
-
-    # ---- 5. each field refuses independently ---------------------------
-    $mismatchCases = @(
-        @{ Name = 'pid mismatch';            Ok = ([int]($identity.processId + 1) -eq [int]$live.processId) },
-        @{ Name = 'creation-time mismatch';  Ok = ([long]($identity.startTimeTicks + 1) -eq [long]$live.startTimeTicks) },
-        @{ Name = 'executable-path mismatch'; Ok = (([string]$identity.executablePath + '.x') -eq [string]$live.executablePath) },
-        @{ Name = 'digest mismatch';         Ok = ((('0' * 64)) -eq [string]$live.executableSha256) }
-    )
-    foreach ($case in $mismatchCases) {
-        Write-Check ("a " + $case.Name + " is detected") (-not $case.Ok)
-    }
-
-    # ---- 6. an exited process has no identity --------------------------
+    # ---- 11. an exited process is refused ---------------------------
     $probe = Start-Process -FilePath $psExe `
-        -ArgumentList '-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Milliseconds 200' `
+        -ArgumentList '-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Milliseconds 150' `
         -PassThru -WindowStyle Hidden
-    $probeId = $probe.Id
-    [void]$probe.WaitForExit(15000)
-    Start-Sleep -Milliseconds 300
-    $gone = Get-MeasuredIdentity -ProcessId $probeId
-    Write-Check 'an exited process yields no identity' (
-        $null -eq $gone -or $null -eq $gone.startTimeTicks
-    ) 'a start time was read from an exited process'
+    $probeId = [int]$probe.Id
+    $probeRecorded = Get-ProcessIdentity -ProcessId $probeId
+    [void]$probe.WaitForExit(20000)
+    Start-Sleep -Milliseconds 500
+    if ($null -eq $probeRecorded) {
+        Write-Check 'an exited process has no live identity to verify' $true
+    }
+    else {
+        Write-Check 'a record for an exited process is refused' (
+            -not (Test-ProcessIdentity -Identity $probeRecorded -ProcessId $probeId)
+        ) 'an exited process verified'
+    }
+}
+catch {
+    Write-Check ('the procedure completed without an uncontrolled exception') $false $_.Exception.Message
 }
 finally {
-    # Bounded cleanup, by object, and only for the child this script started.
-    $stillThere = Get-Process -Id $child.Id -ErrorAction SilentlyContinue
-    if ($null -ne $stillThere) {
-        $stillThere.Kill()
-        [void]$stillThere.WaitForExit(10000)
-        Write-Host ("  closed owned child pid " + $child.Id) -ForegroundColor DarkGray
+    # ---------------------------------------------------------------------
+    # Cleanup. The child is expected to exit on its own. If it has not, it is
+    # terminated ONLY after re-verifying the identity through the real helper,
+    # and only through the original Process object -- never by re-acquiring a
+    # pid and killing whatever now holds that number.
+    # ---------------------------------------------------------------------
+    $cleanupOk = $true
+    try {
+        if ($child.HasExited) {
+            Write-Host ("  owned child pid " + $childProcessId + " exited on its own") -ForegroundColor DarkGray
+        }
+        else {
+            Write-Host ("  owned child pid " + $childProcessId + " still running; revalidating before terminating") -ForegroundColor DarkGray
+            $stillOurs = $false
+            try {
+                $currentIdentity = Get-ProcessIdentity -ProcessId $childProcessId
+                if ($null -ne $currentIdentity) {
+                    $stillOurs = Test-ProcessIdentity -Identity $currentIdentity -ProcessId $childProcessId -Process $child
+                }
+            }
+            catch {
+                $stillOurs = $false
+            }
+
+            if ($stillOurs) {
+                $child.Kill()
+                if (-not $child.WaitForExit(10000)) {
+                    $cleanupOk = $false
+                    $script:CleanupProblem = 'the owned child did not exit within 10 s of termination'
+                }
+            }
+            else {
+                # Not provably ours. Do not signal it; report that cleanup is
+                # unverified rather than pretending it succeeded.
+                $cleanupOk = $false
+                $script:CleanupProblem = ('the owned child could not be revalidated, so it was ' +
+                    'NOT terminated; pid ' + $childProcessId + ' may still be running')
+            }
+        }
+    }
+    catch {
+        $cleanupOk = $false
+        $script:CleanupProblem = 'cleanup raised: ' + $_.Exception.Message
+    }
+    finally {
+        try { $child.Dispose() } catch { }
+    }
+
+    if (-not $cleanupOk) {
+        Write-Host ("  FAIL  cleanup: " + $script:CleanupProblem) -ForegroundColor Red
     }
 }
 
 Write-Host ''
 Write-Host ("  checks " + $script:Checks + "   failures " + $script:Failures) -ForegroundColor Cyan
 Write-Host ''
+if ($null -ne $script:CleanupProblem) {
+    Write-Host ("  CLEANUP FAILED: " + $script:CleanupProblem) -ForegroundColor Red
+    Write-Host '  This procedure did not complete cleanly. Investigate before trusting it.' -ForegroundColor Red
+    exit 3
+}
 if ($script:Failures -gt 0) {
     Write-Host '  CONTRACT NOT ESTABLISHED: do not launch AETHER on this machine yet.' -ForegroundColor Red
     exit 1
 }
-Write-Host '  CONTRACT ESTABLISHED: same-source creation time compares exactly on this machine.' -ForegroundColor Green
+Write-Host '  CONTRACT ESTABLISHED: the production identity helpers accept this process and' -ForegroundColor Green
+Write-Host '  refuse every corrupted field, including a one-tick difference.' -ForegroundColor Green
 Write-Host '  This does not establish kernel-enforced process containment.' -ForegroundColor Yellow
 exit 0

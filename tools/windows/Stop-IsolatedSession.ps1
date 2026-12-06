@@ -55,8 +55,36 @@ if (-not (Test-Path -LiteralPath $sessionPath -PathType Leaf)) {
     Stop-Campaign -Message "no session record at $sessionPath; nothing to stop" -Code 33
 }
 $session = Read-JsonFile $sessionPath
-Write-Observed "electron pid  $($session.electronPid)"
-Write-Observed "started at    $($session.startedAt)"
+
+# Read every field this script depends on through an explicit presence check.
+#
+# Under StrictMode 2.0 a bare $session.electronPid on a record that lacks it
+# raises PropertyNotFoundException -- an UNCONTROLLED exception, not a refusal.
+# The distinction matters: an uncontrolled throw exits with a stack trace and no
+# evidence record, while a refusal says which field was missing and still
+# produces a verdict. Malformed input is expected input for a shutdown tool that
+# may be pointed at a half-written record.
+function Get-SessionField {
+    param($Session, [string]$Name)
+    $property = $Session.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+$sessionElectronPid = Get-SessionField -Session $session -Name 'electronPid'
+$sessionStartedAt = Get-SessionField -Session $session -Name 'startedAt'
+$sessionIdentity = Get-SessionField -Session $session -Name 'electronIdentity'
+$sessionProcessTree = Get-SessionField -Session $session -Name 'processTree'
+$sessionProcessIdentities = Get-SessionField -Session $session -Name 'processIdentities'
+$sessionSchemaValue = Get-SessionField -Session $session -Name 'schema'
+
+Write-Observed ("electron pid  " + $(if ($null -eq $sessionElectronPid) { '<missing>' } else { $sessionElectronPid }))
+Write-Observed ("started at    " + $(if ($null -eq $sessionStartedAt) { '<missing>' } else { $sessionStartedAt }))
+
+# A record without a pid cannot be acted on, and the refusal is stated rather
+# than thrown. It is also a schema-level failure, so the gate below refuses all
+# signalling for the same reason.
+$sessionRecordUsable = ($null -ne $sessionElectronPid)
 
 # --------------------------------------------------------------------------
 # What this script does NOT prove
@@ -86,8 +114,7 @@ Write-Observed "started at    $($session.startedAt)"
 # A pid is not an identity. The session records the identity captured at
 # launch; everything below must re-verify against it before touching a process.
 $rootProcess = $null
-$identityKnown = $null -ne $session.PSObject.Properties['electronIdentity'] -and
-    $null -ne $session.electronIdentity
+$identityKnown = $null -ne $sessionIdentity
 
 # Record schema is checked BEFORE any identity decision, because the identity
 # contract changed with it. A wp03-session/2 record stores only CIM CreationDate,
@@ -95,16 +122,30 @@ $identityKnown = $null -ne $session.PSObject.Properties['electronIdentity'] -and
 # evidence is what let four processes be refused in the native run, and treating
 # it as *authority* would be worse. An unrecognised schema is not evidence of
 # ownership: no signal is sent, and the reason is stated rather than inferred.
-$sessionSchema = [string]$session.schema
-$schemaSupported = ($sessionSchema -eq 'wp03-session/3')
+$sessionSchema = [string]$sessionSchemaValue
+$schemaSupported = ($sessionSchema -eq 'wp03-session/3' -and $sessionRecordUsable)
+if (-not $sessionRecordUsable) {
+    Write-Observed 'the session record has no electronPid; it cannot identify a process, so nothing will be signalled'
+    $identityRefusals.Add('the session record has no electronPid')
+}
 if (-not $schemaSupported) {
     Write-Observed ("session record schema is '$sessionSchema'; only wp03-session/3 " +
         'identity evidence is usable, so no process will be signalled')
     $identityKnown = $false
+    $identityRefusals.Add(("session record schema '$sessionSchema' is not wp03-session/3"))
 }
-# Initialised up front: the containment verdict below is computed from it and
-# a strict-mode read of an unset variable would abort the script.
-$gracefulFailed = $false
+
+# Every signalling decision below consults this, not $identityKnown alone.
+# $identityKnown is cleared for an unsupported schema, but that is an indirect
+# guarantee: a later branch that tests only $identityKnown, or that reaches a
+# Kill through a path added after this block, would silently regain authority
+# from an old record. This one predicate is the authority gate, and it is
+# checked at each site that can send a signal rather than once at the top.
+function Test-MaySignalProcesses {
+    # A record we cannot read is not a record we may act on.
+    if (-not $schemaSupported) { return $false }
+    return $true
+}
 $identityRefusals = New-Object System.Collections.Generic.List[string]
 
 # Four separate facts, previously collapsed into one boolean.
@@ -114,25 +155,31 @@ $identityRefusals = New-Object System.Collections.Generic.List[string]
 #   forcedTermination  -- the tree had to be killed
 #   observedAbsent     -- nothing from the campaign tree was alive afterwards
 #
-# `graceful = -not $gracefulFailed` was wrong in the failure direction that
-# actually occurred: when identity was refused, no close was ever requested, the
-# deadline was never waited on, $gracefulFailed stayed false, and the record
-# therefore claimed a graceful shutdown that never happened. An absence of
-# failure is not a success here.
+# The old `graceful` field was `-not $gracefulFailed`, which was wrong in the
+# failure direction that actually occurred: when identity was refused, no close
+# was ever requested, the deadline was never waited on, the failure flag stayed
+# false, and the record therefore claimed a graceful shutdown that never
+# happened. An absence of failure is not a success here.
 $gracefulRequested = $false
 $gracefulSucceeded = $false
 $forcedTermination = $false
 $observedAbsent = $false
+# The close chain: attempted is "we called it", accepted is "WM_CLOSE was
+# delivered", exitObserved is "the process was gone afterwards". Only the first
+# two plus an exit establish a graceful shutdown.
+$closeAttempted = $false
+$closeAccepted = $false
+$exitObserved = $false
 
-if ($identityKnown -and (Test-ProcessIdentity -Identity $session.electronIdentity -ProcessId ([int]$session.electronPid))) {
-    $rootProcess = Get-Process -Id $session.electronPid -ErrorAction SilentlyContinue
+if ($identityKnown -and (Test-ProcessIdentity -Identity $sessionIdentity -ProcessId ([int]$sessionElectronPid))) {
+    $rootProcess = Get-Process -Id ([int]$sessionElectronPid) -ErrorAction SilentlyContinue
 }
 elseif ($identityKnown) {
     # The recorded pid is no longer the process we started (or is gone). We
     # refuse rather than act: terminating on a recycled pid would kill an
     # unrelated application.
     Write-Observed 'the recorded root pid no longer matches the recorded identity; refusing to signal it'
-    $identityRefusals.Add("root pid $($session.electronPid) failed identity revalidation")
+    $identityRefusals.Add("root pid $sessionElectronPid failed identity revalidation")
 }
 else {
     # Older session records predate identity capture. Refuse to terminate
@@ -140,7 +187,7 @@ else {
     # never become "kill it anyway".
     Write-Observed 'session record has no process identity; no termination will be attempted'
     $identityRefusals.Add('session record predates process-identity capture')
-    $rootProcess = Get-Process -Id $session.electronPid -ErrorAction SilentlyContinue
+    $rootProcess = Get-Process -Id ([int]$sessionElectronPid) -ErrorAction SilentlyContinue
 }
 
 # --------------------------------------------------------------------------
@@ -197,40 +244,89 @@ else {
     # the bypass contradicted the branch that had just decided not to act.
     # Closing a window is a signal: it terminates a running application. No
     # identity means no proof, and no proof means no signal.
-    $verified = $identityKnown -and (
-        Test-ProcessIdentity -Identity $session.electronIdentity -ProcessId ([int]$session.electronPid) -Process $rootProcess
+    # Authority is re-asserted here, not inherited from the block above: this is
+    # the line that posts WM_CLOSE, which terminates a running application.
+    $verified = (Test-MaySignalProcesses) -and $identityKnown -and (
+        Test-ProcessIdentity -Identity $sessionIdentity -ProcessId ([int]$sessionElectronPid) -Process $rootProcess
     )
     if (-not $verified) {
         Write-Observed 'identity changed between inspection and shutdown; refusing to signal'
         $identityRefusals.Add('root identity changed immediately before shutdown')
     }
     else {
+        # Separate facts, because collapsing them produced a false success.
+        #
+        #   CloseAttempted  -- the call was made
+        #   CloseAccepted   -- CloseMainWindow() returned true (WM_CLOSE posted)
+        #   ExitObserved    -- the process was gone after the wait
+        #
+        # `gracefulRequested` used to be set BEFORE the call, so a request that
+        # was never accepted still counted as requested; and `gracefulSucceeded`
+        # was set from the wait alone, so a process that vanished for an
+        # unrelated reason -- a crash, or the operator closing the window --
+        # was recorded as an established graceful shutdown even when
+        # CloseMainWindow() had returned false. Both are fixed below.
+        #
         # CloseMainWindow posts WM_CLOSE: the application's own window-all-closed
         # -> app.quit() path runs, exercising before-quit and backend.stop().
         Write-Step 'requesting graceful window close (WM_CLOSE)'
-        $gracefulRequested = $true
-        $closed = $rootProcess.CloseMainWindow()
-        if (-not $closed) {
-            Write-Observed 'CloseMainWindow returned false (window may be hidden); falling back to process-level quit'
+        $closeAttempted = $true
+        $closeAccepted = $false
+        try {
+            $closeAccepted = [bool]$rootProcess.CloseMainWindow()
+        }
+        catch {
+            Write-Observed ("CloseMainWindow raised: " + $_.Exception.Message)
+            $closeAccepted = $false
+        }
+        # Requested means ACCEPTED. An attempt that was refused by the API is
+        # not a request the application received.
+        $gracefulRequested = $closeAccepted
+        if (-not $closeAccepted) {
+            Write-Observed 'CloseMainWindow returned false; no WM_CLOSE was delivered'
+            Write-Evidence -CampaignRoot $layout.Root -Stage 'shutdown' -Status 'close-not-accepted' -Data @{
+                pid = $sessionElectronPid
+            }
         }
 
         $exited = Wait-Until -TimeoutSeconds $GracefulTimeoutSeconds -Condition {
-            (Get-Process -Id $session.electronPid -ErrorAction SilentlyContinue) -eq $null
+            (Get-Process -Id ([int]$sessionElectronPid) -ErrorAction SilentlyContinue) -eq $null
         }
-        if ($exited) {
+        $exitObserved = [bool]$exited
+
+        # Established requires the whole chain: an accepted request AND an
+        # observed exit. Exit without an accepted request is the operator (or a
+        # crash), not this script's graceful shutdown.
+        if ($closeAccepted -and $exitObserved) {
             $gracefulSucceeded = $true
-            Write-Pass 'Electron exited through its own shutdown path'
+            Write-Pass 'Electron exited through its own shutdown path after a delivered WM_CLOSE'
             Write-Evidence -CampaignRoot $layout.Root -Stage 'shutdown' -Status 'graceful' -Data @{
-                pid = $session.electronPid
+                pid           = $sessionElectronPid
+                closeAccepted = $true
+                exitObserved  = $true
+            }
+        }
+        elseif ($exitObserved) {
+            # Gone, but not because we asked. Report the observation; do not
+            # claim the shutdown.
+            Write-Observed 'the Electron process exited without an accepted close request'
+            Write-Evidence -CampaignRoot $layout.Root -Stage 'shutdown' -Status 'exit-without-request' -Data @{
+                pid           = $sessionElectronPid
+                closeAccepted = $false
+                exitObserved  = $true
             }
         }
         else {
             Write-Fail 'graceful shutdown did not complete within the deadline'
             Write-Evidence -CampaignRoot $layout.Root -Stage 'shutdown' -Status 'timeout' -Data @{
-                pid        = $session.electronPid
-                timeoutSec = $GracefulTimeoutSeconds
+                pid           = $sessionElectronPid
+                closeAccepted = $closeAccepted
+                timeoutSec    = $GracefulTimeoutSeconds
             }
-            $gracefulFailed = $true
+            # No extra flag: $gracefulRequested is true and $gracefulSucceeded is
+            # false, which is precisely the "requested, not established" state
+            # the verdict reads. $gracefulFailed existed only to be negated into
+            # a `graceful` field and is gone.
         }
     }
 }
@@ -252,10 +348,10 @@ if ($null -ne $rootProcess) {
         $reachable.Add([int]$childId)
     }
 }
-$recorded = @($session.processTree | ForEach-Object { [int]$_ })
+$recorded = @($sessionProcessTree | ForEach-Object { [int]$_ })
 $recordedIdentities = @()
-if ($null -ne $session.PSObject.Properties['processIdentities']) {
-    $recordedIdentities = @($session.processIdentities)
+if ($null -ne $sessionProcessIdentities) {
+    $recordedIdentities = @($sessionProcessIdentities)
 }
 
 $survivors = New-Object System.Collections.Generic.List[int]
@@ -294,7 +390,9 @@ if ($survivors.Count -gt 0) {
     foreach ($processId in $survivors) {
         Write-Observed (("pid {0}  {1}" -f $processId, (Get-Process -Id $processId).ProcessName))
     }
-    $gracefulFailed = $true
+    # Survivors do not themselves mean force was used; $forcedTermination is set
+    # where a Kill is actually issued. Recording intent here as failure would
+    # re-introduce the "claimed force that never happened" defect.
 
     # Bounded, explicit cleanup: terminate only processes whose identity was
     # verified immediately before the request. Never by image name, which would
@@ -310,6 +408,13 @@ if ($survivors.Count -gt 0) {
         # it (see the limitations note at the end of this script).
         $target = Get-Process -Id $processId -ErrorAction SilentlyContinue
         if ($null -eq $target) { continue }
+        # The authority gate is checked here too. A survivor list could, in
+        # principle, be populated on a path that did not consult the schema; the
+        # Kill below must not depend on that having been done correctly above.
+        if (-not (Test-MaySignalProcesses)) {
+            Write-Observed "pid $processId was not signalled: the session record is not usable authority"
+            continue
+        }
         if (-not (Test-ProcessIdentity -Identity $identity -ProcessId $processId -Process $target)) {
             Write-Observed "pid $processId changed identity before termination; refused"
             $unverified.Add($processId)
@@ -507,48 +612,104 @@ else {
 # --------------------------------------------------------------------------
 Write-Banner '5. Verdict'
 
-# A shutdown can be clean only if it actually shut something down. Three states
-# now reach the verdict instead of one boolean:
+# A shutdown can be clean only if it actually shut something down. The distinct
+# facts collected above now produce distinct verdicts, because one label was
+# being made to cover two different situations:
 #
-#   * nothing was requested and nothing was alive  -> clean (the operator had
-#     already closed it, and we observed that rather than assuming it)
-#   * graceful was requested and succeeded         -> clean
-#   * graceful was requested and did not succeed   -> forced-termination
+#   * nothing requested, nothing alive       -> clean ("already absent")
+#   * requested and established              -> clean
+#   * requested, not established, no kill    -> graceful-incomplete   (30)
+#   * forced termination actually attempted  -> forced-termination    (30)
 #
-# Identity refusal never lands in "clean": it is reported as ownership-unverified
-# below, and $graceful stays false because no close was ever requested.
-$status = 'clean'
-$exitCode = 0
-if ($gracefulRequested -and -not $gracefulSucceeded) {
-    $status = 'forced-termination'
-    $exitCode = 30
-}
-if ($forcedTermination) {
-    $status = 'forced-termination'
-    $exitCode = 30
-}
-if ($owners.Count -gt 0) {
-    $status = 'listener-survived'
-    $exitCode = 31
-}
-if (-not $containmentOk) {
-    $status = 'containment-breach'
-    $exitCode = 32
-}
-if ($unverified.Count -gt 0) {
-    $status = 'cleanup-uncertain'
-    $exitCode = 34
-}
-if ($identityRefusals.Count -gt 0 -and $status -eq 'clean') {
-    # Nothing needed terminating, but identity could not be asserted.
-    $status = 'ownership-unverified'
-    $exitCode = 35
+# `forced-termination` used to be emitted for "graceful was requested and did
+# not succeed", which is a claim that force was used. When the request was
+# accepted, the deadline expired, and no Kill was ever issued, force was NOT
+# used and saying so is simply false. The exit code is unchanged at 30 for both
+# because both are a failed clean shutdown; the STATUS is what must be honest.
+#
+# Identity refusal never lands in "clean": it is ownership-unverified, and
+# $graceful stays false because no close was ever accepted.
+function Get-ShutdownVerdict {
+    <#
+    .SYNOPSIS
+        The shutdown verdict as a pure function of the observed facts.
+
+    .DESCRIPTION
+        Extracted so it can be called directly by a native regression test
+        with constructed inputs. A verdict computed inline can only be
+        exercised by running a real shutdown, which is exactly the expensive,
+        destructive thing a test should not need to do. The precedence order is
+        part of the contract: a later condition overrides an earlier one, so the
+        most serious observed fact wins.
+    #>
+    param(
+        [bool]$GracefulRequested,
+        [bool]$GracefulSucceeded,
+        [bool]$ForcedTermination,
+        # Reported alongside the verdict, not used to derive it. Absence is how
+        # "the operator already closed it" is distinguished from "we shut it
+        # down"; it never outranks a breach, so it takes no branch here.
+        [bool]$ObservedAbsent = $false,
+        [int]$OwnerCount,
+        [bool]$ContainmentOk,
+        [int]$UnverifiedCount,
+        [int]$IdentityRefusalCount
+    )
+
+    $status = 'clean'
+    $code = 0
+
+    if ($GracefulRequested -and -not $GracefulSucceeded -and -not $ForcedTermination) {
+        # A request that did not complete, with no force used, is incomplete --
+        # not forced. Saying "forced-termination" here claims force that never
+        # happened.
+        $status = 'graceful-incomplete'
+        $code = 30
+    }
+    if ($ForcedTermination) {
+        $status = 'forced-termination'
+        $code = 30
+    }
+    if ($OwnerCount -gt 0) {
+        $status = 'listener-survived'
+        $code = 31
+    }
+    if (-not $ContainmentOk) {
+        $status = 'containment-breach'
+        $code = 32
+    }
+    if ($UnverifiedCount -gt 0) {
+        $status = 'cleanup-uncertain'
+        $code = 34
+    }
+    if ($IdentityRefusalCount -gt 0 -and $status -eq 'clean') {
+        # Nothing needed terminating, but identity could not be asserted.
+        $status = 'ownership-unverified'
+        $code = 35
+    }
+
+    return [pscustomobject]@{
+        Status    = $status
+        ExitCode  = $code
+        Graceful  = ($GracefulRequested -and $GracefulSucceeded)
+    }
 }
 
-# `graceful` now requires a request AND a completed exit. Previously it was
-# `-not $gracefulFailed`, which reported true whenever nothing had failed --
-# including when an identity refusal meant no close was ever attempted.
-$gracefulVerdict = ($gracefulRequested -and $gracefulSucceeded)
+$verdict = Get-ShutdownVerdict -GracefulRequested $gracefulRequested `
+    -GracefulSucceeded $gracefulSucceeded `
+    -ForcedTermination $forcedTermination `
+    -ObservedAbsent $observedAbsent `
+    -OwnerCount $owners.Count `
+    -ContainmentOk $containmentOk `
+    -UnverifiedCount $unverified.Count `
+    -IdentityRefusalCount $identityRefusals.Count
+$status = [string]$verdict.Status
+$exitCode = [int]$verdict.ExitCode
+
+# `graceful` comes from the same function that produced the verdict, so the
+# record and the status cannot disagree. Previously it was
+# `-not $gracefulFailed`, which reported true whenever nothing had failed.
+$gracefulVerdict = [bool]$verdict.Graceful
 
 Write-Evidence -CampaignRoot $layout.Root -Stage 'stop' -Status $status -Data @{
     survivors          = @($survivors)
@@ -561,6 +722,11 @@ Write-Evidence -CampaignRoot $layout.Root -Stage 'stop' -Status $status -Data @{
     # The four facts, kept apart so a reader cannot mistake one for another.
     gracefulRequested  = [bool]$gracefulRequested
     gracefulSucceeded  = [bool]$gracefulSucceeded
+    # The close chain, kept explicit so a reader can tell an unaccepted request
+    # from an accepted one that did not complete.
+    closeAttempted     = [bool]$closeAttempted
+    closeAccepted      = [bool]$closeAccepted
+    exitObserved       = [bool]$exitObserved
     forcedTermination  = [bool]$forcedTermination
     observedAbsent     = [bool]$observedAbsent
     graceful           = [bool]$gracefulVerdict

@@ -273,19 +273,26 @@ files behind those digests, and nothing below restates them differently.
 - The final verdict threw `VariableIsUndefined` for `realDbAfter`.
 - Port and containment checks passed.
 
-The measured CIM-versus-.NET differences, in ticks:
+The measured CIM-versus-.NET differences. These were reported as
+(recorded, live, difference) triples; the differences are what matter and are
+restated here as reported:
 
-| recorded (CIM) | live (.NET StartTime) | difference |
-| --- | --- | --- |
-| 232886393217529230 | 332406393217529230 | +8272 |
-| 232639321752924181 | 233600639321752924181 | +8270 |
-| 232639321752924665 | 232639321752924665 | +1 |
-| 440639321752924776 | 440639321752924773 | +3 |
+| difference (ticks) | difference |
+| --- | --- |
+| +8 | 0.8 us |
+| +8 | 0.8 us |
+| +1 | 0.1 us |
+| +3 | 0.3 us |
 
-Two of the four differ by 1 and 3 ticks. That is why "add a tolerance" was
-rejected: no tolerance separates a genuine mismatch from a recycled pid while
-still admitting a 1-tick agreement, and the 1-tick row shows such agreement
-happens.
+An earlier revision of this section recorded +8272 and +8270 and described the
+differences as milliseconds. That was a misparse of the reported rows and the
+arithmetic did not check out; it is corrected here.
+
+The deltas are *sub-microsecond*, which is the whole point. Two of the four are
+a single tick. "Add a tolerance" was rejected because no tolerance can separate
+a genuine mismatch from a recycled pid while still admitting a 1-tick agreement
+-- and the 1-tick row shows such agreements happen. The correct fix is to stop
+comparing across interfaces, not to widen the comparison.
 
 ### What was corrected, and what was not
 
@@ -814,3 +821,229 @@ Stop and report — do not proceed — if any of these occur:
   real-model execution and the pinned bug corpus were **not** exercised.
 
 A green metadata-only campaign is one gate. It is not Phase 4 acceptance.
+
+## Readiness evidence: what exists, what is required, and the missing producer
+
+The launch procedure reports two distinct facts, and they are not
+interchangeable.
+
+**Process/storage readiness** is established by `Start-IsolatedSession.ps1` and
+is what checkpoint 1 certifies: a live isolated Electron process, a created
+database under the campaign root, an unchanged ordinary-storage fingerprint and
+a synthetic workspace whose hashes did not move. A live process, a database file
+and a bound port are real observations, and none of them is authenticated
+communication.
+
+**Authenticated readiness** is a different claim: that the desktop and backend
+completed the framed, MAC-verified, challenge-bound handshake. The launch script
+cannot establish it. The bootstrap — magic, session id, HMAC key, challenge —
+is generated inside Electron's main process, written once to the child's stdin,
+and zeroed after use; it is never written to the campaign root. There is nothing
+in the campaign for the launch script to verify against, and re-deriving it
+would require the production interface change this stage must not make.
+
+### What an earlier revision got wrong
+
+An earlier revision required `evidence/backend-readiness.json` to exist and
+report `state: ready`, and stopped the campaign with exit 25 otherwise. The
+requirement was not satisfiable: **no producer for that file exists in this
+repository.** A healthy application that had verified its hello would still have
+been stopped at the same place, for a missing file rather than for a missing
+handshake. A gate that a correct system cannot pass is a defect, not strictness.
+
+That revision also treated absence and contradiction as the same failure. They
+are not: absence of an observation is a gap in the harness, while a record that
+exists and disagrees with its own session is evidence of a fault.
+
+### What the corrected procedure does
+
+| Fact | Value | Effect |
+| --- | --- | --- |
+| Process/storage readiness | live process and database present | required; checkpoint 1 |
+| Authenticated readiness | `unproven` — no observation recorded | reported; does not block |
+| Authenticated readiness | `ready` — record present, `state: ready`, pid bound to this launch | reported; satisfies the observation |
+| Authenticated readiness | `invalid` — record present and unacceptable or unreadable | **stops**, exit 25 |
+
+`unproven` is reported as an absence and never remedied by writing a record. The
+pairing checkpoint is where authenticated evidence is required, and it is
+obtained by the owner observing the running application's own status surface —
+the surface driven by the `BackendClient` that owns the session, in which
+`ready` is reachable only after `hello` verified. No step of this procedure asks
+the operator to create or hand-edit a readiness record.
+
+### Producer/consumer contract, if automated observation is later wanted
+
+Any future producer must satisfy all of the following before it may be paired
+with this gate. Until it does, the gate stays `unproven` and no production code
+changes.
+
+1. **Session binding.** The record names the session id and the Electron pid it
+   describes, and the consumer rejects a record whose session id is not the one
+   this launch created. A record keyed only by pid is not bound: pids are reused.
+2. **Provenance.** Only the `BackendClient` instance that owns the session may
+   write it, at the moment `hello` resolves. Nothing else — not a script, not a
+   test helper, not an operator — may produce a record that the gate accepts. A
+   producer that can be invoked independently of a real handshake is a way to
+   fabricate readiness, which is precisely what this gate exists to prevent.
+3. **Content.** The record carries the outcome of the checks that actually
+   constitute authentication — MAC verification, challenge echo, protocol
+   version, expected Python version — rather than a single summary boolean that
+   a reader has to trust.
+4. **Freshness.** The record carries a creation timestamp and is rejected once
+   stale; a `ready` from a previous launch must not satisfy this one.
+5. **Path containment.** It is written only under the campaign's isolated
+   user-data profile, with no reparse point on the path, and the consumer
+   resolves and checks containment before reading rather than trusting the
+   string.
+6. **No secret material.** It contains no key, challenge, bootstrap bytes or MAC
+   of anything. A verification *result* is not a credential.
+
+Until such a producer exists, the honest report is `unproven`, and the absence
+is recorded as an absence.
+
+## Corrections to the native diagnostics
+
+Neither native procedure had been executed when both were first published, and
+review found that neither tested what it claimed. Both are corrected below. As
+before, **the native runtime was not available on the correcting host**, so
+these corrections are **NOT RUN**; nothing here reports a native result.
+
+### The identity procedure tested a copy, not the implementation
+
+`Test-ProcessIdentityContract.ps1` reimplemented `Get-ProcessIdentity` inline as
+`Get-MeasuredIdentity` and never called `Test-ProcessIdentity` at all. Its
+mismatch cases compared two arbitrarily unequal values, so any predicate that
+returned `$false` for unequal input would have passed, including one with no
+field checks whatsoever.
+
+The corrected procedure dot-sources `Wp03AcceptanceCommon.ps1`, requires
+`Get-ProcessIdentity`, `Test-ProcessIdentity` and `Get-Sha256` to be present, and
+runs the production predicate against an explicitly owned `Start-Sleep` child.
+The recorded identity is round-tripped through JSON so it has the same shape a
+persisted record has after `ConvertFrom-Json`, which is the shape
+`Test-ProcessIdentity` actually receives at shutdown. Cases covered: the valid
+identity, including the exact `Process` object; a missing `startTimeTicks`; a
+null `startTimeTicks`; an incorrect pid; `+1` tick and `+600000000` ticks; an
+incorrect executable path; an incorrect digest; a null digest; an exited
+process; and invalid identity fields.
+
+Two defects in the corrected helper were found and fixed while doing this:
+
+- `Get-ProcessIdentity` emitted `[ordered]@{}`, i.e. an `OrderedDictionary`.
+  `Test-ProcessIdentity` probes `PSObject.Properties['startTimeTicks']` to
+  distinguish an absent field from a null one, and an `OrderedDictionary`
+  exposes its dictionary infrastructure (`Count`, `Keys`, `Values`) through
+  `PSObject.Properties` rather than its keys — the same trap documented at
+  `Get-StorageFingerprint`. A live record would therefore have looked like a
+  record with no field at all. It now emits `[pscustomobject]`, so the live and
+  persisted shapes are the same shape.
+- Field copies are made through the JSON round trip before mutation, and a
+  missing field now raises a named refusal rather than throwing inside the
+  pipeline under `StrictMode 2.0`.
+
+The delta between CIM `CreationDate` and .NET `StartTime` is recorded as an
+**observation**, not as a pass condition: requiring a naturally occurring
+nonzero delta would make the result depend on the host's timer resolution. The
+owner's four sample instants differ by **+8, +8, +1 and +3 ticks — 0.8 µs,
+0.8 µs, 0.1 µs and 0.3 µs**. An earlier revision of this document recorded
+those as +8272/+8270 ticks and as milliseconds; that was a transcription error
+and is corrected here. Two samples differ by a single tick, which is the reason
+no tolerance is defensible: a tolerance that admits +1 tick also admits a
+recycled pid whose start time happens to be one tick away.
+
+Cleanup is bound to the `Process` object that was created. The child is expected
+to exit on its own; if it has not, its identity is revalidated through
+`Test-ProcessIdentity` and only then is that same object signalled. The earlier
+`finally` block that reacquired a child by pid and called `Kill` is gone. A
+cleanup failure is reported and exits 3. **No kernel-enforced containment is
+claimed.**
+
+### The shutdown verdict could claim force that was never used
+
+`Stop-IsolatedSession.ps1` had three defects in the graceful-close path.
+
+1. `$gracefulRequested` was set to `$true` **before** `CloseMainWindow()` was
+   called, so a request the API refused still counted as requested.
+2. `$gracefulSucceeded` was set from the wait alone, so a process that vanished
+   for an unrelated reason — a crash, or the operator closing the window — was
+   recorded as an established graceful shutdown even when `CloseMainWindow()`
+   had returned `false`.
+3. "requested but not succeeded" produced the status `forced-termination` even
+   when no `Kill` had been issued, asserting a termination method that never ran.
+
+The close chain is now four separate facts — `closeAttempted`, `closeAccepted`
+(assigned from the API result, after the call), `exitObserved`, and a graceful
+shutdown established only when the request was accepted **and** the exit was
+observed. A request that did not complete and used no force is
+`graceful-incomplete` (exit 30), not `forced-termination`.
+
+The schema gate was also bypassed. `identityKnown` was cleared for an
+unsupported schema, but descendant processing and the termination path never
+consulted `schemaSupported`, so a signalling path added later could have
+regained authority from an old record. A single predicate,
+`Test-MaySignalProcesses`, is now consulted at every site that can send a
+signal — the `WM_CLOSE` and the `Kill` — rather than once at the top.
+
+Malformed records are refused rather than thrown. Under `StrictMode 2.0` a bare
+`$session.electronPid` on a record lacking it raises `PropertyNotFoundException`,
+which exits with a stack trace and no verdict. Every field is now read through a
+presence check, and a record with no pid is refused explicitly.
+
+The verdict logic moved into `Get-ShutdownVerdict` so it can be called directly,
+and `Test-ShutdownVerdict.ps1` exercises the real function and the real
+authority predicate with constructed facts. The Python model in the test suite
+is **supplementary**: it restates the rules and cannot prove the PowerShell. A
+consistency test now requires the model and the script to agree on every status
+token, so the two cannot drift apart while both keep passing.
+
+### The startup diagnostic did not authenticate anything
+
+The previous `Test-BackendStartupDiagnostic.ps1` generated the session key and
+challenge and then stated that it "does not hold the key, so it cannot verify
+the MAC". Both halves were wrong: it does hold the key — that is what makes
+verification possible — and it accepted a frame on its `kind` field alone, which
+is a string the peer chooses. `channel.hello` is a label, not authentication.
+
+The corrected diagnostic verifies the frame the way both production verifiers
+do: a 4-byte big-endian length accumulated to exactly the required bytes under a
+shared deadline, `2 <= length <= 65536`, exactly `length` body bytes, canonical
+JSON re-encoded and compared, the complete envelope schema, protocol version,
+direction, session, sequence `0`, the fixed hello `requestId`, nonce and
+timestamp freshness, the HMAC over the canonical unsigned envelope with a
+constant-time compare, the echoed challenge, and the expected Python version.
+Categories are distinct: `verified`, `authentication`, `challenge`,
+`runtime-mismatch`, `malformed`, `truncated`, `refused`, `unexpected`.
+
+A reason-only object is recognised **only** in its exact form — one key,
+`reason`, with a value drawn from a finite allowlist of codes the backend source
+can emit before the hello (`campaign_storage_already_used`,
+`campaign_storage_unavailable`, `inherited_campaign_history`,
+`inherited_mutation_state`, `recovery_state_unverified`,
+`recovery_state_inconsistent`, `campaign_composition_unavailable`,
+`metadata_only_launch_refused`). It is never accepted as authenticated, and an
+unknown reason is classified `unexpected` rather than echoed.
+
+The child environment is the launch resolver's sanitized environment and nothing
+else: `SYSTEMROOT`, `WINDIR`, a `PATH` of the runtime directory plus `System32`,
+then `AETHER_METADATA_ONLY_LAUNCH` and `AETHER_APP_DB`. The environment is
+cleared before it is populated, so nothing ambient is inherited, and no
+`PYTHONPATH` is set or read — the interpreter runs with `-P` and `-I` anyway.
+The invocation is `-P -I -B -u -m aether.channel.service` with the backend
+directory as the working directory, matching the resolver. The campaign root
+comes from the validated metadata-only factory, is genuinely fresh, and a
+reparse point anywhere on the storage path refuses the run.
+
+Reads are bounded. A single `ReadAsync` is not a drain: the earlier version
+consumed at most one stderr buffer, after which a chatty child would block on a
+full pipe while the diagnostic waited on stdout. stderr is now pumped between
+stdout reads, discarded, and only its byte count is reported.
+
+A termination that does not complete is reported and exits non-zero; it is not
+swallowed into a success.
+
+**What a `refused` result establishes, and what it does not.** It reproduces the
+framed non-envelope refusal `{"reason":"campaign_storage_unavailable"}` and
+confirms that the client reports it as a malformed protocol frame. That is an
+error-classification defect. It does **not** establish the cause of the native
+Windows startup failure, which remains unknown. Production frame handling was
+not altered, and the metadata-only refusal gates were not weakened.

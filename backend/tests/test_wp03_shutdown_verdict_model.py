@@ -25,13 +25,12 @@ from dataclasses import dataclass
 # B: identity measurement contract
 # ---------------------------------------------------------------------------
 
-# The owner's four measured samples, reconstructed from the reported
-# (recorded, live, difference) triples. The differences are load-bearing and are
-# asserted below: +8272, +8270, +1 and +3 ticks. Note the last two: 1 and 3 ticks
-# are far below any millisecond-scale tolerance, which is why "add a tolerance"
-# is not a fix -- it would have to be fine enough to separate them from a
-# genuine mismatch, and no such value exists.
-MEASURED_DELTAS = (8272, 8270, 1, 3)
+# The owner's four measured samples. The reported rows were
+# (recorded, live, difference) and the differences are +8, +8, +1 and +3 ticks --
+# 0.8, 0.8, 0.1 and 0.3 microseconds, not milliseconds. They are load-bearing:
+# two are a single tick, which is why "add a tolerance" is not a fix. A tolerance
+# wide enough to admit +1 admits a recycled pid that started a tick away.
+MEASURED_DELTAS = (8, 8, 1, 3)
 _BASE = 232639321752924665
 MEASURED_PAIRS = tuple((_BASE, _BASE + d) for d in MEASURED_DELTAS)
 
@@ -166,11 +165,25 @@ class ShutdownFacts:
 
 
 def build_verdict(facts: ShutdownFacts) -> tuple[str, int, bool]:
-    """(status, exit_code, graceful), in the script's precedence order."""
+    """(status, exit_code, graceful), in the script's precedence order.
+
+    SUPPLEMENTARY. This restates Get-ShutdownVerdict so the rules can be
+    exercised cheaply, but a restatement cannot prove the PowerShell. If the two
+    disagree, the PowerShell is authoritative and this model is stale -- hence
+    Test-ShutdownVerdict.ps1, which calls the real function. Keep the two in
+    step: the "requested but not established, no force" case is
+    ``graceful-incomplete`` in both.
+    """
 
     status, code = "clean", 0
-    if facts.graceful_requested and not facts.graceful_succeeded:
-        status, code = "forced-termination", 30
+    # A request that did not complete, with no force used, is incomplete -- not
+    # forced. Labelling it forced-termination claimed force that never happened.
+    if (
+        facts.graceful_requested
+        and not facts.graceful_succeeded
+        and not facts.forced_termination
+    ):
+        status, code = "graceful-incomplete", 30
     if facts.forced_termination:
         status, code = "forced-termination", 30
     if facts.owners_after > 0:
@@ -228,12 +241,19 @@ def test_requested_and_completed_is_the_only_graceful_path() -> None:
     assert code == 0
 
 
-def test_requested_but_not_completed_is_a_failure() -> None:
+def test_requested_but_not_completed_is_a_failure_that_is_not_forced() -> None:
+    """The correction: no force was used, so no force may be claimed.
+
+    An accepted close that timed out and ended with no Kill is an incomplete
+    graceful shutdown. Recording it as forced-termination asserted a termination
+    method that never ran.
+    """
+
     status, code, graceful = build_verdict(
         ShutdownFacts(graceful_requested=True, graceful_succeeded=False),
     )
     assert graceful is False
-    assert status == "forced-termination"
+    assert status == "graceful-incomplete", status
     assert code == 30
 
 
@@ -263,3 +283,33 @@ def test_identity_refusal_does_not_mask_a_containment_breach() -> None:
     )
     assert status == "containment-breach"
     assert code == 32
+
+
+def test_the_model_and_the_script_agree_on_every_status_token() -> None:
+    """The model is only useful while it matches the script.
+
+    A restatement that drifts is worse than no restatement: it keeps passing.
+    Every status this model can return must be a token the PowerShell function
+    can also return, and vice versa for the two that changed.
+    """
+
+    import re
+    from pathlib import Path as _Path
+
+    model_path = _Path(__file__).read_text(encoding="utf-8")
+    script = (
+        _Path(__file__).resolve().parents[2]
+        / "tools" / "windows" / "Stop-IsolatedSession.ps1"
+    ).read_text(encoding="utf-8")
+    function = script[script.index("function Get-ShutdownVerdict"):]
+    function = function[: function.index("\n$verdict = Get-ShutdownVerdict")]
+
+    ps_tokens = set(re.findall(r"\$status = '([a-z-]+)'", function))
+    py_tokens = set(re.findall(r'status, code = "([a-z-]+)"', model_path))
+
+    assert py_tokens == ps_tokens, (
+        f"the Python model and the PowerShell disagree: model {sorted(py_tokens)}, "
+        f"script {sorted(ps_tokens)}")
+    # The corrected label is in both.
+    assert "graceful-incomplete" in ps_tokens
+    assert "graceful-incomplete" in py_tokens

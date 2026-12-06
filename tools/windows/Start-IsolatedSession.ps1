@@ -903,48 +903,124 @@ Write-Pass "synthetic workspace hashes are unchanged ($($workspaceHashes.Count) 
 # That answer is produced by the same BackendClient that owns the session, so
 # state 'ready' can only be reached after the signed hello verified.
 $readinessPath = Join-Path $layout.Evidence 'backend-readiness.json'
-$readinessObserved = $false
-$readinessDetail = 'no authenticated readiness observation was recorded for this campaign'
+
+# --------------------------------------------------------------------------
+# Two different claims, reported separately.
+#
+#   process/storage readiness -- this script can establish it, and does.
+#   authenticated readiness   -- this script CANNOT establish it, because the
+#                                bootstrap lives only in Electron's memory and
+#                                the child's stdin.
+#
+# They were previously collapsed into one gate that required
+# backend-readiness.json to exist. No producer in this repository writes that
+# file, so the gate was unsatisfiable: a healthy application, with a verified
+# hello, would still have been stopped here. A gate a correct system cannot
+# pass is not strictness, it is a defect.
+#
+# The correction keeps the claim honest instead of weakening it:
+#
+#   * the process/storage checkpoint is required, and is what checkpoint 1
+#     certifies -- the scope line below already said it was not transport
+#     readiness, and now the code agrees with the words;
+#   * authenticated readiness is reported as its own fact, with three possible
+#     values: 'unproven' (no sanctioned observation), 'ready' (an observation
+#     exists and validates), or 'invalid' (one exists and does not validate);
+#   * 'unproven' does NOT stop the campaign, because the application is healthy
+#     and the next checkpoint is where the owner can observe the truth;
+#   * 'invalid' DOES stop it, because a record that exists and contradicts the
+#     expected shape is evidence of a fault, not an absence of evidence.
+#
+# Nothing here writes a readiness record. An absence is reported as an absence.
+# --------------------------------------------------------------------------
+$authenticatedReadiness = 'unproven'
+$authenticatedDetail = 'no authenticated readiness observation was recorded for this campaign'
+
 if (Test-Path -LiteralPath $readinessPath -PathType Leaf) {
     try {
         $readiness = Read-JsonFile $readinessPath
         $state = [string]$readiness.state
-        $pidMatches = ([int]$readiness.electronPid -eq [int]$process.Id)
-        # 'ready' is the exact terminal state BackendClient sets only after
-        # hello verification; 'starting' and 'offline' are not close enough.
+        $pidMatches = $false
+        if ($null -ne $readiness.PSObject.Properties['electronPid']) {
+            $pidMatches = ([int]$readiness.electronPid -eq [int]$process.Id)
+        }
         if ($state -ceq 'ready' -and $pidMatches) {
-            $readinessObserved = $true
-            $readinessDetail = 'authenticated backend channel reported ready by the session itself'
-            Write-Pass 'authenticated desktop/backend readiness observed (state: ready)'
+            # 'ready' is the terminal state BackendClient sets only after hello
+            # verification, so this is authenticated evidence -- but only if the
+            # record is bound to THIS process. A record naming another pid is
+            # stale output, and a stale 'ready' is not this launch's readiness.
+            $authenticatedReadiness = 'ready'
+            $authenticatedDetail = 'authenticated backend channel reported ready by the session itself'
+            Write-Pass 'authenticated desktop/backend readiness observed (state: ready, pid bound)'
         }
         else {
-            $readinessDetail = ("observation present but not acceptable: state '$state', " +
+            $authenticatedReadiness = 'invalid'
+            $authenticatedDetail = ("observation present but not acceptable: state '$state', " +
                 "pid matches: $pidMatches")
-            Write-Fail $readinessDetail
+            Write-Fail $authenticatedDetail
         }
     }
     catch {
-        $readinessDetail = "the readiness observation could not be read: $($_.Exception.Message)"
-        Write-Fail $readinessDetail
+        $authenticatedReadiness = 'invalid'
+        $authenticatedDetail = "the readiness observation could not be read: $($_.Exception.Message)"
+        Write-Fail $authenticatedDetail
     }
 }
 else {
-    Write-Fail $readinessDetail
+    # Recorded, not remedied. This is the expected state given that no producer
+    # exists, and it is exactly why the pairing checkpoint, not this one,
+    # requires authenticated evidence.
+    Write-Observed $authenticatedDetail
 }
 
-if (-not $readinessObserved) {
-    Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'backend-readiness-unproven' -Data @{
+# A record that exists and disagrees with its own session is a fault. Absence is
+# not. Only the former stops the campaign.
+if ($authenticatedReadiness -eq 'invalid') {
+    Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'backend-readiness-invalid' -Data @{
         electronPid     = $process.Id
         observationPath = $readinessPath
-        detail          = $readinessDetail
-        # Named so the operator is not left to guess what would satisfy this.
-        requires        = ('an authenticated channel.hello, MAC-verified and bound to this ' +
-            "launch's bootstrap challenge, observed through the application's own status surface")
+        detail          = $authenticatedDetail
     }
-    Stop-Campaign -Message ('the desktop has not demonstrated authenticated backend ' +
-        "readiness ($readinessDetail). The pairing checkpoint is BLOCKED: a live process, a " +
-        'database file and a bound port are not readiness.') -Code 25
+    Stop-Campaign -Message ('a backend readiness observation exists for this campaign but does ' +
+        "not validate ($authenticatedDetail). Absence would be reported as absence; a record " +
+        'that contradicts its own session is a fault that must be understood, not ignored.') -Code 25
 }
+
+# The process/storage checkpoint: what this stage can actually certify.
+$processStorageReady = (
+    ($null -ne $process) -and (-not $process.HasExited) -and
+    (Test-Path -LiteralPath $layout.Database -PathType Leaf)
+)
+if (-not $processStorageReady) {
+    Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'process-storage-unproven' -Data @{
+        electronPid = $process.Id
+        exited      = [bool]$process.HasExited
+        database    = $layout.Database
+    }
+    Stop-Campaign -Code 26 -Message ('process/storage readiness could not be ' +
+        'established: no live process or no database')
+}
+Write-Pass 'process/storage readiness established (live process, database present)'
+
+Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'process-storage-readiness' -Data @{
+    electronPid = $process.Id
+    database    = $layout.Database
+    established = $true
+    scope       = 'a live isolated process and its created database; NOT authenticated transport'
+}
+Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'authenticated-readiness' -Data @{
+    electronPid    = $process.Id
+    readiness      = $authenticatedReadiness
+    detail         = $authenticatedDetail
+    observationPath = $readinessPath
+    # Named so the operator is not left to guess what would satisfy it. No step
+    # of this procedure asks anyone to create the record by hand.
+    requires       = ('an authenticated channel.hello, MAC-verified and bound to this ' +
+        "launch's bootstrap challenge, observed through the application's own status surface")
+    producer       = ('none in this repository; see the producer/consumer contract in ' +
+        'docs/engineering/WP03_NATIVE_METADATA_ONLY_PROCEDURE.md')
+}
+
 Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'backend-readiness' -Data @{
     electronPid = $process.Id
     state       = 'ready'
