@@ -229,6 +229,124 @@ it does not accept a digest it read from the tree it is checking. The contract
 stage states plainly that it does not run this path, and holds no fabricated
 staging record of its own.
 
+## Measured Windows evidence at candidate `54c5265`
+
+Windows PowerShell 5.1, non-admin, owner-run:
+
+| Stage | Result |
+| --- | --- |
+| Preparation integration at `b84fe71` | **110 passed, 0 failed** |
+| Native parser | 13/13 passed |
+| Contract verification | **99 passed, 0 failed**, exit 0 |
+| Fresh campaign preparation | exit 0 |
+| VSIX staging | exit 0 |
+| Electron 44.11.5 (offline, verified cache) | restored |
+| Python 3.12.10 candidate-local interpreter | provenance and all ten dependency checks passed |
+| Seven approved source artifacts, three lockfiles | preserved |
+| Electron window | opened |
+| Isolated SQLite database | created, 135168 bytes |
+| Startup harness | exit 0, five sustained samples |
+| Ordinary storage fingerprint, synthetic workspace containment | passed |
+| **Authenticated desktop/backend readiness** | **FAILED** — malformed backend protocol frame; screenshot shows `backend_unavailable` |
+| Pairing | **NOT RUN** |
+| VS Code launch | **NOT RUN** |
+| **Automated shutdown** | **FAILED** — see below; the window was then closed manually |
+
+Log digests recorded by the owner: contract
+`61D9D2E91CE316CBBD22F279A0AD7ED8C0FB21DC141BF83B76F468DDA80D96F6`,
+runtime provisioning
+`BF5E629CDD893B05577B598177EFE864C4335BF94BA209164B0F7FDB888B2CFA`,
+startup `08EAF6A64E51BD348EC7EB6AAA2B6E6E9D45A5AE486338C4433A414B1917B7B8`,
+shutdown `130B2BD7C11EEFCAC3512B34ACBDDDF9677E6C5CA8A4FA3585B140851ED4E018`,
+process identity diagnostic
+`87AD8611FEC76E9BD28521B53800AA7CA3AEDA9B5F49EEA8A043D29F2E8D8021`.
+
+These are owner-reported observations. Arena has not independently acquired the
+files behind those digests, and nothing below restates them differently.
+
+### The shutdown failure, as measured
+
+- Initial recorded/live CIM identity checks succeeded: all four recorded
+  timestamps, executable paths and executable hashes matched exactly.
+- Object-bound identity checks then refused **all four** processes.
+- No process was signalled or terminated.
+- The final verdict threw `VariableIsUndefined` for `realDbAfter`.
+- Port and containment checks passed.
+
+The measured CIM-versus-.NET differences, in ticks:
+
+| recorded (CIM) | live (.NET StartTime) | difference |
+| --- | --- | --- |
+| 232886393217529230 | 332406393217529230 | +8272 |
+| 232639321752924181 | 233600639321752924181 | +8270 |
+| 232639321752924665 | 232639321752924665 | +1 |
+| 440639321752924776 | 440639321752924773 | +3 |
+
+Two of the four differ by 1 and 3 ticks. That is why "add a tolerance" was
+rejected: no tolerance separates a genuine mismatch from a recycled pid while
+still admitting a 1-tick agreement, and the 1-tick row shows such agreement
+happens.
+
+### What was corrected, and what was not
+
+The identity contract now records `startTimeTicks` from the .NET process
+interface -- the same interface the live value comes from -- and compares it
+exactly. CIM `creationTicks` is retained as independent corroboration and is
+never compared. The session schema moved to `wp03-session/3`; a record without
+the new field is refused rather than defaulted, so a `/2` record cannot acquire
+termination authority. Historical evidence was read, not rewritten.
+
+`realDbAfter` is now derived from the post-shutdown fingerprint actually taken,
+with `no-baseline`, `database-absent`, `digest-unavailable`, `fingerprint-failed`
+and `measured` as distinct states, and the verdict is reachable from both paths.
+
+`graceful` now requires a request **and** a completed exit. The native run's
+four refusals, with no close ever requested, previously produced
+`graceful = true`; they now produce `graceful = false` and
+`ownership-unverified`.
+
+**This correction does not claim kernel-enforced containment.** Identity
+verification remains a check-then-act sequence over Windows process APIs. There
+is no Job Object and none is described.
+
+### The backend startup failure: reproduced, not assumed
+
+The desktop's message was `malformed backend protocol frame`. Driving the real
+backend on this host through the real launch-spec resolver, against a fresh
+disposable metadata-only root, produces:
+
+```
+first u32 = 41   in bounds: true
+frame body: {"reason":"campaign_storage_unavailable"}
+```
+
+A length-prefixed frame whose body is 41 bytes and inside `[2, 65536]`. Feeding
+that same body to the production decoder and client:
+
+| layer | verdict |
+| --- | --- |
+| `FrameDecoder.push` | throws `unexpected envelope fields` |
+| `parseEnvelope` | throws `unexpected envelope fields` |
+| `BackendClient.start()` | rejects with `malformed backend protocol frame` |
+
+So the frame is **not** a framing fault. It is a well-formed frame carrying a
+non-envelope refusal, and the client's single `catch` around `decoder.push`
+relabels every envelope-validation failure -- authentication, challenge,
+version, and schema -- as "malformed". That defect is reproduced and is a
+diagnostic defect. It is **not** established as the cause of the owner's
+particular native failure: the Windows run may have failed for an entirely
+different reason that the same generic message conceals. The exact native
+refusal reason remains **UNKNOWN**.
+
+The reproduction needed a `PYTHONPATH` the production spec does not set, because
+the spec runs `python -I`; on a packaged build the module resolves through the
+bundled layout instead. The reproduction therefore demonstrates the client-side
+classification, not the owner's environment.
+
+No production behaviour was changed. The required fix is pinned as a `todo` test
+and described in it; it needs owner authorization because it touches both the
+backend's pre-hello emission and the client's frame path.
+
 ## Measured Windows evidence at candidate `b84fe71`
 
 Windows PowerShell 5.1.26100.9818, standard non-admin user, candidate

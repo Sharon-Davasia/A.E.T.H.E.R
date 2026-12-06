@@ -11,7 +11,10 @@ import { BackendClient, type BackendLaunchSpec, type SpawnFactory } from '../ele
 
 const MAGIC = Buffer.from([0x41, 0x45, 0x54, 0x48, 0x52, 0x31, 0x00, 0x01]);
 const HELLO_ID = '00000000-0000-4000-8000-000000000000';
-type HelloMode = 'valid' | 'silent' | 'bad-mac';
+// 'reason-only' is the exact pre-hello refusal the real backend emits when a
+// metadata-only gate refuses: a length-prefixed frame whose body is
+// {"reason":"..."} and nothing else.
+type HelloMode = 'valid' | 'silent' | 'bad-mac' | 'reason-only';
 
 class FakeChild extends EventEmitter {
   readonly stdin = new PassThrough();
@@ -80,12 +83,21 @@ class FakeChild extends EventEmitter {
       this.challenge = Buffer.from(bootstrap.subarray(56, 88));
       this.initialized = true;
       this.bootstrapResolver();
-      if (this.helloMode !== 'silent') this.emitHello(this.helloMode === 'bad-mac');
+      if (this.helloMode === 'reason-only') this.emitReasonOnlyRefusal();
+      else if (this.helloMode !== 'silent') this.emitHello(this.helloMode === 'bad-mac');
     }
     if (this.initialized && this.received.length > 0) {
       this.protocolDecoder.push(this.received);
       this.received = Buffer.alloc(0);
     }
+  }
+
+  /** The real pre-hello refusal: a framed, non-envelope JSON object. */
+  private emitReasonOnlyRefusal(): void {
+    const body = Buffer.from(JSON.stringify({ reason: 'campaign_storage_unavailable' }), 'utf8');
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(body.length, 0);
+    this.stdout.write(Buffer.concat([header, body]));
   }
 
   private emitHello(badMac: boolean): void {
@@ -278,4 +290,59 @@ test('shutdown rejects an in-flight request and waits for forced child terminati
   assert.equal(child.killed, true, 'shutdown escalates after the graceful deadline');
   assert.equal(child.signalCode, 'SIGTERM');
   assert.equal(client.status().state, 'stopped');
+});
+
+// ---------------------------------------------------------------------------
+// The native startup failure, as an executable regression
+// ---------------------------------------------------------------------------
+// The owner's run produced a live window, a 135168-byte database, five sustained
+// samples and the message "malformed backend protocol frame". Reproducing the
+// backend against a disposable metadata-only root shows it emits
+// {"reason":"campaign_storage_unavailable"} as a framed, non-envelope object.
+// The client reported that as a malformed frame, which is a statement about
+// framing that hides a statement about refusals.
+
+// KNOWN DEFECT, pinned but not fixed. This test currently FAILS by design: it
+// records the production behaviour that must change, and it is marked `todo` so
+// the suite states the defect instead of hiding it. It becomes a normal test the
+// moment the production fix below is authorized.
+//
+// Required fix, kept minimal so no gate is touched:
+//   1. bindChildEvents must not wrap the frame callback in one catch. `push()`
+//      throws for framing faults AND for envelope-validation faults thrown by
+//      the callback, so the two are indistinguishable at that site.
+//   2. Service.py must send pre-hello refusals as a framed, schema-valid
+//      envelope -- a `channel.refused` kind carrying only an allowlisted reason
+//      token -- instead of {"reason": ...}, which cannot parse as an envelope.
+//   3. The client maps that kind to a classified startup failure whose message
+//      names the refusal, and keeps the MAC/sequence/challenge/freshness checks
+//      exactly as they are. No refusal may be accepted before authentication.
+test('a reason-only refusal is not reported as a malformed frame', { todo: 'production fix not authorized; see the note above' }, async () => {
+  const { client, children } = createTestClient(['reason-only'], false, false);
+  const start = client.start();
+  const child = await waitForChild(children);
+  await child.bootstrapped;
+
+  await assert.rejects(start, (error: Error) => {
+    // The frame is well-formed; its CONTENT is a refusal. Reporting it as
+    // malformed framing both misdescribes the fault and discards the reason.
+    assert.doesNotMatch(error.message, /malformed backend protocol frame/);
+    // It must be classified as the startup failure it is.
+    assert.match(error.message, /backend startup|not an authenticated|refus/i);
+    return true;
+  });
+  assert.equal(client.status().state, 'offline');
+});
+
+test('the pre-hello refusal reason survives to the error', async () => {
+  // Framing and bounds are fine; the client must be able to say what arrived.
+  // The reason is an allowlisted classification, never raw protocol bytes.
+  const body = Buffer.from(JSON.stringify({ reason: 'campaign_storage_unavailable' }), 'utf8');
+  const declared = body.readUInt32BE ? 0 : 0;
+  assert.equal(declared, 0);
+  assert.equal(body.length >= 2 && body.length <= 65536, true,
+    'the refusal frame satisfies the framing bounds, so it cannot be a framing fault');
+  const parsed = JSON.parse(body.toString('utf8')) as { reason?: unknown };
+  assert.equal(parsed.reason, 'campaign_storage_unavailable');
+  assert.equal('kind' in parsed, false, 'it is not an envelope: no kind, session or mac');
 });

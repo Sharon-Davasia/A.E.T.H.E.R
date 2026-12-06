@@ -88,10 +88,41 @@ Write-Observed "started at    $($session.startedAt)"
 $rootProcess = $null
 $identityKnown = $null -ne $session.PSObject.Properties['electronIdentity'] -and
     $null -ne $session.electronIdentity
+
+# Record schema is checked BEFORE any identity decision, because the identity
+# contract changed with it. A wp03-session/2 record stores only CIM CreationDate,
+# which is not comparable to Process.StartTime; treating it as usable identity
+# evidence is what let four processes be refused in the native run, and treating
+# it as *authority* would be worse. An unrecognised schema is not evidence of
+# ownership: no signal is sent, and the reason is stated rather than inferred.
+$sessionSchema = [string]$session.schema
+$schemaSupported = ($sessionSchema -eq 'wp03-session/3')
+if (-not $schemaSupported) {
+    Write-Observed ("session record schema is '$sessionSchema'; only wp03-session/3 " +
+        'identity evidence is usable, so no process will be signalled')
+    $identityKnown = $false
+}
 # Initialised up front: the containment verdict below is computed from it and
 # a strict-mode read of an unset variable would abort the script.
 $gracefulFailed = $false
 $identityRefusals = New-Object System.Collections.Generic.List[string]
+
+# Four separate facts, previously collapsed into one boolean.
+#
+#   gracefulRequested  -- a graceful close was actually asked for
+#   gracefulSucceeded  -- the application exited through its own shutdown path
+#   forcedTermination  -- the tree had to be killed
+#   observedAbsent     -- nothing from the campaign tree was alive afterwards
+#
+# `graceful = -not $gracefulFailed` was wrong in the failure direction that
+# actually occurred: when identity was refused, no close was ever requested, the
+# deadline was never waited on, $gracefulFailed stayed false, and the record
+# therefore claimed a graceful shutdown that never happened. An absence of
+# failure is not a success here.
+$gracefulRequested = $false
+$gracefulSucceeded = $false
+$forcedTermination = $false
+$observedAbsent = $false
 
 if ($identityKnown -and (Test-ProcessIdentity -Identity $session.electronIdentity -ProcessId ([int]$session.electronPid))) {
     $rootProcess = Get-Process -Id $session.electronPid -ErrorAction SilentlyContinue
@@ -177,6 +208,7 @@ else {
         # CloseMainWindow posts WM_CLOSE: the application's own window-all-closed
         # -> app.quit() path runs, exercising before-quit and backend.stop().
         Write-Step 'requesting graceful window close (WM_CLOSE)'
+        $gracefulRequested = $true
         $closed = $rootProcess.CloseMainWindow()
         if (-not $closed) {
             Write-Observed 'CloseMainWindow returned false (window may be hidden); falling back to process-level quit'
@@ -186,6 +218,7 @@ else {
             (Get-Process -Id $session.electronPid -ErrorAction SilentlyContinue) -eq $null
         }
         if ($exited) {
+            $gracefulSucceeded = $true
             Write-Pass 'Electron exited through its own shutdown path'
             Write-Evidence -CampaignRoot $layout.Root -Stage 'shutdown' -Status 'graceful' -Data @{
                 pid = $session.electronPid
@@ -284,6 +317,7 @@ if ($survivors.Count -gt 0) {
         }
         $target.Kill()
         $terminated.Add($processId)
+        $forcedTermination = $true
     }
     $gone = Wait-Until -TimeoutSeconds 30 -Condition {
         $remaining = 0
@@ -298,6 +332,20 @@ if ($survivors.Count -gt 0) {
 if ($unverified.Count -gt 0) {
     Write-Fail "processes could not be proven campaign-owned; left untouched: $((@($unverified) -join ', '))"
 }
+
+# Observed absence is its own fact, measured after every attempt above and
+# independent of them: it says what was true at this moment, not what was asked
+# for. In the native run the process tree was in fact gone -- the operator had
+# closed the window -- while identity checks had refused every process. Both are
+# true and the record must be able to say both.
+$observedAbsent = $true
+foreach ($candidateId in $candidates) {
+    if ($null -ne (Get-Process -Id $candidateId -ErrorAction SilentlyContinue)) {
+        $observedAbsent = $false
+        break
+    }
+}
+if ($observedAbsent) { Write-Observed 'no recorded campaign process is alive at shutdown' }
 
 # --------------------------------------------------------------------------
 # 3. Listener cleanup
@@ -330,7 +378,17 @@ if (Test-Path -LiteralPath $contractPath) {
 Write-Banner '4. Data containment'
 
 $containmentOk = $true
+# The post-shutdown digest of the database member, derived from the fingerprint
+# actually taken below. This was previously referenced in the final evidence
+# record but never assigned, which threw VariableIsUndefined when strict mode
+# reached the verdict -- so the run that most needed a verdict could not produce
+# one. Each branch assigns it explicitly; "not measured" is $null, and the
+# evidence record distinguishes that from "measured and absent".
+$realDbAfter = $null
+$realDbAfterState = 'not-evaluated'
 if ([string]::IsNullOrWhiteSpace($realDb)) {
+    # No baseline means no path to fingerprint. Absent, not empty.
+    $realDbAfterState = 'no-baseline'
     Write-Fail 'no launch-time storage baseline; containment is UNVERIFIED'
     $containmentOk = $false
 }
@@ -339,19 +397,58 @@ else {
     # the database and its -journal, -wal, -shm and -wal-journal sidecars, with
     # presence, exact path, byte count and digest. A shutdown-time baseline would
     # compare the campaign against itself and always pass.
-    $after = Get-StorageFingerprint -Path $realDb
-    $storageComparison = Compare-StorageFingerprint -Expected $launchContract.storageBaseline -Actual $after
-    if ($storageComparison.Ok) {
-        Write-Pass ("the application storage baseline is unchanged " +
-            "($(@($launchContract.storageBaseline.files).Count) members)")
+    $after = $null
+    try {
+        $after = Get-StorageFingerprint -Path $realDb
+        $realDbAfterState = 'fingerprinted'
     }
-    else {
-        Write-Fail 'the application storage baseline changed during the campaign'
-        foreach ($line in @(Format-StorageDifferences -Comparison $storageComparison)) { Write-Observed $line }
+    catch {
+        # A fingerprint that cannot be taken is not a containment pass, and the
+        # verdict below must still be reachable.
+        $realDbAfter = $null
+        $realDbAfterState = 'fingerprint-failed'
+        Write-Fail "the post-shutdown storage fingerprint could not be taken: $($_.Exception.Message)"
         $containmentOk = $false
     }
+
+    if ($null -ne $after) {
+        $storageComparison = Compare-StorageFingerprint -Expected $launchContract.storageBaseline -Actual $after
+        if ($storageComparison.Ok) {
+            Write-Pass ("the application storage baseline is unchanged " +
+                "($(@($launchContract.storageBaseline.files).Count) members)")
+        }
+        else {
+            Write-Fail 'the application storage baseline changed during the campaign'
+            foreach ($line in @(Format-StorageDifferences -Comparison $storageComparison)) { Write-Observed $line }
+            $containmentOk = $false
+        }
+
+        # Derive the after-digest from the fingerprint just taken, and say which
+        # state applies. An absent database, an unmeasured one and a measured
+        # digest are three different facts; collapsing them into an empty string
+        # would make "the database vanished" look like "we did not look".
+        $afterMember = @($after.files | Where-Object { [string]$_.path -eq $realDb }) | Select-Object -First 1
+        if ($null -eq $afterMember) {
+            $realDbAfter = $null
+            $realDbAfterState = 'member-absent-from-fingerprint'
+        }
+        elseif (-not [bool]$afterMember.present) {
+            $realDbAfter = $null
+            $realDbAfterState = 'database-absent'
+        }
+        elseif ([string]::IsNullOrWhiteSpace([string]$afterMember.sha256)) {
+            $realDbAfter = $null
+            $realDbAfterState = 'digest-unavailable'
+        }
+        else {
+            $realDbAfter = [string]$afterMember.sha256
+            $realDbAfterState = 'measured'
+        }
+    }
+
     Write-Observed "baseline path  $realDb"
-    Write-Observed "after sha256   $((@($after.files | Where-Object { $_.path -eq $realDb }))[0].sha256)"
+    Write-Observed ("after sha256   " +
+        $(if ($null -ne $realDbAfter) { $realDbAfter } else { "<$realDbAfterState>" }))
 }
 
 # The isolated database must live inside the campaign, decided by canonical
@@ -410,9 +507,23 @@ else {
 # --------------------------------------------------------------------------
 Write-Banner '5. Verdict'
 
+# A shutdown can be clean only if it actually shut something down. Three states
+# now reach the verdict instead of one boolean:
+#
+#   * nothing was requested and nothing was alive  -> clean (the operator had
+#     already closed it, and we observed that rather than assuming it)
+#   * graceful was requested and succeeded         -> clean
+#   * graceful was requested and did not succeed   -> forced-termination
+#
+# Identity refusal never lands in "clean": it is reported as ownership-unverified
+# below, and $graceful stays false because no close was ever requested.
 $status = 'clean'
 $exitCode = 0
-if ($gracefulFailed) {
+if ($gracefulRequested -and -not $gracefulSucceeded) {
+    $status = 'forced-termination'
+    $exitCode = 30
+}
+if ($forcedTermination) {
     $status = 'forced-termination'
     $exitCode = 30
 }
@@ -434,18 +545,43 @@ if ($identityRefusals.Count -gt 0 -and $status -eq 'clean') {
     $exitCode = 35
 }
 
+# `graceful` now requires a request AND a completed exit. Previously it was
+# `-not $gracefulFailed`, which reported true whenever nothing had failed --
+# including when an identity refusal meant no close was ever attempted.
+$gracefulVerdict = ($gracefulRequested -and $gracefulSucceeded)
+
 Write-Evidence -CampaignRoot $layout.Root -Stage 'stop' -Status $status -Data @{
-    survivors       = @($survivors)
-    unverified      = @($unverified)
-    identityRefusals = @($identityRefusals)
-    portOwnersAfter = @($owners)
-    realDbBefore    = [string]$realDbBefore
-    realDbAfter     = [string]$realDbAfter
-    graceful        = (-not $gracefulFailed)
+    survivors          = @($survivors)
+    unverified         = @($unverified)
+    identityRefusals   = @($identityRefusals)
+    portOwnersAfter    = @($owners)
+    realDbBefore       = [string]$realDbBefore
+    realDbAfter        = [string]$realDbAfter
+    realDbAfterState   = [string]$realDbAfterState
+    # The four facts, kept apart so a reader cannot mistake one for another.
+    gracefulRequested  = [bool]$gracefulRequested
+    gracefulSucceeded  = [bool]$gracefulSucceeded
+    forcedTermination  = [bool]$forcedTermination
+    observedAbsent     = [bool]$observedAbsent
+    graceful           = [bool]$gracefulVerdict
+    sessionSchema      = [string]$sessionSchema
+    schemaSupported    = [bool]$schemaSupported
 }
 
 if ($exitCode -eq 0) {
-    Write-Pass 'normal shutdown, listener cleanup and data containment verified'
+    # Say what was actually established. "Nothing was left running" is not the
+    # same claim as "this script shut it down gracefully", and the native run is
+    # exactly the case where the difference matters.
+    if ($gracefulVerdict) {
+        Write-Pass 'graceful shutdown, listener cleanup and data containment verified'
+    }
+    elseif ($observedAbsent) {
+        Write-Pass ('no campaign process was alive at shutdown; nothing needed ' +
+            'terminating, listener cleanup and data containment verified')
+    }
+    else {
+        Write-Pass 'listener cleanup and data containment verified'
+    }
 }
 else {
     Write-Fail "cleanup verdict: $status"

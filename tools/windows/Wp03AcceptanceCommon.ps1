@@ -1161,9 +1161,35 @@ function Get-ProcessIdentity {
         try { $createdTicks = ([datetime]$created).ToUniversalTime().Ticks } catch { $createdTicks = $null }
     }
 
+    # Full-resolution creation time from the .NET process interface.
+    #
+    # This is the value that gets COMPARED, so it must come from the same
+    # interface that produces the live value at verification time. CIM's
+    # CreationDate and Process.StartTime do not agree: measured on Windows they
+    # differ by hundreds of ticks to tens of thousands of ticks (0.827 ms to
+    # 16.94 ms in the owner's four samples) because CIM reports it as a FILETIME
+    # converted through WMI while .NET reads it from the process object. The two
+    # are the same instant expressed through different pipelines, so comparing
+    # one against the other refused every process -- which is exactly what the
+    # native shutdown run reported, four times, before terminating anything.
+    #
+    # StartTime is read from a pid-opened handle. A pid that has since been
+    # reused therefore yields the NEW process's start time, which will not match
+    # the record; an exited pid throws and yields $null. Both are refusals.
+    $startTicks = $null
+    try {
+        $live = Get-Process -Id ([int]$row.ProcessId) -ErrorAction Stop
+        $startTicks = $live.StartTime.ToUniversalTime().Ticks
+    }
+    catch { $startTicks = $null }
+
     return [ordered]@{
         processId       = [int]$row.ProcessId
         parentProcessId = [int]$row.ParentProcessId
+        # Compared value: .NET, full resolution, same source as the live check.
+        startTimeTicks  = $startTicks
+        # Independent corroboration only. Retained so a record can be
+        # cross-checked against another interface, never used for comparisons.
         creationTicks   = $createdTicks
         executablePath  = $path
         executableSha256 = $digest
@@ -1190,19 +1216,40 @@ function Test-ProcessIdentity {
     )
 
     if ($Identity.processId -ne $ProcessId) { return $false }
+
+    # Schema compatibility, and it is a refusal rather than a default.
+    #
+    # Records written before this field existed carry only creationTicks (CIM).
+    # That value CANNOT be compared against StartTime, so such a record has no
+    # usable creation-time evidence at all. It must therefore not acquire
+    # termination authority by falling back to a comparison that the previous
+    # build got wrong. Absence is "cannot prove", and cannot prove means no
+    # signal. Historical evidence is left untouched on disk: this reads it and
+    # refuses it, it does not migrate or rewrite it.
+    $recordedProperty = $Identity.PSObject.Properties['startTimeTicks']
+    if ($null -eq $recordedProperty) { return $false }
+    $recordedTicks = $recordedProperty.Value
+    if ($null -eq $recordedTicks) { return $false }
+
     $live = Get-ProcessIdentity -ProcessId $ProcessId
     if ($null -eq $live) { return $false }
 
-    if ($null -eq $Identity.creationTicks -or $null -eq $live.creationTicks) { return $false }
-    if ($Identity.creationTicks -ne $live.creationTicks) { return $false }
+    # Same interface on both sides: recorded .NET ticks against live .NET ticks.
+    # An exact comparison is correct here because these are the same measurement
+    # repeated, not two encodings of one instant. No tolerance is used: a
+    # tolerance would let a recycled pid whose start time happened to be close
+    # through, which is the failure this check exists to stop.
+    if ($null -eq $live.startTimeTicks) { return $false }
+    if ([long]$recordedTicks -ne [long]$live.startTimeTicks) { return $false }
+
     if ([string]$Identity.executablePath -ne [string]$live.executablePath) { return $false }
     if ([string]::IsNullOrWhiteSpace([string]$Identity.executableSha256)) { return $false }
     if ([string]$Identity.executableSha256 -ne [string]$live.executableSha256) { return $false }
 
     if ($null -ne $Process) {
         # The object we hold must still be the process the identity describes.
-        # If it exited, StartTime throws; if the pid was reused, the creation
-        # time differs. Either way this is not ours to signal.
+        # If it exited, StartTime throws; if the pid was reused, the start time
+        # differs. Either way this is not ours to signal.
         if ([int]$Process.Id -ne $ProcessId) { return $false }
         try {
             $retrieved = $Process.StartTime.ToUniversalTime().Ticks
@@ -1210,7 +1257,7 @@ function Test-ProcessIdentity {
         catch {
             return $false
         }
-        if ($retrieved -ne [long]$Identity.creationTicks) { return $false }
+        if ($retrieved -ne [long]$recordedTicks) { return $false }
         if ($Process.HasExited) { return $false }
     }
     return $true

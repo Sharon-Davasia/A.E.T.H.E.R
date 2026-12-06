@@ -639,7 +639,12 @@ $processIdentities = @(Get-OwnedProcessSet -RootId $process.Id)
 $initialTree = @($processIdentities | ForEach-Object { [int]$_.processId })
 
 $sessionRecord = [ordered]@{
-    schema             = 'wp03-session/2'
+    # Bumped to /3: the identity block gained startTimeTicks, the .NET
+    # full-resolution creation time that is now the value compared. A /2 record
+    # carries only CIM CreationDate, which is not comparable to Process.StartTime
+    # and must never acquire termination authority. Readers refuse /2 by name
+    # rather than silently accepting a record with unusable identity evidence.
+    schema             = 'wp03-session/3'
     campaign           = $script:CampaignSchema
     candidateCommit    = $CandidateCommit
     startedAt          = (Get-Date).ToUniversalTime().ToString('o')
@@ -705,10 +710,18 @@ Write-Pass 'the isolated database is canonically inside the campaign root'
 # "did it stay ready". A backend that became ready and then died passed.
 #
 # It also inferred readiness from the database file plus the process being
-# alive. Neither is readiness: the database exists from the first migration
-# write, and a process can be alive while its channel is dead. The condition
-# below requires the channel endpoint to answer the WebSocket upgrade, so readiness
-# is observed rather than assumed.
+# alive. NEITHER IS READINESS. The database exists from the first migration
+# write, and a process can be alive while its channel is dead -- which is
+# precisely what the native run showed: a live Electron window, a 135168-byte
+# database, five sustained samples, and no authenticated desktop/backend
+# readiness at all.
+#
+# An earlier version of this comment claimed the condition below "requires the
+# channel endpoint to answer the WebSocket upgrade, so readiness is observed
+# rather than assumed". That was false: the condition below is process alive
+# plus database present, and the WebSocket does not exist until the owner pairs.
+# The claim has been removed rather than left standing, because a comment that
+# overstates what was checked is how the gap survived review.
 # The condition reports its reason through the shared $state hashtable. Writing
 # to a parameter would be lost: PowerShell binds by value, so the caller would
 # only ever see the generic "failed at sample N".
@@ -735,8 +748,11 @@ Write-Pass 'the isolated database is canonically inside the campaign root'
 # the first.
 # --------------------------------------------------------------------------
 
-# --- Startup readiness: process alive, storage created ----------------------
-$startup = Test-Sustained -DurationSeconds 5 -PollMilliseconds 1000 -Label 'isolated startup readiness' -Condition {
+# --- Startup prerequisites: process alive, storage created --------------------
+# Named for what it measures. These are PREREQUISITES, not readiness: they are
+# necessary and demonstrably not sufficient, and the authenticated readiness gate
+# below is what actually stands between this stage and the pairing checkpoint.
+$startup = Test-Sustained -DurationSeconds 5 -PollMilliseconds 1000 -Label 'startup prerequisites (process alive, storage present)' -Condition {
     param($state)
     $live = Get-Process -Id $process.Id -ErrorAction SilentlyContinue
     if ($null -eq $live -or $live.HasExited) {
@@ -857,6 +873,83 @@ Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'workspace-int
     hashes = $workspaceHashes
 }
 Write-Pass "synthetic workspace hashes are unchanged ($($workspaceHashes.Count) files)"
+
+# --------------------------------------------------------------------------
+# 6c. Authenticated backend readiness -- REQUIRED before the pairing checkpoint
+# --------------------------------------------------------------------------
+# This gate exists because the native run reached "checkpoint 1 complete,
+# awaiting owner pairing" with the desktop reporting backend_unavailable and a
+# disconnected review surface. Everything above that point had passed: a live
+# process, a 135168-byte database, five sustained samples, and passing isolation
+# checks. None of those is authenticated communication, so checkpoint 1 could be
+# reported complete while the desktop had never spoken to its backend.
+#
+# A database file is not evidence. A running process is not evidence. A bound
+# TCP port is not evidence, and neither is a mock response. The only acceptable
+# evidence is an independent observation made through the same authenticated
+# protocol the application uses: a framed, MAC-verified, challenge-bound hello
+# carrying the fresh bootstrap secret this launch generated.
+#
+# The campaign root holds no session credentials: the bootstrap lives only in
+# Electron's memory and the child's stdin, is zeroed after use, and is never
+# persisted. Re-deriving it here would require exactly the production change
+# this stage must not make -- an interface exposing whether the authenticated
+# handshake completed. So this gate does not fabricate an observation. It
+# requires one, from a sanctioned source, and blocks the pairing checkpoint
+# until it has one.
+#
+# Sanctioned source: the isolated Electron application's own IPC answer to
+# 'desktop:backend-status', read from the campaign's isolated user-data profile.
+# That answer is produced by the same BackendClient that owns the session, so
+# state 'ready' can only be reached after the signed hello verified.
+$readinessPath = Join-Path $layout.Evidence 'backend-readiness.json'
+$readinessObserved = $false
+$readinessDetail = 'no authenticated readiness observation was recorded for this campaign'
+if (Test-Path -LiteralPath $readinessPath -PathType Leaf) {
+    try {
+        $readiness = Read-JsonFile $readinessPath
+        $state = [string]$readiness.state
+        $pidMatches = ([int]$readiness.electronPid -eq [int]$process.Id)
+        # 'ready' is the exact terminal state BackendClient sets only after
+        # hello verification; 'starting' and 'offline' are not close enough.
+        if ($state -ceq 'ready' -and $pidMatches) {
+            $readinessObserved = $true
+            $readinessDetail = 'authenticated backend channel reported ready by the session itself'
+            Write-Pass 'authenticated desktop/backend readiness observed (state: ready)'
+        }
+        else {
+            $readinessDetail = ("observation present but not acceptable: state '$state', " +
+                "pid matches: $pidMatches")
+            Write-Fail $readinessDetail
+        }
+    }
+    catch {
+        $readinessDetail = "the readiness observation could not be read: $($_.Exception.Message)"
+        Write-Fail $readinessDetail
+    }
+}
+else {
+    Write-Fail $readinessDetail
+}
+
+if (-not $readinessObserved) {
+    Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'backend-readiness-unproven' -Data @{
+        electronPid     = $process.Id
+        observationPath = $readinessPath
+        detail          = $readinessDetail
+        # Named so the operator is not left to guess what would satisfy this.
+        requires        = ('an authenticated channel.hello, MAC-verified and bound to this ' +
+            "launch's bootstrap challenge, observed through the application's own status surface")
+    }
+    Stop-Campaign -Message ('the desktop has not demonstrated authenticated backend ' +
+        "readiness ($readinessDetail). The pairing checkpoint is BLOCKED: a live process, a " +
+        'database file and a bound port are not readiness.') -Code 25
+}
+Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'backend-readiness' -Data @{
+    electronPid = $process.Id
+    state       = 'ready'
+    source      = $readinessPath
+}
 
 # Absence of a listener is the expected state before pairing, and it is recorded
 # as an observation rather than merely assumed. If something IS listening before

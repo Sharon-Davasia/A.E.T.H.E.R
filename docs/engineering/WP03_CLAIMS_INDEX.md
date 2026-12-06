@@ -389,6 +389,18 @@ The capability set is unchanged from CP16 and deliberately retains
 | The expected refusal carries the canonicalizer's `VERIFY FAILED: ` prefix, traced from stderr to the final comparison. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_expected_failure_carries_the_canonicalizer_prefix` |
 | An argument-free invocation has exactly one command element, because the operator is not an element. | `tests/test_wp03_windows_acceptance_scripts.py::test_an_argument_free_invocation_has_one_command_element` |
 | Each approved target is bound to exactly one invocation operator, and a swap is refused. | `tests/test_wp03_windows_acceptance_scripts.py::test_each_approved_target_is_bound_to_one_operator` |
+| Recorded and live creation times come from the same interface, so they compare exactly; CIM is corroboration only. | `tests/test_wp03_process_identity_and_readiness.py::test_identity_records_the_compared_value_from_dotnet` |
+| The identity comparison is exact and tolerance-free, and the cross-interface comparison is gone. | `tests/test_wp03_process_identity_and_readiness.py::test_the_comparison_is_same_source_and_exact` |
+| A record lacking the new identity field cannot acquire termination authority. | `tests/test_wp03_process_identity_and_readiness.py::test_an_old_record_cannot_gain_authority` |
+| The session schema moved to `/3` and is enforced by both readers. | `tests/test_wp03_process_identity_and_readiness.py::test_the_session_schema_was_bumped_and_is_enforced` |
+| Every value referenced by the shutdown evidence record is assigned before use. | `tests/test_wp03_process_identity_and_readiness.py::test_every_referenced_evidence_value_is_assigned` |
+| A graceful verdict requires a request and a completed exit; absence is not success. | `tests/test_wp03_process_identity_and_readiness.py::test_graceful_requires_a_request_and_a_completion` |
+| Identity refusal cannot be reported as a clean or graceful shutdown. | `tests/test_wp03_process_identity_and_readiness.py::test_identity_refusal_is_not_reported_as_clean` |
+| The pairing checkpoint cannot be reached without an authenticated readiness observation. | `tests/test_wp03_process_identity_and_readiness.py::test_the_pairing_checkpoint_requires_authenticated_readiness` |
+| A live process and a database file are not accepted as readiness evidence. | `tests/test_wp03_process_identity_and_readiness.py::test_process_and_database_are_not_called_readiness` |
+| The native identity procedure is bounded, harmless and claims no kernel containment. | `tests/test_wp03_process_identity_and_readiness.py::test_the_native_identity_procedure_exists_and_is_safe` |
+| The startup diagnostic reports only allowlisted classifications and preserves every gate. | `tests/test_wp03_process_identity_and_readiness.py::test_the_diagnostic_reports_only_allowlisted_classifications` |
+| Shutdown verdict construction is exercised by construction, not by name matching. | `tests/test_wp03_shutdown_verdict_model.py::test_identity_refusal_is_not_a_graceful_shutdown` |
 | The driver's launch-invocation check inspects the PowerShell AST, not prose. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_driver_launch_check_reads_the_ast` |
 | Refusal-message assertions capture the information stream, where `Write-Host` writes. | `tests/test_wp03_windows_acceptance_scripts.py::test_refusal_captures_include_the_information_stream` |
 | Startup readiness is process and storage only; database creation is never treated as authenticated readiness. | `tests/test_wp03_windows_acceptance_scripts.py::test_startup_readiness_is_not_the_same_as_channel_readiness` |

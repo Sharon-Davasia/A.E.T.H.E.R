@@ -17,7 +17,7 @@
     That paramater has therefore been removed from the launch stage, and this
     stage replaces it. It is an OBSERVER:
 
-        * it reads the existing wp03-session/2 and wp03-launch-contract/1
+        * it reads the existing wp03-session/3 and wp03-launch-contract/1
           records and refuses to continue without them;
         * it revalidates the candidate, the artifacts and the recorded process
           identity;
@@ -157,8 +157,8 @@ foreach ($record in @(
 $session = Read-JsonFile $sessionPath
 $contract = Read-JsonFile $contractPath
 
-if ([string]$session.schema -ne 'wp03-session/2') {
-    Stop-Campaign -Message "session record schema is '$($session.schema)', expected wp03-session/2" -Code 41
+if ([string]$session.schema -ne 'wp03-session/3') {
+    Stop-Campaign -Message "session record schema is '$($session.schema)', expected wp03-session/3" -Code 41
 }
 if ([string]$contract.schema -ne 'wp03-launch-contract/1') {
     Stop-Campaign -Message "launch contract schema is '$($contract.schema)', expected wp03-launch-contract/1" -Code 41
@@ -166,7 +166,7 @@ if ([string]$contract.schema -ne 'wp03-launch-contract/1') {
 if ([string]$session.campaign -ne [string]$contract.campaign) {
     Stop-Campaign -Message 'session record and launch contract describe different campaigns' -Code 41
 }
-Write-Pass "records are wp03-session/2 and wp03-launch-contract/1 for campaign $($session.campaign)"
+Write-Pass "records are wp03-session/3 and wp03-launch-contract/1 for campaign $($session.campaign)"
 
 # Staleness: the records must describe THIS campaign root and THIS candidate.
 # A record copied from another root would otherwise let this stage "verify" a
