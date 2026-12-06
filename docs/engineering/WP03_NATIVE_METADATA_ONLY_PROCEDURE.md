@@ -229,6 +229,62 @@ it does not accept a digest it read from the tree it is checking. The contract
 stage states plainly that it does not run this path, and holds no fabricated
 staging record of its own.
 
+## Measured Windows evidence at candidate `b84fe71`
+
+Windows PowerShell 5.1.26100.9818, standard non-admin user, candidate
+`b84fe71917674fb9178a373a134ef97815e4e416` (tree `b811cbdc…`):
+
+| Stage | Result |
+| --- | --- |
+| Native parser | 13/13 passed |
+| Preparation integration | **110 passed, 0 failed**, exit 0 |
+| Contract verification | **90 passed, 3 failed**, exit 1 |
+
+The preparation integration passed in full: present and absent workspace
+staging, every exercised negative staging case including the junction refusal,
+all seven source artifact hashes preserved, candidate and tree verified, working
+tree clean, and no Electron or VS Code launch.
+
+Log digests recorded by the owner: preparation integration
+`7CEC23FD85FA1C25BC83D693551391CFC3F6E6A6B2CE7B4FD2D68B96E47A7BA0`,
+contract `33FE047E19B37A1A5EC1CB9ECBBEFCF83DDBE321CEAE45198CAC20E642537B74`.
+
+The three contract failures were **test defects, not product defects**, and both
+were consequences of asserting a contract the code does not have:
+
+- **A modified entry was asserted to be refused by name.** The canonicalizer
+  retains the first failure it finds, and its inventory-digest comparison
+  precedes its per-entry loop. The fixture's recorded digest is a replay of its
+  own mutated rows, so the digest comparison fires first and the per-entry
+  message is unreachable through that fixture. The assertion now states the
+  exact expected refusal — `inventory digest mismatch: recorded <mutated
+  replay>, got <archive digest>` — with both values pinned, and entry-specific
+  coverage moved to a second fixture whose recorded digest is the *archive's*,
+  which is the only arrangement in which the digest agrees and the entry loop is
+  reached.
+- **The driver AST check required `GetCommandName()` to resolve.** On the real
+  5.1 parser it returns `$null` for `& "$PSScriptRoot\Stage.ps1"`, so three
+  legitimate invocations were reported as unresolvable. A narrow structural rule
+  now recognises exactly `$PSScriptRoot` plus a separator plus an approved
+  suffix under the call or dot operator, reading the tree and never evaluating
+  it. Everything else stays unresolved and therefore fails closed.
+
+  The rule was written against the parser's own source rather than against an
+  assumption, which corrected two mistakes before they could ship. A
+  double-quoted string that expands is an `ExpandableStringExpressionAst` whose
+  nested expressions are `VariableExpressionAst` or `SubExpressionAst`
+  nodes — not a `StringConstantExpressionAst`, and not a pair of nested
+  *tokens*. The first draft required two nested tokens and would have refused
+  every correct invocation on the real parser; the second named a token type
+  that the AST does not carry. The operator likewise comes from the command's
+  recorded `InvocationOperator`, not from re-reading the first element's text.
+  A twenty-two-case self-test runs inside the stage itself, so the next native
+  run reports the rule's behaviour rather than a reviewer having to infer it.
+
+Both are re-verified by the owner at the next contract checkpoint. The table
+above is the state **before** that correction, and is not a claim that the
+corrected stage has run.
+
 ## Measured Windows evidence at candidate `20c5334`
 
 The contract stage was run on Windows PowerShell 5.1.26100.9818 at

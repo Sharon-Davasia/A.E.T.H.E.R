@@ -66,6 +66,10 @@ if ($PSVersionTable.PSVersion.Major -ne 5) {
 
 $failures = 0
 $passes = 0
+# A skipped check is neither a pass nor a failure, but it must never be
+# invisible: a stage that reports "passed N, failed 0" while a boundary was
+# never exercised reads as complete acceptance of a check that did not run.
+$script:skips = @()
 
 function Write-Check {
     param([string]$Name, [bool]$Ok, [string]$Detail = '')
@@ -81,6 +85,95 @@ function Write-Check {
 }
 
 $scriptRoot = $PSScriptRoot
+
+# --------------------------------------------------------------------------
+# Structural recognition of the one reviewed script-invocation form
+# --------------------------------------------------------------------------
+# The driver invokes sibling stages as "& "$PSScriptRoot\Name.ps1"". On the real
+# 5.1 parser GetCommandName() returns $null for that, because the command name is
+# an expandable string rather than a constant. Treating every such result as a
+# violation made the check fail on a correct driver; treating every $null as
+# acceptable would make it blind.
+#
+# This recognises exactly one shape, structurally, and nothing else:
+#
+#   StringExpandableToken  ==  "$PSScriptRoot" + '\' + <approved suffix>
+#
+# as the FIRST command element, under the call or dot operators. Anything else --
+# a second variable, a subexpression, another environment variable, a different
+# operator, a suffix outside the approved set -- is refused. The AST is never
+# evaluated: values are read from the tree and compared as strings, so nothing in
+# the script can execute while it is being classified.
+#
+# $ApprovedScriptSuffixes is the complete reviewed set. Adding a stage to the
+# driver means adding it here, deliberately.
+$script:ApprovedScriptSuffixes = @(
+    'Wp03AcceptanceCommon.ps1',
+    'New-CampaignRoot.ps1',
+    'Prepare-Candidate.ps1'
+)
+
+function Test-ApprovedScriptInvocation {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Management.Automation.Language.CommandAst]$CommandAst
+    )
+
+    # Only the call and dot operators invoke a script by name. InvocationOperator
+    # is the parser's own record of that, rather than a re-reading of the text.
+    $operator = $CommandAst.InvocationOperator
+    if ($operator -ne [System.Management.Automation.Language.TokenKind]::Ampersand -and
+        $operator -ne [System.Management.Automation.Language.TokenKind]::Dot) {
+        return $false
+    }
+
+    $elements = @($CommandAst.CommandElements)
+    if ($elements.Count -lt 2) { return $false }
+
+    # The parser puts the command name in the first element and records the
+    # operator separately, so the name is element zero. A double-quoted string
+    # that expands is an ExpandableStringExpressionAst; a string with no
+    # expansion is a different node and is refused here.
+    $nameAst = $elements[0]
+    if ($nameAst -isnot [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
+        return $false
+    }
+    if ($nameAst.StringConstantType -ne [System.Management.Automation.Language.StringConstantType]::DoubleQuoted) {
+        return $false
+    }
+
+    # Exactly one nested expression, and it is a variable. The parser documents
+    # these as always a VariableExpressionAst or a SubExpressionAst, so a
+    # subexpression is refused by the type check rather than by guesswork.
+    $nested = @($nameAst.NestedExpressions)
+    if ($nested.Count -ne 1) { return $false }
+
+    $variable = $nested[0]
+    if ($variable -isnot [System.Management.Automation.Language.VariableExpressionAst]) {
+        return $false
+    }
+    # Exactly $PSScriptRoot. A scoped or braced form parses to a different
+    # UserPath or extent, so this comparison refuses it rather than treating it
+    # as equivalent.
+    if ($variable.VariablePath.UserPath -cne 'PSScriptRoot') { return $false }
+    if ($variable.Extent.Text -cne '$PSScriptRoot') { return $false }
+
+    # Value is the unexpanded text with the variable still in place. It must be
+    # exactly $PSScriptRoot, a separator and one approved leaf -- nothing else:
+    # no second variable, no parent traversal, no extra segment, no other file.
+    $value = [string]$nameAst.Value
+    $prefix = '$PSScriptRoot'
+    if (-not $value.StartsWith($prefix, [System.StringComparison]::Ordinal)) { return $false }
+
+    $remainder = $value.Substring($prefix.Length)
+    foreach ($suffix in $script:ApprovedScriptSuffixes) {
+        foreach ($separator in @('\', '/')) {
+            if ($remainder -ceq ($separator + $suffix)) { return $true }
+        }
+    }
+    return $false
+}
+
 
 # --------------------------------------------------------------------------
 # 1. Real parser results, every campaign script
@@ -675,7 +768,9 @@ try {
     })
     $mutatedIndex = 1
     $mutatedPath = [string]$mutated[$mutatedIndex].path
-    $mutated[$mutatedIndex].sha256 = ('f' * 64)
+    $mutatedOriginalSha = [string]$mutated[$mutatedIndex].sha256
+    $mutatedSha = ('f' * 64)
+    $mutated[$mutatedIndex].sha256 = $mutatedSha
     $mutatedDigest = Get-InventoryDigest -Entries $mutated -RepositoryRoot $repoRoot
     $mutatedRecord = [ordered]@{
         schema          = [string]$referenceRecord.schema
@@ -692,14 +787,42 @@ try {
         -ExpectedInventorySha256 $mutatedDigest `
         -ExpectedEntryCount $approvedEntryCount -RepositoryRoot $repoRoot
 
+    # The digest values this case turns on, stated once and asserted by identity.
+    # Both are computed, not quoted from memory: $mutatedDigest is the replay
+    # digest of the mutated rows, and $approvedInventory is the digest the real
+    # archive actually has.
+    $observedDigestMismatch = 'inventory digest mismatch: recorded ' + $mutatedDigest +
+        ', got ' + $approvedInventory
+    Write-Check 'the mutated digest is not the approved digest' (
+        $mutatedDigest -ne $approvedInventory
+    ) "mutated $mutatedDigest; approved $approvedInventory"
+
     if (Test-Path -LiteralPath $stagedArchivePath -PathType Leaf) {
-        # With an archive present, the canonicalizer compares entry by entry and
-        # must name the changed path. "Any failure" is not sufficient: a
-        # refusal for an unrelated reason would satisfy a looser assertion.
-        Write-Check 'a modified entry is refused for that entry, by name' (
+        # This fixture is self-consistent: its recorded digest is a replay of its
+        # own mutated rows and the caller passes that same value as the expected
+        # digest, so the recorded-digest precondition PASSES. The archive
+        # comparison then runs, and because the record rows are not the archive's
+        # rows, the canonicalizer reports an inventory digest mismatch: the
+        # record's replay against the archive's true digest.
+        #
+        # The canonicalizer retains the FIRST failure it finds: each later
+        # assignment only applies while no failure has been recorded, and its
+        # inventory digest comparison precedes its per-entry loop. A changed
+        # entry row therefore manifests as this mismatch. An earlier revision
+        # asserted the refusal named the changed path, which the real
+        # verification order cannot produce; that assertion failed on Windows for
+        # being wrong about the contract, not for finding a defect.
+        #
+        # Both digests must be present, and the archive's true digest is pinned to
+        # the approved identity -- the mismatch must be the expected one, not any
+        # disagreement between two arbitrary values.
+        Write-Check 'a modified entry is refused at the inventory-digest boundary' (
             -not $mutatedResult.Ok -and
-            ([string]$mutatedResult.Failure) -match [regex]::Escape($mutatedPath)
-        ) ("expected the refusal to name $mutatedPath; got: " + [string]$mutatedResult.Failure)
+            ([string]$mutatedResult.Failure) -eq $observedDigestMismatch
+        ) ("expected exactly: $observedDigestMismatch`ngot: " + [string]$mutatedResult.Failure)
+        Write-Check 'the refusal reports the archive digest, which is the approved one' (
+            ([string]$mutatedResult.Failure) -match ('got ' + [regex]::Escape($approvedInventory))
+        ) ('the archive side must be the approved digest, not an arbitrary value')
     }
     else {
         # No archive: the helper must refuse because it cannot check content,
@@ -708,6 +831,56 @@ try {
             -not $mutatedResult.Ok -and
             ([string]$mutatedResult.Failure) -match 'archive is missing'
         ) ("expected a missing-archive refusal; got: " + [string]$mutatedResult.Failure)
+    }
+
+    # --- entry-specific refusal, reached without a digest coincidence --------
+    #
+    # The fixture above cannot separate the two inventory checks. Its `recorded`
+    # value is the replay digest of its own mutated rows, so the digest
+    # comparison can only ever fail, and it always fires first.
+    #
+    # This fixture separates them. Its rows are mutated, but its `recorded` value
+    # is the digest the archive ACTUALLY has -- the approved inventory digest.
+    # The digest comparison therefore passes, the entry count matches, and the
+    # per-entry comparison becomes the first check that can fail. That is the
+    # only arrangement in which a per-entry refusal is reachable, and it requires
+    # the archive, because the digest being compared is the archive's.
+    $entryRecord = [ordered]@{
+        schema          = [string]$referenceRecord.schema
+        entries         = $mutated
+        inventorySha256 = $approvedInventory
+    }
+    $entryFile = Join-Path $scratch 'entry.inventory.json'
+    [System.IO.File]::WriteAllText($entryFile,
+        (ConvertTo-Json -InputObject $entryRecord -Depth 8),
+        (New-Object System.Text.UTF8Encoding($false)))
+
+    if (Test-Path -LiteralPath $stagedArchivePath -PathType Leaf) {
+        $entryResult = Test-ArtifactIdentity -ArchivePath $stagedArchivePath `
+            -InventoryPath $entryFile `
+            -ExpectedCanonicalSha256 $approvedCanonical `
+            -ExpectedInventorySha256 $approvedInventory `
+            -ExpectedEntryCount $approvedEntryCount -RepositoryRoot $repoRoot
+        $entryExpected = 'entry content changed: ' + $mutatedPath
+        Write-Check 'a modified entry is refused by name once the digest agrees' (
+            -not $entryResult.Ok -and
+            ([string]$entryResult.Failure) -eq $entryExpected
+        ) ("expected exactly: $entryExpected`ngot: " + [string]$entryResult.Failure)
+        # The entry named must be the one that changed, and the refusal must be
+        # about content -- not a count, not a missing row, not the digest.
+        Write-Check 'the entry refusal names the changed entry and its kind' (
+            ([string]$entryResult.Failure) -match [regex]::Escape($mutatedPath) -and
+            ([string]$entryResult.Failure) -notmatch 'digest mismatch' -and
+            ([string]$entryResult.Failure) -notmatch 'count mismatch'
+        ) ([string]$entryResult.Failure)
+    }
+    else {
+        # Reported, not silently skipped: without the archive the archive's
+        # digest is unknown, so this boundary cannot be reached at all. It is
+        # recorded so the verdict can state that it did not run.
+        $perEntrySkip = 'the per-entry refusal did not run: no archive to agree with'
+        $script:skips += $perEntrySkip
+        Write-Skip $perEntrySkip
     }
 
     # A malformed record: an entry with no sha256 at all.
@@ -951,21 +1124,106 @@ $driverCommandAsts = @($driverAst.FindAll({
 # GetCommandName() returns $null when the command name is not a literal -- a
 # variable, an expression, a splatted string. Filtering those away meant a launch
 # reached through `& $someVariable` was invisible to this check and the test
-# reported a clean driver. An unresolved name is now recorded as exactly that,
-# and treated as a violation, because "I could not tell" is not "it is safe".
-$driverCommands = @($driverCommandAsts | ForEach-Object { $_.GetCommandName() })
-$resolved = @($driverCommands | Where-Object { $_ })
-$unresolved = @($driverCommandAsts | Where-Object { -not $_.GetCommandName() } |
-    ForEach-Object { $_.Extent.Text.Trim() })
+# reported a clean driver. "I could not tell" is not "it is safe", so an
+# unresolved name is a violation unless it is the one reviewed form, recognised
+# structurally from the tree rather than by interpolating it.
+$resolved = @()
+$scriptInvocations = @()
+$unresolved = @()
+foreach ($commandAst in $driverCommandAsts) {
+    $name = $commandAst.GetCommandName()
+    if ($name) {
+        $resolved += $name
+        continue
+    }
+    if (Test-ApprovedScriptInvocation -CommandAst $commandAst) {
+        $scriptInvocations += $commandAst.Extent.Text.Trim()
+        continue
+    }
+    $unresolved += $commandAst.Extent.Text.Trim()
+}
 
 Write-Check 'every driver command invocation has a resolvable name' (
     $unresolved.Count -eq 0
 ) ("unresolved invocations: " + $(if ($unresolved.Count) { $unresolved -join '; ' } else { 'none' }))
 
+# The recognised invocations are named individually, so adding a stage to the
+# approved set is a visible change rather than a quiet widening.
+$invokedScripts = @($scriptInvocations | ForEach-Object {
+    $leaf = ($_ -split '[\\/]')[-1]
+    ([regex]::Match($leaf, '^[A-Za-z0-9.-]+\.ps1')).Value
+} | Sort-Object -Unique)
+Write-Check 'the driver invokes only approved sibling stages' (
+    $scriptInvocations.Count -gt 0 -and
+    $invokedScripts.Count -eq 3 -and
+    @($invokedScripts | Where-Object { $script:ApprovedScriptSuffixes -cnotcontains $_ }).Count -eq 0
+) ("resolved structurally: " + ($invokedScripts -join ', '))
+
 Write-Check 'the driver invokes no launch or pairing stage' (
     $unresolved.Count -eq 0 -and
-    -not ($resolved | Where-Object { $_ -match 'Start-IsolatedSession|Test-IsolatedPairing|Stop-IsolatedSession' })
-) ("driver invokes: " + (($resolved | Sort-Object -Unique) -join ', '))
+    -not ($resolved | Where-Object { $_ -match 'Start-IsolatedSession|Test-IsolatedPairing|Stop-IsolatedSession' }) -and
+    @($invokedScripts | Where-Object { $_ -match 'Start-IsolatedSession|Test-IsolatedPairing|Stop-IsolatedSession' }).Count -eq 0
+) ("driver invokes: " + ((@($resolved) + @($invokedScripts) | Sort-Object -Unique) -join ', '))
+
+# --- the recognition rule itself, against parsed trees ---------------------
+# The positive cases are the driver's real invocations plus the approved set.
+# The negative cases are the shapes this rule must refuse: a launch -- or any
+# other stage -- reached through a variable, a subexpression, another variable,
+# an unapproved suffix, a different operator. Each is parsed by the real 5.1
+# parser and then classified, so the rule is tested against actual ASTs rather
+# than against strings that resemble them.
+$recognitionCases = @(
+    @{ Text = '. "$PSScriptRoot\Wp03AcceptanceCommon.ps1"';                          Expect = $true }
+    @{ Text = '& "$PSScriptRoot\New-CampaignRoot.ps1" -Parent $Parent -Label $Label'; Expect = $true }
+    @{ Text = '& "$PSScriptRoot\Prepare-Candidate.ps1" @prepareArguments';           Expect = $true }
+    @{ Text = '& "$PSScriptRoot/Prepare-Candidate.ps1"';                             Expect = $true }
+    # Anything below must be refused.
+    @{ Text = '& "$PSScriptRoot\Start-IsolatedSession.ps1"';                         Expect = $false }
+    @{ Text = '& "$PSScriptRoot\Test-IsolatedPairing.ps1"';                          Expect = $false }
+    @{ Text = '& "$PSScriptRoot\Stop-IsolatedSession.ps1"';                          Expect = $false }
+    @{ Text = '& $PSScriptRoot\New-CampaignRoot.ps1';                                Expect = $false }
+    @{ Text = '& $someScript';                                                       Expect = $false }
+    @{ Text = '& ($PSScriptRoot + ''\New-CampaignRoot.ps1'')';                        Expect = $false }
+    @{ Text = '& "$PSScriptRoot\$Name"';                                             Expect = $false }
+    @{ Text = '& "$env:TEMP\New-CampaignRoot.ps1"';                                  Expect = $false }
+    @{ Text = '& "$PSHOME\New-CampaignRoot.ps1"';                                    Expect = $false }
+    @{ Text = '& "$PSScriptRoot\..\New-CampaignRoot.ps1"';                           Expect = $false }
+    @{ Text = '& "$PSScriptRoot\New-CampaignRoot.ps1.exe"';                          Expect = $false }
+    @{ Text = '& "$PSScriptRoot\new-campaignroot.ps1"';                              Expect = $false }
+    @{ Text = '& "$PSScriptRoot"';                                                   Expect = $false }
+    @{ Text = '& "${PSScriptRoot}\New-CampaignRoot.ps1"';                            Expect = $false }
+    @{ Text = 'New-CampaignRoot.ps1';                                                Expect = $false }
+    @{ Text = '& "$script:PSScriptRoot\New-CampaignRoot.ps1"';                       Expect = $false }
+    @{ Text = '& "$PSScriptRoot\$env:TEMP"';                                         Expect = $false }
+    # Single quotes never expand, so this is a constant string, not an
+    # expandable-string node, and it is refused by node type.
+    @{ Text = '& ''$PSScriptRoot\New-CampaignRoot.ps1''';                            Expect = $false }
+)
+$recognitionWrong = @()
+foreach ($case in $recognitionCases) {
+    $caseTokens = $null
+    $caseErrors = $null
+    $caseAst = [System.Management.Automation.Language.Parser]::ParseInput(
+        $case.Text, [ref]$caseTokens, [ref]$caseErrors)
+    if ($caseErrors -and $caseErrors.Count -gt 0) {
+        $recognitionWrong += "$($case.Text)  [did not parse: $($caseErrors[0].Message)]"
+        continue
+    }
+    $caseCommands = @($caseAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst]
+    }, $true))
+    $actual = ($caseCommands.Count -eq 1) -and
+        (Test-ApprovedScriptInvocation -CommandAst $caseCommands[0])
+    if ($actual -ne $case.Expect) {
+        $recognitionWrong += "$($case.Text)  [expected $($case.Expect), got $actual]"
+    }
+}
+$recognitionPositives = @($recognitionCases | Where-Object { $_.Expect }).Count
+$recognitionNegatives = @($recognitionCases | Where-Object { -not $_.Expect }).Count
+Write-Check "the recognition rule accepts only the reviewed form ($recognitionNegatives refusals)" (
+    $recognitionWrong.Count -eq 0 -and $recognitionPositives -eq 4 -and $recognitionNegatives -eq 18
+) ($recognitionWrong -join '; ')
 
 $driverText = Get-Content -LiteralPath (Join-Path $scriptRoot 'Invoke-MetadataOnlyCampaign.ps1') -Raw
 Write-Check 'the driver accepts and propagates VerifyExistingArtifacts' (
@@ -1004,6 +1262,10 @@ if ($failures -gt 0) {
 }
 else {
     Write-Host '  failed  0' -ForegroundColor Green
+}
+if ($script:skips.Count -gt 0) {
+    Write-Host "  skipped $($script:skips.Count) (NOT exercised)" -ForegroundColor Yellow
+    foreach ($skipped in $script:skips) { Write-Host "    $skipped" -ForegroundColor Yellow }
 }
 Write-Host ''
 Write-Host '  No Electron or VS Code process was started by this stage.' -ForegroundColor Gray

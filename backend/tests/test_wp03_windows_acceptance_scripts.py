@@ -3404,3 +3404,134 @@ def test_the_contract_stage_does_not_discard_unresolved_invocations() -> None:
     # And the launch check refuses to pass when a name is unresolved.
     driver_check = contract[contract.index("the driver invokes no launch or pairing stage") :]
     assert "$unresolved.Count -eq 0" in driver_check[:400]
+
+
+# ---------------------------------------------------------------------------
+# 13. The contract stage must assert the real refusal contract
+# ---------------------------------------------------------------------------
+
+
+def test_the_modified_entry_assertion_matches_the_real_verification_order() -> None:
+    """The canonicalizer retains the FIRST failure, and digest precedes entry.
+
+    The assertion demanded that the refusal name the changed entry. The
+    inventory digest comparison runs first and fires, so that message cannot be
+    produced: the assertion failed on Windows for being wrong about the
+    contract, not for finding a defect.
+    """
+
+    contract = read_code(CONTRACT_TEST)
+
+    # The expected message is the digest mismatch, built from both digests.
+    assert "$observedDigestMismatch" in contract
+    assert "inventory digest mismatch: recorded" in contract
+    # Asserted by exact equality, not by a loose match.
+    assert "([string]$mutatedResult.Failure) -eq $observedDigestMismatch" in contract
+    # Both sides of the mismatch are pinned, not left free.
+    assert "the mutated digest is not the approved digest" in contract
+    assert "the refusal reports the archive digest, which is the approved one" in contract
+    # And a bare "any failure" assertion is gone.
+    assert "-match [regex]::Escape($mutatedPath)" in contract, (
+        "the path match must only appear on the entry-specific fixture"
+    )
+
+
+def test_the_digest_cannot_be_substituted_for_the_entry_check() -> None:
+    """The self-consistent fixture can never reach the per-entry comparison.
+
+    Its recorded digest is a replay of its own rows, so the digest comparison
+    must fail first. Entry-specific coverage therefore needs a record whose
+    recorded digest is the ARCHIVE's, which is the only arrangement where the
+    digest agrees and the entry loop is reached.
+    """
+
+    contract = read_code(CONTRACT_TEST)
+
+    # A fixture whose recorded digest is the approved one while its rows differ.
+    assert "entry.inventory.json" in contract
+    assert "$entryExpected = 'entry content changed: ' + $mutatedPath" in contract
+    assert "inventorySha256 = $approvedInventory" in contract
+    # It is gated on the archive, and reports rather than silently skipping.
+    assert "the per-entry refusal did not run: no archive to agree with" in contract
+    # The entry refusal must not be a digest or count refusal in disguise.
+    assert "([string]$entryResult.Failure) -notmatch 'digest mismatch'" in contract
+    assert "([string]$entryResult.Failure) -notmatch 'count mismatch'" in contract
+
+
+def test_a_skipped_boundary_is_reported_not_absorbed() -> None:
+    """A skip must not leave the verdict reading as complete acceptance."""
+
+    contract = read_code(CONTRACT_TEST)
+
+    assert "$script:skips = @()" in contract
+    assert "$script:skips += $perEntrySkip" in contract
+    assert "skipped $($script:skips.Count) (NOT exercised)" in contract
+
+
+def test_the_recognition_rule_accepts_only_the_reviewed_form() -> None:
+    """B: the recogniser is structural, exact, and never evaluates."""
+    contract = read_code(CONTRACT_TEST)
+
+    assert "function Test-ApprovedScriptInvocation" in contract
+    # The name is an expandable-string node. A double-quoted string that expands
+    # is ExpandableStringExpressionAst; one that does not is a different node and
+    # is refused by the type test rather than by inspecting text.
+    assert "ExpandableStringExpressionAst" in contract
+    assert "StringConstantExpressionAst" not in contract.split("function Test-ApprovedScriptInvocation")[1][:2500]
+    assert "StringConstantType]::DoubleQuoted" in contract
+    # The operator is the parser's own record of & or ., not a re-read of text.
+    assert "$CommandAst.InvocationOperator" in contract
+    assert "TokenKind]::Ampersand" in contract and "TokenKind]::Dot" in contract
+    # Nested expressions are documented as always a variable or a subexpression,
+    # so exactly one variable is required and a subexpression fails the type test.
+    assert "$nameAst.NestedExpressions" in contract
+    assert "VariableExpressionAst" in contract
+    assert "$nested.Count -ne 1" in contract
+    # Exactly $PSScriptRoot, by name and by extent.
+    assert "$variable.VariablePath.UserPath -cne 'PSScriptRoot'" in contract
+    assert "$variable.Extent.Text -cne '$PSScriptRoot'" in contract
+    # Only the approved leaves, from an explicit reviewed set.
+    assert "$script:ApprovedScriptSuffixes" in contract
+    for suffix in ("Wp03AcceptanceCommon.ps1", "New-CampaignRoot.ps1", "Prepare-Candidate.ps1"):
+        assert f"'{suffix}'" in contract
+    # The whole remainder must be a separator plus an approved leaf.
+    assert "$remainder -ceq ($separator + $suffix)" in contract
+    # The launch, pairing and shutdown stages are not approved leaves.
+    for staged in ("Start-IsolatedSession.ps1", "Test-IsolatedPairing.ps1", "Stop-IsolatedSession.ps1"):
+        approved_row = f"'{staged}'"
+        assert approved_row not in contract.split("$script:ApprovedScriptSuffixes")[1][:260]
+    # Never evaluated.
+    assert "Invoke-Expression" not in contract
+    assert "& $nameAst" not in contract
+
+
+def test_the_recognition_self_test_covers_both_directions() -> None:
+    """A rule that accepts everything and a rule that refuses everything both pass."""
+
+    contract = read_code(CONTRACT_TEST)
+
+    assert "$recognitionCases = @(" in contract
+    assert "$recognitionPositives -eq 4" in contract
+    assert "$recognitionNegatives -eq 18" in contract
+    # The refusals include every launch, pairing and shutdown stage.
+    for stage in ("Start-IsolatedSession.ps1", "Test-IsolatedPairing.ps1", "Stop-IsolatedSession.ps1"):
+        assert f"'& \"$PSScriptRoot\\{stage}\"" in contract
+    # And the shapes that look approved but are not.
+    for shape in ("$env:TEMP", "$PSHOME", "$script:PSScriptRoot", "$Name", "${PSScriptRoot}"):
+        assert shape in contract, f"the rule is not tested against {shape}"
+
+
+def test_unresolved_invocations_still_fail_closed() -> None:
+    """The narrow exemption must not become a general one."""
+
+    contract = read_code(CONTRACT_TEST)
+
+    # Anything not recognised is still accumulated as a violation.
+    assert "$unresolved += $commandAst.Extent.Text.Trim()" in contract
+    assert "every driver command invocation has a resolvable name" in contract
+    assert "$unresolved.Count -eq 0" in contract
+    # The approved set is checked, and the count is pinned.
+    assert "the driver invokes only approved sibling stages" in contract
+    assert "$invokedScripts.Count -eq 3" in contract
+    # Launch stages are still refused on both paths: literal and structural.
+    assert "Start-IsolatedSession|Test-IsolatedPairing|Stop-IsolatedSession" in contract
