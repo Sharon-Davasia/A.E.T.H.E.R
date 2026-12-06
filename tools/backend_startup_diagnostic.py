@@ -694,7 +694,15 @@ def run_diagnostic(
             measurements={
                 "elapsedMs": int((time.monotonic() - started) * 1000),
                 "failureType": type(exc).__name__,
+                # No child was created, so there is no process and no pipe reader
+                # to have left behind. Cleanup is genuinely complete here -- it
+                # had nothing to do -- and saying so explicitly is what keeps this
+                # path distinguishable from one where a child was launched and not
+                # stopped.
                 "terminated": True,
+                "cleanupOk": True,
+                "readerStopped": True,
+                "stderrStopped": True,
             },
             exit_code=_EXIT_CODES["launch-failed"],
         )
@@ -780,15 +788,39 @@ def run_diagnostic(
             reader_problem = False
         stderr_sink.join(timeout=terminate_timeout)
         # The sink thread ends at EOF, which closing the child's handle guarantees.
-        measurements["stderrStopped"] = not stderr_sink.is_alive()
+        # A thread still alive here has not observed EOF, so we cannot claim the
+        # child's stderr was fully drained -- and that thread is itself a live
+        # resource held by this process.
+        stderr_stopped = not stderr_sink.is_alive()
+        measurements["stderrStopped"] = stderr_stopped
         measurements["stderrBytesDiscarded"] = stderr_sink.bytes_discarded
         measurements["stderrBytesDrained"] = stderr_sink.bytes_drained
+
+        # Cleanup is successful only if THREE things are true, and each is a
+        # separate fact with its own failure mode:
+        #
+        #   terminated     -- the child actually stopped
+        #   reader_stopped -- the stdout reader thread ended (it holds the pipe)
+        #   stderr_stopped -- the stderr drain thread ended (it holds the pipe)
+        #
+        # The stderr thread was previously measured and then left out of this
+        # decision, so a surviving stderr thread -- which means the pipe was
+        # never drained to EOF, and this process still holds a thread and a
+        # handle for a child it believes it cleaned up -- still produced a
+        # successful result. Recording a fact is not testing it.
+        cleanup_ok = terminated and not reader_problem and stderr_stopped
+        measurements["cleanupOk"] = cleanup_ok
 
         # A child left running makes EVERY other conclusion unsafe: whatever was
         # classified, a live orphan may still be holding the campaign's storage.
         # So a cleanup failure replaces the classification rather than being
         # reported beside a success.
-        if not terminated or reader_problem:
+        if not cleanup_ok:
+            # The frame verdict is preserved SEPARATELY, not discarded. It is real
+            # evidence -- an authenticated hello did or did not arrive -- and the
+            # next reader needs it to interpret the run. What it cannot do is
+            # stand as the run's verdict.
+            measurements["frameClassification"] = classification
             classification = "cleanup-failed"
 
         # The ephemeral secrets are overwritten once verification is over. This
@@ -956,9 +988,20 @@ def main(argv: list[str] | None = None) -> int:
             "  malformed frame. It does not establish the cause of the native startup\n"
             "  failure, which remains unknown."
         )
-    # Three independent guarantees that no failure can be reported as success:
-    # the classification itself, the termination measurement, and the exit code.
-    # Any one of them disagreeing with "verified" wins.
+    # Independent guarantees that no failure can be reported as success: the
+    # classification, the combined cleanup verdict, the termination measurement,
+    # and the exit code. Any one disagreeing with "verified" wins.
+    #
+    # cleanupOk is the combined fact (child stopped AND both reader threads
+    # stopped). It is checked before "terminated" alone so a run whose pipes were
+    # left open reports that, rather than a termination-only message that implies
+    # everything else was fine.
+    if result.measurements.get("cleanupOk") is not True:
+        print(
+            "  cleanup did not complete: the child or a pipe reader survived",
+            file=sys.stderr,
+        )
+        return _EXIT_CODES["cleanup-failed"]
     if result.measurements.get("terminated") is not True:
         print("  the child could not be terminated within the bound", file=sys.stderr)
         return _EXIT_CODES["cleanup-failed"]

@@ -241,23 +241,101 @@ $arguments = @('-I', '-B', '-u') + $argumentValues
 
 $stdoutPath = Join-Path $layout.Evidence 'startup-diagnostic.stdout.txt'
 $stderrPath = Join-Path $layout.Evidence 'startup-diagnostic.stderr.txt'
+
+# --------------------------------------------------------------------------
+# 2a. Pre-launch process baseline
+# --------------------------------------------------------------------------
+# Taken BEFORE anything is started, so a process that was already running is
+# never attributed to this diagnostic. Without it, a coincidental python.exe
+# would look like a leaked descendant and be reported as a cleanup failure the
+# diagnostic did not cause -- or worse, a genuine leak would be excused as
+# pre-existing.
+$baselineIds = @{}
+$baselineRows = Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue
+if ($null -ne $baselineRows) {
+    foreach ($row in $baselineRows) { $baselineIds[[int]$row.ProcessId] = $true }
+}
+Write-Observed ("pre-launch process baseline: " + $baselineIds.Count + ' processes')
+
+# --------------------------------------------------------------------------
+# 2b. Launch under a wrapper bound
+# --------------------------------------------------------------------------
+# The helper bounds ITSELF (hello_timeout, terminate_timeout), but that bounds
+# the helper's own work. It does not bound THIS script: Start-Process -Wait
+# returns when the launched process exits, and on Windows a helper stuck in pipe
+# teardown, or one that spawned a descendant holding a pipe handle, can keep the
+# handle -- and therefore the wait -- alive indefinitely. So the wrapper waits
+# with its own deadline and treats an expired deadline as a failure to return,
+# not as a slow success.
+$wrapperBoundSeconds = [int]($HelloTimeoutSeconds + $TerminateTimeoutSeconds + 30)
+
 # The helper's own output is a classification and safe measurements; it never
 # contains protocol material. Its stderr is captured rather than shown so a
 # prerequisite message cannot be mistaken for backend output, and the captured
 # files stay inside the campaign.
 $process = Start-Process -FilePath $PythonExe -ArgumentList $arguments `
     -WorkingDirectory (Join-Path $script:RepoRoot 'backend') `
-    -NoNewWindow -PassThru -Wait `
+    -NoNewWindow -PassThru `
     -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
 
-# Absence of a process or of a report is NOT a success.
-#
-# `$exitCode = 0` followed by `if ($null -ne $process)` left the default in place
-# when the process never started, so a launch that produced nothing at all would
-# have been reported as a verified hello.
 if ($null -eq $process) {
-    Stop-Campaign -Message ('the diagnostic helper did not start; no result was produced') -Code 4
+    Stop-Campaign -Message 'the diagnostic helper did not start; no result was produced' -Code 4
 }
+
+# The helper's identity is captured ONCE, here, while it is known to be the
+# process just launched. Every later observation compares against this record;
+# nothing is re-measured in order to authorise a signal.
+$helperIdentity = Get-ProcessIdentity -ProcessId ([int]$process.Id)
+if ($null -eq $helperIdentity) {
+    Stop-Campaign -Message ('the helper started but its identity could not be captured; ' +
+        'no signal may be sent to a process this script cannot identify') -Code 4
+}
+Write-Evidence -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'helper-identity' -Data @{
+    helperIdentity = $helperIdentity
+}
+
+$helperReturned = $process.WaitForExit($wrapperBoundSeconds * 1000)
+
+# The helper returned from THIS script's point of view. That is a statement about
+# a wait, not about a process: verify against the identity captured at launch that
+# nothing still matches it before treating the helper as gone. A pid that has been
+# recycled is refused by the identity test, which is why the identity -- not the
+# pid -- is what gets checked.
+$helperAbsent = $false
+if ($helperReturned) {
+    $stillMatches = $false
+    try {
+        # No -Process: the owned object has exited, so there is no object to
+        # compare. The identity test alone decides, and it fails closed.
+        $stillMatches = Test-ProcessIdentity -Identity $helperIdentity -ProcessId ([int]$process.Id)
+    }
+    catch {
+        $stillMatches = $false
+    }
+    $helperAbsent = -not $stillMatches
+    if (-not $helperAbsent) {
+        Write-Fail 'the helper process still matches its launch identity after WaitForExit returned'
+    }
+}
+if (-not $helperReturned) {
+    # The wrapper's own bound expired. Do NOT kill the launcher and call it
+    # cleanup: the helper may still be working, and a descendant may hold the
+    # pipes. Report it and leave the evidence for the owner.
+    Write-Fail ('the diagnostic wrapper did not return within ' + $wrapperBoundSeconds + ' s')
+    Write-Evidence -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'wrapper-timeout' -Data @{
+        wrapperBoundSeconds = $wrapperBoundSeconds
+        helperIdentity      = $helperIdentity
+        note                = 'the wrapper bound expired; the launcher was NOT terminated and cleanup is unproven'
+    }
+    Stop-Campaign -Message ('the diagnostic wrapper did not return within ' + $wrapperBoundSeconds +
+        ' s; the launcher may still be running and nothing was terminated') -Code 17
+}
+
+# Absence of a report is NOT a success.
+#
+# The null-process case is already refused at launch, before any identity is
+# captured, so this point only has to convert the code. A zero exit with an empty
+# report is refused below.
 $exitCode = [int]$process.ExitCode
 
 $report = @()
@@ -325,7 +403,120 @@ switch ($exitCode) {
     default { Write-Fail ('an unrecognised exit code was returned: ' + $exitCode) }
 }
 
+# --------------------------------------------------------------------------
+# 3. Post-run descendant observation
+# --------------------------------------------------------------------------
+# The helper bounds and cleans up ITS OWN child. What it cannot report is whether
+# that child left anything behind: on a Windows virtual environment python.exe is
+# frequently a LAUNCHER that starts the real interpreter as a child, and the
+# helper's Process object refers to the launcher. A launcher exiting therefore
+# says nothing about the backend descendant, and this section is the separate
+# observation that the documentation promises.
+#
+# Three distinct roles, and they are never conflated:
+#
+#   helper      -- this script's own child (the diagnostic). Already returned;
+#                  its identity was captured at launch.
+#   launcher    -- $PythonExe, if it is a shim. Also already exited.
+#   descendant  -- whatever the launcher started. Nothing has observed it yet.
+#
+# Absence is established by IDENTITY over a bounded window, never by name, never
+# by a single sample, and never by "the thing I watched exited".
+Write-Banner 'Process observation'
+
+# Every process that could plausibly be part of this run: present now, not in the
+# pre-launch baseline, and sharing the campaign's command line. A name match is
+# NOT sufficient on its own -- the campaign root is what distinguishes this run's
+# descendants from an unrelated python.exe -- and no signal is ever sent on the
+# strength of this list. It is an observation, not an authority.
+$observedNow = Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue
+$candidates = @()
+if ($null -ne $observedNow) {
+    foreach ($row in $observedNow) {
+        $rowId = [int]$row.ProcessId
+        if ($baselineIds.ContainsKey($rowId)) { continue }
+        if ($rowId -eq [int]$process.Id) { continue }
+        $commandLine = [string]$row.CommandLine
+        if ($commandLine -like ('*' + $layout.Root + '*')) {
+            $candidates += [pscustomobject]@{
+                processId       = $rowId
+                parentProcessId = [int]$row.ParentProcessId
+                executablePath  = [string]$row.ExecutablePath
+                commandLine     = $commandLine
+            }
+        }
+    }
+}
+Write-Observed ('post-run candidates attributable to this campaign: ' + $candidates.Count)
+
+# Absence is claimed only when the candidate set is EMPTY and stays empty for a
+# sustained window. A set that is non-empty at the first sample and empty a
+# moment later is a process that was exiting anyway; a set that never empties is
+# unverified cleanup.
+$absenceWindowSeconds = 10
+$descendantAbsent = $false
+if ($candidates.Count -eq 0) {
+    $descendantAbsent = Test-Sustained -DurationSeconds $absenceWindowSeconds `
+        -Label 'no descendant attributable to this campaign' -Condition {
+        $still = Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue
+        if ($null -eq $still) { return $true }
+        foreach ($row in $still) {
+            $rowId = [int]$row.ProcessId
+            if ($baselineIds.ContainsKey($rowId)) { continue }
+            if ($rowId -eq [int]$process.Id) { continue }
+            if ([string]$row.CommandLine -like ('*' + $layout.Root + '*')) { return $false }
+        }
+        return $true
+    }
+}
+
+if ($descendantAbsent) {
+    Write-Pass ('no descendant attributable to this campaign was observed over ' +
+        $absenceWindowSeconds + ' s')
+    Write-Evidence -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'descendant-absent' -Data @{
+        observationWindowSeconds = $absenceWindowSeconds
+        baselineProcessCount     = $baselineIds.Count
+        helperIdentity           = $helperIdentity
+    }
+}
+else {
+    # NOT terminated. Terminating a process because its name or path matched
+    # would be establishing authority from an observation, and re-measuring a
+    # process immediately before signalling it only proves it is itself. Both are
+    # the defects this campaign already corrected elsewhere.
+    Write-Fail ('descendants attributable to this campaign were still present after ' +
+        $absenceWindowSeconds + ' s; they were NOT terminated')
+    Write-Evidence -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'descendant-unverified' -Data @{
+        observationWindowSeconds = $absenceWindowSeconds
+        baselineProcessCount     = $baselineIds.Count
+        helperIdentity           = $helperIdentity
+        candidates               = @($candidates)
+        note = ('observed but not terminated: identity was not established from a prior ' +
+            'capture, so no signal authority exists. Owner review required.')
+    }
+}
+
 Write-Host ''
 Write-Host ("  campaign evidence: " + $stdoutPath) -ForegroundColor DarkGray
 Write-Host ''
+
+# Descendant uncertainty outranks a clean frame classification. A successful
+# hello says the protocol worked; it says nothing about whether this run left a
+# process behind holding the campaign's storage.
+if (-not $helperAbsent) {
+    Write-Fail 'the helper itself did not become absent; cleanup is unverified'
+    Write-Evidence -CampaignRoot $layout.Root -Stage 'startup-diagnostic' `
+        -Status 'helper-unverified' -Data @{
+        helperIdentity = $helperIdentity
+        note           = 'the launched helper still matched its identity; nothing was terminated'
+    }
+}
+
+if (-not $descendantAbsent -or -not $helperAbsent) {
+    Write-Host '  VERDICT: cleanup unverified -- a descendant may still be running.' -ForegroundColor Red
+    Write-Host '  Do not reuse this campaign root. Preserve it for owner review.' -ForegroundColor Red
+    Write-Host ''
+    exit 18
+}
+
 exit $exitCode

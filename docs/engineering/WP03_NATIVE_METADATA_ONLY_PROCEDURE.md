@@ -252,6 +252,52 @@ Windows PowerShell 5.1, non-admin, owner-run:
 | VS Code launch | **NOT RUN** |
 | **Automated shutdown** | **FAILED** — see below; the window was then closed manually |
 
+### Owner-side native regression, candidate `ffde986`
+
+A separate owner-side run, on a different candidate, in native Windows PowerShell
+5.1 (non-admin, process-scoped RemoteSigned). It is recorded separately because it
+tests different things and **does not revise the campaign above**: the readiness
+and automated-shutdown verdicts in the table remain **FAILED**, and manual
+recovery remains the only successful path. Arena did not acquire these files; the
+hashes are owner-reported.
+
+| Check | Result |
+|---|---|
+| Exact candidate and tree | `ffde986` / `4b0f173a…` verified |
+| Cumulative ancestry | 5 ahead, 0 behind |
+| Changed paths vs the reviewed allowlist | 16 of 16 matched |
+| Seven approved artifacts, three lockfiles, Electron executable identity, historical evidence hashes | unchanged |
+| Parser (native) | 16/16, zero errors |
+| `Test-ShutdownVerdict.ps1` | 16 passed, 0 failed, exit 0 |
+| `Test-ProcessIdentityContract.ps1` | 31 passed, 0 failed, exit 0 |
+| Channel listeners | 0 |
+| Final checkout | clean |
+| Backend diagnostic | **NOT RUN** |
+| Electron / VS Code | **NOT LAUNCHED** |
+| Historical failed campaign | **NOT REUSED** |
+
+Measured identity delta, from the owner's machine:
+
+| Interface | Start ticks |
+|---|---|
+| CIM (`Win32_Process.CreationDate`) | 639321803749111320 |
+| .NET (`Process.StartTime`) | 639321803749111324 |
+| Difference | **+4 ticks = 0.4 µs** |
+
+The corrected predicate accepted the valid identity despite that cross-interface
+discrepancy, preserved the exact tick count through JSON serialisation, and
+refused a deliberately corrupted one-tick difference. That establishes the
+**native identity regression**. It does not establish kernel-enforced process
+containment, and it does not establish successful full application shutdown.
+
+Native evidence digests, as reported by the owner:
+
+| Artifact | SHA-256 |
+|---|---|
+| `native-parser.json` | `0C00AAC1357AFE51417D52FFA03511837C585DC6D20048FDF67F37A9CD336716` |
+| `shutdown-verdict.log` | `5024B1B3D9E227B5513C351A5C9AB7004BD4B17D3E876DDDB81C67587C079226` |
+| `process-identity-contract.log` | `0B54C2A56CC2C37B74D278AE15BBA5B499A7728422652F98F41C59445335878A` |
+
 Log digests recorded by the owner: contract
 `61D9D2E91CE316CBBD22F279A0AD7ED8C0FB21DC141BF83B76F468DDA80D96F6`,
 runtime provisioning
@@ -989,6 +1035,31 @@ What this means, stated plainly so no later step overstates it:
   `ownership-unverified` (35) rather than a success, and the process is left
   running rather than killed on a guess.
 
+The wrapper now performs that observation rather than only describing it. Before
+anything starts it records a process baseline, so a `python.exe` that was already
+running is never attributed to this run -- and a genuine leak cannot hide behind
+one. It captures the helper's identity once, at launch, while the process is
+known to be the one just started, and preserves that record as evidence. After the
+helper returns it re-observes for processes that are new since the baseline **and
+bound to this campaign root on their command line**; a name or path match alone is
+not sufficient, and nothing it finds is signalled. Absence is claimed only when
+that set is empty over a sustained window, because one empty sample is equally
+consistent with a process that is still exiting. When the set is not empty the
+wrapper records the candidates, says they were **not** terminated, and exits
+`18` -- the frame classification is reported, but it cannot carry the verdict,
+since a successful hello says nothing about a surviving process still holding the
+campaign's storage.
+
+The wrapper also bounds **itself**. `Start-Process -Wait` waits until the launched
+process exits, which a helper stuck in pipe teardown, or a descendant holding a
+pipe handle, can prevent indefinitely; the helper's own `hello_timeout` and
+`terminate_timeout` bound the helper's work, not this script. The wait is now
+`WaitForExit(milliseconds)` with a bound derived from the configured timeouts, and
+an expired bound is reported as a failure to return with the launcher left
+running. Killing the outer launcher and declaring success would be the exact
+error the readiness gate already corrected: absence of the watcher is not absence
+of the watched.
+
 ### The shutdown verdict could claim force that was never used
 
 `Stop-IsolatedSession.ps1` had three defects in the graceful-close path.
@@ -1152,6 +1223,16 @@ would have grown without bound against a chatty child. Reported separately:
 recognised, which can include trailing bytes from the same read),
 `bytesDiscardedBeyondFrame`, and `readerStopped` / `stderrStopped` so a thread
 that failed to finish is visible rather than assumed clean.
+
+Cleanup succeeds only when three separate facts hold: the child stopped, the
+stdout reader thread ended, and the stderr drain thread ended. The stderr thread
+was previously measured and then left out of the decision, so a run whose stderr
+pipe never reached EOF -- meaning this process still held a thread and a handle
+for a child it believed it had cleaned up -- could still report success.
+Recording a fact is not testing it. A cleanup failure still replaces the
+classification, but the frame verdict is preserved in `frameClassification`:
+it is real evidence, and the next reader needs it, but it cannot stand as the
+run's verdict.
 
 Termination is raise-safe. `terminate()` and `kill()` raise when the OS refuses
 them — a `PermissionError` against an exiting process on Windows, a

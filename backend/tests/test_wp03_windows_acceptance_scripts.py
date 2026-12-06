@@ -47,6 +47,8 @@ VERIFY = TOOLS / "Test-CandidateVerification.ps1"
 PAIRING = TOOLS / "Test-IsolatedPairing.ps1"
 INTEGRATION = TOOLS / "Test-PreparationIntegration.ps1"
 CONTRACT_TEST = TOOLS / "Test-CampaignContract.ps1"
+WRAPPER = TOOLS / "Test-BackendStartupDiagnostic.ps1"
+DOC = REPO / "docs" / "engineering" / "WP03_NATIVE_METADATA_ONLY_PROCEDURE.md"
 
 CAMPAIGN_SCRIPTS = (COMMON, PREPARE, LAUNCH, STOP, ROOT, DRIVER, PAIRING, CONTRACT_TEST, INTEGRATION)
 
@@ -152,6 +154,77 @@ def test_every_custom_command_resolves(script: Path) -> None:
     )
     undefined = sorted(calls - available)
     assert not undefined, f"{script.name} calls undefined command(s): {undefined}"
+
+
+#: Parameters of the shared helpers that the scripts call by name. A helper that
+#: exists but does not accept the parameter a caller passes still fails at run
+#: time -- and, under PS 5.1, only when that line is reached.
+def _helper_parameters(text: str) -> dict[str, set[str]]:
+    """Map each function in ``text`` to the parameter names it declares."""
+
+    found: dict[str, set[str]] = {}
+    for match in re.finditer(r"^function\s+([A-Za-z][\w-]*)\s*\{", text, re.MULTILINE):
+        name = match.group(1)
+        rest = text[match.end():match.end() + 1200]
+        param = re.search(r"param\s*\(", rest)
+        if not param:
+            found[name] = set()
+            continue
+        depth = 0
+        index = param.end() - 1
+        end = None
+        while index < len(rest):
+            if rest[index] == "(":
+                depth += 1
+            elif rest[index] == ")":
+                depth -= 1
+                if depth == 0:
+                    end = index
+                    break
+            index += 1
+        block = rest[param.end():end] if end is not None else ""
+        found[name] = set(re.findall(r"\$([A-Za-z_]\w*)", block))
+    return found
+
+
+COMMON_PARAMETERS = _helper_parameters(read(COMMON))
+
+
+@pytest.mark.parametrize("script", ALL_WINDOWS_SCRIPTS, ids=lambda p: p.name)
+def test_every_helper_call_passes_declared_parameters(script: Path) -> None:
+    """A named parameter the helper does not accept is a run-time failure.
+
+    ``Test-Sustained -Seconds`` looked correct and would have thrown at the
+    descendant-observation step, after the backend had already been launched.
+    """
+
+    text = read(script)
+    # Comments and single-line string literals are removed FIRST. A message like
+    # Write-Observed "  process -Id ... " contains hyphens that look exactly like
+    # a parameter, and scanning through the quote produced four false reports.
+    code = re.sub(r"<#[\s\S]*?#>", " ", text)
+    code = re.sub(r"(?m)^\s*#.*$", " ", code)
+    code = re.sub(r"'(?:''|[^'])*'", "''", code)
+    code = re.sub(r'"(?:`.|[^"`])*"', '""', code)
+
+    problems = []
+    for match in re.finditer(
+        r"(?<![\w-])((?:Test|Get|Write|New|Wait|Stop|Invoke|Assert|Format|Compare|Read)-[A-Za-z]+)"
+        r"([ \t]+[^\n|;]*)",
+        code,
+    ):
+        name, argument_text = match.group(1), match.group(2)
+        if name not in COMMON_PARAMETERS:
+            continue
+        # A command call ends at the pipeline, a subexpression boundary, or the
+        # start of the next statement; the parameters are only what follows within
+        # the same simple command.
+        argument_text = re.split(r"[|{}(]|\$\(", argument_text, maxsplit=1)[0]
+        declared = COMMON_PARAMETERS[name]
+        for named in re.findall(r"(?:^|\s)-([A-Za-z_][\w]*)(?=[\s]|$)", argument_text):
+            if named not in declared:
+                problems.append(f"{name} -{named}")
+    assert not problems, f"{script.name} passes undeclared parameter(s): {sorted(set(problems))}"
 
 
 def test_campaign_scripts_exist() -> None:
@@ -3758,3 +3831,120 @@ def test_the_expected_failure_carries_the_canonicalizer_prefix() -> None:
     assert "$mutatedDigest" in contract and "$approvedInventory" in contract
     # The prefix is used to build the expectation, not stripped from the actual.
     assert "$verifyFailedPrefix + 'inventory digest mismatch" in contract
+
+
+# ---------------------------------------------------------------------------
+# Native process observation in the diagnostic wrapper
+# ---------------------------------------------------------------------------
+
+
+def test_the_wrapper_bounds_its_own_execution() -> None:
+    """A helper timeout does not bound the wrapper.
+
+    `Start-Process -Wait` returns when the launched process exits -- and a helper
+    stuck in pipe teardown, or a descendant holding a pipe handle, can keep that
+    from happening. Without its own deadline the wrapper has no bound at all.
+    """
+
+    text = read(WRAPPER)
+    # Comments are stripped: the explanation of WHY -Wait is unbounded necessarily
+    # contains "-Wait", and a prose match is not a call.
+    assert "-Wait" not in read_code(WRAPPER), (
+        "an unbounded -Wait has no deadline of its own"
+    )
+    assert "WaitForExit(" in text, "the wrapper must wait with its own bound"
+    assert re.search(r"\$wrapperBoundSeconds\s*=\s*\[int\]\(", text), (
+        "the wrapper bound must be derived from the configured timeouts"
+    )
+    # The bound must be checked, not computed and ignored.
+    assert re.search(r"if\s*\(\s*-not\s*\$helperReturned\s*\)", text)
+
+
+def test_the_wrapper_records_a_pre_launch_baseline() -> None:
+    """A process already running must not be attributed to this run."""
+
+    text = read(WRAPPER)
+    baseline = text.index("$baselineIds")
+    launch = text.index("Start-Process -FilePath $PythonExe")
+    assert baseline < launch, "the baseline must be taken before anything is launched"
+    assert "Get-CimInstance -ClassName Win32_Process" in text
+    assert "$baselineIds.ContainsKey($rowId)" in text
+
+
+def test_the_wrapper_distinguishes_helper_from_descendant() -> None:
+    """The helper's identity is captured; descendants are never assumed."""
+
+    text = read(WRAPPER)
+    # The helper's identity is captured at launch and preserved as evidence.
+    assert re.search(r"\$helperIdentity\s*=\s*Get-ProcessIdentity\s+-ProcessId", text)
+    assert "helper-identity" in text
+    # A descendant is identified by the campaign it is bound to, not by name.
+    assert "CommandLine -like" in text
+    assert "python.exe" not in read_code(WRAPPER).lower(), (
+        "descendants must not be recognised by image name"
+    )
+
+
+def test_the_wrapper_never_terminates_an_unverified_descendant() -> None:
+    """Observation is not authority.
+
+    A process that merely shares a name or a path must not be signalled, and
+    re-measuring one immediately before signalling would only prove it is itself.
+    """
+
+    text = read_code(WRAPPER)
+    # No termination of anything in the observation section. The only process
+    # this wrapper may stop is the helper it started, and it does not.
+    assert "Stop-Process" not in text
+    assert ".Kill(" not in text
+    assert ".CloseMainWindow(" not in text
+    # Uncertainty is reported as such, not resolved by killing.
+    assert "descendant-unverified" in read(WRAPPER)
+    assert "were NOT terminated" in read(WRAPPER)
+
+
+def test_unverified_descendant_cleanup_outranks_a_clean_frame() -> None:
+    """A successful hello says nothing about whether a process survived."""
+
+    text = read(WRAPPER)
+    # The verdict fires when EITHER the helper or a descendant is unverified --
+    # the helper is checked against its launch identity, not assumed gone because
+    # a wait returned.
+    tail = text[text.index("if (-not $descendantAbsent -or -not $helperAbsent)"):]
+    assert "exit 18" in tail, "unverified cleanup must not exit 0"
+    assert "cleanup unverified" in tail.lower()
+    # And it advises preservation rather than reuse.
+    assert "Do not reuse this campaign root" in tail
+
+
+def test_the_wrapper_establishes_absence_over_a_sustained_window() -> None:
+    """One sample is not absence: a process may simply be exiting."""
+
+    text = read(WRAPPER)
+    assert "Test-Sustained" in text
+    assert re.search(r"\$absenceWindowSeconds\s*=\s*\d+", text)
+    # Sustained, not a single poll.
+    assert "-DurationSeconds $absenceWindowSeconds" in text
+
+
+def test_the_native_procedure_states_the_launcher_limit() -> None:
+    doc = DOC.read_text(encoding="utf-8")
+    assert "launcher" in doc.lower()
+    # The three claims that must never be made.
+    assert "No kernel containment is claimed" in doc
+    assert "does not, by itself, establish that the backend is\ngone" in doc or (
+        "does not, by itself, establish that the backend is gone" in doc.replace("\n", " ")
+    )
+
+
+def test_the_wrapper_verifies_the_helper_is_absent() -> None:
+    """Returning from a wait is not the same as the process being gone."""
+
+    text = read(WRAPPER)
+    assert "Test-ProcessIdentity -Identity $helperIdentity" in text, (
+        "the helper must be checked against the identity captured at launch"
+    )
+    assert "$helperAbsent" in text
+    # And its absence gates the verdict alongside the descendants.
+    gate = text[text.index("if (-not $descendantAbsent -or -not $helperAbsent)"):]
+    assert "exit 18" in gate

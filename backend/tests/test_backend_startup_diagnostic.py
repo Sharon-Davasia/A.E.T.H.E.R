@@ -1101,3 +1101,131 @@ def test_a_refused_termination_becomes_cleanup_failed() -> None:
     assert result.exit_code == 17
     assert result.exit_code != 0
     assert result.measurements["terminated"] is False
+
+
+def test_a_surviving_stderr_thread_prevents_successful_cleanup(monkeypatch) -> None:
+    """A drain thread that never sees EOF means the pipe was not drained.
+
+    Recording ``stderrStopped`` without testing it produced a successful result
+    from a run that still held a live thread and an open handle for a child it
+    believed it had cleaned up. This forces that state and asserts it is refused.
+    """
+
+    import tempfile
+
+    original_start = diag._StderrSink.start
+
+    def start_that_never_finishes(self) -> None:  # type: ignore[no-untyped-def]
+        # Start a thread that parks instead of draining, so is_alive() stays true.
+        import threading
+
+        def park() -> None:
+            self._never = threading.Event()  # type: ignore[attr-defined]
+            self._never.wait(30)
+
+        self._thread = threading.Thread(target=park, daemon=True)
+        self._thread.start()
+
+    monkeypatch.setattr(diag._StderrSink, "start", start_that_never_finishes)
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory) / f"{diag.METADATA_ONLY_MARKER}stderr-stuck"
+        (root / "storage").mkdir(parents=True)
+        root.chmod(0o700)
+        (root / "storage").chmod(0o700)
+        result = diag.run_diagnostic(
+            sys.executable,
+            sys.version.split()[0],
+            root,
+            hello_timeout=2.0,
+            terminate_timeout=1.0,
+        )
+
+    monkeypatch.setattr(diag._StderrSink, "start", original_start)
+
+    # The run is NOT a success, and the reason is specifically the stderr thread.
+    assert result.measurements["stderrStopped"] is False, result.measurements
+    assert result.measurements["cleanupOk"] is False
+    assert result.classification == "cleanup-failed"
+    assert result.exit_code == 17
+    assert result.exit_code != 0
+
+
+def test_a_cleanup_failure_preserves_the_frame_verdict_separately() -> None:
+    """The authenticated-hello finding must survive, but not as the verdict.
+
+    A cleanup failure outranks the frame classification -- a live orphan may hold
+    the campaign's storage -- but the classification is real evidence and the next
+    reader needs it. It moves to frameClassification rather than being lost.
+    """
+
+    script = (
+        "import sys,time\n"
+        "body = b'hello-frame'\n"
+        "sys.stdout.buffer.write(len(body).to_bytes(4,'big') + body)\n"
+        "sys.stdout.buffer.flush()\n"
+        "time.sleep(60)\n"
+    )
+
+    # Force termination to fail while the frame itself is delivered intact.
+    original_popen = diag.subprocess.Popen
+
+    class _UndyingProcess:
+        def __init__(self, real):  # type: ignore[no-untyped-def]
+            self._real = real
+            self.stdin = real.stdin
+            self.stdout = real.stdout
+            self.stderr = real.stderr
+
+        def poll(self):  # type: ignore[no-untyped-def]
+            return None
+
+        def terminate(self):  # type: ignore[no-untyped-def]
+            raise PermissionError("access is denied")
+
+        def kill(self):  # type: ignore[no-untyped-def]
+            raise PermissionError("access is denied")
+
+        def wait(self, timeout=None):  # type: ignore[no-untyped-def]
+            raise subprocess.TimeoutExpired("child", timeout)
+
+        def __getattr__(self, name):  # type: ignore[no-untyped-def]
+            return getattr(self._real, name)
+
+    def stub_popen(*args, **kwargs):  # type: ignore[no-untyped-def]
+        real = original_popen(
+            [sys.executable, "-c", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        return _UndyingProcess(real)
+
+    diag.subprocess.Popen = stub_popen  # type: ignore[assignment]
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / f"{diag.METADATA_ONLY_MARKER}frame-kept"
+            (root / "storage").mkdir(parents=True)
+            root.chmod(0o700)
+            (root / "storage").chmod(0o700)
+            result = diag.run_diagnostic(
+                sys.executable,
+                sys.version.split()[0],
+                root,
+                hello_timeout=5.0,
+                terminate_timeout=0.1,
+            )
+    finally:
+        diag.subprocess.Popen = original_popen  # type: ignore[assignment]
+
+    assert result.classification == "cleanup-failed"
+    assert result.exit_code != 0
+    # The frame was received and its verdict is preserved, not overwritten.
+    # The body is deliberately not a valid envelope, so the frame classification
+    # is "malformed" -- what matters is that it exists, describes the FRAME, and
+    # is not the cleanup verdict that replaced it.
+    assert result.measurements["frameOutcome"] == "complete"
+    preserved = result.measurements["frameClassification"]
+    assert preserved != "cleanup-failed"
+    assert preserved == "malformed", preserved
