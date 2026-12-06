@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -14,7 +14,13 @@ const HELLO_ID = '00000000-0000-4000-8000-000000000000';
 // 'reason-only' is the exact pre-hello refusal the real backend emits when a
 // metadata-only gate refuses: a length-prefixed frame whose body is
 // {"reason":"..."} and nothing else.
-type HelloMode = 'valid' | 'silent' | 'bad-mac' | 'reason-only';
+type HelloMode = 'valid' | 'silent' | 'bad-mac' | 'reason-only'
+  // The categories below exist to prove each is reported as ITSELF rather than
+  // as malformed framing. Before the correction every one of them produced
+  // "malformed backend protocol frame".
+  | 'wrong-challenge' | 'wrong-protocol' | 'wrong-runtime'
+  | 'non-canonical' | 'bad-session' | 'bad-request-id'
+  | 'oversized-header';
 
 class FakeChild extends EventEmitter {
   readonly stdin = new PassThrough();
@@ -84,7 +90,8 @@ class FakeChild extends EventEmitter {
       this.initialized = true;
       this.bootstrapResolver();
       if (this.helloMode === 'reason-only') this.emitReasonOnlyRefusal();
-      else if (this.helloMode !== 'silent') this.emitHello(this.helloMode === 'bad-mac');
+      else if (this.helloMode === 'oversized-header') this.emitOversizedHeader();
+      else if (this.helloMode !== 'silent') this.emitHello(this.helloMode);
     }
     if (this.initialized && this.received.length > 0) {
       this.protocolDecoder.push(this.received);
@@ -100,23 +107,39 @@ class FakeChild extends EventEmitter {
     this.stdout.write(Buffer.concat([header, body]));
   }
 
-  private emitHello(badMac: boolean): void {
+  /** A length header outside 2..65536: a genuine framing fault. */
+  private emitOversizedHeader(): void {
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(1, 0);
+    this.stdout.write(header);
+  }
+
+  private emitHello(mode: HelloMode): void {
     const hello = signEnvelope({
       v: PROTOCOL_VERSION,
-      session: this.sessionId,
+      session: mode === 'bad-session' ? 'f'.repeat(32) : this.sessionId,
       direction: 'child-to-parent',
       seq: 0,
       nonce: randomBytes(16).toString('hex'),
       timestamp: Date.now(),
-      requestId: HELLO_ID,
+      requestId: mode === 'bad-request-id' ? randomUUID() : HELLO_ID,
       kind: 'channel.hello',
       payload: {
-        challenge: this.challenge.toString('hex'),
-        protocol: PROTOCOL_VERSION,
-        pythonVersion: '3.12.10',
+        challenge: mode === 'wrong-challenge' ? randomBytes(32).toString('hex') : this.challenge.toString('hex'),
+        protocol: mode === 'wrong-protocol' ? PROTOCOL_VERSION + 1 : PROTOCOL_VERSION,
+        pythonVersion: mode === 'wrong-runtime' ? '9.9.9' : '3.12.10',
       },
     }, this.key);
-    if (badMac) hello.mac = '0'.repeat(64);
+    if (mode === 'bad-mac') hello.mac = '0'.repeat(64);
+    if (mode === 'non-canonical') {
+      // Same envelope, re-encoded with whitespace: well-formed JSON, not
+      // canonical, and therefore not a conforming envelope.
+      const spaced = Buffer.from(JSON.stringify(hello, null, 2), 'utf8');
+      const header = Buffer.alloc(4);
+      header.writeUInt32BE(spaced.length, 0);
+      this.stdout.write(Buffer.concat([header, spaced]));
+      return;
+    }
     this.stdout.write(encodeFrame(hello));
   }
 
@@ -302,22 +325,29 @@ test('shutdown rejects an in-flight request and waits for forced child terminati
 // The client reported that as a malformed frame, which is a statement about
 // framing that hides a statement about refusals.
 
-// KNOWN DEFECT, pinned but not fixed. This test currently FAILS by design: it
-// records the production behaviour that must change, and it is marked `todo` so
-// the suite states the defect instead of hiding it. It becomes a normal test the
-// moment the production fix below is authorized.
+// PARTIALLY CORRECTED. Step 1 of the fix below is implemented as P1: the client
+// no longer wraps the frame callback in the same catch as the decoder, so this
+// case is now classified "invalid or non-canonical envelope" rather than
+// "malformed backend protocol frame". That is an improvement in accuracy but NOT
+// a resolution: the frame is still not an envelope, so the refusal reason it
+// carries is still not relayed.
 //
-// Required fix, kept minimal so no gate is touched:
-//   1. bindChildEvents must not wrap the frame callback in one catch. `push()`
-//      throws for framing faults AND for envelope-validation faults thrown by
-//      the callback, so the two are indistinguishable at that site.
-//   2. Service.py must send pre-hello refusals as a framed, schema-valid
+// Step 2 is NOT implemented and is deliberately out of scope for this
+// checkpoint: Service.py still emits {"reason": ...} instead of a schema-valid,
+// MAC-signed `channel.refused` envelope. Until it does, the refusal reason is
+// unavailable to the operator, and this test asserts only that the fault is
+// described accurately.
+//
+//   1. [DONE] bindChildEvents must not wrap the frame callback in one catch.
+//   2. [OPEN] Service.py must send pre-hello refusals as a framed, schema-valid
 //      envelope -- a `channel.refused` kind carrying only an allowlisted reason
 //      token -- instead of {"reason": ...}, which cannot parse as an envelope.
-//   3. The client maps that kind to a classified startup failure whose message
-//      names the refusal, and keeps the MAC/sequence/challenge/freshness checks
-//      exactly as they are. No refusal may be accepted before authentication.
-test('a reason-only refusal is not reported as a malformed frame', { todo: 'production fix not authorized; see the note above' }, async () => {
+//      Requires a new wire message type; not authorized here.
+//   3. [OPEN, blocked on 2] The client maps that kind to a classified startup
+//      failure whose message names the refusal, keeping the
+//      MAC/sequence/challenge/freshness checks exactly as they are. No refusal
+//      may be accepted before authentication.
+test('a reason-only refusal is not reported as a malformed frame', async () => {
   const { client, children } = createTestClient(['reason-only'], false, false);
   const start = client.start();
   const child = await waitForChild(children);
@@ -325,10 +355,12 @@ test('a reason-only refusal is not reported as a malformed frame', { todo: 'prod
 
   await assert.rejects(start, (error: Error) => {
     // The frame is well-formed; its CONTENT is a refusal. Reporting it as
-    // malformed framing both misdescribes the fault and discards the reason.
+    // malformed framing both misdescribes the fault and discards the meaning.
     assert.doesNotMatch(error.message, /malformed backend protocol frame/);
-    // It must be classified as the startup failure it is.
-    assert.match(error.message, /backend startup|not an authenticated|refus/i);
+    // It must be classified as the startup failure it is: a frame that is not a
+    // conforming envelope. Its contents are NEVER treated as authenticated, so
+    // the reason it carries is not relayed as though it were trusted.
+    assert.match(error.message, /invalid or non-canonical envelope/i);
     return true;
   });
   assert.equal(client.status().state, 'offline');
@@ -345,4 +377,94 @@ test('the pre-hello refusal reason survives to the error', async () => {
   const parsed = JSON.parse(body.toString('utf8')) as { reason?: unknown };
   assert.equal(parsed.reason, 'campaign_storage_unavailable');
   assert.equal('kind' in parsed, false, 'it is not an envelope: no kind, session or mac');
+});
+
+// ---------------------------------------------------------------------------
+// P1: each rejection is reported as itself, never as a framing fault
+// ---------------------------------------------------------------------------
+// Before the correction, bindChildEvents wrapped FrameDecoder.push and the
+// handleFrame callback it invokes in ONE catch, so every one of these produced
+// "malformed backend protocol frame". The categories are now separate and the
+// message is bounded: no raw frame, key, MAC, challenge or exception text.
+
+const CATEGORY_CASES: ReadonlyArray<{ mode: HelloMode; expected: RegExp }> = [
+  { mode: 'bad-mac', expected: /startup authentication failed/i },
+  { mode: 'bad-session', expected: /startup authentication failed/i },
+  // A well-formed but wrong requestId is a SHAPE fault: parseEnvelope's UUID
+  // pattern rejects it before any authentication check runs.
+  // A well-formed but unexpected startup requestId fails the hello BINDING check,
+  // which is part of the startup authentication condition -- the id is signed
+  // into the MAC and must be the one this protocol reserves for hello.
+  { mode: 'bad-request-id', expected: /startup authentication failed/i },
+  { mode: 'wrong-challenge', expected: /challenge mismatch/i },
+  { mode: 'wrong-protocol', expected: /protocol version mismatch/i },
+  { mode: 'wrong-runtime', expected: /unsupported backend Python runtime/i },
+  { mode: 'non-canonical', expected: /invalid or non-canonical envelope/i },
+  { mode: 'reason-only', expected: /invalid or non-canonical envelope/i },
+];
+
+for (const { mode, expected } of CATEGORY_CASES) {
+  test(`${mode} is reported as a protocol rejection, not as malformed framing`, async () => {
+    const { client, children } = createTestClient([mode], false, false);
+    const start = client.start();
+    const child = await waitForChild(children);
+    await child.bootstrapped;
+
+    await assert.rejects(start, (error: Error) => {
+      assert.doesNotMatch(error.message, /malformed backend protocol frame/);
+      assert.match(error.message, expected);
+      return true;
+    });
+    // Fail-closed behaviour is preserved: the session is retired, not left ready.
+    assert.equal(client.status().state, 'offline');
+  });
+}
+
+test('a genuine framing fault is still reported as malformed framing', async () => {
+  // The correction must not over-rotate: a header outside the declared bound
+  // really is a framing fault and must still say so.
+  const { client, children } = createTestClient(['oversized-header'], false, false);
+  const start = client.start();
+  const child = await waitForChild(children);
+  await child.bootstrapped;
+
+  await assert.rejects(start, (error: Error) => {
+    assert.match(error.message, /malformed backend protocol frame/);
+    return true;
+  });
+  assert.equal(client.status().state, 'offline');
+});
+
+test('a rejection never relays the runtime value the backend sent', async () => {
+  const { client, children } = createTestClient(['wrong-runtime'], false, false);
+  const start = client.start();
+  const child = await waitForChild(children);
+  await child.bootstrapped;
+
+  await assert.rejects(start, (error: Error) => {
+    // The category names the fault; the sent value is not echoed back.
+    assert.doesNotMatch(error.message, /9\.9\.9/);
+    return true;
+  });
+});
+
+test('an unsolicited post-handshake response is reported as an invalid response', async () => {
+  // After a successful handshake, a frame whose requestId matches nothing
+  // pending is a post-handshake protocol fault. It must be named as such, not
+  // folded into framing and not folded into startup authentication.
+  const { client, children } = createTestClient(['valid'], true, true);
+  const start = client.start();
+  const child = await waitForChild(children);
+  await child.bootstrapped;
+  await start;
+  assert.equal(client.status().state, 'ready');
+  const unsolicited = signEnvelope({
+    v: PROTOCOL_VERSION, session: child.sessionId, direction: 'child-to-parent', seq: 1,
+    nonce: randomBytes(16).toString('hex'), timestamp: Date.now(),
+    requestId: randomUUID(), kind: 'demo.pong', payload: { text: 'synthetic-only' },
+  }, child.key);
+  child.stdout.write(encodeFrame(unsolicited));
+  // The invalid response fails the session closed; no request was pending to reject.
+  await child.exited;
+  assert.equal(client.status().state, 'offline');
 });

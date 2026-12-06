@@ -261,34 +261,98 @@ error.
 
 ---
 
-## 9. Changes requested for review
+## 9. P1 implemented: precise startup rejection reporting
 
-Two production changes would remove the ambiguity in §1 and §2. **Neither is
-included in this commit**, because both alter approved application artifacts.
+**P1 is now implemented** in `apps/desktop/electron/backend-client.ts`. P2 is
+**not**, and remains out of scope: it needs a new wire message type.
 
-**P1 — separate framing faults from protocol faults.**
-`bindChildEvents` must distinguish a `FrameDecoder` fault from a `handleFrame`
-fault. Minimal shape: let the frame callback's throw propagate out of `push`
-tagged as a protocol rejection, and catch only genuine framing/size errors as
-`malformed backend protocol frame`. No authentication, sequence, freshness,
-challenge or runtime check changes. This alone converts "malformed backend
-protocol frame" into an accurate message and would have named the owner's fault.
+### What changed
 
-**P2 — make pre-hello refusals enumerable.**
-`service.py` should emit refusals as a schema-valid, MAC-signed
+`bindChildEvents` no longer wraps `FrameDecoder.push` and the frame callback it
+invokes in the same `catch`. A protocol rejection thrown from inside
+`handleFrame` is now re-thrown out of `push` as a `StartupRejectionError`, which
+carries one category and nothing else, and is caught separately. Only errors
+that escape without that category are classified as decoder failures, and only
+two of those are genuine framing faults.
+
+The closed category set, with the message each produces:
+
+| category | operator-visible message |
+| --- | --- |
+| `malformed-frame` | malformed backend protocol frame |
+| `truncated-frame` | truncated backend protocol frame |
+| `invalid-envelope` | backend sent an invalid or non-canonical envelope |
+| `startup-authentication-failed` | backend startup authentication failed |
+| `challenge-mismatch` | backend startup challenge mismatch |
+| `protocol-version-mismatch` | backend protocol version mismatch |
+| `unsupported-python-runtime` | unsupported backend Python runtime |
+| `invalid-response` | unsolicited or invalid backend response |
+
+**Nothing from the wire is relayed.** No frame bytes, key, MAC, challenge,
+bootstrap material, arbitrary exception message or backend stderr reaches any of
+these strings. The runtime rejection names the *expected* version only; the value
+the backend sent is never echoed. `tests/backend-client.lifecycle.test.ts` pins
+that directly with a `9.9.9` marker.
+
+**No validation was weakened.** The authentication, session-binding, direction,
+sequence, nonce, freshness, challenge, protocol-version and runtime checks are
+byte-for-byte the same conditions; they are only *reported* differently. The one
+structural change is that the challenge and protocol checks, previously a single
+`||` expression, are now separate statements so they can report separate
+categories. Fail-closed behaviour, pending-request rejection and lifecycle
+cleanup are unchanged, and every category test asserts `state === 'offline'`.
+
+### The reason-only refusal is described accurately but is still not resolved
+
+A valid length-prefixed `{"reason": ...}` refusal is now classified
+`invalid-envelope`, not `malformed-frame`. That is the accurate description: the
+frame is well-formed, its content is not an envelope. Its contents are **not**
+treated as authenticated, and the reason token it carries is still not relayed
+to the operator -- deliberately, because an unauthenticated body must not become
+a trusted classification. P2 is what would make that reason available.
+
+### Measured after the change (Linux execution)
+
+- `bad-mac`, `bad-session`, and a well-formed-but-wrong startup `requestId`
+  (which is signed into the MAC and part of the hello binding condition) all
+  report `startup authentication failed`;
+- `wrong-challenge` reports `challenge mismatch`;
+- `wrong-protocol` reports `protocol version mismatch`;
+- `wrong-runtime` reports `unsupported backend Python runtime`;
+- non-canonical JSON and a reason-only refusal report
+  `invalid or non-canonical envelope`;
+- a header outside the 2..65536 bound still reports `malformed backend protocol
+  frame`, so the correction does not swallow genuine framing faults;
+- an unmatched post-handshake `requestId` reports `unsolicited or invalid
+  backend response`.
+
+Reverting the single `catch` makes **9** of those tests fail, so the correction
+is pinned rather than merely present.
+
+### What this does and does not settle
+
+It converts "malformed backend protocol frame" into an accurate statement of
+which fault occurred. Had it been in place, the owner's native campaign would
+have said *which* check failed rather than that framing was corrupt.
+
+It does **not** identify the owner's original failure. That would require the
+native campaign to run again with this correction in the build, and the runtime
+mismatch alone cannot explain a host running 3.12.10 against a 3.12.10 default.
+
+---
+
+## 9a. P2 — still open, still not authorized
+
+`service.py` should emit pre-hello refusals as a schema-valid, MAC-signed
 `channel.refused` envelope carrying only an allowlisted reason token, and the
-client should map that kind to a classified startup failure. Must keep every
-existing check: no refusal accepted before authentication.
-
-Both are already described in the `todo` note in
-`tests/backend-client.lifecycle.test.ts`. The `todo` test becomes an ordinary
-failing-then-passing test the moment P1 is authorized.
+client should map that kind to a classified startup failure. Every existing check
+must be kept: no refusal may be accepted before authentication. This needs a new
+wire message type, which is out of scope for this checkpoint.
 
 **Not requested.** Removing the `'3.12.10'` default, or forwarding
 `expectedPythonVersion` in metadata-only mode. Whichever way that is resolved, it
 is a decision about *strength of the runtime claim*, not about defect mechanics,
-and it should be made deliberately rather than as a side effect of this
-investigation.
+and it should be made deliberately rather than as a side effect.
 
 ---
 
@@ -302,8 +366,9 @@ investigation.
 | pre-hello refusal is a well-formed frame, not a framing fault | Linux execution |
 | Python/TS canonical + HMAC agree on hello shape | Linux execution |
 | four canonicalizer edge divergences exist, all unreachable | Linux execution |
-| single `catch` conflates framing and protocol faults | source inspection |
+| single `catch` conflates framing and protocol faults | source inspection (P1 corrected this) |
 | metadata-only spec omits `expectedPythonVersion` | source inspection + executed |
 | bootstrap layout 120 bytes, identical offsets | source inspection |
 | backend emits authenticated hello on owner Windows host | Windows execution (owner-reported) |
+| per-category startup rejections are distinct after P1 | Linux execution |
 | original Electron startup failure root cause | **unknown — not claimed** |

@@ -163,6 +163,17 @@ while ($walk) {
     $walk = $up
 }
 
+# Evidence writes that failed. Nonzero means the campaign status is 'failed' even
+# if every measurement succeeded: an unrecorded run is not a clean run.
+#
+# Initialised HERE, before the first evidence write, and never reset afterwards.
+# The previous version read it at the first write and initialised it several
+# hundred lines later; under Set-StrictMode 2.0 that is a fatal error, so the
+# counter would have aborted the campaign it existed to protect. It is declared
+# once, at the last point that is still earlier than every use, and the
+# accumulator is only ever incremented.
+$script:evidenceWriteFailures = 0
+
 $campaignRoot = New-CampaignRoot -Parent $parentPath -Label 'startup-diag'
 $layout = Get-CampaignLayout -CampaignRoot $campaignRoot
 Write-Observed "disposable root  $($layout.Root)"
@@ -638,6 +649,45 @@ function Get-DescendantObservation {
     }
 }
 
+<#
+.SYNOPSIS
+    Writes one evidence line, reporting rather than throwing when the write fails.
+
+.DESCRIPTION
+    Evidence is a record of what happened; it must not be able to destroy the
+    things it is recording. On the native run, the execution-observation line
+    threw NonStringKeyInDictionary, and because that write sits BEFORE the
+    helper's exit code is classified, the campaign died with a serialization
+    exception instead of reporting the classification it had already earned. The
+    authenticated hello was measured and then never printed.
+
+    So: a failed write is reported, counted, and reflected in the exit status --
+    never suppressed, never turned into a success, and never allowed to cost the
+    classification. The campaign fails; it does not go silent.
+
+    The failure count is returned rather than accumulated here, because a
+    function that mutates script state implicitly is the kind of hidden channel
+    this campaign keeps removing.
+#>
+function Write-EvidenceOrReport {
+    param(
+        [Parameter(Mandatory = $true)][string]$CampaignRoot,
+        [Parameter(Mandatory = $true)][string]$Stage,
+        [Parameter(Mandatory = $true)][string]$Status,
+        [hashtable]$Data = @{}
+    )
+    try {
+        Write-Evidence -CampaignRoot $CampaignRoot -Stage $Stage -Status $Status -Data $Data
+        return 0
+    }
+    catch {
+        # The status still reaches the operator. What is lost is the evidence
+        # line, and that loss is stated in the words that outlive it.
+        Write-Fail ('the ' + $Status + ' evidence line could not be written: ' + $_.Exception.Message)
+        return 1
+    }
+}
+
 function ConvertTo-EvidenceLineage {
     <#
     .SYNOPSIS
@@ -847,7 +897,7 @@ if ($null -eq $helperIdentity) {
     Stop-Campaign -Message ('the helper started but its identity could not be captured; ' +
         'no signal may be sent to a process this script cannot identify') -Code 4
 }
-Write-Evidence -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'helper-identity' -Data @{
+$script:evidenceWriteFailures += Write-EvidenceOrReport -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'helper-identity' -Data @{
     helperIdentity = $helperIdentity
 }
 
@@ -925,48 +975,6 @@ $script:evidenceWriteFailures += Write-EvidenceOrReport -CampaignRoot $layout.Ro
         'helper was running, retained so a process that outlives its parent stays ' +
         'attributable. No signal authority is derived from this record.')
 }
-
-<#
-.SYNOPSIS
-    Writes one evidence line, reporting rather than throwing when the write fails.
-
-.DESCRIPTION
-    Evidence is a record of what happened; it must not be able to destroy the
-    things it is recording. On the native run, the execution-observation line
-    threw NonStringKeyInDictionary, and because that write sits BEFORE the
-    helper's exit code is classified, the campaign died with a serialization
-    exception instead of reporting the classification it had already earned. The
-    authenticated hello was measured and then never printed.
-
-    So: a failed write is reported, counted, and reflected in the exit status --
-    never suppressed, never turned into a success, and never allowed to cost the
-    classification. The campaign fails; it does not go silent.
-
-    The failure count is returned rather than accumulated here, because a
-    function that mutates script state implicitly is the kind of hidden channel
-    this campaign keeps removing.
-#>
-function Write-EvidenceOrReport {
-    param(
-        [Parameter(Mandatory = $true)][string]$CampaignRoot,
-        [Parameter(Mandatory = $true)][string]$Stage,
-        [Parameter(Mandatory = $true)][string]$Status,
-        [hashtable]$Data = @{}
-    )
-    try {
-        Write-Evidence -CampaignRoot $CampaignRoot -Stage $Stage -Status $Status -Data $Data
-        return 0
-    }
-    catch {
-        # The status still reaches the operator. What is lost is the evidence
-        # line, and that loss is stated in the words that outlive it.
-        Write-Fail ('the ' + $Status + ' evidence line could not be written: ' + $_.Exception.Message)
-        return 1
-    }
-}
-
-
-
 # The helper returned from THIS script's point of view. That is a statement about
 # a wait, not about a process: verify against the identity captured at launch that
 # nothing still matches it before treating the helper as gone. A pid that has been
@@ -1026,7 +1034,7 @@ if (-not $helperReturned) {
     # cleanup: the helper may still be working, and a descendant may hold the
     # pipes. Report it and leave the evidence for the owner.
     Write-Fail ('the diagnostic wrapper did not return within ' + $wrapperBoundSeconds + ' s')
-    Write-Evidence -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'wrapper-timeout' -Data @{
+    $script:evidenceWriteFailures += Write-EvidenceOrReport -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'wrapper-timeout' -Data @{
         wrapperBoundSeconds = $wrapperBoundSeconds
         helperIdentity      = $helperIdentity
         note                = 'the wrapper bound expired; the launcher was NOT terminated and cleanup is unproven'
@@ -1154,9 +1162,6 @@ $script:lastObservation = [pscustomobject]@{
     Candidates = @()
 }
 $script:observationErrors = 0
-# Evidence writes that failed. Nonzero means the campaign status is 'failed' even
-# if every measurement succeeded: an unrecorded run is not a clean run.
-$script:evidenceWriteFailures = 0
 
 $absenceWindowSeconds = 10
 $sustained = Test-Sustained -DurationSeconds $absenceWindowSeconds `
@@ -1316,7 +1321,7 @@ Write-Host ''
 # process behind holding the campaign's storage.
 if (-not $helperAbsent) {
     Write-Fail 'the helper itself did not become absent; cleanup is unverified'
-    Write-Evidence -CampaignRoot $layout.Root -Stage 'startup-diagnostic' `
+    $script:evidenceWriteFailures += Write-EvidenceOrReport -CampaignRoot $layout.Root -Stage 'startup-diagnostic' `
         -Status 'helper-unverified' -Data @{
         helperIdentity = $helperIdentity
         note           = 'the launched helper still matched its identity; nothing was terminated'

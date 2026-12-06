@@ -39,6 +39,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import { BackendClient } from '../electron/backend-client';
+import { resolveBackendLaunchSpec } from '../electron/launch-spec';
 import {
   FrameDecoder, parseEnvelope, PROTOCOL_VERSION, verifyEnvelopeMac,
 } from '../shared/channel';
@@ -112,21 +113,28 @@ function makeCampaignRoot(): string {
  *              refuses before hello. This is the refusal the native run hit.
  */
 function observeBackend(root: string, timeoutMs = 20_000): Promise<HelloOutcome> {
+  // NOTE ON AUTHORITY. This helper is NOT the production verification path and
+  // is not described as one. It reads the child's stdout itself instead of
+  // driving BackendClient, so it exercises the backend's emission and the shared
+  // FrameDecoder/envelope primitives -- not the client's session lifecycle. The
+  // tests that do exercise the real client are the runRealClient ones below.
+  //
+  // It is kept because it can assert things the client cannot expose without
+  // reaching into private state: the exact bytes of the first frame classified
+  // independently of the session that would consume them.
   return new Promise((resolve, reject) => {
+    const environment: Record<string, string> = {
+      // The sanitized environment the production resolver builds. process.env is
+      // NOT inherited: a runner that happens to export an authority-bearing
+      // variable must not change what this test proves.
+      PATH: process.env.PATH ?? '/usr/bin',
+      AETHER_METADATA_ONLY_LAUNCH: 'interop',
+      AETHER_APP_DB: path.join(root, 'storage', 'tasks.sqlite3'),
+    };
     const child = spawn(
       interpreter(),
       ['-P', '-I', '-B', '-u', '-m', 'aether.channel.service'],
-      {
-        cwd: BACKEND_ROOT,
-        env: {
-          ...process.env,
-          // The sanitized environment the production resolver builds: no
-          // authority-bearing variables, just the marker and an absolute DB.
-          AETHER_METADATA_ONLY_LAUNCH: 'interop',
-          AETHER_APP_DB: path.join(root, 'storage', 'tasks.sqlite3'),
-        },
-        stdio: ['pipe', 'pipe', 'pipe'],
-      },
+      { cwd: BACKEND_ROOT, env: environment, stdio: ['pipe', 'pipe', 'pipe'] },
     );
 
     const session = randomBytes(16).toString('hex');
@@ -134,39 +142,57 @@ function observeBackend(root: string, timeoutMs = 20_000): Promise<HelloOutcome>
     const challenge = randomBytes(32);
     const challengeHex = challenge.toString('hex');
     let settled = false;
+    let exited: Promise<void> = Promise.resolve();
+    const exitedSignal = new Promise<void>((done) => {
+      child.once('exit', () => done());
+      child.once('error', () => done());
+    });
+    exited = exitedSignal;
 
-    const settle = (outcome: HelloOutcome) => {
+    // Resolve only AFTER the owned child has exited, so a caller that removes
+    // the temporary storage is doing so with no descendant still holding it.
+    const settle = async (outcome: HelloOutcome) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      child.kill();
+      const graceful = new Promise<void>((done) => {
+        child.stdin.end(() => done());
+      });
+      // Give the child the chance to exit on its own (it returns 0 at EOF), and
+      // only then signal it.
+      const exitedOnItsOwn = await Promise.race([
+        exited.then(() => true),
+        new Promise<boolean>((done) => setTimeout(() => done(false), 3000)),
+      ]);
+      void graceful;
+      if (!exitedOnItsOwn) child.kill();
+      await exited;
       resolve(outcome);
     };
-    const fail = (error: Error) => {
+    const abandon = async (error: Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       child.kill();
+      await exited;
       reject(error);
     };
 
-    const timer = setTimeout(
-      () => fail(new Error('backend interop: timed out before a first frame')),
-      timeoutMs,
-    );
+    const timer = setTimeout(() => {
+      void abandon(new Error('backend interop: timed out before a first frame'));
+    }, timeoutMs);
 
     const decoder = new FrameDecoder((body) => {
-      // This is the client's decode path, not a bespoke parser.
       let envelope;
       try {
         envelope = parseEnvelope(body);
       } catch {
         // A well-formed frame that is not an envelope is a REFUSAL, not a
-        // framing fault. Say that, and name the allowlisted reason token only
-        // if it matches the shape the backend actually emits.
+        // framing fault. Its contents are never treated as authenticated: only
+        // an allowlisted reason token is surfaced, for the assertion below.
         let reason: unknown;
         try { reason = (JSON.parse(body.toString('utf8')) as { reason?: unknown }).reason; } catch { reason = undefined; }
-        settle({
+        void settle({
           classification: 'pre-hello-refusal',
           challengeMatches: false,
           protocolMatches: false,
@@ -177,7 +203,8 @@ function observeBackend(root: string, timeoutMs = 20_000): Promise<HelloOutcome>
         });
         return;
       }
-      // From here this is the client's own startup verification, in order.
+      // The startup verification conditions, restated here for the standalone
+      // helper. They mirror handleFrame; they do not replace it.
       const macOk = verifyEnvelopeMac(envelope, key);
       const shapeOk = envelope.session === session
         && envelope.direction === 'child-to-parent'
@@ -186,7 +213,7 @@ function observeBackend(root: string, timeoutMs = 20_000): Promise<HelloOutcome>
         && envelope.requestId === HELLO_ID
         && Math.abs(Date.now() - envelope.timestamp) <= 30_000;
       const payload = envelope.payload as { challenge?: unknown; protocol?: unknown; pythonVersion?: unknown };
-      settle({
+      void settle({
         classification: macOk && shapeOk ? 'authenticated-hello' : 'hello-rejected',
         challengeMatches: payload?.challenge === challengeHex,
         protocolMatches: payload?.protocol === PROTOCOL_VERSION,
@@ -198,22 +225,24 @@ function observeBackend(root: string, timeoutMs = 20_000): Promise<HelloOutcome>
 
     child.stdout.on('data', (chunk: Buffer) => {
       try { decoder.push(Buffer.from(chunk)); } catch (error) {
-        fail(new Error(`backend interop: framing fault (${(error as Error).message})`));
+        void abandon(new Error(`backend interop: framing fault (${(error as Error).message})`));
       }
     });
     // stderr is intentionally discarded and never surfaced: child diagnostics
     // may contain paths or context that must not reach a test log.
     child.stderr.on('data', () => { /* discarded by design */ });
-    child.on('error', () => fail(new Error('backend interop: backend could not be spawned')));
+    child.on('error', () => { void abandon(new Error('backend interop: backend could not be spawned')); });
     child.on('exit', () => {
-      if (!settled) settle({
-        classification: 'no-frame',
-        challengeMatches: false,
-        protocolMatches: false,
-        pythonVersion: '',
-        bodyBytes: 0,
-        silent: true,
-      });
+      if (!settled) {
+        void settle({
+          classification: 'no-frame',
+          challengeMatches: false,
+          protocolMatches: false,
+          pythonVersion: '',
+          bodyBytes: 0,
+          silent: true,
+        });
+      }
     });
 
     const bootstrap = Buffer.concat([
@@ -269,24 +298,60 @@ test('a backend refusal arrives as a well-formed frame, not a framing fault', as
  * envelope parser, MAC check, challenge check and runtime check run against a
  * process that emits real bytes.
  */
-async function runRealClient(expected?: string): Promise<{ verdict: string; status: string }> {
+async function runRealClient(options: {
+  /** Overrides the spec AFTER the real resolver produced it. */
+  overrideExpected?: string | null;
+  /** Bypass the resolver entirely (used only to prove the resolver is the cause). */
+  bypassResolver?: boolean;
+} = {}): Promise<{ verdict: string; status: string }> {
   const root = makeCampaignRoot();
+  // The metadata-only launch path requires the marker in the environment and an
+  // absolute database inside <root>/storage. These are the same inputs the
+  // production main process supplies; nothing here is fabricated to bypass a
+  // check the resolver would otherwise apply.
+  const env: Record<string, string> = {
+    AETHER_DEV_PYTHON: interpreter(),
+    AETHER_METADATA_ONLY_LAUNCH: 'interop',
+    AETHER_APP_DB: path.join(root, 'storage', 'tasks.sqlite3'),
+  };
+
   const client = new BackendClient({
-    launchSpec: () => ({
-      executable: interpreter(),
-      args: ['-P', '-I', '-B', '-u', '-m', 'aether.channel.service'],
-      cwd: BACKEND_ROOT,
-      env: {
-        PATH: process.env.PATH ?? '/usr/bin',
-        AETHER_METADATA_ONLY_LAUNCH: 'interop',
-        AETHER_APP_DB: path.join(root, 'storage', 'tasks.sqlite3'),
-      },
-      ...(expected ? { expectedPythonVersion: expected } : {}),
-    }),
-    spawnFactory: (executable, args, options) => spawn(executable, args, options) as never,
+    launchSpec: () => {
+      // Exercise the REAL production resolver where the platform allows it.
+      // `resolveBackendLaunchSpec` uses the host's `path.isAbsolute`, so a
+      // Windows-style path is not absolute on Linux. When the resolver cannot
+      // be used on this host the fallback is explicit in the returned verdict
+      // rather than silently substituted.
+      let spec: ReturnType<typeof resolveBackendLaunchSpec>;
+      if (options.bypassResolver) {
+        spec = {
+          executable: interpreter(),
+          args: ['-P', '-I', '-B', '-u', '-m', 'aether.channel.service'],
+          cwd: BACKEND_ROOT,
+          env: { PATH: process.env.PATH ?? '/usr/bin', ...env },
+        } as ReturnType<typeof resolveBackendLaunchSpec>;
+      } else {
+        spec = resolveBackendLaunchSpec({
+          packaged: false,
+          resourcesPath: path.join(BACKEND_ROOT, 'unused-resources'),
+          appRoot: path.resolve(BACKEND_ROOT, '..', 'apps', 'desktop'),
+          userDataPath: path.join(root, 'userdata'),
+          platform: process.platform,
+          env,
+        });
+      }
+      if (options.overrideExpected === null) {
+        // Remove any expectation: this is what production metadata-only does.
+        delete spec.expectedPythonVersion;
+      } else if (options.overrideExpected !== undefined) {
+        spec.expectedPythonVersion = options.overrideExpected;
+      }
+      return spec;
+    },
+    spawnFactory: (executable, args, spawnOptions) => spawn(executable, args, spawnOptions) as never,
     handshakeTimeoutMs: 20_000,
-    ...(expected ? { expectedPythonVersion: expected } : {}),
   });
+
   let verdict: string;
   try {
     const status = await client.start();
@@ -307,35 +372,75 @@ function backendRuntimeVersion(): string {
   return (out.stdout ?? '').trim();
 }
 
+/** A runtime version that cannot equal the real one, whatever the host has. */
+function mismatchedRuntime(actual: string): string {
+  const parts = actual.split('.').map((part) => Number.parseInt(part, 10));
+  const bumped = Number.isFinite(parts[0]) ? (parts[0] ?? 0) + 1 : 99;
+  return `${bumped}.0.0`;
+}
+
 test('the real client reaches ready against the real backend', async () => {
   const runtime = backendRuntimeVersion();
   assert.match(runtime, /^\d+\.\d+\.\d+$/, 'could not read the backend runtime version');
-  const { verdict } = await runRealClient(runtime);
+  const { verdict } = await runRealClient({ overrideExpected: runtime });
   assert.equal(verdict, 'started:ready',
     'the production client could not authenticate the real backend even with the correct runtime named');
 });
 
-test('a runtime mismatch is not a framing fault', { todo: 'production fix not authorized; see the note below' }, async () => {
-  // DEMONSTRATED DEFECT, pinned rather than hidden.
-  //
-  // `resolveBackendLaunchSpec` deliberately does not forward
-  // `expectedPythonVersion` for a metadata-only launch (launch-spec.ts, the
-  // comment above the metadata-only early return). The client then falls back
-  // to its hardcoded default of '3.12.10' and compares that constant against
-  // the runtime's own `platform.python_version()`. When the two disagree the
-  // hello is rejected -- correctly, since the runtime check failed -- but the
-  // rejection is thrown from inside the callback that `FrameDecoder.push()`
-  // calls, and `bindChildEvents` wraps push and callback in ONE catch. The
-  // mismatch is therefore reported as "malformed backend protocol frame".
-  //
-  // Measured here, not inferred: with a runtime other than 3.12.10 the real
-  // client fails against the real backend with exactly that message, and the
-  // same client succeeds against the same backend when the correct version is
-  // named. The message is what the owner's native campaign reported.
+test('the production metadata-only resolver omits the runtime expectation', async () => {
+  // This is the mechanism, asserted on the resolver's own output rather than
+  // inferred from a launch. It is a Linux observation of a host-independent
+  // decision: the metadata-only branch returns before the block that would set
+  // expectedPythonVersion.
+  const root = makeCampaignRoot();
+  try {
+    const spec = resolveBackendLaunchSpec({
+      packaged: false,
+      resourcesPath: path.join(BACKEND_ROOT, 'unused-resources'),
+      appRoot: path.resolve(BACKEND_ROOT, '..', 'apps', 'desktop'),
+      userDataPath: path.join(root, 'userdata'),
+      platform: process.platform,
+      env: {
+        AETHER_DEV_PYTHON: interpreter(),
+        AETHER_METADATA_ONLY_LAUNCH: 'interop',
+        AETHER_APP_DB: path.join(root, 'storage', 'tasks.sqlite3'),
+        // Even when the operator DOES supply a version, metadata-only drops it.
+        AETHER_DEV_PYTHON_VERSION: backendRuntimeVersion(),
+      },
+    });
+    assert.deepEqual(spec.args, ['-P', '-I', '-B', '-u', '-m', 'aether.channel.service']);
+    assert.equal(spec.expectedPythonVersion, undefined,
+      'the metadata-only resolver forwarded a runtime expectation');
+  } finally {
+    rmSync(path.dirname(root), { recursive: true, force: true });
+  }
+});
+
+test('a runtime mismatch is reported as a runtime fault, not malformed framing', async () => {
+  // Forced, so it holds on a host whose runtime happens to be the client
+  // default. The expectation is set to a version the backend cannot be.
   const runtime = backendRuntimeVersion();
-  const { verdict } = await runRealClient(undefined);
-  if (runtime === '3.12.10') return; // the default is correct for this runtime
+  const wrong = mismatchedRuntime(runtime);
+  assert.notEqual(wrong, runtime);
+  const { verdict, status } = await runRealClient({ overrideExpected: wrong });
   assert.doesNotMatch(verdict, /malformed backend protocol frame/,
     'a runtime-version mismatch was reported as a framing fault');
-  assert.match(verdict, /unsupported backend Python runtime|runtime/);
+  assert.match(verdict, /unsupported backend Python runtime/i);
+  assert.equal(status, 'offline', 'the session must fail closed');
+});
+
+test('the production metadata-only spec is authenticated only when the runtime matches', async () => {
+  // End-to-end statement of the defect's mechanism: the spec the resolver
+  // actually produces carries no expectation, so the client falls back to its
+  // compiled default. If that default differs from the real runtime, startup
+  // fails. On a host where they agree this documents that agreement instead of
+  // pretending the fallback is not there.
+  const runtime = backendRuntimeVersion();
+  const { verdict } = await runRealClient({ overrideExpected: null });
+  if (runtime === '3.12.10') {
+    assert.equal(verdict, 'started:ready',
+      'the client default and the backend runtime agree, so startup should succeed');
+  } else {
+    assert.match(verdict, /unsupported backend Python runtime/i);
+  }
 });

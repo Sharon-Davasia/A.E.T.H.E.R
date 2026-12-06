@@ -1117,6 +1117,87 @@ reads stdout itself is a different execution path from Electron's
 
 ---
 
+## 3b. Evidence control flow corrected, and P1 implemented
+
+Candidate scope: this commit's parent is `b38f4aa6`; the work below is the next
+direct child.
+
+### The evidence control-flow regression
+
+`Test-BackendStartupDiagnostic.ps1` had two source-confirmed defects introduced
+by the previous correction, both fatal under `Set-StrictMode -Version 2.0`:
+
+1. `Write-EvidenceOrReport` was **invoked** before it was **defined**. The
+   definition sat roughly thirty lines below the first call.
+2. `$script:evidenceWriteFailures` was **read** at the first evidence write and
+   **initialised** several hundred lines later. Under StrictMode 2.0 that is a
+   terminating error, so the counter would have aborted the campaign it existed
+   to protect.
+
+Both are corrected: the helper is defined in the function-definition region at
+the top of the file, and the counter is initialised exactly once, before the
+first evidence-writing operation, and is never reset. Cleanup uncertainty still
+outranks evidence-write failure (`exit 18` precedes `exit 19`), and the
+classification is still reported before either.
+
+Every evidence-writing path now routes through the failing-open writer -- six
+sites, not the three that carried the observed lineage. The `helper-identity`
+write precedes the classification; the `wrapper-timeout` write precedes a
+`Stop-Campaign -Code 17`; the `helper-unverified` write precedes the `exit 18`
+cleanup verdict. Any of those raising would have replaced the outcome the
+operator needed to see.
+
+### The serialization regression
+
+`tools/windows/Test-EvidenceSerialization.ps1` is a standalone native check that
+needs no Python, no Electron and no backend. It lifts `ConvertTo-EvidenceLineage`
+and `Write-EvidenceOrReport` out of the shipped diagnostic with the same
+`Get-FunctionText` convention the descendant-observation and shutdown-verdict
+regressions already use, so it runs the shipped bodies rather than copies.
+
+It asserts: the integer-keyed map is refused by `ConvertTo-Json` (the reported
+`NonStringKeyInDictionary` fault); a three-identity map converts with exact
+Int64 ticks that survive a JSON round-trip; an empty map becomes an empty array
+and not `null`; the actual `Write-Evidence` accepts the converted form and the
+written ticks remain exact; a controlled write failure is counted and does not
+raise; and the tally accumulates without being reset.
+
+**Native execution: NOT RUN.** PowerShell is unavailable in this environment.
+
+### P1
+
+Implemented in `backend-client.ts`; see
+`WP03_ELECTRON_PYTHON_STARTUP_COMPATIBILITY.md` §9. The demonstration is Linux
+execution. It is **not** a reproduction or resolution of the owner's original
+native Electron startup failure, and it is not described as one.
+
+---
+
+## 3c. Compiled artifacts needing rebuilding
+
+`backend-client.ts` is compiled by `tsc -p tsconfig.electron.json` into
+`apps/desktop/dist-electron/`. That directory is gitignored and is not present in
+this workspace, so **no compiled artifact was produced, and none is claimed**.
+
+Rebuilding after this commit requires owner approval and would regenerate:
+
+- `apps/desktop/dist-electron/electron/backend-client.js` -- the file that
+  actually carries the P1 correction at runtime;
+- `apps/desktop/dist-electron/electron/backend-client.js.map`, if source maps are
+  emitted;
+- `apps/desktop/dist-electron/package.json` -- written by
+  `scripts/write-electron-package.js` during `npm run build:electron`, which is
+  why it is listed even though its content does not change;
+- `apps/desktop/dist-electron/electron/main.js` and every other module under
+  `dist-electron/electron/` and `dist-electron/shared/`, because the build
+  recompiles the whole `tsconfig.electron.json` project rather than one file;
+- any packaged VSIX or installer that embeds `dist-electron/`, which is
+  explicitly out of scope here and must not be rebuilt in this checkpoint.
+
+Nothing was rebuilt. No VSIX was repackaged.
+
+---
+
 ## 4. Blocking limitations
 
 1. **No pinned-interpreter acceptance.** 3.12.10 is not installed here. All

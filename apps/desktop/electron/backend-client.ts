@@ -107,6 +107,72 @@ function deferred<T>(): Deferred<T> {
 
 function backendError(message: string): Error { return new Error(message); }
 
+/**
+ * A bounded, source-defined set of startup rejection categories.
+ *
+ * The defect this replaces: `bindChildEvents` wrapped `FrameDecoder.push` and
+ * the frame callback it invokes in ONE catch, so every failure thrown from
+ * inside `handleFrame` -- bad MAC, wrong session, stale sequence, challenge
+ * mismatch, unsupported runtime -- was reported as "malformed backend protocol
+ * frame". That is a statement about framing made about authentication, and it
+ * hides the actual fault from the operator.
+ *
+ * The categories are a closed list on purpose. An envelope that fails for a
+ * reason not named here is `invalid-envelope`, never a raw exception message:
+ * exception text can carry frame content, and frame content carries keys, MACs
+ * and challenges.
+ */
+type StartupRejection =
+  | 'malformed-frame'
+  | 'truncated-frame'
+  | 'invalid-envelope'
+  | 'startup-authentication-failed'
+  | 'challenge-mismatch'
+  | 'protocol-version-mismatch'
+  | 'unsupported-python-runtime'
+  | 'invalid-response';
+
+/**
+ * Thrown from inside the frame path to name a rejection precisely.
+ *
+ * It carries a category and nothing else. No payload, no MAC, no challenge, no
+ * bootstrap material, and no message from an underlying exception ever reaches
+ * the string this produces.
+ */
+class StartupRejectionError extends Error {
+  constructor(readonly category: StartupRejection) {
+    super(startupRejectionMessage(category));
+    this.name = 'StartupRejectionError';
+  }
+}
+
+function startupRejectionMessage(category: StartupRejection): string {
+  switch (category) {
+    case 'malformed-frame': return 'malformed backend protocol frame';
+    case 'truncated-frame': return 'truncated backend protocol frame';
+    case 'invalid-envelope': return 'backend sent an invalid or non-canonical envelope';
+    case 'startup-authentication-failed': return 'backend startup authentication failed';
+    case 'challenge-mismatch': return 'backend startup challenge mismatch';
+    case 'protocol-version-mismatch': return 'backend protocol version mismatch';
+    case 'unsupported-python-runtime': return 'unsupported backend Python runtime';
+    case 'invalid-response': return 'unsolicited or invalid backend response';
+  }
+}
+
+/**
+ * Classify a `FrameDecoder` failure.
+ *
+ * Only these two are genuinely framing faults: the decoder throws for a frame
+ * whose declared length is outside the bound, for a buffer that grows past the
+ * limit, and (in `finish`) for a buffered remainder at end of stream. Anything
+ * else escaping `push` came from the frame callback.
+ */
+function classifyDecoderFailure(error: unknown): StartupRejection {
+  const message = error instanceof Error ? error.message : '';
+  if (message === 'truncated frame at end of stream') return 'truncated-frame';
+  return 'malformed-frame';
+}
+
 export class BackendClient {
   private active: Session | undefined;
   private state: BackendStatus['state'] = 'stopped';
@@ -852,13 +918,25 @@ export class BackendClient {
     const child = session.child;
     child.stdout.on('data', (chunk: Buffer) => {
       if (!this.isCurrent(session, child)) return;
+      // A protocol rejection thrown inside handleFrame is NOT a framing fault.
+      // Re-throwing it out of push and catching it here keeps the two distinct,
+      // which is the whole correction: one catch for both reported every
+      // authentication failure as malformed framing.
       try { session.decoder?.push(Buffer.from(chunk)); }
-      catch { this.failSession(session, backendError('malformed backend protocol frame')); }
+      catch (error) {
+        const rejection = error instanceof StartupRejectionError
+          ? error.category
+          : classifyDecoderFailure(error);
+        this.failSession(session, backendError(startupRejectionMessage(rejection)));
+      }
     });
     child.stdout.on('end', () => {
       if (!this.isCurrent(session, child)) return;
       try { session.decoder?.finish(); }
-      catch { this.failSession(session, backendError('truncated backend protocol frame')); return; }
+      catch {
+        this.failSession(session, backendError(startupRejectionMessage('truncated-frame')));
+        return;
+      }
       this.failSession(session, backendError('backend protocol pipe closed'));
     });
     child.stderr.on('data', () => { /* intentionally discard; child diagnostics may contain sensitive context */ });
@@ -879,28 +957,51 @@ export class BackendClient {
 
   private handleFrame(session: Session, body: Buffer): void {
     if (!this.isCurrent(session, session.child)) return;
-    const envelope = parseEnvelope(body);
+    // parseEnvelope enforces canonical JSON, the exact field set, the session /
+    // direction / sequence / nonce / timestamp / requestId / kind shape and the
+    // MAC format. A failure here means the bytes are not a conforming envelope.
+    let envelope: ReturnType<typeof parseEnvelope>;
+    try {
+      envelope = parseEnvelope(body);
+    } catch {
+      throw new StartupRejectionError('invalid-envelope');
+    }
     if (session.phase === 'starting') {
       if (envelope.session !== session.sessionId || envelope.direction !== 'child-to-parent' || envelope.seq !== 0
           || !/^[a-f0-9]{32}$/.test(envelope.nonce) || Math.abs(Date.now() - envelope.timestamp) > 30_000
           || envelope.kind !== 'channel.hello' || envelope.requestId !== '00000000-0000-4000-8000-000000000000'
-          || !verifyEnvelopeMac(envelope, session.key)) throw backendError('backend startup authentication failed');
+          || !verifyEnvelopeMac(envelope, session.key)) {
+        throw new StartupRejectionError('startup-authentication-failed');
+      }
       const payload = envelope.payload as { challenge?: unknown; protocol?: unknown; pythonVersion?: unknown };
-      if (payload?.challenge !== session.challenge.toString('hex') || payload.protocol !== PROTOCOL_VERSION) {
-        throw backendError('backend startup challenge mismatch');
+      // The challenge and the protocol version are separate checks because they
+      // are separate faults: one says this hello answered a different session,
+      // the other says the two ends disagree about the wire format.
+      if (payload?.challenge !== session.challenge.toString('hex')) {
+        throw new StartupRejectionError('challenge-mismatch');
+      }
+      if (payload.protocol !== PROTOCOL_VERSION) {
+        throw new StartupRejectionError('protocol-version-mismatch');
       }
       if (payload.pythonVersion !== session.expectedPythonVersion) {
-        throw backendError(`unsupported backend Python runtime; expected ${session.expectedPythonVersion}`);
+        // Categories and messages are bounded. The message names the EXPECTED
+        // runtime only; the value the backend sent is never relayed.
+        throw new StartupRejectionError('unsupported-python-runtime');
       }
       session.hello.resolve();
       return;
     }
     if (session.phase !== 'ready') return;
-    session.guard?.accept(envelope);
+    try {
+      session.guard?.accept(envelope);
+    } catch {
+      // Session binding, direction, sequence, nonce replay, freshness and MAC.
+      throw new StartupRejectionError('startup-authentication-failed');
+    }
     const pending = session.pending.get(envelope.requestId);
     if (!pending && session.abandoned.delete(envelope.requestId)) return;
     if (!pending || !pending.expectedKinds.includes(envelope.kind)) {
-      throw backendError('unsolicited or invalid backend response');
+      throw new StartupRejectionError('invalid-response');
     }
     session.pending.delete(envelope.requestId);
     clearTimeout(pending.timer);

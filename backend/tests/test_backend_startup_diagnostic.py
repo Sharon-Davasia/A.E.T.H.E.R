@@ -1372,8 +1372,19 @@ def test_a_failed_evidence_write_cannot_cost_the_classification() -> None:
     """The classification is written after the evidence line; the write must not throw."""
 
     script = _diagnostic_script()
-    # The three in-scope sites route through the failing-open wrapper.
-    assert script.count("$script:evidenceWriteFailures += Write-EvidenceOrReport") == 3
+    # EVERY evidence-writing path routes through the failing-open wrapper, not
+    # just the three that carried the observed lineage. A write that raises
+    # before the classification is echoed costs the result it was recording;
+    # a write that raises before a cleanup verdict could replace the verdict.
+    # The only bare Write-Evidence call left is the one inside the wrapper.
+    assert script.count("$script:evidenceWriteFailures += Write-EvidenceOrReport") == 6
+    wrapper = _ps_function_body(script, "Write-EvidenceOrReport")
+    bare = [
+        line
+        for line in script.splitlines()
+        if "Write-Evidence -CampaignRoot" in line and line.strip() not in wrapper
+    ]
+    assert len(bare) == 0, bare
     body = _ps_function_body(script, "Write-EvidenceOrReport")
     # It reports, it counts, and it does not swallow silently.
     assert "Write-Fail" in body
@@ -1395,3 +1406,110 @@ def test_a_failed_evidence_write_fails_the_campaign() -> None:
     assert "exit 19" in gate.split("exit 18")[0] or "exit 19" in gate[:1200]
     # Cleanup-unverified still outranks it: the evidence gate comes after it.
     assert script.index("exit 18") < script.index("if ($script:evidenceWriteFailures -gt 0)")
+
+# ---------------------------------------------------------------------------
+# Evidence control flow: definitions and initialisation precede use
+# ---------------------------------------------------------------------------
+# Two source-confirmed defects, both of which would abort the campaign under
+# Set-StrictMode 2.0 before it produced the classification it exists to produce:
+# the helper was invoked ~30 lines before its definition, and the failure counter
+# was read at the first evidence write and initialised ~240 lines later.
+
+
+def _index_of(script: str, needle: str) -> int:
+    position = script.find(needle)
+    assert position >= 0, needle
+    return position
+
+
+def test_the_evidence_helper_is_defined_before_it_is_invoked() -> None:
+    script = _diagnostic_script()
+    definition = _index_of(script, "function Write-EvidenceOrReport {")
+    first_invocation = _index_of(script, "+= Write-EvidenceOrReport")
+    assert definition < first_invocation
+
+
+def test_the_failure_counter_is_initialised_before_first_use() -> None:
+    script = _diagnostic_script()
+    initialised = _index_of(script, "$script:evidenceWriteFailures = 0")
+    first_use = _index_of(script, "+= Write-EvidenceOrReport")
+    assert initialised < first_use
+
+
+def test_the_failure_counter_is_initialised_exactly_once_and_never_reset() -> None:
+    script = _diagnostic_script()
+    # Exactly one assignment; every other mention is an increment or a read.
+    assert script.count("$script:evidenceWriteFailures = 0") == 1
+    assert script.count("$script:evidenceWriteFailures =") == 1
+    # Increments never appear as a reset.
+    assert "$script:evidenceWriteFailures -= " not in script
+
+
+def test_every_evidence_write_is_failing_open() -> None:
+    """No evidence write may raise before a classification or cleanup verdict."""
+
+    script = _diagnostic_script()
+    wrapper = _ps_function_body(script, "Write-EvidenceOrReport")
+    outside = [
+        line
+        for line in script.splitlines()
+        if "Write-Evidence -CampaignRoot" in line and line.strip() not in wrapper
+    ]
+    assert outside == [], outside
+
+
+def test_cleanup_uncertainty_outranks_evidence_write_failure() -> None:
+    script = _diagnostic_script()
+    cleanup = _index_of(script, "exit 18")
+    evidence = _index_of(script, "if ($script:evidenceWriteFailures -gt 0) {")
+    assert cleanup < evidence
+    assert _index_of(script, "exit 19") > evidence
+
+
+# ---------------------------------------------------------------------------
+# The native serialization regression script
+# ---------------------------------------------------------------------------
+# Executable where PowerShell exists; NOT RUN here. These guards keep its
+# coverage from silently shrinking.
+
+
+def _serialization_script() -> str:
+    return (TOOLS / "windows" / "Test-EvidenceSerialization.ps1").read_text(encoding="utf-8-sig")
+
+
+def test_the_serialization_regression_needs_no_backend() -> None:
+    """It must be runnable without Python, Electron or the backend."""
+
+    script = _serialization_script()
+    for forbidden in ("Start-Process", "New-CampaignRoot", "aether.channel", "python"):
+        assert forbidden not in script, forbidden
+    # It dot-sources only the shared acceptance common file for Write-Evidence.
+    assert "Wp03AcceptanceCommon.ps1" in script
+
+
+def test_the_serialization_regression_exercises_the_shipped_functions() -> None:
+    """It must run the real function bodies, not retyped copies."""
+
+    script = _serialization_script()
+    # The established extraction convention: lift the function out of the file
+    # under test by name and re-create it as a scriptblock.
+    assert "function Get-FunctionText" in script
+    assert "Test-BackendStartupDiagnostic.ps1" in script
+    assert "[scriptblock]::Create(" in script
+    assert "Name 'ConvertTo-EvidenceLineage'" in script
+    assert "Name 'Write-EvidenceOrReport'" in script
+
+
+def test_the_serialization_regression_covers_the_required_cases() -> None:
+    script = _serialization_script()
+    # multiple integer-keyed identities, exact Int64 ticks
+    assert "638000000000000000" in script
+    assert "638000000000000001" in script
+    # the empty lineage map
+    assert "ConvertTo-EvidenceLineage -Lineage @{}" in script
+    # a controlled evidence-write failure
+    assert "Write-EvidenceOrReport -CampaignRoot $badRoot" in script
+    # the native defect itself
+    assert "NonStringKeyInDictionary" in script
+    # and its own pass/fail accounting, so a silent skip is not possible
+    assert "$script:Failures" in script and "exit 1" in script
