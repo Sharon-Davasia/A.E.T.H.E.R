@@ -31,17 +31,42 @@ Preparation was run on Windows PowerShell 5.1.26100.9818 at
 - Candidate clean, original checkout preserved, parent policy unchanged, no
   launch records.
 
-The cause was a second implementation of the canonicalizer's serialisation.
-`Prepare-Candidate.ps1` sorted the entry list with `Sort-Object -Property path`
-and serialised it with `ConvertTo-Json`. The canonicalizer sorts ordinal by byte
-and serialises with `JSON.stringify`. Neither step is interchangeable, so a
-correct archive was failed by an incorrect check.
+The cause was the sort, not the serialisation. Measured on the host at culture
+`en-IN`:
+
+| Order | Digest |
+| --- | --- |
+| Original | `6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6` (accepted) |
+| PowerShell-sorted | `2d8ec5f0129d52485dcc13ccd8a4a778b21c40d67f4f2ea146946da8d30dffb1` |
+
+`OriginalOrderMatchesExpected: true` and `SortedOrderReproducesFailure: true`, and
+both the generated and the committed reference inventories passed canonicalizer
+verification. Sorting alone reproduces the failure.
+
+`Sort-Object -Property path` compares with the current culture and is
+case-insensitive; the canonicalizer compares ordinal by byte. In this inventory
+that reverses `ws/LICENSE`, `ws/README.md` and `ws/package.json` relative to the
+other `ws/` entries, because `.` (0x2E) and `/` (0x2F) sort below `L` (0x4C) and
+`R` (0x52) ordinally but above them case-insensitively.
+
+Serialisation was **not** a contributing defect for this inventory: the
+original-order PowerShell digest equals the accepted value, so `ConvertTo-Json`
+and `JSON.stringify` agreed byte-for-byte here. `ConvertTo-Json` remains a
+fragile choice in general, and the correction removes it from the digest path,
+but it is not what failed on this run.
 
 Preparation now calls one shared helper, `Test-ArtifactIdentity`, which delegates
 the digest and the archive comparison to the reviewed canonicalizer with the
-expected identity passed in explicitly. It keeps the duplicate, schema, count
-and completeness checks that the canonicalizer's Map-based comparison would
-otherwise absorb, and it is exercised by the non-launch contract stage.
+expected identity passed in explicitly, and which is verified against **both**
+the generated inventory and the committed reference inventory. It keeps the
+duplicate, schema, count and completeness checks that the canonicalizer's
+Map-based comparison would otherwise absorb, and it is exercised by the
+non-launch contract stage.
+
+The helper reports success through an explicit boolean. It previously derived
+`Ok` from a null comparison against a string-typed parameter; `param([string])`
+coerces `$null` to `''`, and `$null -eq ''` is `$false`, so every successful
+verification was reported as a failure.
 
 Two integration defects were also corrected:
 
@@ -50,10 +75,20 @@ Two integration defects were also corrected:
   `WP03-CAMPAIGN-ROOT=<path>` line on the success stream, and the driver treats
   an absent, ambiguous, empty, relative or non-existent root as fatal (exit 41).
 - `Prepare-VSCodeCampaign.ps1` called `New-CampaignRoot` again instead of
-  adopting the prepared root, and wrote an `app.py` fixture into the synthetic
-  workspace that `Start-IsolatedSession.ps1` refuses (exit 20). It now adopts
-  the exact existing root, refuses a root that was never prepared or has already
-  launched, writes no workspace content, and stages only the approved VSIX.
+  adopting the prepared root, wrote an `app.py` fixture into the synthetic
+  workspace that `Start-IsolatedSession.ps1` refuses (exit 20), expected an
+  `identity.json` that preparation never writes, and checked for launch records
+  (`launch.json`, `*launch*.jsonl`) that the launch stage never creates.
+
+  It now consumes `evidence\artifacts.json` (schema `wp03-artifacts/1`) and
+  checks its schema, candidate, artifact keys and digests against the accepted
+  identity rather than merely parsing it. It refuses a root carrying
+  `evidence\session.json` or `evidence\launch-contract.json`, the two records
+  `Start-IsolatedSession.ps1` actually writes. It validates reparse boundaries
+  before creating directories or copying anything. It stages only the approved
+  VSIX, writes no workspace content at all, and records the workspace as
+  `absent` or `present` without modifying it or establishing a replacement
+  baseline.
 
 A `-VerifyExistingArtifacts` path verifies previously approved artifacts without
 building, packaging, canonicalising or installing anything, and records what was

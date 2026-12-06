@@ -237,42 +237,151 @@ if (Test-ReparsePointOnPath -Path $campaignFull) {
 $layout = Get-CampaignLayout -CampaignRoot $campaignFull
 Write-Observed "campaign root  $($layout.Root)"
 
-# --- 3a. The prepared candidate must be the one this stage stages for ------
+# --- 3a. Consume the real prepared artifact record -------------------------
 #
-# Preparation writes identity.json naming the candidate and the artifact. If it
-# is absent, preparation did not complete and staging a VSIX into this root would
-# manufacture a half-prepared campaign that looks ready.
+# Prepare-Candidate.ps1 writes evidence\artifacts.json with schema
+# wp03-artifacts/1 (Prepare-Candidate.ps1:466-502). This stage used to expect
+# identity.json in the campaign root, a file preparation never writes, so it
+# could not distinguish a prepared root from an unprepared one. Parsing any
+# JSON object is also not verification: the record is checked field by field
+# against the accepted identity before anything is staged.
 
-$preparedIdentityPath = Join-Path $layout.Root 'identity.json'
-if (-not (Test-Path -LiteralPath $preparedIdentityPath -PathType Leaf)) {
-    Write-Fail "no prepared identity record: $preparedIdentityPath"
+$preparedRecordPath = Join-Path $layout.Evidence 'artifacts.json'
+if (-not (Test-Path -LiteralPath $preparedRecordPath -PathType Leaf)) {
+    Write-Fail "no prepared artifact record: $preparedRecordPath"
     Write-Fail 'run Prepare-Candidate.ps1 against this root first; this stage does not prepare.'
     exit $exitBlocked
 }
 try {
-    $preparedIdentity = Get-Content -LiteralPath $preparedIdentityPath -Raw | ConvertFrom-Json
+    $prepared = Get-Content -LiteralPath $preparedRecordPath -Raw | ConvertFrom-Json
 }
 catch {
-    Write-Fail "the prepared identity record is not valid JSON: $($_.Exception.Message)"
+    Write-Fail "the prepared artifact record is not valid JSON: $($_.Exception.Message)"
     exit $exitBlocked
 }
-Write-Pass 'the root carries a prepared identity record'
+
+if ([string]$prepared.schema -ne 'wp03-artifacts/1') {
+    Write-Fail "the prepared artifact record has schema '$($prepared.schema)'; wp03-artifacts/1 is required"
+    exit $exitBlocked
+}
+Write-Pass 'the root carries a wp03-artifacts/1 record'
+
+# The candidate must be named, and it must be a full commit SHA. This stage does
+# not know which candidate was intended; it only refuses to stage into a root
+# whose record does not identify one.
+if ([string]$prepared.candidateCommit -notmatch '^[0-9a-f]{40}$') {
+    Write-Fail "the prepared record does not name a full 40-hex candidate: '$($prepared.candidateCommit)'"
+    exit $exitBlocked
+}
+
+$preparedArtifacts = $prepared.artifacts
+if ($null -eq $preparedArtifacts) {
+    Write-Fail 'the prepared record carries no artifacts map'
+    exit $exitBlocked
+}
+
+# Every artifact key preparation records must be present (Prepare-Candidate.ps1:481-488).
+foreach ($key in @('desktop/renderer/index.html', 'desktop/main/main.js',
+                   'desktop/main/backend-client.js', 'extension/dist/src/extension.js',
+                   'extension/vsix/raw', 'extension/vsix/canonical',
+                   'extension/vsix/inventory')) {
+    if ($null -eq $preparedArtifacts.PSObject.Properties[$key]) {
+        Write-Fail "the prepared record is missing the artifact '$key'"
+        exit $exitBlocked
+    }
+    if ([string]$preparedArtifacts.$key -notmatch '^[0-9a-f]{64}$') {
+        Write-Fail "the prepared record holds a malformed digest for '$key'"
+        exit $exitBlocked
+    }
+}
+
+# The recorded canonical archive and inventory must be the accepted identity.
+# This is what ties "a prepared root" to "the artifact this stage is allowed to
+# stage". A record that merely parses proves nothing.
+$preparedCanonical = [string]$preparedArtifacts.'extension/vsix/canonical'
+$preparedInventory = [string]$preparedArtifacts.'extension/vsix/inventory'
+if ($preparedCanonical -ne $script:ApprovedCanonicalSha256) {
+    Write-Fail "the prepared record's canonical digest is not the accepted identity"
+    Write-Fail "  record   $preparedCanonical"
+    Write-Fail "  accepted $script:ApprovedCanonicalSha256"
+    exit $exitBlocked
+}
+if ($preparedInventory -ne $script:ApprovedInventorySha256) {
+    Write-Fail "the prepared record's inventory digest is not the accepted identity"
+    Write-Fail "  record   $preparedInventory"
+    Write-Fail "  accepted $script:ApprovedInventorySha256"
+    exit $exitBlocked
+}
+Write-Pass 'the prepared record carries the accepted canonical and inventory digests'
+
+# The files on disk must still match what preparation recorded. A record is
+# evidence of a past state; staging trusts the bytes only if they still agree.
+$repoVsix = Join-Path (Get-RepoRoot -ScriptRoot $PSScriptRoot) 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix'
+$repoInventory = Join-Path (Get-RepoRoot -ScriptRoot $PSScriptRoot) 'apps\vscode-extension\aether-private-companion-0.1.0.inventory.json'
+foreach ($pair in @(
+        @{ Path = $repoVsix; Recorded = $preparedCanonical; Label = 'canonical archive' },
+        @{ Path = $repoInventory; Recorded = $preparedInventory; Label = 'inventory' })) {
+    if (-not (Test-Path -LiteralPath $pair.Path -PathType Leaf)) {
+        Write-Fail "the $($pair.Label) named by the prepared record is absent: $($pair.Path)"
+        exit $exitBlocked
+    }
+    $actual = Get-Sha256 -Path $pair.Path
+    if ($actual -ne $pair.Recorded) {
+        Write-Fail "the $($pair.Label) on disk is not the one preparation recorded"
+        Write-Fail "  recorded $($pair.Recorded)"
+        Write-Fail "  on disk  $actual"
+        exit $exitBlocked
+    }
+}
+Write-Pass 'the archived identity on disk still reproduces the prepared record'
 
 # --- 3b. A launched root is not adoptable ----------------------------------
-# A campaign is single-use. Staging into a root that has already launched would
-# change the environment underneath evidence that has already been recorded.
+# A campaign is single-use. Start-IsolatedSession.ps1 writes evidence\session.json
+# (L121) and evidence\launch-contract.json (L122), and refuses to relaunch when
+# either exists (L123-126). This stage checks the same two real records; the
+# earlier version looked for launch.json and *launch*.jsonl, neither of which
+# the launch stage creates.
 
-$launchEvidencePath = Join-Path $layout.Evidence 'launch.json'
-$launchRecords = @(Get-ChildItem -LiteralPath $layout.Evidence -Filter '*.jsonl' -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -like '*launch*' })
-if ((Test-Path -LiteralPath $launchEvidencePath -PathType Leaf) -or $launchRecords.Count -gt 0) {
+$sessionRecord = Join-Path $layout.Evidence 'session.json'
+$contractRecord = Join-Path $layout.Evidence 'launch-contract.json'
+$existingLaunchRecords = @(@($sessionRecord, $contractRecord) |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+if ($existingLaunchRecords.Count -gt 0) {
     Write-Fail "the campaign root has already been launched: $($layout.Root)"
+    foreach ($existing in $existingLaunchRecords) { Write-Fail "  $existing" }
     Write-Fail 'this campaign is single-use; stage into a freshly prepared root.'
     exit $exitBlocked
 }
-Write-Pass 'the root has not been launched'
+Write-Pass 'the root has not been launched (no session.json, no launch-contract.json)'
 
-# --- 3c. The extension directories -----------------------------------------
+# --- 3c. Reparse boundaries, before anything is created or copied ----------
+# Checked here rather than after directory creation: a refusal that has already
+# created the directories and copied the archive has changed the campaign, and
+# the point of a refusal is that it changes nothing.
+
+foreach ($target in @($layout.VSCodeData, $layout.VSCodeExt)) {
+    if (Test-ReparsePointOnPath -Path $target) {
+        Write-Fail "the extension directory path contains a reparse point: $target"
+        exit $exitBlocked
+    }
+}
+if ((Test-Path -LiteralPath $layout.VSCodeExt -PathType Container) -and
+    ((Get-Item -LiteralPath $layout.VSCodeExt -Force).Attributes -band
+        [System.IO.FileAttributes]::ReparsePoint)) {
+    Write-Fail "the extension directory is a reparse point: $($layout.VSCodeExt)"
+    exit $exitBlocked
+}
+$stagedTarget = Join-Path $layout.VSCodeExt (Split-Path -Leaf $VsixPath)
+if (Test-Path -LiteralPath $stagedTarget -PathType Leaf) {
+    # Replacing an existing archive would silently discard what was staged
+    # before, and an existing staged file means this stage already ran here.
+    Write-Fail "the extension directory already holds a staged archive: $stagedTarget"
+    Write-Fail 'refusing to overwrite it; stage into a freshly prepared root.'
+    exit $exitBlocked
+}
+Write-Pass 'the staging paths are free of reparse points and hold no prior archive'
+
+# --- 3d. Create only the directories that must exist ----------------------
 
 foreach ($dir in @($layout.VSCodeData, $layout.VSCodeExt)) {
     if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
@@ -286,19 +395,25 @@ foreach ($dir in @($layout.VSCodeData, $layout.VSCodeExt)) {
 # defect that matters: Start-IsolatedSession refuses any .py file in the
 # synthetic workspace (exit 20), so preparation guaranteed a launch failure.
 #
-# Workspace creation is now Start-IsolatedSession's job alone. It writes two
+# Workspace creation is Start-IsolatedSession's job alone. It writes two
 # non-executable files, only when they are absent, and then asserts the whole
 # directory contains no executable artifact. Duplicating that here would mean two
 # writers of one baseline, and a second place for the policy to drift.
 #
-# What this stage does assert is that it is not about to stage on top of a
-# workspace someone else has already populated with something executable.
+# This stage records what it found and never modifies it. It also never
+# establishes a replacement baseline: the launch stage owns that.
 
 $synthetic = Join-Path $layout.Project $script:CampaignWorkspaceName
+$workspaceState = [ordered]@{
+    path      = $synthetic
+    state     = 'absent'
+    files     = @()
+    untouched = $true
+}
 if (Test-Path -LiteralPath $synthetic -PathType Container) {
     # Resolve before using it: a junction at this path would mean "the
-    # workspace" is somewhere outside the campaign, and the file scan below
-    # would be inspecting the wrong directory.
+    # workspace" is somewhere outside the campaign, and the scan below would be
+    # inspecting the wrong directory.
     $resolvedSynthetic = (Resolve-Path -LiteralPath $synthetic).Path
     if ($resolvedSynthetic -ne (Join-Path $layout.Project $script:CampaignWorkspaceName)) {
         Write-Fail "the synthetic workspace resolves outside the designated path: $resolvedSynthetic"
@@ -311,20 +426,26 @@ if (Test-Path -LiteralPath $synthetic -PathType Container) {
     }
 
     $existingFiles = @(Get-ChildItem -LiteralPath $synthetic -File -Recurse -ErrorAction SilentlyContinue)
-    $executable = @($existingFiles | Where-Object {
-        $_.Extension.ToLowerInvariant() -in @('.ps1', '.bat', '.cmd', '.exe', '.dll', '.py', '.js',
-            '.vbs', '.msi', '.com')
-    })
-    if ($executable.Count -gt 0) {
-        Write-Fail ("the synthetic workspace already contains executable artifacts: " +
-            (($executable | ForEach-Object { $_.Name }) -join ', '))
+    $permitted = @('.txt', '.md')
+    $unexpected = @($existingFiles | Where-Object { $_.Extension.ToLowerInvariant() -notin $permitted })
+    if ($unexpected.Count -gt 0) {
+        Write-Fail ("the synthetic workspace contains files that are not permitted: " +
+            (($unexpected | ForEach-Object { $_.Name }) -join ', '))
+        Write-Fail ("permitted extensions are $($permitted -join ', '); nothing was modified")
         exit $exitBlocked
     }
-    Write-Observed "workspace files  $($existingFiles.Count) (left untouched)"
-    Write-Pass 'any existing workspace content is non-executable and is not modified'
+
+    $workspaceState.state = 'present'
+    $workspaceState.files = @($existingFiles |
+        Sort-Object -Property Name |
+        ForEach-Object { [ordered]@{ name = $_.Name; bytes = $_.Length; sha256 = (Get-Sha256 -Path $_.FullName) } })
+    Write-Observed "workspace files  $($existingFiles.Count) (recorded, not modified)"
+    Write-Pass 'the existing workspace holds only permitted files and was not modified'
 }
 else {
-    Write-Observed 'workspace         absent; Start-IsolatedSession creates it'
+    # Recorded explicitly rather than omitted, so a reader can tell "there was
+    # no workspace" from "this record predates that field".
+    Write-Observed 'workspace         absent (recorded; the launch stage creates it)'
 }
 
 # --- 5. Place the exact VSIX in the isolated extension directory -----------
@@ -360,9 +481,20 @@ $record = [ordered]@{
         isCanonical = $vsixIsCanonical
     }
     workspace     = [ordered]@{
-        path      = $synthetic
-        files     = $workspaceHashes
+        path       = $synthetic
+        # 'absent' is recorded rather than omitted, so a reader can tell that
+        # there was no workspace from a record that predates this field.
+        state      = $workspaceState.state
+        files      = $workspaceState.files
+        untouched  = $workspaceState.untouched
         isSynthetic = $true
+    }
+    preparedRecord = [ordered]@{
+        path            = $preparedRecordPath
+        schema          = [string]$prepared.schema
+        candidateCommit = [string]$prepared.candidateCommit
+        canonicalSha256 = $preparedCanonical
+        inventorySha256 = $preparedInventory
     }
     isolation     = [ordered]@{
         ownerProfileUntouched = $true

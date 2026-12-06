@@ -67,6 +67,11 @@ param(
     [Parameter(Mandatory = $true)][string]$Label,
     [Parameter(Mandatory = $true)][switch]$AcknowledgeNotAuthorized,
     [switch]$SkipBuild,
+    # Propagated to Prepare-Candidate so a driver run can verify previously
+    # approved artifacts without installing dependencies, rebuilding or
+    # repackaging. The staging regression tests use this path so that exercising
+    # the driver does not mutate node_modules or the extension package.
+    [switch]$VerifyExistingArtifacts,
     # End the invocation after preparation. Retained rather than removed: this
     # script now ALWAYS stops before launch, so the switch no longer changes
     # behaviour, but an operator or script that passes it must keep working.
@@ -140,6 +145,7 @@ $prepareArguments = @{
     CampaignRoot    = $root
 }
 if ($SkipBuild) { $prepareArguments['SkipBuild'] = $true }
+if ($VerifyExistingArtifacts) { $prepareArguments['VerifyExistingArtifacts'] = $true }
 & "$PSScriptRoot\Prepare-Candidate.ps1" @prepareArguments
 $stageExitCodes['prepare'] = $LASTEXITCODE
 if ($LASTEXITCODE -ne 0) {

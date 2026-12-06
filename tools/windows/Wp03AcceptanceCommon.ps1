@@ -56,6 +56,18 @@ $script:MetadataOnlyMarker = 'AETHER-Phase2-MetadataOnly-'
 # directory while the backend expects another. Checked by
 # test_wp03_windows_acceptance_scripts.py against the Python constant.
 $script:CampaignWorkspaceName = 'synthetic-workspace'
+
+# The accepted artifact identity, in one place.
+#
+# These are the digests recorded in docs/engineering/WP03_VSIX_ARTIFACT_IDENTITY.json
+# and reproduced on Windows and Linux by two independent builds each. They are
+# duplicated here as constants so a verification helper can take the expected
+# identity as an explicit argument rather than reading it from a record it is
+# simultaneously trying to trust. test_wp03_windows_acceptance_scripts.py
+# asserts these equal the record, so they cannot drift silently.
+$script:ApprovedCanonicalSha256 = '0edd3d7dc9f6ef0d2bf33b2f23e20225bcf0a6e1ef07b95ecd4f6a2223d0ff1d'
+$script:ApprovedInventorySha256 = '6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6'
+$script:ApprovedEntryCount = 30
 $script:CampaignWorkspaceRelative = 'project\synthetic-workspace'
 # backend/aether/coding/transport.py -> DEFAULT_PORT
 $script:ChannelPort = 47652
@@ -1477,24 +1489,29 @@ function Wait-Until {
 
 .DESCRIPTION
     The approved identity is a pair of digests over bytes the canonicalizer
-    produces. Recomputing the inventory digest in PowerShell is a second
-    implementation of the same contract, and it drifted: Sort-Object compares
-    case-insensitively by culture and ConvertTo-Json is not JSON.stringify, so
-    the preparation stage recomputed 2d8ec5f0... where the accepted value is
-    6c291e1a... The archive and its 30 entries were correct the whole time.
+    produces. The preparation stage used to recompute the inventory digest
+    itself, sorting with Sort-Object -Property and serialising with
+    ConvertTo-Json. Sorting was the defect: measured on Windows at culture
+    en-IN, the original-order digest was 6c291e1a..., which is the accepted
+    value, while the PowerShell-sorted digest was 2d8ec5f0... Sort-Object
+    compares with the current culture and is case-insensitive; the canonicalizer
+    compares ordinal by byte. In this inventory that reverses the position of
+    ws/LICENSE, ws/README.md and ws/package.json relative to the other ws/
+    entries, because '.' (0x2E) and '/' (0x2F) sort below 'L' (0x4C) and
+    'R' (0x52) ordinally but above them case-insensitively.
 
-    So this helper does not recompute anything itself. It runs the canonicalizer
-    in --verify mode, which re-canonicalises the archive and refuses one that
-    does not reproduce itself, then compares both digests against the expected
-    identity passed in explicitly.
+    So this helper does not sort and does not serialise. It runs the
+    canonicalizer in --verify mode, which re-canonicalises the archive and
+    refuses one that does not reproduce itself, then compares both digests
+    against the expected identity passed in explicitly.
 
     It is called twice: once against the generated inventory, and once against
     the committed reference inventory. Both must agree with the expected
     identity; agreement between the two is not sufficient on its own.
 
     The canonicalizer's own inventory comparison is Map-based, and a Map
-    silently absorbs a duplicated row. So the duplicate, schema, count and
-    completeness checks are asserted here explicitly before delegating.
+    silently absorbs a duplicated row. So duplicate, count, completeness and
+    content checks are asserted here explicitly before delegating.
 
 .PARAMETER ArchivePath
     The canonical archive to verify.
@@ -1521,8 +1538,9 @@ function Wait-Until {
     matching when the digest was computed over the same short list.
 
 .OUTPUTS
-    [pscustomobject] with Ok, Failure, CanonicalSha, InventorySha, EntryCount
-    and Checks (an array of {Name, Ok, Detail} for every check performed).
+    [pscustomobject] with Ok (a real [bool]), Failure (a non-empty string on
+    failure, $null on success), CanonicalSha, InventorySha, EntryCount and
+    Checks (an array of {Name, Ok, Detail} for every check performed).
 #>
 function Test-ArtifactIdentity {
     param(
@@ -1536,10 +1554,12 @@ function Test-ArtifactIdentity {
     )
 
     $checks = New-Object System.Collections.ArrayList
-    # A scriptblock invoked with & runs in a child scope and cannot assign this
-    # function's locals, so every exit goes through $finish, which reads the
-    # reason it is given. One source of truth: the check that failed is the
-    # reported reason.
+
+    # A scriptblock invoked with & runs in a child scope, so it cannot assign
+    # this function's locals. Every exit therefore goes through $finish, which
+    # takes an explicit [bool] success flag. It does not derive success from a
+    # string: param([string]$Failure) coerces $null to '', and $null -eq ''
+    # is $false, so a null-derivation reported failure on every success.
     $addCheck = {
         param([string]$Name, [bool]$Ok, [string]$Detail = '')
         [void]$checks.Add([pscustomobject]@{ Name = $Name; Ok = $Ok; Detail = $Detail })
@@ -1556,10 +1576,21 @@ function Test-ArtifactIdentity {
     }
 
     $finish = {
-        param([string]$Failure)
-        $result.Failure = $Failure
+        param([bool]$Succeeded, [string]$Reason = '')
+        # Reason is only meaningful on failure; on success it is forced to
+        # $null so callers can test it without knowing how it was produced.
+        if ($Succeeded) {
+            $result.Ok = $true
+            $result.Failure = $null
+        }
+        else {
+            if ([string]::IsNullOrWhiteSpace($Reason)) {
+                $Reason = 'verification failed without a stated reason'
+            }
+            $result.Ok = $false
+            $result.Failure = [string]$Reason
+        }
         $result.Checks = $checks.ToArray()
-        $result.Ok = ($null -eq $Failure)
         return $result
     }
 
@@ -1567,16 +1598,17 @@ function Test-ArtifactIdentity {
     $identityOk = ([regex]::IsMatch([string]$ExpectedCanonicalSha256, '^[0-9a-f]{64}$') -and
                    [regex]::IsMatch([string]$ExpectedInventorySha256, '^[0-9a-f]{64}$') -and
                    $ExpectedEntryCount -gt 0)
-    [void](& $addCheck 'the expected identity is usable' $identityOk (
-        "canonical=$ExpectedCanonicalSha256 inventory=$ExpectedInventorySha256 entries=$ExpectedEntryCount"))
+    $identityDetail = 'canonical={0} inventory={1} entries={2}' -f `
+        $ExpectedCanonicalSha256, $ExpectedInventorySha256, $ExpectedEntryCount
+    [void](& $addCheck 'the expected identity is usable' $identityOk $identityDetail)
     if (-not $identityOk) {
-        return (& $finish 'the caller did not supply two 64-hex digests and a positive entry count')
+        return (& $finish $false 'the caller did not supply two 64-hex digests and a positive entry count')
     }
 
     # --- the inventory must exist and parse --------------------------------
     if (-not (Test-Path -LiteralPath $InventoryPath -PathType Leaf)) {
         [void](& $addCheck 'the inventory exists' $false $InventoryPath)
-        return (& $finish "the inventory is missing: $InventoryPath")
+        return (& $finish $false "the inventory is missing: $InventoryPath")
     }
     [void](& $addCheck 'the inventory exists' $true $InventoryPath)
 
@@ -1585,24 +1617,26 @@ function Test-ArtifactIdentity {
             (Resolve-Path -LiteralPath $InventoryPath).Path) | ConvertFrom-Json
     }
     catch {
-        [void](& $addCheck 'the inventory parses as JSON' $false $_.Exception.Message)
-        return (& $finish "the inventory is not valid JSON: $($_.Exception.Message)")
+        $jsonError = $_.Exception.Message
+        [void](& $addCheck 'the inventory parses as JSON' $false $jsonError)
+        return (& $finish $false "the inventory is not valid JSON: $jsonError")
     }
     [void](& $addCheck 'the inventory parses as JSON' $true)
 
     if ($null -eq $inventoryRecord.PSObject.Properties['entries']) {
         [void](& $addCheck 'the inventory has an entries array' $false 'no entries property')
-        return (& $finish 'the inventory has no entries array')
+        return (& $finish $false 'the inventory has no entries array')
     }
     $entries = @($inventoryRecord.entries)
     [void](& $addCheck 'the inventory has an entries array' $true "$($entries.Count) entries")
 
     # --- every entry has a path --------------------------------------------
     $pathless = @($entries | Where-Object { $null -eq $_.PSObject.Properties['path'] })
-    [void](& $addCheck 'every inventory entry has a path' ($pathless.Count -eq 0) (
-        if ($pathless.Count -eq 0) { '' } else { "$($pathless.Count) entries have no path" }))
+    if ($pathless.Count -eq 0) { $pathlessDetail = '' }
+    else { $pathlessDetail = "$($pathless.Count) entries have no path" }
+    [void](& $addCheck 'every inventory entry has a path' ($pathless.Count -eq 0) $pathlessDetail)
     if ($pathless.Count -gt 0) {
-        return (& $finish "$($pathless.Count) inventory entries have no path")
+        return (& $finish $false "$($pathless.Count) inventory entries have no path")
     }
 
     # --- explicit duplicate detection --------------------------------------
@@ -1614,13 +1648,18 @@ function Test-ArtifactIdentity {
     foreach ($entry in $entries) {
         if (-not $seenPaths.Add([string]$entry.path)) { $duplicates += [string]$entry.path }
     }
-    [void](& $addCheck 'the inventory records no path twice' ($duplicates.Count -eq 0) (
-        if ($duplicates.Count -eq 0) { '' } else { "repeated: $($duplicates -join ', ')" }))
+    if ($duplicates.Count -eq 0) { $duplicateDetail = '' }
+    else { $duplicateDetail = 'repeated: ' + ($duplicates -join ', ') }
+    [void](& $addCheck 'the inventory records no path twice' ($duplicates.Count -eq 0) $duplicateDetail)
     if ($duplicates.Count -gt 0) {
-        return (& $finish ("the inventory records a path more than once: " + ($duplicates -join ', ')))
+        return (& $finish $false ('the inventory records a path more than once: ' + ($duplicates -join ', ')))
     }
 
-    # --- schema: every entry is exactly path/bytes/sha256 -------------------
+    # --- schema: every entry carries path, bytes and sha256 -----------------
+    # Extra properties are tolerated: ConvertFrom-Json yields them and the
+    # canonicalizer ignores them when it re-serialises. What is required is the
+    # three fields, a non-empty path, a well-formed digest and a sane size.
+    # This is a required-fields check, not an exact-shape check.
     $schemaDetail = ''
     foreach ($entry in $entries) {
         foreach ($field in @('path', 'bytes', 'sha256')) {
@@ -1636,51 +1675,56 @@ function Test-ArtifactIdentity {
         elseif (-not [regex]::IsMatch([string]$entry.sha256, '^[0-9a-f]{64}$')) {
             $schemaDetail = "entry $($entry.path) has a malformed sha256"
         }
+        elseif ([int64]$entry.bytes -lt 0) {
+            $schemaDetail = "entry $($entry.path) has a negative size"
+        }
     }
-    [void](& $addCheck 'every entry is exactly path/bytes/sha256' (-not $schemaDetail) $schemaDetail)
+    [void](& $addCheck 'every entry carries path, bytes and sha256' (-not $schemaDetail) $schemaDetail)
     if ($schemaDetail) {
-        return (& $finish "the inventory schema is wrong: $schemaDetail")
+        return (& $finish $false "the inventory schema is wrong: $schemaDetail")
     }
 
     # --- entry count, checked independently of the digest ------------------
     $countOk = ($entries.Count -eq $ExpectedEntryCount)
-    [void](& $addCheck 'the inventory has the expected entry count' $countOk (
-        "$($entries.Count) entries; $ExpectedEntryCount required"))
+    $countDetail = "$($entries.Count) entries; $ExpectedEntryCount required"
+    [void](& $addCheck 'the inventory has the expected entry count' $countOk $countDetail)
     if (-not $countOk) {
-        return (& $finish "the inventory has $($entries.Count) entries; $ExpectedEntryCount are required")
+        return (& $finish $false $countDetail)
     }
 
     # --- required paths -----------------------------------------------------
     if ($RequiredPaths.Count -gt 0) {
         $missing = @($RequiredPaths | Where-Object { -not $seenPaths.Contains($_) })
-        [void](& $addCheck 'the inventory carries every required path' ($missing.Count -eq 0) (
-            if ($missing.Count -eq 0) { '' } else { "missing: $($missing -join ', ')" }))
+        if ($missing.Count -eq 0) { $missingDetail = '' }
+        else { $missingDetail = 'missing: ' + ($missing -join ', ') }
+        [void](& $addCheck 'the inventory carries every required path' ($missing.Count -eq 0) $missingDetail)
         if ($missing.Count -gt 0) {
-            return (& $finish "the inventory is missing required paths: $($missing -join ', ')")
+            return (& $finish $false ('the inventory is missing required paths: ' + ($missing -join ', ')))
         }
     }
 
     # --- the recorded digest must agree with the expected one ---------------
-    # Not a substitute for verification: this only catches a record that
-    # disagrees with the accepted identity. It does not prove the entries are
-    # the ones that produced the digest. It is kept because "the record and the
-    # archive disagree" is a distinct and cheaper failure to explain.
+    # Not a substitute for verification: this only rejects a record that
+    # disagrees with the accepted identity before a subprocess is spawned. It
+    # does not prove the entries are the ones that produced the digest, which is
+    # why the canonicalizer runs below.
     if ($null -eq $inventoryRecord.PSObject.Properties['inventorySha256']) {
         [void](& $addCheck 'the inventory carries a recorded digest' $false 'no inventorySha256 field')
-        return (& $finish 'the inventory carries no inventorySha256 field')
+        return (& $finish $false 'the inventory carries no inventorySha256 field')
     }
-    $recordedOk = ([string]$inventoryRecord.inventorySha256 -eq $ExpectedInventorySha256)
-    [void](& $addCheck 'the recorded digest is the expected digest' $recordedOk (
-        [string]$inventoryRecord.inventorySha256))
+    $recordedDigest = [string]$inventoryRecord.inventorySha256
+    $recordedOk = ($recordedDigest -eq $ExpectedInventorySha256)
+    [void](& $addCheck 'the recorded digest is the expected digest' $recordedOk $recordedDigest)
     if (-not $recordedOk) {
-        return (& $finish ("the inventory records $($inventoryRecord.inventorySha256); " +
-            "the expected digest is $ExpectedInventorySha256"))
+        return (& $finish $false (
+            'the inventory records ' + $recordedDigest +
+            '; the expected digest is ' + $ExpectedInventorySha256))
     }
 
     # --- the archive must exist --------------------------------------------
     if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) {
         [void](& $addCheck 'the canonical archive exists' $false $ArchivePath)
-        return (& $finish "the canonical archive is missing: $ArchivePath")
+        return (& $finish $false "the canonical archive is missing: $ArchivePath")
     }
     [void](& $addCheck 'the canonical archive exists' $true $ArchivePath)
 
@@ -1688,17 +1732,16 @@ function Test-ArtifactIdentity {
     # --verify re-canonicalises the archive and refuses one that does not
     # reproduce itself, so a correct digest of a non-canonical archive cannot
     # pass. --expect and --inventory compare against the identity given here.
-    # This is deliberately not a second implementation of the serialisation.
     $canonicalizer = Join-Path $RepositoryRoot 'apps\vscode-extension\scripts\canonicalize-vsix.mjs'
     if (-not (Test-Path -LiteralPath $canonicalizer -PathType Leaf)) {
         [void](& $addCheck 'the reviewed canonicalizer is present' $false $canonicalizer)
-        return (& $finish "the canonicalizer is missing: $canonicalizer")
+        return (& $finish $false "the canonicalizer is missing: $canonicalizer")
     }
     [void](& $addCheck 'the reviewed canonicalizer is present' $true)
 
     if (-not (Test-CommandAvailable -Name 'node')) {
         [void](& $addCheck 'node is available for verification' $false 'node not found')
-        return (& $finish 'node is not available, so the archive cannot be verified')
+        return (& $finish $false 'node is not available, so the archive cannot be verified')
     }
 
     $arguments = @(
@@ -1724,7 +1767,7 @@ function Test-ArtifactIdentity {
         if (-not $reason) { $reason = 'the canonicalizer rejected the archive without a stated reason' }
         $reason = ([string]$reason).Trim()
         [void](& $addCheck 'the canonicalizer accepts the archive and inventory' $false $reason)
-        return (& $finish $reason)
+        return (& $finish $false $reason)
     }
     [void](& $addCheck 'the canonicalizer accepts the archive and inventory' $true)
 
@@ -1740,17 +1783,18 @@ function Test-ArtifactIdentity {
     $reportedOk = ($result.CanonicalSha -eq $ExpectedCanonicalSha256 -and
                    $result.InventorySha -eq $ExpectedInventorySha256 -and
                    $result.EntryCount -eq $ExpectedEntryCount)
-    [void](& $addCheck 'the measured digests equal the expected identity' $reportedOk (
-        "canonical=$($result.CanonicalSha) inventory=$($result.InventorySha) entries=$($result.EntryCount)"))
+    $reportedDetail = 'canonical={0} inventory={1} entries={2}' -f `
+        $result.CanonicalSha, $result.InventorySha, $result.EntryCount
+    [void](& $addCheck 'the measured digests equal the expected identity' $reportedOk $reportedDetail)
     if (-not $reportedOk) {
-        return (& $finish ("the canonicalizer measured canonical=$($result.CanonicalSha) " +
-            "inventory=$($result.InventorySha) entries=$($result.EntryCount); the expected " +
-            "identity is canonical=$ExpectedCanonicalSha256 inventory=$ExpectedInventorySha256 " +
-            "entries=$ExpectedEntryCount"))
+        return (& $finish $false (
+            'the canonicalizer measured ' + $reportedDetail + '; the expected identity is ' +
+            $identityDetail))
     }
 
-    return (& $finish $null)
+    return (& $finish $true)
 }
+
 <#
 .SYNOPSIS
     Computes the inventory digest by calling the reviewed canonicalizer's own

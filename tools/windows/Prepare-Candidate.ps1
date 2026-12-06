@@ -439,6 +439,13 @@ Write-Pass "every inventory entry matches the archive it describes ($($paths.Cou
 # the archive and refuses one that does not reproduce itself -- so a correct
 # digest of a non-canonical archive cannot pass. That check did not exist here
 # before, and it is the one that makes the digest meaningful.
+# Verified twice, against two independently preserved copies of the expected
+# entry list: the inventory this build produced, and the committed reference in
+# docs/engineering/WP03_VSIX_REFERENCE_INVENTORY.json. Agreement between them is
+# not the point -- each is checked against the archive and the expected identity
+# separately, so a defect in one cannot be cancelled by the other.
+$referenceInventoryPath = Join-Path $repo 'docs\engineering\WP03_VSIX_REFERENCE_INVENTORY.json'
+
 $artifactVerification = Test-ArtifactIdentity -ArchivePath $canonicalPath `
     -InventoryPath $inventoryPath `
     -ExpectedCanonicalSha256 $acceptedCanonical `
@@ -447,16 +454,33 @@ $artifactVerification = Test-ArtifactIdentity -ArchivePath $canonicalPath `
     -RepositoryRoot $repo
 
 foreach ($check in $artifactVerification.Checks) {
-    if (-not $check.Ok) { Write-Fail "  $($check.Name): $($check.Detail)" }
+    if (-not $check.Ok) { Write-Fail "  generated: $($check.Name): $($check.Detail)" }
 }
 if (-not $artifactVerification.Ok) {
-    Write-Fail "the packaged artifact does not verify against the accepted identity"
+    Write-Fail 'the packaged artifact does not verify against the accepted identity'
     Stop-Campaign -Message ("artifact verification failed: $($artifactVerification.Failure)") -Code 14
 }
+
+$referenceVerification = Test-ArtifactIdentity -ArchivePath $canonicalPath `
+    -InventoryPath $referenceInventoryPath `
+    -ExpectedCanonicalSha256 $acceptedCanonical `
+    -ExpectedInventorySha256 $acceptedInventory `
+    -ExpectedEntryCount $acceptedEntryCount `
+    -RepositoryRoot $repo
+
+foreach ($check in $referenceVerification.Checks) {
+    if (-not $check.Ok) { Write-Fail "  reference: $($check.Name): $($check.Detail)" }
+}
+if (-not $referenceVerification.Ok) {
+    Write-Fail 'the packaged artifact does not verify against the committed reference inventory'
+    Stop-Campaign -Message ("reference verification failed: $($referenceVerification.Failure)") -Code 14
+}
+
 Write-Observed "canonical VSIX     $($artifactVerification.CanonicalSha)"
 Write-Observed "content inventory  $($artifactVerification.InventorySha)"
 Write-Pass ("the archive, its $($artifactVerification.EntryCount)-entry inventory and the accepted " +
     'identity agree, verified by the canonicalizer itself')
+Write-Pass 'the same archive agrees with the committed reference inventory' 
 
 # --------------------------------------------------------------------------
 # 6. Artifact identity record

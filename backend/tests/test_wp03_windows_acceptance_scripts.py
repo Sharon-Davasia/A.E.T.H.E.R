@@ -1896,9 +1896,10 @@ def test_the_artifact_verification_delegates_to_the_canonicalizer() -> None:
     assert "ExpectedInventorySha256" in helper.split("$checks = New-Object", 1)[0], (
         "the expected digest must be a parameter, not read from the record"
     )
-    assert "inventoryRecord.inventorySha256 -eq $ExpectedInventorySha256" in helper, (
+    assert "$recordedDigest -eq $ExpectedInventorySha256" in helper, (
         "the record is compared to the caller's expectation, not trusted"
     )
+    assert "$recordedDigest = [string]$inventoryRecord.inventorySha256" in helper
 
 
 def test_the_helper_keeps_the_checks_a_map_would_lose() -> None:
@@ -1911,7 +1912,7 @@ def test_the_helper_keeps_the_checks_a_map_would_lose() -> None:
     # Duplicate, schema, count and recorded-digest guards, each explicit.
     assert "records no path twice" in helper
     assert "more than once" in helper
-    assert "every entry is exactly path/bytes/sha256" in helper
+    assert "every entry carries path, bytes and sha256" in helper
     assert "has the expected entry count" in helper
     assert "ExpectedEntryCount" in helper
 
@@ -1919,6 +1920,104 @@ def test_the_helper_keeps_the_checks_a_map_would_lose() -> None:
     # malformed record is explained without a subprocess.
     assert helper.index("records no path twice") < helper.index("'--verify'")
     assert helper.index("has the expected entry count") < helper.index("'--verify'")
+
+
+def test_the_approved_identity_constants_match_the_record() -> None:
+    """A constant that can drift from the record is worse than no constant.
+
+    Test-ArtifactIdentity takes the expected identity as an argument so a record
+    cannot vouch for itself. That only works if the constants equal the accepted
+    values, so they are pinned to the record here.
+    """
+
+    import json
+
+    common = read(COMMON)
+    record = json.loads(
+        read(REPO / "docs" / "engineering" / "WP03_VSIX_ARTIFACT_IDENTITY.json")
+    )
+    artifact = record["artifact"]
+
+    canonical = re.search(r"ApprovedCanonicalSha256 = '([0-9a-f]{64})'", common)
+    inventory = re.search(r"ApprovedInventorySha256 = '([0-9a-f]{64})'", common)
+    count = re.search(r"ApprovedEntryCount = (\d+)", common)
+
+    assert canonical, "the approved canonical digest constant must exist"
+    assert inventory, "the approved inventory digest constant must exist"
+    assert count, "the approved entry count constant must exist"
+    assert canonical.group(1) == artifact["canonicalSha256"]
+    assert inventory.group(1) == artifact["inventorySha256"]
+    assert int(count.group(1)) == artifact["entryCount"]
+
+
+def test_preparation_verifies_against_both_inventories() -> None:
+    """The generated inventory alone leaves the reference unexercised."""
+
+    prepare = read_code(PREPARE)
+    assert prepare.count("Test-ArtifactIdentity") >= 2, (
+        "preparation must verify the generated and the reference inventory"
+    )
+    assert "WP03_VSIX_REFERENCE_INVENTORY" in prepare
+    assert "reference verification failed" in prepare or "reference:" in prepare
+
+
+def test_preparation_does_not_trust_a_recorded_digest() -> None:
+    """A digest field can be stale, edited, or copied from another build."""
+
+    common = read_code(COMMON)
+    helper = common[common.index("function Test-ArtifactIdentity") :]
+    helper = helper[: helper.index("\nfunction ", 1)]
+
+    # The recorded-digest check runs first, and the archive comparison runs
+    # after it -- so a record that passes is still verified against bytes.
+    recorded_at = helper.index("$recordedDigest -eq $ExpectedInventorySha256")
+    verify_at = helper.index("'--verify'")
+    assert recorded_at < verify_at, (
+        "the record check must not replace the archive comparison"
+    )
+    assert "'--expect'" in helper and "'--inventory'" in helper
+    # The measured digests are taken from the canonicalizer's own output, not
+    # copied from the record.
+    assert "$result.CanonicalSha = $Matches[1]" in helper
+    assert "$result.InventorySha = $Matches[1]" in helper
+
+
+def test_the_verification_result_reports_success_explicitly() -> None:
+    """param([string]$Failure) coerces $null to '', and $null -eq '' is false.
+
+    So deriving Ok from a null comparison reported failure on every success, and
+    a passing verification could never be observed as passing.
+    """
+
+    common = read_code(COMMON)
+    helper = common[common.index("function Test-ArtifactIdentity") :]
+    helper = helper[: helper.index("\nfunction ", 1)]
+
+    assert "param([bool]$Succeeded" in helper, "success must be an explicit flag"
+    assert "$result.Ok = ($null -eq $Failure)" not in helper, (
+        "Ok must not be derived from a string-typed parameter"
+    )
+    assert "$result.Ok = $true" in helper and "$result.Ok = $false" in helper
+    assert "$result.Failure = $null" in helper, "a success must report no failure"
+
+    # And no bare `if` used as a subexpression: three of these were passed to
+    # addCheck, where they are not valid PowerShell expressions.
+    assert not re.search(r"\(\s*\n\s*if \(", helper), (
+        "a bare if statement is not a valid subexpression argument"
+    )
+
+
+def test_the_schema_check_is_a_required_fields_check() -> None:
+    """Extra properties are tolerated; the three fields are required."""
+
+    common = read_code(COMMON)
+    helper = common[common.index("function Test-ArtifactIdentity") :]
+    helper = helper[: helper.index("\nfunction ", 1)]
+
+    assert "every entry carries path, bytes and sha256" in helper
+    assert "exactly path/bytes/sha256" not in helper, (
+        "the check does not reject extra properties and must not claim to"
+    )
 
 
 def test_the_root_stage_reports_on_the_success_stream() -> None:
@@ -1945,14 +2044,25 @@ def test_vscode_preparation_adopts_and_never_creates_a_root() -> None:
     )
     assert "Get-CampaignLayout -CampaignRoot $campaignFull" in text
 
-    # It must refuse a root that has already launched, and one that was never
-    # prepared, rather than staging into either.
-    assert "identity.json" in text, "the prepared identity must be required"
-    assert "already been launched" in text or "launch" in text.lower()
+    # It must consume the record preparation actually writes, not an invented
+    # one. Prepare-Candidate.ps1:501 writes evidence\artifacts.json.
+    assert "'artifacts.json'" in text, "the real prepared record must be required"
+    assert "identity.json" not in text, (
+        "staging must not expect a record preparation never writes"
+    )
+    assert "wp03-artifacts/1" in text, "the record schema must be checked"
+
+    # And it must refuse a record whose digests are not the accepted identity,
+    # rather than merely parsing whatever JSON it finds.
+    assert "ApprovedCanonicalSha256" in text or "approved" in text.lower()
+    assert "not the accepted identity" in text
+
+    # It must refuse a root that has already launched, using both real records.
+    assert "'session.json'" in text and "'launch-contract.json'" in text
+    assert "already been launched" in text
 
     # It must not write a .py fixture: the launcher refuses those.
     assert "'app.py'" not in text
-    assert ".py'" not in text or "executable" in text
 
 
 def test_preparation_leaves_the_workspace_to_the_launcher() -> None:
@@ -1960,9 +2070,31 @@ def test_preparation_leaves_the_workspace_to_the_launcher() -> None:
 
     text = read_code(VSCODE)
     assert "CampaignWorkspaceName" in text, "it still inspects the workspace"
-    # It asserts non-executability but does not populate.
+    # It asserts permitted contents but does not populate, and it establishes no
+    # replacement baseline for the launch stage to be measured against.
     assert "Set-Content -LiteralPath $target" not in text
-    assert "executable artifacts" in text
+    assert "[System.IO.File]::WriteAllText($target" not in text
+    assert "not permitted" in text, "unexpected content must be refused by name"
+
+    # Absence is recorded explicitly rather than omitted.
+    assert "state     = 'absent'" in text or "state      = 'absent'" in text or (
+        "'absent'" in text
+    )
+    assert "workspaceState" in text
+
+
+def test_preparation_refuses_a_launched_root_by_its_real_records() -> None:
+    """The launch stage writes session.json and launch-contract.json."""
+
+    text = read_code(VSCODE)
+    launch = read_code(LAUNCH)
+
+    # The names staging refuses must be the names the launch stage creates.
+    for record in ("session.json", "launch-contract.json"):
+        assert f"'{record}'" in text, f"staging must refuse {record}"
+        assert f"'{record}'" in launch, f"the launch stage must create {record}"
+
+    assert "'launch.json'" not in text, "staging must not invent a launch record"
 
 
 def test_an_existing_artifact_path_does_not_repackage() -> None:
