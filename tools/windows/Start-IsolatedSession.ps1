@@ -829,7 +829,7 @@ $ordinaryNow = Get-StorageFingerprint -Path $ordinaryAppDb
 $storageComparison = Compare-StorageFingerprint -Expected $storageBaseline -Actual $ordinaryNow
 if (-not $storageComparison.Ok) {
     Write-Fail 'the ordinary application storage baseline did not survive startup'
-    foreach ($difference in $storageComparison.Differences) { Write-Fail "  $difference" }
+    foreach ($line in @(Format-StorageDifferences -Comparison $storageComparison)) { Write-Fail "  $line" }
     Stop-Campaign -Message ('ordinary application storage was modified during startup, or the ' +
         'recorded baseline is malformed; either way containment is unproven') -Code 32
 }

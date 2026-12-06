@@ -16,6 +16,43 @@ stages refuse an abbreviation.
 
 ---
 
+## Measured Windows evidence at candidate `20c5334`
+
+The contract stage was run on Windows PowerShell 5.1.26100.9818 at
+`2026-12-06T12:11:56.9133989Z`:
+
+- 12/12 scripts parsed; all 12 verified against Git.
+- Contract assertions **35 passed, 9 failed**, exit 1. Supplemental probes exit 0.
+- Parent execution policy unchanged; checkout clean; original checkout preserved.
+- Canonical VSIX and all three lockfiles verified. No launch, no extension
+  install, no native campaign.
+
+The nine failures were representation defects, measured rather than inferred:
+
+| Representation | Observed |
+| --- | --- |
+| Live record | `System.Collections.Specialized.OrderedDictionary` |
+| Live nested member | `System.Collections.Specialized.OrderedDictionary` |
+| Deserialized record | `System.Management.Automation.PSCustomObject` |
+| Live `PSObject.Properties` | `Count, IsReadOnly, Keys, Values, IsFixedSize, SyncRoot, IsSynchronized` |
+| JSON `PSObject.Properties` | `path, files` |
+
+So `live/live` and `JSON/live` comparisons returned **false** while `JSON/JSON`
+returned **true**, and the live shape check reported *"the fingerprint has no
+'path' property"*. The workspace comparator failed the same way: an
+`OrderedDictionary` baseline reported the dictionary's infrastructure names as
+removed files.
+
+The correction keeps the `path`/`files` schema and the serialized format
+unchanged, emits `[pscustomobject]` for the outer record and every nested member,
+refuses an unsupported representation explicitly, normalises both workspace
+baseline types before comparing, and verifies the five members are the expected
+database and sidecars rather than five arbitrary paths. Differences now carry a
+kind and a path so a mutation test cannot be satisfied by an invalid baseline.
+
+None of this is a claim of Windows success: the owner reruns the contract stage
+and the supplemental probes.
+
 ## What this campaign proves, and what it does not
 
 **Proves:** the packaged extension stages into an isolated layout; Electron starts

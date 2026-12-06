@@ -347,7 +347,7 @@ else {
     }
     else {
         Write-Fail 'the application storage baseline changed during the campaign'
-        foreach ($difference in $storageComparison.Differences) { Write-Observed $difference }
+        foreach ($line in @(Format-StorageDifferences -Comparison $storageComparison)) { Write-Observed $line }
         $containmentOk = $false
     }
     Write-Observed "baseline path  $realDb"

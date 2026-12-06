@@ -569,6 +569,26 @@ function Test-CanonicalContainment {
 function Get-StorageFingerprint {
     param([Parameter(Mandatory = $true)][string]$Path)
 
+    # One consistent structured type, outer record AND nested members.
+    #
+    # This used to build [ordered]@{} literals, i.e.
+    # System.Collections.Specialized.OrderedDictionary. A PowerShell
+    # OrderedDictionary exposes its *dictionary infrastructure* through
+    # PSObject.Properties -- Count, Keys, Values, IsReadOnly, IsFixedSize,
+    # SyncRoot, IsSynchronized -- not its keys. So $fingerprint.PSObject.Properties
+    # returned infrastructure members, `Properties['path']` was $null, and the
+    # live shape check failed with "the fingerprint has no 'path' property".
+    # The same type produced the same defect in Compare-WorkspaceInventory, where
+    # the dictionary's own property names were reported as removed files.
+    #
+    # A deserialized record is a PSCustomObject (ConvertFrom-Json), whose
+    # PSObject.Properties DOES expose 'path' and 'files'. The two representations
+    # therefore disagreed, and live/live and JSON/live comparisons returned false
+    # while JSON/JSON returned true.
+    #
+    # Emitting [pscustomobject] everywhere makes the live and deserialized shapes
+    # the same shape. The serialized form is unchanged: ConvertTo-Json renders
+    # both as {"path": ..., "files": [{...}]}.
     $candidates = New-Object System.Collections.Generic.List[string]
     $candidates.Add($Path)
     foreach ($suffix in @('-journal', '-wal', '-shm')) {
@@ -580,7 +600,7 @@ function Get-StorageFingerprint {
     $files = New-Object System.Collections.Generic.List[object]
     foreach ($candidate in $candidates) {
         if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-            $files.Add([ordered]@{
+            $files.Add([pscustomobject]@{
                 path    = $candidate
                 present = $true
                 sha256  = (Get-Sha256 -Path $candidate)
@@ -588,7 +608,7 @@ function Get-StorageFingerprint {
             })
         }
         else {
-            $files.Add([ordered]@{
+            $files.Add([pscustomobject]@{
                 path    = $candidate
                 present = $false
                 sha256  = $null
@@ -596,7 +616,7 @@ function Get-StorageFingerprint {
             })
         }
     }
-    return [ordered]@{
+    return [pscustomobject]@{
         path  = $Path
         files = $files.ToArray()
     }
@@ -620,7 +640,104 @@ function Get-StorageFingerprint {
     Returns Ok plus Added, Removed, Changed and an Error string for a malformed
     baseline. Never throws.
 #>
+function Format-StorageDifferences {
+    <#
+    .SYNOPSIS
+        Renders comparison differences as text for logs and evidence.
+
+    .DESCRIPTION
+        Differences are objects now (Kind, Path, Detail) so a caller can assert
+        exactly what changed. Display sites still want one line each; joining the
+        objects directly would print "System.Management.Automation.PSCustomObject".
+    #>
+    param([AllowNull()]$Comparison)
+
+    if ($null -eq $Comparison) { return @() }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Comparison.Error)) {
+        return @([string]$Comparison.Error)
+    }
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($difference in @($Comparison.Differences)) {
+        $lines.Add([string]$difference.Detail)
+    }
+    return $lines.ToArray()
+}
+
+function Get-WorkspaceEntries {
+    <#
+    .SYNOPSIS
+        Normalises a workspace baseline (path -> sha256 map) to entry objects.
+
+    .DESCRIPTION
+        A workspace baseline legitimately has two representations:
+
+          * in memory at launch, Start-IsolatedSession builds [ordered]@{} --
+            System.Collections.Specialized.OrderedDictionary;
+          * after ConvertFrom-Json, it is a PSCustomObject with one property per
+            recorded file.
+
+        Reading either through PSObject.Properties is wrong for the first.
+        An OrderedDictionary's PSObject.Properties surface is its dictionary
+        infrastructure (Count, Keys, Values, IsReadOnly, IsFixedSize, SyncRoot,
+        IsSynchronized), so enumerating it reported those names as removed files
+        and the launch baseline failed against itself. This was measured, not
+        inferred: an OrderedDictionary baseline returned false while the same
+        data as a PSCustomObject returned true.
+
+        This returns an array of { Path, Sha256 }, or an Error string.
+    #>
+    param([AllowNull()]$Baseline)
+
+    $entries = New-Object System.Collections.Generic.List[object]
+
+    if ($null -eq $Baseline) { return @{ Error = 'the workspace baseline is missing'; Entries = @() } }
+
+    if ($Baseline -is [System.Collections.IDictionary]) {
+        foreach ($key in @($Baseline.Keys)) {
+            $entries.Add([pscustomobject]@{ Path = [string]$key; Sha256 = [string]$Baseline[$key] })
+        }
+        return @{ Error = $null; Entries = $entries.ToArray() }
+    }
+
+    $typeName = $Baseline.GetType().FullName
+    if ($typeName -ne 'System.Management.Automation.PSCustomObject') {
+        return @{
+            Error   = "the workspace baseline has an unsupported representation ($typeName)"
+            Entries = @()
+        }
+    }
+
+    foreach ($property in @($Baseline.PSObject.Properties)) {
+        $entries.Add([pscustomobject]@{
+            Path   = [string]$property.Name
+            Sha256 = [string]$property.Value
+        })
+    }
+    return @{ Error = $null; Entries = $entries.ToArray() }
+}
+
 function Compare-WorkspaceInventory {
+    <#
+    .SYNOPSIS
+        Compares a directory's current files against a recorded workspace inventory.
+
+    .DESCRIPTION
+        The recorded baseline is a map of full path -> sha256 captured before
+        launch. Checking only the recorded keys detects modification but not
+        ADDITION: a file created in the synthetic workspace during the campaign
+        leaves every recorded hash intact, so a hash-only check passes on a
+        directory that is no longer the one that was baselined.
+
+        This compares both directions:
+          * every recorded file must still exist, unchanged in content;
+          * every file now present must have been recorded.
+
+        Both baseline representations are accepted through Get-WorkspaceEntries,
+        so the in-memory launch baseline and the deserialized contract baseline
+        behave identically. Anything else fails closed with an Error.
+
+        Returns Ok, Added, Removed, Changed and an Error string. Never throws.
+    #>
     param(
         [Parameter(Mandatory = $true)][string]$WorkspacePath,
         [Parameter(Mandatory = $true)][AllowNull()]$Baseline
@@ -630,13 +747,14 @@ function Compare-WorkspaceInventory {
     $removed = New-Object System.Collections.Generic.List[string]
     $changed = New-Object System.Collections.Generic.List[string]
 
-    if ($null -eq $Baseline -or $null -eq $Baseline.PSObject.Properties) {
+    $normalised = Get-WorkspaceEntries -Baseline $Baseline
+    if ($normalised.Error) {
         return [pscustomobject]@{
             Ok = $false; Added = @(); Removed = @(); Changed = @()
-            Error = 'the recorded workspace baseline is missing or unreadable'
+            Error = $normalised.Error
         }
     }
-    $recorded = @($Baseline.PSObject.Properties)
+    $recorded = @($normalised.Entries)
     if ($recorded.Count -eq 0) {
         return [pscustomobject]@{
             Ok = $false; Added = @(); Removed = @(); Changed = @()
@@ -659,26 +777,33 @@ function Compare-WorkspaceInventory {
         $current[$file.FullName] = $file
     }
 
-    foreach ($property in $recorded) {
-        $path = [string]$property.Name
-        $expectedHash = [string]$property.Value
-        if ([string]::IsNullOrWhiteSpace($expectedHash)) {
+    $recordedPaths = @{}
+    foreach ($entry in $recorded) {
+        $path = [string]$entry.Path
+        if ([string]::IsNullOrWhiteSpace($path)) {
+            return [pscustomobject]@{
+                Ok = $false; Added = @(); Removed = @(); Changed = @()
+                Error = 'the recorded workspace baseline contains an entry with no path'
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace([string]$entry.Sha256)) {
             return [pscustomobject]@{
                 Ok = $false; Added = @(); Removed = @(); Changed = @()
                 Error = "the recorded baseline has no hash for $path"
             }
         }
+        $recordedPaths[$path] = $entry.Sha256
         if (-not $current.ContainsKey($path)) {
             $removed.Add($path)
             continue
         }
-        if ((Get-Sha256 -Path $path) -ne $expectedHash) {
+        if ((Get-Sha256 -Path $path) -ne [string]$entry.Sha256) {
             $changed.Add($path)
         }
     }
 
     foreach ($path in $current.Keys) {
-        if ($null -eq $Baseline.PSObject.Properties[$path]) {
+        if (-not $recordedPaths.ContainsKey([string]$path)) {
             $added.Add([string]$path)
         }
     }
@@ -711,13 +836,68 @@ function Compare-WorkspaceInventory {
 
     This returns an error string, or $null when the record is well formed.
 #>
+function Get-StorageSuffixes {
+    # The four sidecars that sit beside the database. Declared once so the
+    # producer and the validator cannot disagree about the expected set.
+    return @('-journal', '-wal', '-shm', '-wal-journal')
+}
+
+function Test-StorageRecordType {
+    <#
+    .SYNOPSIS
+        Returns an error string unless the record is a supported representation.
+
+    .DESCRIPTION
+        Two representations are supported, and they must expose the same
+        property view: a PSCustomObject (live, and what ConvertFrom-Json
+        produces) and an OrderedDictionary wrapped as [pscustomobject].
+
+        What is NOT supported is a bare System.Collections.Specialized.
+        OrderedDictionary. Its PSObject.Properties surface is the dictionary's
+        infrastructure -- Count, Keys, Values, IsReadOnly, IsFixedSize, SyncRoot,
+        IsSynchronized -- not its keys, so a property check reports "no 'path'
+        property" for a record that plainly has one. Accepting it silently is
+        how the live/live comparison came to return false.
+    #>
+    param([AllowNull()]$Record, [string]$What = 'the record')
+
+    if ($null -eq $Record) { return "$What is missing" }
+
+    $typeName = $Record.GetType().FullName
+    if ($typeName -eq 'System.Collections.Specialized.OrderedDictionary') {
+        return ("$What is a bare OrderedDictionary, whose PSObject.Properties surface is the " +
+            'dictionary infrastructure rather than its keys; wrap it as [pscustomobject] or pass ' +
+            'the deserialized form')
+    }
+    if ($typeName -eq 'System.Management.Automation.PSCustomObject' -or
+        $null -ne $Record.PSObject.Properties['path']) {
+        return $null
+    }
+    return "$What has an unsupported representation ($typeName)"
+}
+
 function Test-StorageFingerprintShape {
+    <#
+    .SYNOPSIS
+        Returns an error string, or $null when the fingerprint is well formed.
+
+    .DESCRIPTION
+        Validates the fixed five-member shape, the supported representation, and
+        - when $ExpectedPath is supplied - that the members are the *expected*
+        paths for that database, not merely five unique arbitrary paths. A record
+        whose files are five unrelated paths with valid hashes is not a
+        fingerprint of anything.
+    #>
     param(
         [Parameter(Mandatory = $true)][AllowNull()]$Fingerprint,
-        [string]$ExpectedPath
+        [string]$ExpectedPath,
+        # Skip the exact-path set check. Only for fixtures that deliberately
+        # record paths other than the canonical five.
+        [switch]$AllowUnexpectedPaths
     )
 
-    if ($null -eq $Fingerprint) { return 'the fingerprint is missing' }
+    $typeError = Test-StorageRecordType -Record $Fingerprint -What 'the fingerprint'
+    if ($typeError) { return $typeError }
 
     foreach ($field in @('path', 'files')) {
         if ($null -eq $Fingerprint.PSObject.Properties[$field]) {
@@ -740,7 +920,8 @@ function Test-StorageFingerprintShape {
 
     $seen = New-Object System.Collections.Generic.HashSet[string] (([System.StringComparer]::OrdinalIgnoreCase))
     foreach ($member in $files) {
-        if ($null -eq $member) { return 'the fingerprint contains a null member' }
+        $memberTypeError = Test-StorageRecordType -Record $member -What 'a fingerprint member'
+        if ($memberTypeError) { return $memberTypeError }
         foreach ($field in @('path', 'present', 'sha256', 'bytes')) {
             if ($null -eq $member.PSObject.Properties[$field]) {
                 return "a fingerprint member has no '$field' property"
@@ -773,6 +954,20 @@ function Test-StorageFingerprintShape {
             }
         }
     }
+
+    # The five members must be THIS database and its four sidecars.
+    if (-not $AllowUnexpectedPaths) {
+        $expected = @([string]$Fingerprint.path)
+        foreach ($suffix in @(Get-StorageSuffixes)) { $expected += "$($Fingerprint.path)$suffix" }
+        for ($i = 0; $i -lt $expected.Count; $i++) {
+            $observed = [string]$files[$i].path
+            if ($observed -ne $expected[$i]) {
+                return ("member $($i + 1) is '$observed', expected '$($expected[$i])'; the members " +
+                    'must be the database and its four sidecars in a fixed order')
+            }
+        }
+    }
+
     return $null
 }
 
@@ -790,25 +985,49 @@ function Test-StorageFingerprintShape {
     Returns an object with Ok and a list of Differences. Never throws.
 #>
 function Compare-StorageFingerprint {
+    <#
+    .SYNOPSIS
+        Compares two storage fingerprints member by member. Fail-closed.
+
+    .DESCRIPTION
+        Both records are validated first, so a malformed baseline is reported as
+        malformed rather than being compared field-by-field into a vacuous match.
+        The comparison covers all five members: presence, exact path, byte count
+        and digest.
+
+        Each difference carries a Kind and a Path so a caller can assert WHAT
+        changed with respect to WHICH file. A test that only asserts "the
+        comparison returned false" cannot distinguish a detected mutation from an
+        invalid baseline, and both database-creation and sidecar-deletion
+        regressions passed for exactly that reason.
+
+        Kinds: 'unexpected' (a path in Actual that Expected does not have),
+        'missing' (a path in Expected absent from Actual), 'presence',
+        'bytes' and 'sha256'.
+    #>
     param(
         [Parameter(Mandatory = $true)][AllowNull()]$Expected,
         [Parameter(Mandatory = $true)][AllowNull()]$Actual
     )
 
-    $differences = New-Object System.Collections.Generic.List[string]
+    $differences = New-Object System.Collections.Generic.List[object]
 
     $expectedError = Test-StorageFingerprintShape -Fingerprint $Expected
     if ($expectedError) {
         return [pscustomobject]@{
             Ok          = $false
-            Differences = @("the recorded baseline is invalid: $expectedError")
+            Invalid     = 'expected'
+            Error       = "the recorded baseline is invalid: $expectedError"
+            Differences = @()
         }
     }
     $actualError = Test-StorageFingerprintShape -Fingerprint $Actual -ExpectedPath ([string]$Expected.path)
     if ($actualError) {
         return [pscustomobject]@{
             Ok          = $false
-            Differences = @("the current fingerprint is invalid: $actualError")
+            Invalid     = 'actual'
+            Error       = "the current fingerprint is invalid: $actualError"
+            Differences = @()
         }
     }
 
@@ -820,27 +1039,56 @@ function Compare-StorageFingerprint {
     foreach ($before in @($Expected.files)) {
         $path = [string]$before.path
         if (-not $actualByPath.ContainsKey($path)) {
-            $differences.Add("$path is no longer part of the fingerprint")
+            $differences.Add([pscustomobject]@{
+                Kind = 'missing'; Path = $path; Detail = "$path is no longer part of the fingerprint"
+            })
             continue
         }
         $after = $actualByPath[$path]
         if ([bool]$before.present -ne [bool]$after.present) {
-            $differences.Add("$path presence changed from $([bool]$before.present) to $([bool]$after.present)")
+            $differences.Add([pscustomobject]@{
+                Kind   = 'presence'
+                Path   = $path
+                Detail = "$path presence changed from $([bool]$before.present) to $([bool]$after.present)"
+            })
             continue
         }
         if (-not [bool]$before.present) {
             continue
         }
         if ([long]$before.bytes -ne [long]$after.bytes) {
-            $differences.Add("$path size changed from $($before.bytes) to $($after.bytes) bytes")
+            $differences.Add([pscustomobject]@{
+                Kind   = 'bytes'
+                Path   = $path
+                Detail = "$path size changed from $($before.bytes) to $($after.bytes) bytes"
+            })
         }
         if ([string]$before.sha256 -ne [string]$after.sha256) {
-            $differences.Add("$path content changed")
+            $differences.Add([pscustomobject]@{
+                Kind = 'sha256'; Path = $path; Detail = "$path content changed"
+            })
+        }
+    }
+
+    # A path present in Actual and absent from Expected. Only reachable when the
+    # two records describe different databases; the validator pins both to the
+    # same five paths, so this is a defence-in-depth branch rather than the
+    # normal way a changed database is detected.
+    $expectedPaths = @{}
+    foreach ($member in @($Expected.files)) { $expectedPaths[[string]$member.path] = $true }
+    foreach ($member in @($Actual.files)) {
+        if (-not $expectedPaths.ContainsKey([string]$member.path)) {
+            $differences.Add([pscustomobject]@{
+                Kind = 'unexpected'; Path = [string]$member.path
+                Detail = "$($member.path) is not part of the recorded baseline"
+            })
         }
     }
 
     return [pscustomobject]@{
         Ok          = ($differences.Count -eq 0)
+        Invalid     = $null
+        Error       = $null
         Differences = $differences.ToArray()
     }
 }

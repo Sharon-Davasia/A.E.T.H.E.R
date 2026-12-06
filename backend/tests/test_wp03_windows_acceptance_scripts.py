@@ -385,18 +385,24 @@ def test_the_contract_stage_deletes_only_its_own_scratch() -> None:
     targets = re.findall(r"Remove-Item -LiteralPath (.+?) -Force", code)
     assert targets, "the stage no longer cleans up; either restore it or drop this test"
 
+    # Targets are either scratch-rooted literals/variables or local variables
+    # that were themselves derived from the scratch tree ($extraPath, $notesPath).
+    scratch_roots = ("$scratch", "$syntheticDb", '"$syntheticDb', "(Join-Path $workspace")
+    derived = ("$extraPath", "$notesPath", "$metadataPath")
     for target in targets:
-        allowed = (
-            target.startswith(("$scratch", "$syntheticDb", '"$syntheticDb')),
-            target.startswith("(Join-Path $workspace"),
-        )
-        assert any(allowed), (
-            f"the contract stage deletes {target!r}, which is not its own scratch file"
-        )
-        # Every target is rooted in the scratch directory, directly or by name.
-        assert "$workspace" in target or "$scratch" in target or "$syntheticDb" in target, (
+        assert target.startswith(scratch_roots) or target in derived, (
             f"the contract stage deletes {target!r}, which is not provably scratch-local"
         )
+
+    # Every derived variable must be assigned inside the scratch tree, so a
+    # rename that pointed one of them at a campaign path would fail here.
+    for name in derived:
+        if f"Remove-Item -LiteralPath {name}" in code:
+            assignment = re.search(rf"^\s*{re.escape(name)} = (.+)$", code, re.MULTILINE)
+            assert assignment, f"{name} is deleted but never assigned"
+            assert "$scratch" in assignment.group(1) or "$workspace" in assignment.group(1), (
+                f"{name} is assigned outside the scratch tree: {assignment.group(1)!r}"
+            )
 
     # The scratch root is a GUID-named directory under the OS temp path, so two
     # runs cannot collide and no campaign root is ever named this way.
@@ -1309,6 +1315,9 @@ def test_shutdown_verifies_the_original_workspace_baseline() -> None:
     assert "Compare-WorkspaceInventory" in code
     assert "the synthetic workspace changed during the campaign" in code
     assert "files, none added" in code
+    assert "Format-StorageDifferences" in code, (
+        "differences are objects; display sites must render them through the helper"
+    )
     # A shutdown that hashed the workspace and stored it would be a new baseline.
     assert "workspaceHashes = " not in code
 
@@ -1470,6 +1479,18 @@ def test_no_script_reads_a_storage_property_that_does_not_exist() -> None:
     fingerprint = fingerprint[: fingerprint.index("\nfunction ", 1)]
     assert "path  = $Path" in fingerprint
     assert "files = $files.ToArray()" in fingerprint
+    # One consistent representation, outer record AND nested members. An
+    # OrderedDictionary here is what made the live shape check fail with
+    # "the fingerprint has no 'path' property".
+    executable = "\n".join(
+        line for line in fingerprint.splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "[ordered]@{" not in executable, (
+        "Get-StorageFingerprint must not emit OrderedDictionary records"
+    )
+    assert executable.count("[pscustomobject]@{") >= 3, (
+        "the outer record and both nested member forms must be PSCustomObject"
+    )
 
 
 def test_all_three_stages_use_the_one_shared_comparison() -> None:
@@ -1490,6 +1511,15 @@ def test_all_three_stages_use_the_one_shared_comparison() -> None:
     # reported rather than compared field-by-field into a vacuous match.
     assert compare.index("Test-StorageFingerprintShape -Fingerprint $Expected") < compare.index("$actualByPath")
 
+    # Every difference carries a Kind and a Path, so a caller can assert WHAT
+    # changed with respect to WHICH file. Without this, "returned false" is
+    # satisfied by an invalid baseline or any unrelated failure.
+    for kind in ("missing", "presence", "bytes", "sha256", "unexpected"):
+        assert re.search(rf"Kind\s*=\s*'{kind}'", compare), f"no {kind} classification"
+    assert re.search(r"Path\s*=\s*\$path", compare) or re.search(r"Path\s*=\s*\[string\]", compare)
+    assert "Path = [string]$member.path" in compare, "the unexpected branch must record its path"
+    assert "Invalid     = 'expected'" in compare and "Invalid     = 'actual'" in compare
+
     for path in (LAUNCH, PAIRING, STOP):
         assert "Compare-StorageFingerprint" in read_code(path), (
             f"{path.name} does not use the shared storage comparison"
@@ -1505,11 +1535,17 @@ def test_the_shape_check_refuses_every_malformed_baseline() -> None:
 
     assert "$files.Count -ne 5" in shape, "a truncated record must be refused"
     assert "-not $seen.Add(" in shape, "a duplicate member must be refused"
+    assert "Test-StorageRecordType" in shape, "an unsupported representation must be refused"
+    assert "Get-StorageSuffixes" in shape, "the members must be checked against the expected paths"
     assert "no '$field' property" in shape, "a member missing a field must be refused"
     assert "is not 64 hex characters" in shape, "a malformed digest must be refused"
     assert "not '$ExpectedPath'" in shape, "a record for another path must be refused"
     # An absent member carrying a digest is an inconsistent record.
     assert "an absent member carries a sha256" in shape
+
+    # The count guard must stay ahead of the duplicate guard: a six-member
+    # record is refused for its count, and a five-member one for the duplicate.
+    assert shape.index("$files.Count -ne 5") < shape.index("-not $seen.Add(")
 
 
 def test_the_workspace_comparison_detects_added_files() -> None:
@@ -1525,9 +1561,16 @@ def test_the_workspace_comparison_detects_added_files() -> None:
 
     assert "Added" in inventory and "Removed" in inventory and "Changed" in inventory
     # Both directions: recorded files checked, then current files checked.
-    assert inventory.index("foreach ($property in $recorded)") < inventory.index("foreach ($path in $current.Keys)")
-    assert "$Baseline.PSObject.Properties[$path]" in inventory
+    assert inventory.index("foreach ($entry in $recorded)") < inventory.index("foreach ($path in $current.Keys)")
+    assert "$recordedPaths.ContainsKey" in inventory
     assert "contains no files" in inventory
+    # Both representations are normalised first: the in-memory OrderedDictionary
+    # at launch and the deserialized PSCustomObject from the contract.
+    assert "Get-WorkspaceEntries" in inventory or "Get-WorkspaceEntries" in common
+    entries = common[common.index("function Get-WorkspaceEntries") :]
+    entries = entries[: entries.index("\nfunction ", 1)]
+    assert "[System.Collections.IDictionary]" in entries
+    assert "'System.Management.Automation.PSCustomObject'" in entries
 
 
 def test_a_launched_campaign_root_cannot_be_relaunched() -> None:
@@ -1578,11 +1621,23 @@ def test_the_owner_stage_verifies_contracts_without_launching() -> None:
         "database deletion is detected",
         "sidecar creation is detected",
         "sidecar deletion is detected",
-        "an unchanged database compares equal",
+        "unchanged storage compares equal",
     ):
         assert situation in stage, f"the owner stage does not test {situation!r}"
-    assert "an ADDED workspace file is detected" in stage
-    assert "a REMOVED workspace file is detected" in stage
+    assert "an ADDED file is detected by path" in stage
+    assert "a REMOVED file is detected by path" in stage
+    assert "a CHANGED file is detected by path" in stage
+
+    # The representation matrix and the two duplicate cases.
+    for label in ("live/live", "live/JSON", "JSON/live", "JSON/JSON"):
+        assert label in stage, f"the owner stage does not exercise {label}"
+    assert "a SIX-member record is refused by the count guard" in stage
+    assert "a FIVE-member record with a repeated path is refused as a duplicate" in stage
+
+    # Mutation tests must assert the classification and path, not merely that
+    # the comparison returned false.
+    assert "function Test-DifferenceReported" in stage
+    assert "if ($Comparison.Invalid) { return $false }" in stage
 
     # It must never start an application or touch a real profile. Judged with
     # quoted content removed: the stage legitimately contains 'Start-Process' as
@@ -1595,6 +1650,183 @@ def test_the_owner_stage_verifies_contracts_without_launching() -> None:
     assert "electron.exe" not in code.lower(), "the owner stage resolves Electron"
     assert "Code.exe" not in bare, "the owner stage starts VS Code"
     assert "Remove-Item -LiteralPath $scratch" in code, "the stage must clean up its scratch dir"
+
+
+# ---------------------------------------------------------------------------
+# 8. The measured Windows runtime defects
+# ---------------------------------------------------------------------------
+# These pin defects observed on Windows PowerShell 5.1.26100.9818 at candidate
+# 20c5334, where the contract stage reported 35 passed / 9 failed. They are
+# structural: the runtime behaviour they describe was measured by the owner, not
+# by this repository, and nothing here claims Windows success from Linux.
+
+
+def test_the_storage_fingerprint_emits_one_consistent_type() -> None:
+    """Live/live and JSON/live returned false because the types disagreed.
+
+    Measured: a live OrderedDictionary exposes Count, Keys, Values, IsReadOnly,
+    IsFixedSize, SyncRoot, IsSynchronized through PSObject.Properties -- not
+    'path' and 'files'. A deserialized PSCustomObject exposes path and files.
+    The live shape check therefore reported "the fingerprint has no 'path'
+    property", and JSON/JSON passed while live/live failed.
+    """
+
+    common = read(COMMON)
+    fingerprint = common[common.index("function Get-StorageFingerprint") :]
+    fingerprint = fingerprint[: fingerprint.index("\nfunction ", 1)]
+    executable = "\n".join(
+        line for line in fingerprint.splitlines() if not line.lstrip().startswith("#")
+    )
+
+    assert "[ordered]@{" not in executable, "the producer must not emit OrderedDictionary"
+    # Outer record plus both nested member forms.
+    assert executable.count("[pscustomobject]@{") >= 3
+    assert "return [pscustomobject]@{" in executable
+
+
+def test_an_unsupported_representation_is_refused_not_silently_accepted() -> None:
+    """A bare OrderedDictionary must fail with an explanation, not pass."""
+
+    common = read(COMMON)
+    guard = common[common.index("function Test-StorageRecordType") :]
+    guard = guard[: guard.index("\nfunction ", 1)]
+
+    assert "System.Collections.Specialized.OrderedDictionary" in guard
+    assert "PSObject.Properties surface is the" in guard
+    assert "unsupported representation" in guard
+    # And the validator calls it for the outer record and for every member.
+    shape = common[common.index("function Test-StorageFingerprintShape") :]
+    shape = shape[: shape.index("\nfunction ", 1)]
+    assert shape.count("Test-StorageRecordType") >= 2
+
+
+def test_the_members_must_be_the_expected_database_and_sidecars() -> None:
+    """Five unique paths are not a fingerprint of anything.
+
+    The fixed-five requirement stays; what is added is that the five are this
+    database's path plus its four sidecars, in order. Five unrelated paths with
+    valid hashes must be refused.
+    """
+
+    common = read(COMMON)
+    assert "function Get-StorageSuffixes" in common
+    suffixes = common[common.index("function Get-StorageSuffixes") :]
+    suffixes = suffixes[: suffixes.index("\nfunction ", 1)]
+    for suffix in ("journal", "wal", "shm", "wal-journal"):
+        assert suffix in suffixes
+
+    shape = common[common.index("function Test-StorageFingerprintShape") :]
+    shape = shape[: shape.index("\nfunction ", 1)]
+    assert "Get-StorageSuffixes" in shape
+    assert "must be the database and its four sidecars in a fixed order" in shape
+    # Still exactly five.
+    assert "$files.Count -ne 5" in shape
+
+
+def test_differences_carry_a_kind_and_a_path() -> None:
+    """A false comparison is not evidence of a specific change.
+
+    The database-creation and sidecar-deletion regressions passed while the
+    comparison was entirely broken, because they asserted only that the result
+    was false. An invalid baseline satisfies that.
+    """
+
+    common = read(COMMON)
+    compare = common[common.index("function Compare-StorageFingerprint") :]
+    compare = compare[: compare.index("\nfunction ", 1)]
+
+    for kind in ("missing", "presence", "bytes", "sha256", "unexpected"):
+        assert re.search(rf"Kind\s*=\s*'{kind}'", compare), f"no {kind} classification"
+    assert "Path = [string]$member.path" in compare
+    # Invalid baselines are marked, so a caller cannot mistake them for a change.
+    assert "Invalid     = 'expected'" in compare
+    assert "Invalid     = 'actual'" in compare
+    assert "Differences = @()" in compare
+
+
+def test_the_workspace_comparator_accepts_both_baseline_types() -> None:
+    """The launch baseline is an OrderedDictionary; the contract's is JSON.
+
+    Measured: an OrderedDictionary baseline returned false, reporting the
+    dictionary's infrastructure properties as removed files. The fixture
+    converted to PSCustomObject first, which masked the real launch defect.
+    """
+
+    common = read(COMMON)
+    entries = common[common.index("function Get-WorkspaceEntries") :]
+    entries = entries[: entries.index("\nfunction ", 1)]
+
+    assert "[System.Collections.IDictionary]" in entries, (
+        "the OrderedDictionary form must be recognised by type, not by property surface"
+    )
+    assert "'System.Management.Automation.PSCustomObject'" in entries
+    assert "unsupported representation" in entries
+
+    inventory = common[common.index("function Compare-WorkspaceInventory") :]
+    inventory = inventory[: inventory.index("\nfunction ", 1)]
+    assert "Get-WorkspaceEntries" in inventory, (
+        "the comparator must normalise before comparing"
+    )
+
+
+def test_the_contract_stage_exercises_the_production_representation() -> None:
+    """The fixture must build an OrderedDictionary, not convert away from one."""
+
+    stage = read(CONTRACT_TEST)
+
+    assert "$orderedBaseline = [ordered]@{}" in stage, (
+        "the fixture must construct the launch-stage representation"
+    )
+    assert "ConvertFrom-Json" in stage, "the deserialized representation must be exercised"
+    # The old fixture converted to PSCustomObject before testing; that is the
+    # masking this test exists to prevent.
+    assert "an unchanged workspace compares equal (OrderedDictionary baseline)" in stage
+    assert "an unchanged workspace compares equal (PSCustomObject baseline)" in stage
+
+
+def test_the_contract_stage_separates_six_and_five_member_duplicates() -> None:
+    """The measured split: six members trips the count guard, five trips duplicate."""
+
+    stage = read(CONTRACT_TEST)
+
+    assert "a SIX-member record is refused by the count guard" in stage
+    assert "6 members; exactly 5 are required" in stage
+    assert "a FIVE-member record with a repeated path is refused as a duplicate" in stage
+    assert "the path twice" in stage
+
+    # The count requirement and the validator's ordering are unchanged: the
+    # fixture was wrong, not the validator.
+    common = read(COMMON)
+    shape = common[common.index("function Test-StorageFingerprintShape") :]
+    shape = shape[: shape.index("\nfunction ", 1)]
+    assert shape.index("$files.Count -ne 5") < shape.index("-not $seen.Add("), (
+        "validator ordering must not be changed to satisfy a fixture"
+    )
+
+
+def test_the_quoting_check_reads_the_ast_not_the_text() -> None:
+    """The old check matched a comment and failed a script the parser accepts."""
+
+    stage = read(CONTRACT_TEST)
+
+    assert "Get-ExecutableStringValues" in stage
+    assert "TokenKind]::StringLiteral" in stage or "TokenKind]::StringExpandable" in stage
+    assert "ParseFile" in stage
+    # The comment-scanning form is gone.
+    assert '$launchText -notmatch \'``"\'' not in stage
+
+
+def test_no_display_site_joins_difference_objects() -> None:
+    """Differences are objects now; joining them prints the type name."""
+
+    for path in (LAUNCH, STOP):
+        code = read_code(path)
+        assert "Format-StorageDifferences" in code, (
+            f"{path.name} must render differences through the helper"
+        )
+        assert "$storageComparison.Differences) { Write-" not in code, (
+            f"{path.name} still interpolates raw difference objects"
+        )
 
 
 def test_the_campaigns_are_described_distinctly() -> None:

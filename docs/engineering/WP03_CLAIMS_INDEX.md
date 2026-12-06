@@ -338,6 +338,15 @@ The capability set is unchanged from CP16 and deliberately retains
 | A launched campaign root cannot be relaunched, and the refusal precedes baseline capture and launch. | `tests/test_wp03_windows_acceptance_scripts.py::test_a_launched_campaign_root_cannot_be_relaunched` |
 | The owner contract stage parses every script and exercises the real data contracts without launching anything. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_owner_stage_verifies_contracts_without_launching` |
 | The contract stage deletes only provably scratch-local files. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_contract_stage_deletes_only_its_own_scratch` |
+| The storage fingerprint emits one consistent type, so the live and deserialized shapes agree. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_storage_fingerprint_emits_one_consistent_type` |
+| An unsupported representation is refused with an explanation rather than silently accepted. | `tests/test_wp03_windows_acceptance_scripts.py::test_an_unsupported_representation_is_refused_not_silently_accepted` |
+| The five members must be the expected database and its four sidecars, not five unique arbitrary paths. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_members_must_be_the_expected_database_and_sidecars` |
+| Every comparison difference carries a kind and a path, and an invalid baseline is marked as invalid rather than reported as a change. | `tests/test_wp03_windows_acceptance_scripts.py::test_differences_carry_a_kind_and_a_path` |
+| The workspace comparator accepts both the in-memory OrderedDictionary and the deserialized baseline. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_workspace_comparator_accepts_both_baseline_types` |
+| The contract stage exercises the production representation rather than converting away from it. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_contract_stage_exercises_the_production_representation` |
+| Six-member and five-member duplicate cases are separate regressions, and the validator ordering is unchanged. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_contract_stage_separates_six_and_five_member_duplicates` |
+| The quoting check evaluates executable string literals from the AST rather than scanning commentary. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_quoting_check_reads_the_ast_not_the_text` |
+| No display site interpolates raw difference objects. | `tests/test_wp03_windows_acceptance_scripts.py::test_no_display_site_joins_difference_objects` |
 | Startup readiness is process and storage only; database creation is never treated as authenticated readiness. | `tests/test_wp03_windows_acceptance_scripts.py::test_startup_readiness_is_not_the_same_as_channel_readiness` |
 | The launch stage holds no pairing key and cannot pair on the owner's behalf. | `tests/test_wp03_windows_acceptance_scripts.py::test_no_campaign_stage_pairs_on_the_owner_behalf` |
 | Preparation can stop before any launch, and records which action the owner took. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_campaign_stops_at_a_real_owner_decision` |
