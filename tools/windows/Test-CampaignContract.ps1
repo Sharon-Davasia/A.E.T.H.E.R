@@ -859,7 +859,7 @@ $SyntheticExecutableName = 'wp03-synthetic-not-a-real-binary.exe'
 
 try {
     # --- the root stage reports its root on the success stream -------------
-    $rootOutput = & (Join-Path $scriptRoot 'New-CampaignRoot.ps1') -Parent $prepTmp -Label 'contractprobe' 2>&1
+    $rootOutput = & (Join-Path $scriptRoot 'New-CampaignRoot.ps1') -Parent $prepTmp -Label 'contractprobe' *>&1
     $rootExit = $LASTEXITCODE
     $rootLine = @($rootOutput | Where-Object { $_ -is [string] -and $_ -match '^WP03-CAMPAIGN-ROOT=' })
 
@@ -885,7 +885,7 @@ try {
     $unpreparedOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
         -CampaignRoot $probeRoot `
         -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
-        -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') 2>&1
+        -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') *>&1
     $unpreparedExit = $LASTEXITCODE
     $afterDirs = @(Get-ChildItem -LiteralPath $prepTmp -Directory).Count
     $unpreparedText = ($unpreparedOutput | ForEach-Object { [string]$_ }) -join "`n"
@@ -909,7 +909,7 @@ try {
     $wrongOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
         -CampaignRoot $wrongLayout.Root `
         -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
-        -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') 2>&1
+        -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') *>&1
     $wrongExit = $LASTEXITCODE
     $wrongText = ($wrongOutput | ForEach-Object { [string]$_ }) -join "`n"
     Write-Check 'a record with a non-approved canonical digest is refused' (
@@ -927,7 +927,7 @@ try {
     $badSchemaOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
         -CampaignRoot $badSchemaLayout.Root `
         -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
-        -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') 2>&1
+        -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') *>&1
     $badSchemaExit = $LASTEXITCODE
     $badSchemaText = ($badSchemaOutput | ForEach-Object { [string]$_ }) -join "`n"
     Write-Check 'a record with the wrong schema is refused' (
@@ -944,7 +944,7 @@ try {
         $launchedOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
             -CampaignRoot $launchedLayout.Root `
             -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
-            -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') 2>&1
+            -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') *>&1
         $launchedExit = $LASTEXITCODE
         $launchedText = ($launchedOutput | ForEach-Object { [string]$_ }) -join "`n"
         Write-Check "a root with $recordName is refused as already launched" (
@@ -962,7 +962,7 @@ try {
     $execOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
         -CampaignRoot $execLayout.Root `
         -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
-        -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') 2>&1
+        -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') *>&1
     $execExit = $LASTEXITCODE
     $execText = ($execOutput | ForEach-Object { [string]$_ }) -join "`n"
     Write-Check 'a non-permitted workspace file is refused for that reason' (
@@ -984,12 +984,15 @@ try {
     $cleanOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
         -CampaignRoot $cleanLayout.Root `
         -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
-        -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') 2>&1
+        -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') *>&1
     $cleanExit = $LASTEXITCODE
     $cleanText = ($cleanOutput | ForEach-Object { [string]$_ }) -join "`n"
+    # Exit 0 is the requirement. Accepting "did not refuse for this reason"
+    # also accepts every unrelated failure, which is exactly how a regression
+    # that breaks staging outright would pass this check.
     Write-Check 'a permitted workspace does not block staging on its own' (
-        $cleanExit -eq 0 -or $cleanText -notmatch 'not permitted'
-    ) "exit $cleanExit"
+        $cleanExit -eq 0
+    ) "exit $cleanExit; output: $cleanText"
     Write-Check 'existing workspace content is not modified' (
         (Test-Path -LiteralPath $notesFile -PathType Leaf) -and
         ((Get-Sha256 -Path $notesFile) -eq $notesHashBefore)
@@ -1011,9 +1014,20 @@ Write-Check 'the driver captures the tagged root line' (
 Write-Check 'the driver fails rather than proceeding without a root' (
     $driverText -match 'exit 41'
 ) 'a root-less preparation must not run'
-Write-Check 'the driver does not invoke a launch stage' (
-    $driverText -notmatch 'Start-IsolatedSession'
-) 'the driver must stop after preparation'
+# The driver's own help text tells the operator to run Start-IsolatedSession, so
+# a source-wide match reports a violation that does not exist and would stop
+# reporting one if the instruction were ever reworded. Only executable command
+# invocations are inspected.
+$driverAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $scriptRoot 'Invoke-MetadataOnlyCampaign.ps1'), [ref]$null, [ref]$null)
+$driverCommands = @($driverAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.CommandAst]
+}, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ })
+
+Write-Check 'the driver invokes no launch or pairing stage' (
+    -not ($driverCommands | Where-Object { $_ -match 'Start-IsolatedSession|Test-IsolatedPairing|Stop-IsolatedSession' })
+) ("driver invokes: " + (($driverCommands | Where-Object { $_ } | Sort-Object -Unique) -join ', '))
 
 # --- static: the staging script's own contracts ---------------------------
 $vscodePrep = Get-Content -LiteralPath (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') -Raw
@@ -1031,6 +1045,23 @@ Write-Check 'the staging script writes no workspace content' (
 Write-Check 'the staging script checks both real launch records' (
     $vscodeCode -match "'session\.json'" -and $vscodeCode -match "'launch-contract\.json'"
 ) 'those are the records the launch stage creates'
+
+# --- the positive path is a separate, artifact-requiring test --------------
+# This stage does not run Prepare-Candidate end to end: that needs built
+# artifacts a clean checkout does not have, and manufacturing a record with
+# placeholder hashes would test the record's shape rather than the
+# producer-consumer boundary.
+#
+# Test-PreparationIntegration.ps1 runs the real sequence (New-CampaignRoot,
+# Prepare-Candidate -VerifyExistingArtifacts, Prepare-VSCodeCampaign, then the
+# combined driver) and reports NOT RUN, exit 3, when the artifacts are absent.
+Write-Check 'the real preparation integration test is present' (
+    Test-Path -LiteralPath (Join-Path $scriptRoot 'Test-PreparationIntegration.ps1') -PathType Leaf
+) 'Test-PreparationIntegration.ps1'
+Write-Host ''
+Write-Host '  The positive preparation path is NOT RUN by this stage.' -ForegroundColor Yellow
+Write-Host '  Run Test-PreparationIntegration.ps1 on a host with built artifacts;' -ForegroundColor Yellow
+Write-Host '  it reports NOT RUN rather than passing on a weaker claim.' -ForegroundColor Yellow
 
 # --------------------------------------------------------------------------
 # Verdict

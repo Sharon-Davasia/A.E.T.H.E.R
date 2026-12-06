@@ -45,9 +45,10 @@ VSCODE = TOOLS / "Prepare-VSCodeCampaign.ps1"
 NEW_ROOT = TOOLS / "New-CampaignRoot.ps1"
 VERIFY = TOOLS / "Test-CandidateVerification.ps1"
 PAIRING = TOOLS / "Test-IsolatedPairing.ps1"
+INTEGRATION = TOOLS / "Test-PreparationIntegration.ps1"
 CONTRACT_TEST = TOOLS / "Test-CampaignContract.ps1"
 
-CAMPAIGN_SCRIPTS = (COMMON, PREPARE, LAUNCH, STOP, ROOT, DRIVER, PAIRING, CONTRACT_TEST)
+CAMPAIGN_SCRIPTS = (COMMON, PREPARE, LAUNCH, STOP, ROOT, DRIVER, PAIRING, CONTRACT_TEST, INTEGRATION)
 
 
 def read(path: Path) -> str:
@@ -1920,6 +1921,152 @@ def test_the_helper_keeps_the_checks_a_map_would_lose() -> None:
     # malformed record is explained without a subprocess.
     assert helper.index("records no path twice") < helper.index("'--verify'")
     assert helper.index("has the expected entry count") < helper.index("'--verify'")
+
+
+def test_the_inventory_file_hash_is_not_the_content_digest() -> None:
+    """Two identities that look alike and are not.
+
+    Prepare-Candidate records the SHA-256 of each artifact FILE. For
+    'extension/vsix/inventory' that is the hash of the inventory JSON as
+    written. ApprovedInventorySha256 is the digest of JSON.stringify(entries) --
+    the archive's semantic content list. Comparing one against the other fails
+    every genuine preparation, and rewriting the recorded field to match would
+    destroy the artifact-file-hash semantics.
+    """
+
+    import hashlib
+    import json
+
+    reference = REPO / "docs" / "engineering" / "WP03_VSIX_REFERENCE_INVENTORY.json"
+    raw = reference.read_bytes()
+    file_hash = hashlib.sha256(raw).hexdigest()
+    content_digest = hashlib.sha256(
+        json.dumps(json.loads(raw)["entries"], separators=(",", ":")).encode()
+    ).hexdigest()
+
+    # The premise of the defect: these really are different.
+    assert file_hash != content_digest, "the two identities must differ for this test to mean anything"
+    assert content_digest == "6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6"
+
+    staging = read_code(VSCODE)
+    # The file hash is compared against the record, not the content digest.
+    assert "preparedInventoryFileHash" in staging
+    assert "preparedInventory -ne $script:ApprovedInventorySha256" not in staging, (
+        "the inventory file hash must not be compared to the content digest"
+    )
+    # And the content digest is verified separately, via the shared helper.
+    assert "Test-ArtifactIdentity" in staging
+    assert "ApprovedInventorySha256" in staging, (
+        "the content digest must still be verified, just as the right identity"
+    )
+    assert "WP03_VSIX_REFERENCE_INVENTORY" in staging, (
+        "the reference inventory must be verified too"
+    )
+
+
+def test_staging_requires_the_exact_candidate() -> None:
+    """40 hex characters is a format check, not an identity check."""
+
+    staging = read_code(VSCODE)
+    assert "liveCandidate" in staging, "the checkout's HEAD must be consulted"
+    assert "> $prepared.candidateCommit -ne $liveCandidate" in staging or (
+        "$prepared.candidateCommit -ne $liveCandidate" in staging
+    ), "the recorded candidate must equal the live one"
+
+    # All seven artifact hashes are recomputed, not just the archive.
+    for key in ("desktop/renderer/index.html", "desktop/main/main.js",
+                "desktop/main/backend-client.js", "extension/dist/src/extension.js",
+                "extension/vsix/raw", "extension/vsix/canonical",
+                "extension/vsix/inventory"):
+        assert f"'{key}'" in staging, f"the artifact {key} must be recomputed"
+    assert "lockfiles" in staging, "recorded lockfile identities must be checked"
+
+
+def test_staging_refuses_before_writing_anything() -> None:
+    """A refusal that has already created directories has changed the campaign."""
+
+    staging = read_code(VSCODE)
+    first_write = min(
+        staging.index("New-Item -ItemType Directory"),
+        staging.index("Copy-Item -LiteralPath"),
+    )
+    # Workspace validation and the reparse checks must both precede any write.
+    assert staging.index("not permitted") < first_write, (
+        "workspace validation must precede directory creation"
+    )
+    assert staging.index("reparse point") < first_write
+    # Evidence and workspace descendants are covered, not just extension dirs.
+    assert "layout.Evidence" in staging
+    assert "CampaignWorkspaceName" in staging
+
+
+def test_the_integration_test_names_the_real_staging_record() -> None:
+    """The integration test asserts the record staging actually writes.
+
+    A test that checks for a filename production never produces would fail on a
+    correct run, which is the same class of defect as accepting a wrong one.
+    """
+
+    staging = read_code(VSCODE)
+    integration = read_code(INTEGRATION)
+
+    assert "'preparation.json'" in staging, "staging writes <root>\\preparation.json"
+    assert "'preparation.json'" in integration, (
+        "the integration test must assert the record that staging writes"
+    )
+    assert "'vscode-preparation.json'" not in integration, (
+        "that filename does not exist"
+    )
+
+
+def test_the_integration_test_reports_not_run_without_artifacts() -> None:
+    """A positive path claimed without artifacts would be a fabricated result."""
+
+    integration = read_code(INTEGRATION)
+    assert "NOT RUN" in integration
+    assert "exit 3" in integration, "an unexercised boundary must not exit 0"
+
+    # It runs the real stages, in order, and requires their real records.
+    assert "Prepare-Candidate.ps1" in integration
+    assert "Prepare-VSCodeCampaign.ps1" in integration
+    assert "Invoke-MetadataOnlyCampaign.ps1" in integration
+    assert "'artifacts.json'" in integration
+    assert "VerifyExistingArtifacts" in integration
+
+    # It does not build or install anything.
+    for forbidden in ("npm ci", "npm run build", "package:vsix", "artifact:canonicalize"):
+        assert forbidden not in integration, f"the integration test must not {forbidden}"
+
+
+def test_the_contract_stage_does_not_fabricate_a_positive_path() -> None:
+    """Placeholder records test a shape, not the producer-consumer boundary."""
+
+    contract = read_code(CONTRACT_TEST)
+    assert "Test-PreparationIntegration" in contract, (
+        "the contract stage must point at the real integration test"
+    )
+    # And it must say plainly that it does not run preparation itself.
+    assert "NOT RUN" in contract or "does not run Prepare-Candidate" in contract
+
+
+def test_the_driver_launch_check_reads_the_ast() -> None:
+    """The driver's help text names the launch stage; a source scan fails on it."""
+
+    contract = read_code(CONTRACT_TEST)
+    assert "CommandAst" in contract, "executable invocations must be inspected"
+    assert "ParseFile" in contract
+    # The prose-scanning form is gone.
+    assert "$driverText -notmatch 'Start-IsolatedSession'" not in contract
+
+
+def test_refusal_captures_include_the_information_stream() -> None:
+    """Write-Fail uses Write-Host, which is the information stream, not stdout."""
+
+    contract = read_code(CONTRACT_TEST)
+    assert "2>&1" not in contract, (
+        "2>&1 does not capture Write-Host; use *>&1"
+    )
+    assert "*>&1" in contract
 
 
 def test_the_approved_identity_constants_match_the_record() -> None:

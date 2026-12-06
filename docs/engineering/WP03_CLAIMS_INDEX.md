@@ -354,6 +354,13 @@ The capability set is unchanged from CP16 and deliberately retains
 | VS Code preparation adopts the prepared root and never creates a second one. | `tests/test_wp03_windows_acceptance_scripts.py::test_vscode_preparation_adopts_and_never_creates_a_root` |
 | Preparation asserts the workspace is non-executable but leaves populating it to the launcher. | `tests/test_wp03_windows_acceptance_scripts.py::test_preparation_leaves_the_workspace_to_the_launcher` |
 | An existing-artifact verification path exists that does not build or package. | `tests/test_wp03_windows_acceptance_scripts.py::test_an_existing_artifact_path_does_not_repackage` |
+| The inventory file hash and the archive content digest are distinct identities, and neither is overwritten to satisfy the other. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_inventory_file_hash_is_not_the_content_digest` |
+| Staging requires the recorded candidate to equal the live checkout, and recomputes all seven artifact hashes and the lockfiles. | `tests/test_wp03_windows_acceptance_scripts.py::test_staging_requires_the_exact_candidate` |
+| Staging completes every refusal before it creates a directory or copies a file. | `tests/test_wp03_windows_acceptance_scripts.py::test_staging_refuses_before_writing_anything` |
+| The producer-consumer integration test reports NOT RUN rather than passing when built artifacts are absent. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_integration_test_reports_not_run_without_artifacts` |
+| The contract stage does not fabricate a positive preparation path. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_contract_stage_does_not_fabricate_a_positive_path` |
+| The driver's launch-invocation check inspects the PowerShell AST, not prose. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_driver_launch_check_reads_the_ast` |
+| Refusal-message assertions capture the information stream, where `Write-Host` writes. | `tests/test_wp03_windows_acceptance_scripts.py::test_refusal_captures_include_the_information_stream` |
 | Startup readiness is process and storage only; database creation is never treated as authenticated readiness. | `tests/test_wp03_windows_acceptance_scripts.py::test_startup_readiness_is_not_the_same_as_channel_readiness` |
 | The launch stage holds no pairing key and cannot pair on the owner's behalf. | `tests/test_wp03_windows_acceptance_scripts.py::test_no_campaign_stage_pairs_on_the_owner_behalf` |
 | Preparation can stop before any launch, and records which action the owner took. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_campaign_stops_at_a_real_owner_decision` |

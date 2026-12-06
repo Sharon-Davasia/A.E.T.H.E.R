@@ -266,13 +266,26 @@ if ([string]$prepared.schema -ne 'wp03-artifacts/1') {
 }
 Write-Pass 'the root carries a wp03-artifacts/1 record'
 
-# The candidate must be named, and it must be a full commit SHA. This stage does
-# not know which candidate was intended; it only refuses to stage into a root
-# whose record does not identify one.
+# The candidate must be named, and it must be the commit this stage is running
+# from. Checking only that it is 40 hex characters would accept a record from a
+# different checkout: the record would describe one tree and the artifacts about
+# to be staged would come from another.
+$liveCandidate = (Invoke-Checked -FilePath 'git' -Arguments @(
+    '-C', (Get-RepoRoot -ScriptRoot $PSScriptRoot), 'rev-parse', 'HEAD')).Trim()
+Write-Observed "live candidate $liveCandidate"
+
 if ([string]$prepared.candidateCommit -notmatch '^[0-9a-f]{40}$') {
     Write-Fail "the prepared record does not name a full 40-hex candidate: '$($prepared.candidateCommit)'"
     exit $exitBlocked
 }
+if ([string]$prepared.candidateCommit -ne $liveCandidate) {
+    Write-Fail 'the prepared record names a different candidate than this checkout'
+    Write-Fail "  record $($prepared.candidateCommit)"
+    Write-Fail "  live   $liveCandidate"
+    Write-Fail 'artifacts recorded against another commit are not evidence for this one.'
+    exit $exitBlocked
+}
+Write-Pass "the prepared record names this exact candidate ($liveCandidate)"
 
 $preparedArtifacts = $prepared.artifacts
 if ($null -eq $preparedArtifacts) {
@@ -295,45 +308,128 @@ foreach ($key in @('desktop/renderer/index.html', 'desktop/main/main.js',
     }
 }
 
-# The recorded canonical archive and inventory must be the accepted identity.
-# This is what ties "a prepared root" to "the artifact this stage is allowed to
-# stage". A record that merely parses proves nothing.
+# The recorded canonical archive must be the accepted identity. This is what
+# ties "a prepared root" to "the artifact this stage is allowed to stage". A
+# record that merely parses proves nothing.
+#
+# The inventory is handled differently and deliberately. `artifacts` in a
+# wp03-artifacts/1 record holds the SHA-256 of each artifact FILE
+# (Prepare-Candidate.ps1:519) -- for 'extension/vsix/inventory' that is the hash
+# of the inventory JSON file as written. ApprovedInventorySha256 is something
+# else entirely: the digest of JSON.stringify(entries), the archive's semantic
+# content list. Comparing the file hash against the content digest compares two
+# unrelated quantities and fails every genuine preparation.
+#
+# So the file hash is verified against the record (below, with the other
+# artifacts), and the content digest is verified separately by Test-ArtifactIdentity,
+# which reads the inventory and delegates the digest to the canonicalizer. The
+# recorded file hash is never rewritten to the content digest to make a
+# comparison pass.
 $preparedCanonical = [string]$preparedArtifacts.'extension/vsix/canonical'
-$preparedInventory = [string]$preparedArtifacts.'extension/vsix/inventory'
+$preparedInventoryFileHash = [string]$preparedArtifacts.'extension/vsix/inventory'
 if ($preparedCanonical -ne $script:ApprovedCanonicalSha256) {
     Write-Fail "the prepared record's canonical digest is not the accepted identity"
     Write-Fail "  record   $preparedCanonical"
     Write-Fail "  accepted $script:ApprovedCanonicalSha256"
     exit $exitBlocked
 }
-if ($preparedInventory -ne $script:ApprovedInventorySha256) {
-    Write-Fail "the prepared record's inventory digest is not the accepted identity"
-    Write-Fail "  record   $preparedInventory"
-    Write-Fail "  accepted $script:ApprovedInventorySha256"
-    exit $exitBlocked
-}
-Write-Pass 'the prepared record carries the accepted canonical and inventory digests'
+Write-Pass 'the prepared record carries the accepted canonical archive digest'
 
 # The files on disk must still match what preparation recorded. A record is
 # evidence of a past state; staging trusts the bytes only if they still agree.
-$repoVsix = Join-Path (Get-RepoRoot -ScriptRoot $PSScriptRoot) 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix'
-$repoInventory = Join-Path (Get-RepoRoot -ScriptRoot $PSScriptRoot) 'apps\vscode-extension\aether-private-companion-0.1.0.inventory.json'
-foreach ($pair in @(
-        @{ Path = $repoVsix; Recorded = $preparedCanonical; Label = 'canonical archive' },
-        @{ Path = $repoInventory; Recorded = $preparedInventory; Label = 'inventory' })) {
-    if (-not (Test-Path -LiteralPath $pair.Path -PathType Leaf)) {
-        Write-Fail "the $($pair.Label) named by the prepared record is absent: $($pair.Path)"
+#
+# All seven artifact hashes are recomputed, not just the canonical archive. The
+# record is a claim about a built tree, and any file in it could have changed
+# since -- including the built extension and the desktop renderer.
+
+$artifactPaths = [ordered]@{
+    'desktop/renderer/index.html'     = 'apps\desktop\dist\index.html'
+    'desktop/main/main.js'            = 'apps\desktop\dist-electron\electron\main.js'
+    'desktop/main/backend-client.js'  = 'apps\desktop\dist-electron\electron\backend-client.js'
+    'extension/dist/src/extension.js' = 'apps\vscode-extension\dist\src\extension.js'
+    'extension/vsix/raw'              = 'apps\vscode-extension\aether-private-companion-0.1.0.vsix'
+    'extension/vsix/canonical'        = 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix'
+    'extension/vsix/inventory'        = 'apps\vscode-extension\aether-private-companion-0.1.0.inventory.json'
+}
+
+$staleArtifacts = @()
+foreach ($key in $artifactPaths.Keys) {
+    $full = Join-Path (Get-RepoRoot -ScriptRoot $PSScriptRoot) $artifactPaths[$key]
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+        Write-Fail "the artifact '$key' named by the prepared record is absent: $full"
         exit $exitBlocked
     }
-    $actual = Get-Sha256 -Path $pair.Path
-    if ($actual -ne $pair.Recorded) {
-        Write-Fail "the $($pair.Label) on disk is not the one preparation recorded"
-        Write-Fail "  recorded $($pair.Recorded)"
+    $actual = Get-Sha256 -Path $full
+    $recorded = [string]$preparedArtifacts.$key
+    if ($actual -ne $recorded) {
+        Write-Fail "the artifact '$key' on disk is not the one preparation recorded"
+        Write-Fail "  recorded $recorded"
         Write-Fail "  on disk  $actual"
+        $staleArtifacts += $key
+    }
+}
+if ($staleArtifacts.Count -gt 0) {
+    Write-Fail 'the built tree has changed since preparation; re-run preparation.'
+    exit $exitBlocked
+}
+Write-Pass "all $($artifactPaths.Count) artifact hashes reproduce the prepared record"
+
+# Lockfile identities, where the record carries them. A lockfile change means the
+# dependency graph that produced these artifacts is not the one being reviewed,
+# so a recorded lockfile that no longer matches is fatal. An absent lockfiles
+# map is tolerated: an older record may predate it, and the recorded artifact
+# hashes above are the stronger claim.
+if ($null -ne $prepared.PSObject.Properties['lockfiles'] -and $null -ne $prepared.lockfiles) {
+    $lockChecked = 0
+    foreach ($lockProperty in $prepared.lockfiles.PSObject.Properties) {
+        $lockPath = Join-Path (Get-RepoRoot -ScriptRoot $PSScriptRoot) ([string]$lockProperty.Name)
+        if (-not (Test-Path -LiteralPath $lockPath -PathType Leaf)) {
+            Write-Fail "the lockfile '$($lockProperty.Name)' recorded by preparation is absent"
+            exit $exitBlocked
+        }
+        $lockActual = Get-Sha256 -Path $lockPath
+        if ($lockActual -ne [string]$lockProperty.Value) {
+            Write-Fail "the lockfile '$($lockProperty.Name)' is not the one preparation recorded"
+            Write-Fail "  recorded $($lockProperty.Value)"
+            Write-Fail "  on disk  $lockActual"
+            exit $exitBlocked
+        }
+        $lockChecked++
+    }
+    Write-Pass "$lockChecked recorded lockfile identities reproduce"
+}
+
+# --- 3a-ii. The archive's content digest, a different identity ------------
+#
+# The inventory FILE hash was verified above with the other artifacts. What has
+# not been checked is the archive's semantic content: the digest over its
+# 30-entry list, which is what ApprovedInventorySha256 names. That is verified
+# here by the shared helper, against both the generated inventory and the
+# committed reference, so staging makes the same claim preparation does.
+
+$repoRootForVerify = Get-RepoRoot -ScriptRoot $PSScriptRoot
+$canonicalArchivePath = Join-Path $repoRootForVerify $artifactPaths['extension/vsix/canonical']
+$generatedInventoryPath = Join-Path $repoRootForVerify $artifactPaths['extension/vsix/inventory']
+$referenceInventoryPath = Join-Path $repoRootForVerify 'docs\engineering\WP03_VSIX_REFERENCE_INVENTORY.json'
+
+$contentChecks = @(
+    @{ Label = 'generated'; Path = $generatedInventoryPath },
+    @{ Label = 'reference'; Path = $referenceInventoryPath }
+)
+foreach ($contentCheck in $contentChecks) {
+    $verification = Test-ArtifactIdentity -ArchivePath $canonicalArchivePath `
+        -InventoryPath $contentCheck.Path `
+        -ExpectedCanonicalSha256 $script:ApprovedCanonicalSha256 `
+        -ExpectedInventorySha256 $script:ApprovedInventorySha256 `
+        -ExpectedEntryCount $script:ApprovedEntryCount `
+        -RepositoryRoot $repoRootForVerify
+    if (-not $verification.Ok) {
+        Write-Fail ("the staged archive does not verify against the $($contentCheck.Label) inventory")
+        Write-Fail "  $($verification.Failure)"
         exit $exitBlocked
     }
 }
-Write-Pass 'the archived identity on disk still reproduces the prepared record'
+Write-Pass 'the archive verifies against both the generated and reference inventories'
 
 # --- 3b. A launched root is not adoptable ----------------------------------
 # A campaign is single-use. Start-IsolatedSession.ps1 writes evidence\session.json
@@ -359,9 +455,20 @@ Write-Pass 'the root has not been launched (no session.json, no launch-contract.
 # created the directories and copied the archive has changed the campaign, and
 # the point of a refusal is that it changes nothing.
 
-foreach ($target in @($layout.VSCodeData, $layout.VSCodeExt)) {
+# Covers every path this stage or the launch stage will write into, so a
+# junction anywhere in the chain is refused before the first byte moves.
+$reparseTargets = @(
+    $layout.Root,
+    $layout.Project,
+    $layout.Storage,
+    $layout.Evidence,
+    $layout.VSCodeData,
+    $layout.VSCodeExt,
+    (Join-Path $layout.Project $script:CampaignWorkspaceName)
+)
+foreach ($target in $reparseTargets) {
     if (Test-ReparsePointOnPath -Path $target) {
-        Write-Fail "the extension directory path contains a reparse point: $target"
+        Write-Fail "a campaign path contains a reparse point: $target"
         exit $exitBlocked
     }
 }
@@ -370,6 +477,16 @@ if ((Test-Path -LiteralPath $layout.VSCodeExt -PathType Container) -and
         [System.IO.FileAttributes]::ReparsePoint)) {
     Write-Fail "the extension directory is a reparse point: $($layout.VSCodeExt)"
     exit $exitBlocked
+}
+foreach ($existingTarget in @(
+        (Join-Path $layout.VSCodeExt (Split-Path -Leaf $VsixPath)),
+        (Join-Path $layout.VSCodeExt 'extension.vsixmanifest'))) {
+    if ((Test-Path -LiteralPath $existingTarget) -and
+        ((Get-Item -LiteralPath $existingTarget -Force).Attributes -band
+            [System.IO.FileAttributes]::ReparsePoint)) {
+        Write-Fail "the staging target is a reparse point: $existingTarget"
+        exit $exitBlocked
+    }
 }
 $stagedTarget = Join-Path $layout.VSCodeExt (Split-Path -Leaf $VsixPath)
 if (Test-Path -LiteralPath $stagedTarget -PathType Leaf) {
@@ -381,15 +498,7 @@ if (Test-Path -LiteralPath $stagedTarget -PathType Leaf) {
 }
 Write-Pass 'the staging paths are free of reparse points and hold no prior archive'
 
-# --- 3d. Create only the directories that must exist ----------------------
-
-foreach ($dir in @($layout.VSCodeData, $layout.VSCodeExt)) {
-    if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    }
-}
-
-# --- 4. Do not create workspace content ------------------------------------
+# --- 3d. Validate the workspace, still before anything is written ----------
 #
 # This stage used to write README.md, notes.txt and app.py here. app.py is the
 # defect that matters: Start-IsolatedSession refuses any .py file in the
@@ -402,6 +511,10 @@ foreach ($dir in @($layout.VSCodeData, $layout.VSCodeExt)) {
 #
 # This stage records what it found and never modifies it. It also never
 # establishes a replacement baseline: the launch stage owns that.
+#
+# This runs BEFORE directory creation, not after. A refusal that has already
+# created directories has changed the campaign, and the point of a refusal
+# is that it changes nothing.
 
 $synthetic = Join-Path $layout.Project $script:CampaignWorkspaceName
 $workspaceState = [ordered]@{
@@ -446,6 +559,14 @@ else {
     # Recorded explicitly rather than omitted, so a reader can tell "there was
     # no workspace" from "this record predates that field".
     Write-Observed 'workspace         absent (recorded; the launch stage creates it)'
+}
+
+# --- 3e. Create only the directories that must exist, after every refusal -
+
+foreach ($dir in @($layout.VSCodeData, $layout.VSCodeExt)) {
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
 }
 
 # --- 5. Place the exact VSIX in the isolated extension directory -----------

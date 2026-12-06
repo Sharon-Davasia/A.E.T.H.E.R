@@ -94,6 +94,46 @@ A `-VerifyExistingArtifacts` path verifies previously approved artifacts without
 building, packaging, canonicalising or installing anything, and records what was
 reused rather than claiming a build.
 
+## The producer-consumer boundary, and what verifies it
+
+Staging consumes `evidence\artifacts.json` (`wp03-artifacts/1`). Two identities in
+that flow look alike and are not:
+
+| Field | Value |
+| --- | --- |
+| `artifacts['extension/vsix/inventory']` | SHA-256 of the inventory JSON **file** |
+| `ApprovedInventorySha256` | SHA-256 of `JSON.stringify(entries)`, the archive's content list |
+
+For the committed reference inventory those are
+`fb2f20e6e8918a3d57bf46ab8d66f93fef3caee8bf8e488e048cc08081235d60` and
+`6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6`. Comparing one
+against the other fails every genuine preparation, so the file hash is verified
+against the record and the content digest is verified separately by
+`Test-ArtifactIdentity` against both the generated and the committed reference
+inventory. The recorded file hash is never rewritten to the content digest.
+
+Staging also requires the recorded `candidateCommit` to equal the live checkout's
+`HEAD`, and recomputes all seven artifact file hashes and the recorded lockfile
+identities before it will stage anything.
+
+### Verifying it
+
+`Test-PreparationIntegration.ps1` exercises the real boundary:
+
+1. requires the already-built artifacts;
+2. runs `New-CampaignRoot.ps1`;
+3. runs `Prepare-Candidate.ps1 -VerifyExistingArtifacts`;
+4. requires exit 0 and the real `evidence\artifacts.json`;
+5. runs `Prepare-VSCodeCampaign.ps1` against that exact record;
+6. requires exit 0, the exact staged VSIX, the same root retained, no workspace
+   change and no `session.json` or `launch-contract.json`;
+7. runs the combined driver on a second fresh root and requires a clean stop.
+
+It builds nothing, packages nothing, installs no dependencies and launches
+nothing. **When the artifacts are absent it reports NOT RUN and exits 3** — it
+does not pass on a weaker claim. The contract stage states plainly that it does
+not run this path.
+
 ## Measured Windows evidence at candidate `20c5334`
 
 The contract stage was run on Windows PowerShell 5.1.26100.9818 at
