@@ -231,13 +231,54 @@ reverted; the table in `WP03_CLAIMS_INDEX.md` carries the node IDs.
 
 ### A — Artifact and VSIX identity
 
-The packaged extension is byte-reproducible. Canonical VSIX SHA-256
-`a652a5c16fe2029e46f05d2e7b2a247a7bbe13ff8af4bac2ba45169571f215ad`
-(the raw `.vsix` differs run to run because `vsce` stamps
-archive entries with the packaging clock, so the canonical form is what is
-pinned), `inventorySha256` `509e5292a8ceb594accfb824fb8ac2869337365edef4396b8d00dc46d867cebc`, 30 files, pinned by
-`apps/vscode-extension/test/artifact-identity.test.ts`. A rebuilt artifact that
-differs in any byte is rejected rather than treated as equivalent.
+The packaged extension is byte-reproducible **within a platform**, and the
+artifact identity was, until this correction, **not reproducible across
+platforms**.
+
+**Historical identity — retained, not superseded.** Canonical VSIX SHA-256
+`a652a5c16fe2029e46f05d2e7b2a247a7bbe13ff8af4bac2ba45169571f215ad`,
+`inventorySha256` `509e5292a8ceb594accfb824fb8ac2869337365edef4396b8d00dc46d867cebc`.
+This is retained as historical evidence. It cannot be reproduced today from any
+candidate with the current toolchain, and its original per-entry inventory was
+never preserved, so it cannot be audited entry by entry. It is not overwritten
+to match a newly observed digest.
+
+**Why it was not reproducible.** A Windows checkout with `core.autocrlf=true`
+shipped CRLF in three packaged entries — `extension/.gitignore` (8 sequences),
+`extension/package.json` (60) and `extension/readme.md` (62) — for 130 bytes of
+content difference in a build whose compiled JavaScript and `ws` dependency were
+byte-identical to the Linux build. Two further differences were structural rather
+than content: the two archives emitted `package.json` and `README.md` in opposite
+order, and stamped external attributes `0100666` against Linux's `0100644`. The
+old canonicalizer normalized timestamps but preserved all three of the others, so
+it solved one platform difference out of four.
+
+**Correction.** Line endings are pinned at the source — `.gitattributes` sets
+`text eol=lf` on each extension packaging input, and `tsconfig.json` sets
+`newLine: "lf"` — so the packaged bytes agree rather than being normalized in
+flight. The canonicalizer now derives the archive from content alone: entries
+sorted by path, every timestamp 1980-01-01, every entry stored, every external
+attribute `0100644`, fixed version tuple. It refuses rather than normalizes
+encrypted entries, ZIP64, unsupported compression, duplicate paths and
+size mismatches, and `--verify` rejects any archive that does not re-canonicalize
+to itself.
+
+**Measured at `47f789c`, Linux, two independent builds.** The corrected
+canonicalizer produces canonical
+`0edd3d7dc9f6ef0d2bf33b2f23e20225bcf0a6e1ef07b95ecd4f6a2223d0ff1d` with
+`inventorySha256` `6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6`
+over 30 entries — both byte-identical across the two runs, while their raw
+archives differed by the packaging clock. The inventory digest is unchanged from
+the historical build, because the content is unchanged; only the archive
+representation moved.
+
+That digest is **recorded as a measurement, not asserted as the accepted
+identity**. It becomes authoritative only after the owner reproduces it on
+Windows and the result is reviewed. The versioned record, full inventory,
+toolchain and canonicalization contract live in
+`exports/vsix-reference/identity-v2/`. The historical digest above stays
+historical; it was not overwritten, because an identity edited to match a new
+observation stops being evidence of anything.
 
 ### B — Recovery, identity and replay evidence
 

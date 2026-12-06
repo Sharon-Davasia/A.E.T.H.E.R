@@ -1253,6 +1253,55 @@ no `asyncio` and needs no system root: the defect was specific to the two nodes
 that launch the async service module. That is consistent with the diagnosis
 rather than an exception to it.
 
+### 2.25 Cross-platform VSIX identity: four differences, one of them content
+
+A Windows build at `72c27a5` and a Linux build at `47f789c` of the same extension
+content produced different canonical and inventory digests. Comparing all 30
+entries entry by entry isolated the difference completely.
+
+| Difference | Kind | Detail |
+| --- | --- | --- |
+| Line endings in 3 entries | content | `.gitignore` 8 CRLF, `package.json` 60, `readme.md` 62 — 130 bytes |
+| Entry order | structural | Windows emits `package.json` before `readme.md`; Linux the reverse |
+| External attributes | structural | Windows `0100666`, Linux `0100644` on 26 of 30 entries |
+| Packaging clock | expected | removed by canonicalization from the start |
+
+The compiled JavaScript and the `ws` dependency were byte-identical on both
+platforms: all six `dist/src/*.js` entries and all 19 `ws` entries matched
+exactly. The content discrepancy was three checked-out text files, not the
+build.
+
+Normalizing the three entries to LF reproduces the Linux inventory digest
+`6c291e1a…` from the Windows build exactly, which confirms the content
+diagnosis. It does **not** reproduce the historical pinned digest, and LF
+normalization is therefore not an explanation for it.
+
+**Why the old canonicalizer missed this.** It normalized timestamps and
+preserved everything else. Order, compression and external attributes all
+differed across platforms, and each one alone changes the archive digest while
+the content is identical. A canonical form that leaves three of four platform
+differences in place produces exactly the confusion it was written to prevent:
+a content-equal rebuild that fails verification, with no indication that the
+content was equal.
+
+**Correction.** Line endings are pinned at the source rather than normalized in
+the canonicalizer — `.gitattributes` `text eol=lf` per packaging input, and
+`tsconfig.json` `newLine: "lf"` — so the packaged bytes agree and the
+canonicalizer reports a difference only when one is real. The canonical form is
+now content-addressed: path-sorted entries, fixed 1980 timestamps, stored
+entries, fixed `0100644` attributes and a fixed version tuple. Ambiguous
+structures are refused rather than flattened.
+
+Measured on Linux: two independent builds produce byte-identical canonical
+archives and inventories while their raw archives differ by the clock. A
+synthetic archive carrying the exact Windows ordering, attributes, compression
+and timestamps produces the same canonical digest as its Linux counterpart,
+while the two raw archives differ. A CRLF payload is still rejected as different
+content, so the canonicalizer conceals nothing it did not fix.
+
+The historical digests are retained as historical evidence. The replacement
+identity is proposed, not accepted, pending independent Windows reproduction.
+
 ---
 
 ## 3. Which candidates are covered

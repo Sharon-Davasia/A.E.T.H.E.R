@@ -127,6 +127,11 @@ Write-Step "VSIX: $VsixPath"
 Write-Observed "sha256: $vsixHash"
 Write-Observed "bytes:  $((Get-Item -LiteralPath $VsixPath).Length)"
 
+# Historical canonical digest. Retained deliberately: it is not reproducible with
+# the current toolchain, so the comparison below will report a non-canonical build
+# for any artifact this repository can produce today. That report is accurate, not
+# a bug. The replacement identity is proposed and pending independent reproduction
+# on Windows; this literal changes only once that reproduction is reviewed.
 $expectedCanonical = 'a652a5c16fe2029e46f05d2e7b2a247a7bbe13ff8af4bac2ba45169571f215ad'
 if ($vsixHash -ne $expectedCanonical) {
     # Not fatal in preparation, but the record must say the artifact is not
