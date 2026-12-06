@@ -235,13 +235,13 @@ The packaged extension is byte-reproducible **within a platform**, and the
 artifact identity was, until this correction, **not reproducible across
 platforms**.
 
-**Historical identity — retained, not superseded.** Canonical VSIX SHA-256
+**Historical identity — retained as superseded evidence.** Canonical VSIX SHA-256
 `a652a5c16fe2029e46f05d2e7b2a247a7bbe13ff8af4bac2ba45169571f215ad`,
 `inventorySha256` `509e5292a8ceb594accfb824fb8ac2869337365edef4396b8d00dc46d867cebc`.
-This is retained as historical evidence. It cannot be reproduced today from any
-candidate with the current toolchain, and its original per-entry inventory was
-never preserved, so it cannot be audited entry by entry. It is not overwritten
-to match a newly observed digest.
+This is retained as historical evidence and is now superseded. It cannot be
+reproduced today from any candidate with the current toolchain, and its original
+per-entry inventory was never preserved, so it cannot be audited entry by entry.
+It is not overwritten to match a newly observed digest.
 
 **Why it was not reproducible.** A Windows checkout with `core.autocrlf=true`
 shipped CRLF in three packaged entries — `extension/.gitignore` (8 sequences),
@@ -263,22 +263,32 @@ encrypted entries, ZIP64, unsupported compression, duplicate paths and
 size mismatches, and `--verify` rejects any archive that does not re-canonicalize
 to itself.
 
-**Measured at `47f789c`, Linux, two independent builds.** The corrected
-canonicalizer produces canonical
+**Accepted identity, reproduced on both platforms.** Canonical
 `0edd3d7dc9f6ef0d2bf33b2f23e20225bcf0a6e1ef07b95ecd4f6a2223d0ff1d` with
 `inventorySha256` `6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6`
-over 30 entries — both byte-identical across the two runs, while their raw
-archives differed by the packaging clock. The inventory digest is unchanged from
-the historical build, because the content is unchanged; only the archive
-representation moved.
+over 30 entries. Two independent builds on Linux at the published candidate
+`44dac93` produced byte-identical canonical archives and inventories, differing
+only in the raw archive's packaging clock. Two independent Windows builds then
+reproduced **both digests exactly**. The record is
+`docs/engineering/WP03_VSIX_ARTIFACT_IDENTITY.json` and the 30-entry reference
+inventory is `docs/engineering/WP03_VSIX_REFERENCE_INVENTORY.json`, so the
+identity can be audited entry by entry without a binary artifact.
 
-That digest is **recorded as a measurement, not asserted as the accepted
-identity**. It becomes authoritative only after the owner reproduces it on
-Windows and the result is reviewed. The versioned record, full inventory,
-toolchain and canonicalization contract live in
-`exports/vsix-reference/identity-v2/`. The historical digest above stays
-historical; it was not overwritten, because an identity edited to match a new
-observation stops being evidence of anything.
+The corrected inventory digest is **not** unchanged from the historical build:
+that one was `509e5292a8ceb594accfb824fb8ac2869337365edef4396b8d00dc46d867cebc`. It is unchanged from the pre-correction *Linux content*
+inventory of the same content, which is the meaningful comparison — the content
+never differed on Linux, only the archive representation. Two different claims
+were being run together; this is the narrower, correct one.
+
+Chronology, because it matters for what each measurement attributes to: the
+correction was first measured at the unpublished predecessor `47f789c`
+(canonical `0edd3d7dc9f6ef0d2bf33b2f23e20225bcf0a6e1ef07b95ecd4f6a2223d0ff1d`, inventory `6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6`); the published candidate `44dac93`
+then reproduced that measurement on Linux and was independently reproduced on
+Windows. The accepted identity belongs to `44dac93`.
+
+An artifact that does not match this identity is refused at preparation and
+re-checked at the launch boundary, so a mismatched build cannot become eligible
+for native acceptance.
 
 ### B — Recovery, identity and replay evidence
 

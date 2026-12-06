@@ -327,21 +327,27 @@ timestamps and emits a per-entry content inventory.
 Recorded identities for the current extension content - full values, because an
 abbreviated digest cannot be checked and tends to drift silently:
 
-| Identity | Value | Status |
-| --- | --- | --- |
-| Canonical VSIX SHA-256 | `a652a5c16fe2029e46f05d2e7b2a247a7bbe13ff8af4bac2ba45169571f215ad` | historical, not reproducible today |
-| Inventory SHA-256 (`inventorySha256`) | `509e5292a8ceb594accfb824fb8ac2869337365edef4396b8d00dc46d867cebc` | historical |
-| File count | 30 | current |
+| Accepted identity | Value |
+| --- | --- |
+| Canonical VSIX SHA-256 | `0edd3d7dc9f6ef0d2bf33b2f23e20225bcf0a6e1ef07b95ecd4f6a2223d0ff1d` |
+| Inventory SHA-256 (`inventorySha256`) | `6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6` |
+| File count | 30 |
+| Record | `docs/engineering/WP03_VSIX_ARTIFACT_IDENTITY.json` |
 
-| Proposed replacement | Value | Status |
-| --- | --- | --- |
-| Canonical VSIX SHA-256 | `0edd3d7dc9f6ef0d2bf33b2f23e20225bcf0a6e1ef07b95ecd4f6a2223d0ff1d` | pending Windows reproduction |
-| Inventory SHA-256 (`inventorySha256`) | `6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6` | agrees on both platforms |
+Reproduced independently on Windows and Linux; both platforms produced byte-identical
+canonical archives and inventories. `Prepare-VSCodeCampaign.ps1` stops on any
+mismatch, and `Start-IsolatedSession.ps1` re-checks the identity at the launch
+boundary, so a non-approved artifact cannot reach a campaign.
 
-The historical canonical digest predates the LF-pinning correction and the
-content-addressed canonical form. It is retained rather than replaced, because an
-identity that is edited to match a new observation stops being evidence. Compare
-against the proposed replacement only after reproducing it on Windows.
+| Superseded identity | Value |
+| --- | --- |
+| Canonical VSIX SHA-256 | `a652a5c16fe2029e46f05d2e7b2a247a7bbe13ff8af4bac2ba45169571f215ad` |
+| Inventory SHA-256 (`inventorySha256`) | `509e5292a8ceb594accfb824fb8ac2869337365edef4396b8d00dc46d867cebc` |
+
+The superseded digest predates the LF-pinning correction and the content-addressed
+canonical form, and is not reproducible with the current toolchain. It is retained
+rather than replaced, because an identity edited to match a new observation stops
+being evidence. It pins nothing: neither stage accepts it.
 
 These are pinned by `apps/vscode-extension/test/artifact-identity.test.ts` and
 must be re-derived, not copied, if the extension content changes. A mismatch is

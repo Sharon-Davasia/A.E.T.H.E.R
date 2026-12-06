@@ -127,22 +127,50 @@ Write-Step "VSIX: $VsixPath"
 Write-Observed "sha256: $vsixHash"
 Write-Observed "bytes:  $((Get-Item -LiteralPath $VsixPath).Length)"
 
-# Historical canonical digest. Retained deliberately: it is not reproducible with
-# the current toolchain, so the comparison below will report a non-canonical build
-# for any artifact this repository can produce today. That report is accurate, not
-# a bug. The replacement identity is proposed and pending independent reproduction
-# on Windows; this literal changes only once that reproduction is reviewed.
-$expectedCanonical = 'a652a5c16fe2029e46f05d2e7b2a247a7bbe13ff8af4bac2ba45169571f215ad'
+# The approved artifact identity (docs/engineering/WP03_VSIX_ARTIFACT_IDENTITY.json).
+# Reproduced independently on Windows and Linux from candidate 44dac93 before being
+# accepted. The historical canonical a652a5c1... and its inventory 509e5292... are
+# retained in that record as superseded evidence, not as the acceptance pin: they
+# are not reproducible with the current toolchain, so accepting them would accept
+# nothing.
+$expectedCanonical = '0edd3d7dc9f6ef0d2bf33b2f23e20225bcf0a6e1ef07b95ecd4f6a2223d0ff1d'
 if ($vsixHash -ne $expectedCanonical) {
-    # Not fatal in preparation, but the record must say the artifact is not
-    # the canonical build so that nobody reads a later launch as reproducing it.
-    Write-Skip "the VSIX is not the canonical build (expected $expectedCanonical)"
-    $vsixIsCanonical = $false
+    # Stop, rather than record and continue. An artifact that is not the approved
+    # build must not become eligible for launch: recording 'isCanonical = false'
+    # left the campaign prepurable, and nothing downstream re-checked that field.
+    Write-Fail "the VSIX is not the approved artifact"
+    Write-Fail "  expected $expectedCanonical"
+    Write-Fail "  actual   $vsixHash"
+    # Stop-Campaign would tear down a layout that may not exist yet, so this exits
+    # directly with the same blocked code the caller already understands.
+    exit $exitBlocked
 }
-else {
-    Write-Pass 'the VSIX is the canonical build'
-    $vsixIsCanonical = $true
+Write-Pass 'the VSIX is the approved artifact'
+$vsixIsCanonical = $true
+
+# The content inventory is checked too. The archive digest alone cannot tell an
+# operator *what* differs when it fails; the inventory names the entry.
+$inventoryCandidates = @(
+    ($VsixPath -replace '\.vsix$', '.inventory.json'),
+    (Join-Path (Split-Path -Parent $VsixPath) 'aether-private-companion-0.1.0.inventory.json')
+)
+$inventoryPath = $null
+foreach ($candidate in $inventoryCandidates) {
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $inventoryPath = $candidate; break }
 }
+if ($null -eq $inventoryPath) {
+    Write-Fail 'the approved artifact has no inventory beside it; the identity cannot be audited'
+    exit $exitBlocked
+}
+$expectedInventory = '6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6'
+$recordedInventory = (Read-JsonFile $inventoryPath).inventorySha256
+if ($recordedInventory -ne $expectedInventory) {
+    Write-Fail "the inventory is not the approved inventory"
+    Write-Fail "  expected $expectedInventory"
+    Write-Fail "  actual   $recordedInventory"
+    exit $exitBlocked
+}
+Write-Pass 'the inventory matches the approved identity'
 
 # --- 3. Build the layout ---------------------------------------------------
 

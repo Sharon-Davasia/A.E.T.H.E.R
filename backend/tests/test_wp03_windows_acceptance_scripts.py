@@ -758,15 +758,143 @@ def test_prepare_vscode_keeps_the_campaign_out_of_the_user_profile() -> None:
     ), "an executable inside the owner's .vscode must be refused"
 
 
-def test_prepare_vscode_pins_the_canonical_vsix() -> None:
-    """The staged artifact must be the reviewed build, not any build."""
+IDENTITY_RECORD = REPO / "docs" / "engineering" / "WP03_VSIX_ARTIFACT_IDENTITY.json"
+REFERENCE_INVENTORY = REPO / "docs" / "engineering" / "WP03_VSIX_REFERENCE_INVENTORY.json"
+
+
+def _approved_identity() -> dict[str, object]:
+    """The accepted artifact identity, read from the repository's own record."""
+
+    import json
+
+    return json.loads(IDENTITY_RECORD.read_text(encoding="utf-8"))
+
+
+def test_the_identity_record_is_accepted_and_self_consistent() -> None:
+    """The record must describe one artifact, and the inventory must agree.
+
+    A digest in a document is unverifiable on its own. This checks the parts that
+    can be checked without the binary artifact: that the record and the reference
+    inventory describe the same 30 entries under the same digest, and that the
+    inventory digest genuinely is the digest of those entries.
+    """
+
+    import hashlib
+    import json
+
+    record = _approved_identity()
+    assert record["status"] == "ACCEPTED", (
+        "the identity is only usable by the acceptance stage once it is accepted"
+    )
+    artifact = record["artifact"]
+    assert artifact["entryCount"] == 30
+
+    inventory = json.loads(REFERENCE_INVENTORY.read_text(encoding="utf-8"))
+    assert len(inventory["entries"]) == artifact["entryCount"]
+    assert inventory["inventorySha256"] == artifact["inventorySha256"], (
+        "the reference inventory and the identity record disagree"
+    )
+
+    # Reproduce the digest the canonicalizer computes: sha256 over the compact
+    # JSON of the entry list, matching `JSON.stringify` (no spaces after the
+    # separators). A digest that does not reproduce is not evidence.
+    digest = hashlib.sha256(
+        json.dumps(inventory["entries"], separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    assert digest == artifact["inventorySha256"], (
+        "the recorded inventory digest is not the digest of the recorded entries"
+    )
+
+    paths = [entry["path"] for entry in inventory["entries"]]
+    assert paths == sorted(paths), "the reference inventory must be in canonical order"
+    assert len(set(paths)) == len(paths), "duplicate entry paths in the reference inventory"
+    for entry in inventory["entries"]:
+        assert len(entry["sha256"]) == 64, f"abbreviated digest for {entry['path']}"
+
+
+def test_the_historical_identity_is_retained_as_superseded_evidence() -> None:
+    """A superseded identity is evidence, not something to overwrite."""
+
+    record = _approved_identity()
+    superseded = record["superseded"]
+    assert superseded["canonicalSha256"] != record["artifact"]["canonicalSha256"], (
+        "a superseded identity that equals the accepted one is not superseded"
+    )
+    assert len(superseded["canonicalSha256"]) == 64
+    assert len(superseded["inventorySha256"]) == 64
+    assert "not reproducible" in superseded["disposition"].lower()
+
+
+def test_the_acceptance_stages_pin_the_approved_identity() -> None:
+    """Both stages must use the *approved* digest, not a value that merely exists.
+
+    The previous version of this test searched the prepare script for whichever
+    digest happened to be in STATUS, so it passed while the script pinned a digest
+    the toolchain could not produce. This reads the approved value from the
+    recorded identity and requires both stages to carry it.
+    """
+
+    approved = _approved_identity()["artifact"]["canonicalSha256"]
+    approved_inventory = _approved_identity()["artifact"]["inventorySha256"]
+
+    prepare = PREPARE_VSCODE.read_text(encoding="utf-8")
+    launch = (TOOLS / "Start-IsolatedSession.ps1").read_text(encoding="utf-8")
+
+    assert approved in prepare, "the prepare stage must pin the approved canonical digest"
+    assert approved_inventory in prepare, "the prepare stage must pin the approved inventory"
+    assert approved in launch, "the launch stage must pin the approved canonical digest"
+    assert approved_inventory in launch, "the launch stage must pin the approved inventory"
+
+    superseded = _approved_identity()["superseded"]["canonicalSha256"]
+    assert superseded not in prepare, (
+        "the superseded historical digest must not remain an acceptance pin"
+    )
+    assert superseded not in launch
+
+    assert re.search(
+        r"if\s*\(\s*\$installedHash\s+-ne\s+\$vsixHash\s*\)", prepare
+    ), "the copied artifact must be re-hashed and compared to its source"
+
+
+def test_a_mismatched_artifact_blocks_preparation() -> None:
+    """A non-approved artifact must not become eligible for launch.
+
+    Recording `isCanonical = false` and continuing left the campaign preparable,
+    and nothing downstream re-read that field. The mismatch has to stop the stage.
+    """
 
     text = PREPARE_VSCODE.read_text(encoding="utf-8")
-    canonical = "a652a5c16fe2029e46f05d2e7b2a247a7bbe13ff8af4bac2ba45169571f215ad"
-    assert canonical in text, "the canonical VSIX digest must be pinned by the stage"
+    match = re.search(
+        r"if\s*\(\s*\$vsixHash\s+-ne\s+\$expectedCanonical\s*\)\s*\{(?P<body>.*?)\n\}",
+        text,
+        re.DOTALL,
+    )
+    assert match, "the prepare stage must compare the VSIX against the approved digest"
+    body = match.group("body")
+    assert "exit $exitBlocked" in body, (
+        "a mismatched artifact must stop preparation, not merely be recorded"
+    )
+    assert "vsixIsCanonical = $false" not in body, (
+        "the stage must not continue with a recorded-but-unenforced mismatch"
+    )
+
+
+def test_the_launch_stage_rechecks_the_approved_identity_independently() -> None:
+    """The prepared record proves immutability, not approval.
+
+    A record prepared by an older script, or edited by hand, verifies against
+    itself. The launch boundary must therefore re-assert the approved identity
+    rather than trusting the record it just validated.
+    """
+
+    text = (TOOLS / "Start-IsolatedSession.ps1").read_text(encoding="utf-8")
+    assert "approvedCanonical" in text, "the launch stage must name the approved digest"
+    assert "refusing to launch" in text, (
+        "a launch against a non-approved artifact must refuse, not warn"
+    )
     assert re.search(
-        r"if\s*\(\s*\$installedHash\s+-ne\s+\$vsixHash\s*\)", text
-    ), "the copied artifact must be re-hashed and compared to its source"
+        r"\$canonicalNow\s+-ne\s+\$approvedCanonical", text
+    ), "the launch stage must compare the prepared canonical digest to the approved one"
 
 
 def test_syntax_stage_covers_every_campaign_script() -> None:

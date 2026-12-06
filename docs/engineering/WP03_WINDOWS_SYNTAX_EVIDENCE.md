@@ -1299,8 +1299,42 @@ and timestamps produces the same canonical digest as its Linux counterpart,
 while the two raw archives differ. A CRLF payload is still rejected as different
 content, so the canonicalizer conceals nothing it did not fix.
 
-The historical digests are retained as historical evidence. The replacement
-identity is proposed, not accepted, pending independent Windows reproduction.
+**Cross-platform reproduction, and acceptance.** Those Linux measurements were
+first taken at the unpublished predecessor `47f789c`. The correction was then
+published as `44dac93`, rebuilt twice on Linux with byte-identical results, and
+independently rebuilt twice on Windows:
+
+| Measurement | Result |
+| --- | --- |
+| Windows extension tests | 15 passed, 0 failed |
+| LF-pinned inputs verified | 17 |
+| Independent Windows builds | 2 |
+| Canonical archives | byte-identical |
+| Inventories | byte-identical |
+| Reproduction of the Linux reference | exact, both digests |
+| Artifact-dependent backend regressions | 2 passed, 0.50 s |
+| `CandidateClean` / `OriginalCheckoutPreserved` | `true` / `true` |
+
+The accepted identity is canonical
+`0edd3d7dc9f6ef0d2bf33b2f23e20225bcf0a6e1ef07b95ecd4f6a2223d0ff1d`
+with `inventorySha256`
+`6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6`, recorded in
+`docs/engineering/WP03_VSIX_ARTIFACT_IDENTITY.json` with its 30-entry inventory
+in `docs/engineering/WP03_VSIX_REFERENCE_INVENTORY.json`.
+
+**Note on what changed and what did not.** The corrected inventory digest is
+unchanged from the pre-correction *Linux* content inventory — the content never
+differed on Linux. It is **not** unchanged from the historical pin, which was
+`509e5292a8ceb594accfb824fb8ac2869337365edef4396b8d00dc46d867cebc`; those are
+different claims and only the first is true. The
+historical digest is retained as superseded evidence and pins nothing.
+
+**Enforcement.** `Prepare-VSCodeCampaign.ps1` stops when the VSIX or its
+inventory is not the accepted identity, rather than recording the mismatch and
+continuing as it previously did. `Start-IsolatedSession.ps1` re-checks both at the
+launch boundary, because a prepared record proves the artifacts have not changed
+since preparation, not that they were ever approved. A mismatched artifact
+therefore cannot become eligible for native acceptance.
 
 ---
 

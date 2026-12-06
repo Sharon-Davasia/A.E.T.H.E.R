@@ -1,0 +1,73 @@
+{
+  "schema": "aether-vsix-artifact-identity/2",
+  "status": "ACCEPTED",
+  "acceptanceBasis": "Independently reproduced on Windows (two independent builds, byte-identical canonical archives and inventories) and on Linux (two independent builds, likewise), each matching the other exactly. Reviewed and approved.",
+  "approvedFor": "Next acceptance preparation. Not yet exercised by a native campaign.",
+  "artifact": {
+    "name": "aether-private-companion-0.1.0.canonical.vsix",
+    "canonicalSha256": "0edd3d7dc9f6ef0d2bf33b2f23e20225bcf0a6e1ef07b95ecd4f6a2223d0ff1d",
+    "bytes": 218888,
+    "entryCount": 30,
+    "inventorySha256": "6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6"
+  },
+  "reproducedAt": {
+    "linux": {
+      "candidate": "44dac93fb8756c236ffd4cec989fd13f11f36f06",
+      "tree": "2ba383c1f3aa8aa67098cdc44a441cd9d1f163c2",
+      "independentBuilds": 2,
+      "canonicalBytesIdentical": true,
+      "inventoryBytesIdentical": true,
+      "toolchain": {
+        "node": "v22.22.3",
+        "zlib": "1.3.1-e00f703",
+        "v8": "12.4.254.21-node.56",
+        "uv": "1.51.0",
+        "vsce": "4.1.1",
+        "platform": "linux x64"
+      }
+    },
+    "windows": {
+      "candidate": "44dac93fb8756c236ffd4cec989fd13f11f36f06",
+      "evidence": "vsix-cross-platform-final-6afcc718464b41b2a76a9fabc6eec70b",
+      "observedAtUtc": "2026-12-06T09:22:16.690785+00:00",
+      "independentBuilds": 2,
+      "canonicalBytesIdentical": true,
+      "inventoryBytesIdentical": true,
+      "matchedLinuxReference": true,
+      "extensionTests": { "passed": 15, "failed": 0 },
+      "artifactDependentBackendRegressions": { "passed": 2, "seconds": 0.5 }
+    }
+  },
+  "canonicalizationContract": {
+    "implementation": "apps/vscode-extension/scripts/canonicalize-vsix.mjs",
+    "entryOrder": "sorted by path, byte order",
+    "timestamps": "every entry 1980-01-01 00:00:00 (DOS date 0x0021, time 0)",
+    "compression": "stored (method 0) for every entry",
+    "externalAttributes": "0100644 (regular file, rw-r--r--) for every entry",
+    "versionMadeBy": 20,
+    "versionNeeded": 20,
+    "flags": "0 (no data descriptor, no encryption)",
+    "extraFieldAndComment": "empty",
+    "contentPolicy": "entry names and uncompressed bytes preserved exactly; content is never rewritten",
+    "refusals": [
+      "encrypted entries",
+      "ZIP64",
+      "compression methods other than stored/deflate",
+      "duplicate entry paths",
+      "size mismatch between declared and inflated content"
+    ],
+    "verifyMode": "rejects any archive that does not re-canonicalize to itself, so a correct digest of a non-canonical archive cannot pass"
+  },
+  "buildInputs": {
+    "lineEndings": ".gitattributes pins text eol=lf on every extension packaging input; apps/vscode-extension/tsconfig.json sets newLine: lf. Without these, a Windows checkout shipped CRLF in three packaged entries and changed both digests.",
+    "dependencies": "unchanged; all three committed lockfiles verified identical at every candidate in this chain"
+  },
+  "superseded": {
+    "schema": "aether-vsix-artifact-identity/1 (implicit; never had a versioned record in the repository)",
+    "canonicalSha256": "a652a5c16fe2029e46f05d2e7b2a247a7bbe13ff8af4bac2ba45169571f215ad",
+    "inventorySha256": "509e5292a8ceb594accfb824fb8ac2869337365edef4396b8d00dc46d867cebc",
+    "disposition": "Retained as historical evidence. Superseded by this record. Not reproducible with the current toolchain from any candidate, and its original per-entry inventory was never preserved, so it cannot be audited entry by entry. It is preserved rather than deleted, and it was never overwritten to match a newly observed digest."
+  },
+  "referenceInventory": "docs/engineering/WP03_VSIX_REFERENCE_INVENTORY.json",
+  "provenance": "Binary reference artifacts (both canonical archives, the inventory, and a checksum manifest) are preserved outside the repository with SHA256SUMS.txt; this record and the full 30-entry inventory are preserved inside it so the identity can be audited after a sandbox reset."
+}

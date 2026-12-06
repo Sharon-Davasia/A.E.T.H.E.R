@@ -136,6 +136,28 @@ foreach ($key in $artifactMap.Keys) {
 }
 Write-Pass 'every launch artifact matches the prepared identity record'
 
+# The prepared record proves the artifacts have not changed since preparation. It
+# does not prove the artifacts were ever the approved ones: a record prepared by an
+# older script, or edited by hand, would verify against itself. So the approved
+# identity is re-checked here, at the launch boundary, independently of that record.
+$approvedCanonical = '0edd3d7dc9f6ef0d2bf33b2f23e20225bcf0a6e1ef07b95ecd4f6a2223d0ff1d'
+$approvedInventory = '6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6'
+$canonicalNow = $identity.artifacts.'extension/vsix/canonical'
+if ($canonicalNow -ne $approvedCanonical) {
+    Stop-Campaign -Message ("the prepared canonical VSIX is not the approved artifact " +
+        "(approved $approvedCanonical, prepared $canonicalNow); refusing to launch") -Code 21
+}
+$inventoryPath = Join-Path $repo 'apps\vscode-extension\aether-private-companion-0.1.0.inventory.json'
+if (-not (Test-Path -LiteralPath $inventoryPath -PathType Leaf)) {
+    Stop-Campaign -Message "the approved inventory is missing; the artifact identity cannot be audited" -Code 21
+}
+$inventoryNow = (Read-JsonFile $inventoryPath).inventorySha256
+if ($inventoryNow -ne $approvedInventory) {
+    Stop-Campaign -Message ("the inventory is not the approved inventory " +
+        "(approved $approvedInventory, actual $inventoryNow); refusing to launch") -Code 21
+}
+Write-Pass 'the launch artifact is the approved identity, re-checked at the launch boundary'
+
 # The source tree must still be the candidate: a rebuild during the campaign
 # would otherwise invalidate the analysis without changing the artifacts.
 Push-Location $repo

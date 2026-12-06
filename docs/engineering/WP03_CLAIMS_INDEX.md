@@ -26,12 +26,11 @@ Two rules make the index honest rather than decorative:
 | A real content difference (for example CRLF versus LF) survives canonicalization rather than being smoothed over. | `apps/vscode-extension/test/artifact-identity.test.ts` |
 | An ambiguous archive — duplicate entry paths, ZIP64, encryption, unsupported compression — is refused rather than normalized. | `apps/vscode-extension/test/artifact-identity.test.ts` |
 | A rebuilt artifact that differs in any byte is rejected rather than accepted as equivalent, including an archive whose digest is correct but whose form is not canonical. | `apps/vscode-extension/test/artifact-identity.test.ts` |
-| The packaged file inventory is stable and complete: 30 files, `inventorySha256` `6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6`. | Windows and Linux builds agree on this digest after the LF pinning correction |
-| Historical canonical `a652a5c1…` and inventory `509e5292…` are retained as historical evidence, are not reproducible today, and are not relied on by any current claim. | `docs/engineering/WP03_STATUS.md` §2A |
-
-The proposed replacement canonical identity `0edd3d7dc9f6ef0d2bf33b2f23e20225bcf0a6e1ef07b95ecd4f6a2223d0ff1d`
-is **not claimed here**: it becomes a claim only after independent reproduction on
-both platforms and review.
+| The packaged file inventory is stable and complete across platforms: 30 files, `inventorySha256` `6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6`. | `docs/engineering/WP03_VSIX_ARTIFACT_IDENTITY.json`; two independent builds on each of Windows and Linux |
+| The accepted canonical artifact identity is `0edd3d7dc9f6ef0d2bf33b2f23e20225bcf0a6e1ef07b95ecd4f6a2223d0ff1d`, reproduced exactly on both platforms. | `docs/engineering/WP03_VSIX_ARTIFACT_IDENTITY.json`; `backend/tests/test_wp03_windows_acceptance_scripts.py` |
+| The reference inventory is auditable entry by entry without a binary artifact, and its digest reproduces from its own entries. | `docs/engineering/WP03_VSIX_REFERENCE_INVENTORY.json`; `test_the_identity_record_is_accepted_and_self_consistent` |
+| Both the prepare and launch stages pin the accepted identity, and a mismatched artifact blocks preparation and is refused at launch. | `test_the_acceptance_stages_pin_the_approved_identity`, `test_a_mismatched_artifact_blocks_preparation`, `test_the_launch_stage_rechecks_the_approved_identity_independently` |
+| The superseded canonical `a652a5c16fe2029e46f05d2e7b2a247a7bbe13ff8af4bac2ba45169571f215ad` and inventory `509e5292a8ceb594accfb824fb8ac2869337365edef4396b8d00dc46d867cebc` are retained as historical evidence, are not reproducible today, and pin nothing. | `docs/engineering/WP03_VSIX_ARTIFACT_IDENTITY.json` (`superseded`), `test_the_historical_identity_is_retained_as_superseded_evidence` |
 
 The embeddable runtime SHA-256 `4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3` is
 recorded but **not pinned**; see part E.
