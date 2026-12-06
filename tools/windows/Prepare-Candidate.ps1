@@ -321,6 +321,112 @@ foreach ($required in $requiredPaths) {
 Write-Pass 'VSIX inventory is complete and free of sources, tests, maps and tooling'
 
 # --------------------------------------------------------------------------
+# 5b. The artifact must be the ACCEPTED identity, not merely a self-consistent one
+# --------------------------------------------------------------------------
+# Preparation builds the VSIX and then describes it. Describing an artifact and
+# checking it against its own description is circular: a wrong build yields a
+# matching wrong inventory. The identity that was independently reproduced on
+# Windows and Linux is therefore enforced here, against the repository record,
+# before any campaign can be prepared from the result.
+$identityRecordPath = Join-Path $repo 'docs\engineering\WP03_VSIX_ARTIFACT_IDENTITY.json'
+if (-not (Test-Path -LiteralPath $identityRecordPath -PathType Leaf)) {
+    Stop-Campaign -Message 'the accepted artifact identity record is missing; preparation cannot verify what it built' -Code 14
+}
+$identityRecord = Read-JsonFile $identityRecordPath
+if ($identityRecord.status -ne 'ACCEPTED') {
+    Stop-Campaign -Message "the artifact identity record is not accepted (status '$($identityRecord.status)'); refusing to prepare" -Code 14
+}
+$acceptedCanonical = $identityRecord.artifact.canonicalSha256
+$acceptedInventory = $identityRecord.artifact.inventorySha256
+$acceptedEntryCount = [int]$identityRecord.artifact.entryCount
+
+# (a) The archive itself.
+$canonicalActual = Get-Sha256 -Path $canonicalPath
+Write-Observed "canonical VSIX     $canonicalActual"
+if ($canonicalActual -ne $acceptedCanonical) {
+    Write-Fail "the built VSIX is not the accepted artifact"
+    Write-Fail "  accepted $acceptedCanonical"
+    Write-Fail "  built    $canonicalActual"
+    Stop-Campaign -Message 'the packaged VSIX does not match the accepted canonical identity' -Code 14
+}
+Write-Pass 'the packaged VSIX is the accepted artifact'
+
+# (b) The inventory, validated by recomputation rather than by trusting its own
+#     inventorySha256 field. A field can be stale, edited, or copied from another
+#     build; only the entries carry the evidence.
+if ($paths.Count -ne $acceptedEntryCount) {
+    Stop-Campaign -Message ("the inventory describes $($paths.Count) entries; the accepted identity has " +
+        "$acceptedEntryCount") -Code 14
+}
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+$archive = $null
+try { $archive = [System.IO.Compression.ZipFile]::OpenRead($canonicalPath) }
+catch { Stop-Campaign -Message "the canonical VSIX could not be opened: $($_.Exception.Message)" -Code 14 }
+
+try {
+    $archiveNames = @($archive.Entries | ForEach-Object { $_.FullName })
+    foreach ($entry in $inventory.entries) {
+        $archiveEntry = $archive.Entries | Where-Object { $_.FullName -eq $entry.path } | Select-Object -First 1
+        if ($null -eq $archiveEntry) {
+            Stop-Campaign -Message "the inventory names an entry the archive does not contain: $($entry.path)" -Code 14
+        }
+        if ([long]$archiveEntry.Length -ne [long]$entry.bytes) {
+            Stop-Campaign -Message ("entry size mismatch for $($entry.path): inventory says $($entry.bytes), " +
+                "archive says $($archiveEntry.Length)") -Code 14
+        }
+        $stream = $archiveEntry.Open()
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { $computed = -join ($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }) }
+        finally { $sha.Dispose(); $stream.Dispose() }
+        if ($computed -ne $entry.sha256) {
+            Stop-Campaign -Message ("entry content mismatch for $($entry.path): inventory says $($entry.sha256), " +
+                "archive has $computed") -Code 14
+        }
+    }
+    # Nothing may be in the archive that the inventory does not describe: an extra
+    # entry is exactly how a file ships without anyone having reviewed it.
+    foreach ($name in $archiveNames) {
+        if ($paths -notcontains $name) {
+            Stop-Campaign -Message "the archive contains an entry the inventory does not describe: $name" -Code 14
+        }
+    }
+}
+finally { $archive.Dispose() }
+
+Write-Pass "every inventory entry matches the archive it describes ($($paths.Count) entries)"
+
+# Recompute the inventory digest from its entries, in the canonicalizer's exact
+# form: sha256 over the compact JSON of the sorted entry list. Then compare that
+# to both the inventory's own field and the accepted value.
+$sortedEntries = @($inventory.entries | Sort-Object -Property path)
+$recomputedInventory = $null
+try {
+    # ConvertTo-Json -Compress emits the same separators as JSON.stringify.
+    $compactJson = ConvertTo-Json -InputObject @($sortedEntries) -Depth 6 -Compress
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($compactJson)
+    $sha2 = [System.Security.Cryptography.SHA256]::Create()
+    try { $recomputedInventory = -join ($sha2.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) }
+    finally { $sha2.Dispose() }
+}
+catch {
+    Stop-Campaign -Message "could not recompute the inventory digest: $($_.Exception.Message)" -Code 14
+}
+Write-Observed "inventory recorded  $($inventory.inventorySha256)"
+Write-Observed "inventory recomputed $recomputedInventory"
+if ($recomputedInventory -ne $inventory.inventorySha256) {
+    Stop-Campaign -Message ("the inventory's recorded digest is not the digest of its own entries " +
+        "(recorded $($inventory.inventorySha256), recomputed $recomputedInventory)") -Code 14
+}
+if ($recomputedInventory -ne $acceptedInventory) {
+    Write-Fail "the inventory is not the accepted inventory"
+    Write-Fail "  accepted $acceptedInventory"
+    Write-Fail "  built    $recomputedInventory"
+    Stop-Campaign -Message 'the packaged content inventory does not match the accepted identity' -Code 14
+}
+Write-Pass 'the inventory digest reproduces from its entries and matches the accepted identity'
+
+# --------------------------------------------------------------------------
 # 6. Artifact identity record
 # --------------------------------------------------------------------------
 Write-Banner '6. Artifact identity record'

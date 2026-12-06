@@ -317,11 +317,20 @@ The capability set is unchanged from CP16 and deliberately retains
 
 | Claim | Evidence |
 | --- | --- |
-| The acceptance scripts are structurally sound and statically guarded. | `tests/test_wp03_windows_acceptance_scripts.py` (26 tests) |
+| The acceptance scripts are structurally sound and statically guarded. | `tests/test_wp03_windows_acceptance_scripts.py` |
 | The harness is prepared and **not executed**. | `docs/engineering/WP03_WINDOWS_ACCEPTANCE_RUNBOOK.md` §"Not executed" |
+| The campaign never requires the channel listener before the owner pairing that creates it, so a correct system can pass. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_launch_stage_does_not_require_a_listener_before_pairing` |
+| Startup readiness is process and storage only; database creation is never treated as authenticated readiness. | `tests/test_wp03_windows_acceptance_scripts.py::test_startup_readiness_is_not_the_same_as_channel_readiness` |
+| The launch stage holds no pairing key and cannot pair on the owner's behalf. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_launch_stage_never_pairs_on_the_owner_behalf` |
+| Preparation can stop before any launch, and records which action the owner took. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_campaign_stops_at_a_real_owner_decision` |
+| Preparation enforces the approved identity: canonical digest, recomputed entry digests, undeclared-entry refusal, recomputed inventory digest. | `tests/test_wp03_windows_acceptance_scripts.py::test_preparation_enforces_the_accepted_identity` |
+| The metadata-only campaign is described as Electron, not native extension integration, and the executable pin is distinguished from the runtime trust pin. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_campaigns_are_described_distinctly` |
 
 The harness claims are the weakest kind of claim in this document: they say the
-scripts are *reviewable*, not that they *work*.
+scripts are *reviewable*, not that they *work*. In particular, no row above
+asserts that a listener appears when the owner pairs, that a WebSocket upgrade
+succeeds on Windows, or that an extension host completed a handshake — those are
+runtime facts that only an executed campaign can establish, and none is claimed.
 
 ---
 

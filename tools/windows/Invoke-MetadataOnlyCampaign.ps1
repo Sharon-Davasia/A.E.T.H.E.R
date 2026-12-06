@@ -52,7 +52,9 @@ param(
     [Parameter(Mandatory = $true)][string]$Label,
     [Parameter(Mandatory = $true)][switch]$AcknowledgeNotAuthorized,
     [int]$ObservationSeconds = 20,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$PrepareOnly,
+    [switch]$AwaitPairing
 )
 
 . "$PSScriptRoot\Wp03AcceptanceCommon.ps1"
@@ -95,25 +97,86 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # --------------------------------------------------------------------------
-# Human checkpoint: the owner must read the identities before launch
+# Human checkpoint: a real stop, not a printed pause
 # --------------------------------------------------------------------------
+# This block used to print the identities and fall straight through into the
+# launch. A checkpoint that cannot refuse is not a checkpoint: an operator who
+# was not watching saw the same run as one who was, and the "review" left no
+# trace. The decision is now explicit and recorded, and -PrepareOnly ends the
+# invocation so preparation and launch are genuinely separate acts.
 Write-Banner 'Checkpoint: review the prepared artifacts'
 $identityPath = Join-Path (Join-Path $root 'evidence') 'artifacts.json'
 $identity = Read-JsonFile $identityPath
+
+# Re-assert the accepted identity here too: this driver is the entry point an
+# operator actually runs, and it must not depend on a downstream stage to be the
+# only thing standing between a wrong artifact and a launch.
+$repoRoot = Get-RepoRoot -ScriptRoot $PSScriptRoot
+$acceptedRecord = Read-JsonFile (Join-Path $repoRoot 'docs\engineering\WP03_VSIX_ARTIFACT_IDENTITY.json')
+$preparedCanonical = $identity.artifacts.'extension/vsix/canonical'
+$acceptedCanonical = $acceptedRecord.artifact.canonicalSha256
+if ($preparedCanonical -ne $acceptedCanonical) {
+    Write-Fail 'the prepared artifact is not the accepted artifact'
+    Write-Fail "  accepted $acceptedCanonical"
+    Write-Fail "  prepared $preparedCanonical"
+    # 36 is the shared "blocked" code the preparation stage already returns.
+    exit 36
+}
+
 Write-Host "  candidate commit  $($identity.candidateCommit)" -ForegroundColor White
 foreach ($key in $identity.artifacts.PSObject.Properties.Name) {
     Write-Host ("  {0,-34} {1}" -f $key, $identity.artifacts.$key) -ForegroundColor Gray
 }
 Write-Host ''
 Write-Host '  Verify these against the artifacts you independently reviewed.' -ForegroundColor Yellow
-Write-Host "  The canonical VSIX digest is $($identity.artifacts.'extension/vsix/canonical')" -ForegroundColor Yellow
+Write-Host "  The canonical VSIX digest is $preparedCanonical" -ForegroundColor Yellow
 Write-Host ''
+
+$decision = [ordered]@{
+    schema        = 'wp03-owner-decision/1'
+    candidate     = $identity.candidateCommit
+    at            = (Get-Date).ToUniversalTime().ToString('o')
+    canonicalVsix = $preparedCanonical
+    acceptedMatch = $true
+    action        = if ($PrepareOnly) { 'preparation-only' } else { 'prepared-and-launched' }
+}
+$decisionPath = Join-Path (Join-Path $root 'evidence') 'owner-decision.json'
+$decision | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $decisionPath -Encoding UTF8
+
+if ($PrepareOnly) {
+    Write-Host '  -PrepareOnly: preparation is complete and this invocation stops here.' -ForegroundColor Yellow
+    Write-Host '  Nothing has been launched. To launch, run Start-IsolatedSession.ps1' -ForegroundColor Yellow
+    Write-Host '  against this campaign root after reviewing the digests above.' -ForegroundColor Yellow
+    Write-Host ''
+    Write-Pass "owner decision recorded at $decisionPath"
+    Write-Banner 'Preparation complete - nothing was launched'
+    exit 0
+}
+
+Write-Host '  Proceeding to launch in 10 seconds. Ctrl+C now to stop.' -ForegroundColor Yellow
+Write-Host '  This window is the review: the digests above are the artifacts that will launch.' -ForegroundColor Gray
+Write-Host ''
+for ($remaining = 10; $remaining -gt 0; $remaining--) {
+    Write-Host ("
+  launching in {0,2}s " -f $remaining) -NoNewline -ForegroundColor Yellow
+    Start-Sleep -Seconds 1
+}
+Write-Host ''
+Write-Pass "owner decision recorded at $decisionPath"
+
+# The launch still stops at the pairing checkpoint unless -AwaitPairing is given,
+# because the channel listener does not exist until the owner pairs in the UI.
 
 # --------------------------------------------------------------------------
 # Stage 6-11: isolated launch
 # --------------------------------------------------------------------------
-& "$PSScriptRoot\Start-IsolatedSession.ps1" -CampaignRoot $root -CandidateCommit $CandidateCommit `
-    -AcknowledgeNotAuthorized
+$launchArguments = @{
+    CampaignRoot            = $root
+    CandidateCommit         = $CandidateCommit
+    AcknowledgeNotAuthorized = $true
+}
+if ($AwaitPairing) { $launchArguments['AwaitPairing'] = $true }
+& "$PSScriptRoot\Start-IsolatedSession.ps1" @launchArguments
 $stageExitCodes['launch'] = $LASTEXITCODE
 if ($LASTEXITCODE -ne 0) {
     Write-Fail "launch failed (exit $LASTEXITCODE)"

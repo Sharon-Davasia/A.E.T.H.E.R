@@ -3,6 +3,63 @@
 **Status: PREPARED / NOT AUTHORIZED / NOT RUN.**
 
 The scripts in `tools/windows/` implement the metadata-only acceptance campaign.
+
+## 0.1 What each campaign does and does not establish
+
+Three different things are easy to conflate. They are not interchangeable.
+
+| Campaign | Driver | Establishes | Does **not** establish |
+| --- | --- | --- | --- |
+| Metadata-only Electron launch | `Invoke-MetadataOnlyCampaign.ps1` | Isolation, startup, storage redirection, ownership, cleanup | Any VS Code extension-host integration. It launches Electron only. |
+| Authenticated extension exchange | Owner, manually, in a running isolated session | That a paired VS Code companion can exchange evidence over the authenticated channel | Native Phase 3 acceptance, or any mutation authority |
+| Native Phase 3 acceptance | `WP03_RUNNER_ISOLATION.md` runner | Native observation and control | Requires the native runner, which is **UNAVAILABLE** |
+
+**Native runner state: UNAVAILABLE.** No native Phase 3 acceptance can be run
+from this checkout, and nothing in the metadata-only campaign substitutes for it.
+**Trusted runtime pin: UNSET.** Stage capability, but do not claim provenance.
+
+**The metadata-only driver launches Electron, not VS Code.** It stages the VSIX and
+records its identity, and it never installs or starts an extension host. Reading a
+green metadata-only campaign as "native extension integration passed" would be
+wrong: no extension-host session has been exercised.
+
+**`RecordedVSCodeSha256` is a VS Code executable identity parameter, not an
+AppContainer runtime trust pin.** Supplying it pins which `Code.exe` the campaign
+may copy into the isolated layout. It says nothing about which runtime the
+extension executes under, and it is not the trusted-runtime provenance gate. That
+gate remains **unset**; `appcontainer-capability-probe.ps1` can probe capability,
+but probing is not a pin.
+
+### 0.1.1 Checkpoints in a metadata-only campaign
+
+The launch stage no longer requires a channel listener up front, because the
+listener does not exist until the owner pairs. Production starts `CodingTransport`
+lazily inside `create_pairing_code()`
+(`backend/aether/channel/service.py`), reached from the desktop's
+`desktop:vscode-pairing` IPC handler and the renderer's **Pair private VS Code
+companion** button. A campaign that demanded port 47652 before that click was
+asking to observe the consequence of a step it had not yet reached.
+
+| # | Checkpoint | Who | Evidence | Exit |
+| --- | --- | --- | --- | --- |
+| 1 | Isolated Electron and backend startup | script | process alive, database inside campaign root, no foreign listener | 22/23/24 |
+| 2 | Owner-authorized evidence-only pairing | **owner, in the UI** | `launch` evidence `awaiting-pairing`; `owner-decision.json` | 0 |
+| 3 | Listener ownership and sustained WebSocket readiness | script, `-AwaitPairing` | `channel-sustained` with sample counts | 24 |
+| 4 | Authenticated isolated VS Code metadata exchange | **owner, manually** | extension-side records | - |
+| 5 | Disconnect, invalidation, shutdown, verified cleanup | `Stop-IsolatedSession.ps1` | cleanup verification | 25+ |
+
+Without `-AwaitPairing` the campaign stops at checkpoint 2, leaves the session
+running and prints the exact owner instruction. Nothing automatic pairs, no
+context authorization is granted, and no additional mutation authority exists.
+`-AwaitPairing` does not pair on the owner's behalf; it resumes verification
+assuming the owner has acted.
+
+**Database creation is not authenticated readiness.** The isolated database is
+written by the first migration, which happens whether or not any channel exists.
+Checkpoint 3 therefore requires the listener to be owned by the campaign process
+tree *and* to answer a WebSocket upgrade, sustained across samples. Even that is
+transport readiness, not authentication: that needs a pairing key the script does
+not hold, and is proven by the application's own handshake.
 They are executable procedure, not a checklist. No stage has been executed on
 Windows by the project; the repository does not authorize a run. A green local
 run is the owner's own evidence and authorizes nothing on its own.

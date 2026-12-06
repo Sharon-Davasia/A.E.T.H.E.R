@@ -1069,3 +1069,56 @@ rights, change BIOS/boot/VBS/Memory Integrity, or run an unauthorized campaign.
 No merge, ordinary production mutation, unisolated project execution,
 AppContainer activation, Phase 3 native effect, automatic cloud/RSI fallback, or
 Windows campaign is claimed or authorized by this status.
+
+---
+
+## 7. Campaign orchestration corrected (artifact identity approved)
+
+The accepted artifact identity was approved and is authoritative: canonical
+`0edd3d7d…`, inventory `6c291e1a…`, 218,888 B over 30 entries. Superseded digests
+remain in the record as history, not as alternatives. Canonicalization itself is
+closed; this section concerns only the campaign that would exercise it.
+
+Five defects were found by reading the campaign as an operator would run it.
+
+**The campaign asked for a consequence of a step it had not reached.** Production
+creates the channel listener lazily inside `create_pairing_code()`, which runs
+only when the owner clicks the pairing button. The launch stage required a
+sustained WebSocket on 47652 as a startup condition, so it could not pass on a
+correct system: the listener it demanded could not exist until an interaction the
+campaign had not requested. The procedure was wrong, not production. The gate is
+now five separate checkpoints — isolated startup, owner pairing, listener
+ownership with sustained WebSocket readiness, authenticated exchange, shutdown
+with verified cleanup — and the startup checkpoint deliberately requires only
+process and storage. **Database creation is never treated as authenticated
+readiness**, and a WebSocket upgrade is transport evidence, not authentication.
+
+**The checkpoint was not a boundary.** The driver printed artifact identities and
+continued into the launch, so an operator who did not read the output got the same
+result as one who did. `-PrepareOnly` now prepares, verifies and stops with exit 0
+before anything launches, and writes `owner-decision.json` recording which action
+was taken. Pairing cannot be automated: the launch stage holds no pairing key, and
+there is no code path by which it could pair on the owner's behalf.
+
+**Enforcement was circular.** `Prepare-Candidate.ps1` described an artifact and
+then checked it against its own description. It now reads the approved record,
+requires the canonical digest to match exactly, opens every inventory entry from
+the archive and recomputes its size and hash, refuses an archive entry the
+inventory does not describe, and recomputes the inventory digest from its own
+entries so a stale `inventorySha256` field cannot pass. A mismatch stops the
+campaign rather than being repaired.
+
+**Two different campaigns shared one description.** The metadata-only driver
+launches Electron. It does not start VS Code and cannot exercise an extension
+host. `RecordedVSCodeSha256` pins a `Code.exe` file; it is not an AppContainer
+runtime trust pin, and the trust pin remains unset. `WP03_NATIVE_METADATA_ONLY_PROCEDURE.md`
+states this per step, and instructs the owner to record that native extension
+integration was **not** exercised if the manual checkpoint is skipped.
+
+**What this does not change.** The native runner is still `UNAVAILABLE`, the
+trusted runtime pin still `UNSET`, `AETHER_RUN_MODEL_INTEGRATION` still unset, and
+the pinned bug corpus still not exercised. A green metadata-only campaign is one
+gate, not Phase 4 acceptance. `pwsh` is absent here, so the four scripts were
+validated structurally only — brace, parenthesis and here-string balance, plus an
+undefined-variable scan. Windows PowerShell 5.1 syntax validation and preparation
+are the owner's, before any launch is authorized.

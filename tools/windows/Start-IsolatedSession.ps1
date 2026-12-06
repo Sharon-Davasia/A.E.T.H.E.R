@@ -25,14 +25,35 @@
 .PARAMETER CandidateCommit
     The exact reviewed commit; must match the prepared identity record.
 
-.PARAMETER AcknowledgeNotAuthorized
-    Required switch. The campaign is NOT AUTHORIZED by the repository; this
-    switch records that a human owner explicitly decided to run this
-    prepared procedure on their own machine. It changes nothing technical.
+  .PARAMETER AcknowledgeNotAuthorized
+      Required switch. The campaign is NOT AUTHORIZED by the repository; this
+      switch records that a human owner explicitly decided to run this
+      prepared procedure on their own machine. It changes nothing technical.
 
-.EXAMPLE
-    .\Start-IsolatedSession.ps1 -CampaignRoot D:\...\AETHER-Phase2-Fixture-cp13-... `
-        -CandidateCommit <sha> -AcknowledgeNotAuthorized
+  .PARAMETER AwaitPairing
+      Adds the post-pairing checkpoint. Without it the script verifies isolated
+      startup and STOPS with exit 0, leaving the session running so the owner can
+      pair from the isolated desktop window. With it the script additionally
+      requires, sustained for PairingTimeoutSeconds, a listener on the channel
+      port owned by this campaign's process tree AND a WebSocket upgrade.
+
+      The listener is created lazily by production code inside
+      create_pairing_code(), which runs only when the owner clicks the pairing
+      button. It cannot exist at startup. This script never pairs on the owner's
+      behalf: it holds no pairing key and requests no code.
+
+  .EXAMPLE
+      .\Start-IsolatedSession.ps1 -CampaignRoot D:\...\AETHER-Phase2-Fixture-cp13-... `
+          -CandidateCommit <sha> -AcknowledgeNotAuthorized
+
+      Checkpoint 1. Verifies startup and stops at the owner pairing boundary.
+
+  .EXAMPLE
+      .\Start-IsolatedSession.ps1 -CampaignRoot D:\... -CandidateCommit <sha> `
+          -AcknowledgeNotAuthorized -AwaitPairing
+
+      Run AFTER the owner has paired in the isolated window. Adds listener
+      ownership and sustained WebSocket readiness.
 
 .NOTES
     The script leaves the process running for the observation stage and
@@ -46,12 +67,22 @@
       21  artifact identity does not match the prepared record
       22  Electron did not start within the deadline
       23  an isolation property could not be verified
+      24  the startup window did not hold (process, storage or port)
+      25  -AwaitPairing was supplied and the channel window did not hold
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$CampaignRoot,
     [Parameter(Mandatory = $true)][string]$CandidateCommit,
-    [Parameter(Mandatory = $true)][switch]$AcknowledgeNotAuthorized
+    [Parameter(Mandatory = $true)][switch]$AcknowledgeNotAuthorized,
+    # Resume listener verification rather than stopping at the pairing checkpoint.
+    # Production creates the channel listener lazily when the owner clicks "Pair
+    # private VS Code companion", so it cannot exist before that action. Without
+    # this switch the script verifies isolated startup, reports the exact owner
+    # action and exits, leaving the session running. It never pairs on the owner's
+    # behalf: no pairing code is requested and no context is authorized.
+    [switch]$AwaitPairing,
+    [int]$PairingTimeoutSeconds = 120
 )
 
 . "$PSScriptRoot\Wp03AcceptanceCommon.ps1"
@@ -637,6 +668,106 @@ Write-Pass 'the isolated database is canonically inside the campaign root'
 # The condition reports its reason through the shared $state hashtable. Writing
 # to a parameter would be lost: PowerShell binds by value, so the caller would
 # only ever see the generic "failed at sample N".
+# --------------------------------------------------------------------------
+# The campaign previously required a bound channel listener here, and could
+# therefore never pass. The listener does not exist until the owner presses
+# "Pair private VS Code companion" in the running desktop: service.py creates the
+# CodingTransport lazily inside create_pairing_code(). Demanding it before any
+# interaction asked the campaign to observe the consequence of the step it had
+# not yet reached.
+#
+# Readiness is therefore split into what is actually true at this point:
+#
+#   A. Process and storage     -- observable now, and required now.
+#   B. Pairing                  -- an owner action, not an automated one.
+#   C. Listener and WebSocket   -- only meaningful after B.
+#
+# In STRICT mode (default) the campaign stops here with status 'awaiting-pairing'
+# and reports the exact owner instruction. Everything already verified stays
+# verified; nothing is claimed that has not happened.
+# --------------------------------------------------------------------------
+
+# --- A. Startup readiness: process alive, storage created, no listener ---------
+$startup = Test-Sustained -DurationSeconds 5 -PollMilliseconds 1000 -Label 'isolated startup readiness' -Condition {
+    param($state)
+    $live = Get-Process -Id $process.Id -ErrorAction SilentlyContinue
+    if ($null -eq $live -or $live.HasExited) {
+        $state.Detail = 'the Electron process exited during the startup window'
+        return $false
+    }
+    if (-not (Test-Path -LiteralPath $fixtureDb -PathType Leaf)) {
+        $state.Detail = 'the isolated database disappeared during the startup window'
+        return $false
+    }
+    return $true
+}
+if (-not $startup.Held) {
+    Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'startup-not-sustained' -Data @{
+        electronPid  = $process.Id
+        samples      = $startup.Samples
+        failures     = $startup.Failures
+        firstFailure = $startup.FirstFailure
+        elapsedSec   = $startup.ElapsedSeconds
+    }
+    Stop-Campaign -Message ("isolated startup did not hold for $($startup.Samples) samples " +
+        "($($startup.Failures) failed; first: $($startup.FirstFailure))") -Code 24
+}
+Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'startup-sustained' -Data @{
+    samples    = $startup.Samples
+    failures   = $startup.Failures
+    elapsedSec = $startup.ElapsedSeconds
+}
+Write-Pass "isolated startup held for $($startup.ElapsedSeconds) s across $($startup.Samples) samples"
+
+# Absence of a listener is the expected state before pairing, and it is recorded
+# as an observation rather than merely assumed. If something IS listening before
+# the owner has paired, that is either a stale process or a transport started by
+# something other than the operator's action -- both worth stopping for.
+$prePairingListeners = @(Get-ListeningPortOwners -Port $script:ChannelPort)
+if ($prePairingListeners.Count -gt 0) {
+    $treePre = @($process.Id) + @(Get-ProcessTree -RootId $process.Id)
+    $foreignPre = @($prePairingListeners | Where-Object { $treePre -notcontains [int]$_ })
+    if ($foreignPre.Count -gt 0) {
+        Stop-Campaign -Message ("port $($script:ChannelPort) is owned by a process outside the campaign " +
+            "before pairing: $($foreignPre -join ', ')") -Code 24
+    }
+    Write-Observed "channel listener already present before pairing: $($prePairingListeners -join ', ')"
+    Write-Pass 'a listener exists and is owned by the campaign tree'
+}
+else {
+    Write-Observed "no listener on $($script:ChannelPort) -- expected before the owner pairs"
+}
+
+if (-not $AwaitPairing) {
+    Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'awaiting-pairing' -Data @{
+        electronPid     = $process.Id
+        channelPort     = $script:ChannelPort
+        listenerPresent = ($prePairingListeners.Count -gt 0)
+        ownerAction     = 'click "Pair private VS Code companion" in the running desktop window'
+        nextStage       = 'Start-IsolatedSession.ps1 -AwaitPairing -PairingTimeoutSeconds <n>'
+    }
+    Write-Banner 'Checkpoint 2 reached: owner-authorized pairing'
+    Write-Host ''
+    Write-Host '  Isolated startup is verified. The channel listener does not exist yet,' -ForegroundColor White
+    Write-Host '  because production starts it lazily when the owner pairs:' -ForegroundColor White
+    Write-Host ''
+    Write-Host '    backend/aether/channel/service.py  create_pairing_code()' -ForegroundColor Gray
+    Write-Host ''
+    Write-Host '  OWNER ACTION REQUIRED (this stage does not do it for you):' -ForegroundColor Yellow
+    Write-Host '    1. Bring the isolated desktop window to the foreground.' -ForegroundColor Yellow
+    Write-Host '    2. Click "Pair private VS Code companion".' -ForegroundColor Yellow
+    Write-Host '    3. Record the one-time code shown, then press Cancel or Copy.' -ForegroundColor Yellow
+    Write-Host ''
+    Write-Host '  Then resume listener verification with:' -ForegroundColor Yellow
+    Write-Host "    Start-IsolatedSession.ps1 -CampaignRoot $($layout.Root) -CandidateCommit $($CandidateCommit.Substring(0,12)) -AwaitPairing" -ForegroundColor White
+    Write-Host ''
+    Write-Host '  The session is left running so the owner can act. Stop it with' -ForegroundColor Gray
+    Write-Host '  Stop-IsolatedSession.ps1 -CampaignRoot <same root>.' -ForegroundColor Gray
+    exit 0
+}
+
+# --- C. Listener and sustained WebSocket readiness, after the owner paired -----
+Write-Banner 'Checkpoint 3: listener ownership and sustained WebSocket readiness'
 $sustained = Test-Sustained -DurationSeconds 15 -PollMilliseconds 1000 -Label 'sustained channel readiness' -Condition {
     param($state)
     $live = Get-Process -Id $process.Id -ErrorAction SilentlyContinue
@@ -650,7 +781,7 @@ $sustained = Test-Sustained -DurationSeconds 15 -PollMilliseconds 1000 -Label 's
     }
     $owner = @(Get-ListeningPortOwners -Port $script:ChannelPort)
     if ($owner.Count -eq 0) {
-        $state.Detail = "no listener on channel port $($script:ChannelPort)"
+        $state.Detail = "no listener on channel port $($script:ChannelPort) -- has the owner paired yet?"
         return $false
     }
     $treeNow = @($process.Id) + @(Get-ProcessTree -RootId $process.Id)
@@ -659,15 +790,10 @@ $sustained = Test-Sustained -DurationSeconds 15 -PollMilliseconds 1000 -Label 's
         $state.Detail = "channel port owned by a process outside the campaign: $($foreignNow -join ', ')"
         return $false
     }
-    # The listener must SPEAK the protocol, not merely be bound. A completed
-    # WebSocket upgrade proves the channel server is answering.
-    #
-    # This is not authenticated readiness: that needs a pairing key this script
-    # does not hold, and it is proven instead by the application's own
-    # handshake - the desktop does not report ready without one - and by
-    # apps/desktop/tests/launch-spec.metadata-only.test.ts, which spawns the
-    # real backend from the real resolver spec. Claiming authentication here
-    # would be claiming something this script cannot see.
+    # A completed WebSocket upgrade proves the server answers; it does not prove
+    # authentication. This is not authenticated readiness: that needs a pairing key
+    # this script does not hold, and is proven by the application's own handshake.
+    # Claiming it here would be claiming something this script cannot see.
     $channel = Test-ChannelEndpoint -Port $script:ChannelPort -TimeoutMilliseconds 2000
     if (-not $channel.Ok) {
         $state.Detail = "channel endpoint did not answer: $($channel.Detail)"
@@ -676,17 +802,17 @@ $sustained = Test-Sustained -DurationSeconds 15 -PollMilliseconds 1000 -Label 's
     return $true
 }
 if (-not $sustained.Held) {
-    Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'startup-not-sustained' -Data @{
+    Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'channel-not-sustained' -Data @{
         electronPid  = $process.Id
         samples      = $sustained.Samples
         failures     = $sustained.Failures
         firstFailure = $sustained.FirstFailure
         elapsedSec   = $sustained.ElapsedSeconds
     }
-    Stop-Campaign -Message ("readiness did not hold for $($sustained.Samples) samples " +
+    Stop-Campaign -Message ("channel readiness did not hold for $($sustained.Samples) samples " +
         "($($sustained.Failures) failed; first: $($sustained.FirstFailure))") -Code 24
 }
-Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'sustained' -Data @{
+Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'channel-sustained' -Data @{
     samples    = $sustained.Samples
     failures   = $sustained.Failures
     elapsedSec = $sustained.ElapsedSeconds

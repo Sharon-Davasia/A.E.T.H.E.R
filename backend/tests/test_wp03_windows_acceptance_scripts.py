@@ -897,6 +897,156 @@ def test_the_launch_stage_rechecks_the_approved_identity_independently() -> None
     ), "the launch stage must compare the prepared canonical digest to the approved one"
 
 
+def test_the_launch_stage_does_not_require_a_listener_before_pairing() -> None:
+    """The campaign must not demand the consequence of a step it has not reached.
+
+    Production starts `CodingTransport` lazily inside `create_pairing_code()`, which
+    is reached only when the owner clicks "Pair private VS Code companion". A
+    readiness gate that requires a listener on 47652 before any interaction can
+    never pass, and it previously made every campaign fail at that point.
+    """
+
+    text = (TOOLS / "Start-IsolatedSession.ps1").read_text(encoding="utf-8")
+
+    assert "$AwaitPairing" in text, "the pairing checkpoint must be an explicit stage"
+    assert "awaiting-pairing" in text, "the stopped state must be named in evidence"
+
+    # In the non-AwaitPairing path the script must exit successfully with the
+    # session left running, rather than stopping the campaign.
+    stop_index = text.index("if (-not $AwaitPairing)")
+    exit_index = text.index("exit 0", stop_index)
+    resume_index = text.index("# --- C. Listener and sustained WebSocket readiness", stop_index)
+    assert stop_index < exit_index < resume_index, (
+        "the script must return before reaching the listener requirement"
+    )
+
+    # The listener requirement must sit after that boundary, not before it.
+    listener_index = text.index("no listener on channel port", stop_index)
+    assert listener_index > resume_index, (
+        "the listener requirement must belong to the post-pairing checkpoint"
+    )
+
+
+def test_startup_readiness_is_not_the_same_as_channel_readiness() -> None:
+    """Database creation must never be treated as authenticated readiness.
+
+    The startup window checks process and storage only. The listener and WebSocket
+    upgrade checks belong to the later sustained window, and the two must not be
+    collapsed: collapsing them is what made the gate unsatisfiable.
+    """
+
+    text = (TOOLS / "Start-IsolatedSession.ps1").read_text(encoding="utf-8")
+
+    startup = text[text.index("$startup = Test-Sustained") : text.index("if (-not $startup.Held)")]
+    assert "Get-ListeningPortOwners" not in startup, (
+        "startup readiness must not require a listener"
+    )
+    assert "Test-ChannelEndpoint" not in startup, (
+        "startup readiness must not require a channel endpoint"
+    )
+    assert "-LiteralPath $fixtureDb" in startup, "startup readiness must check storage"
+
+    sustained = text[text.index("$sustained = Test-Sustained") : text.index("if (-not $sustained.Held)")]
+    assert "Get-ListeningPortOwners" in sustained
+    assert "Test-ChannelEndpoint" in sustained
+
+
+def test_the_launch_stage_never_pairs_on_the_owner_behalf() -> None:
+    """Automating pairing would fabricate the authorization the campaign observes."""
+
+    import re as _re
+
+    text = (TOOLS / "Start-IsolatedSession.ps1").read_text(encoding="utf-8")
+    # Comments legitimately name create_pairing_code to explain why the listener
+    # cannot exist yet, so this judges code lines only: a comment cannot pair.
+    # The comment-based help block is documentation and is removed whole.
+    text = _re.sub(r"<#.*?#>", "", text, flags=_re.S)
+    code_lines = [
+        line for line in text.splitlines()
+        if not line.lstrip().startswith("#") and not line.lstrip().startswith("*")
+    ]
+    code = "\n".join(line.split("#", 1)[0] for line in code_lines)
+    # A quoted string is a message, not an action: this script legitimately prints
+    # the production function name to tell the owner what will create the listener.
+    code = _re.sub(r"'[^'\n]*'", "''", code)
+    code = _re.sub(r'"[^"\n]*"', '""', code)
+    for forbidden in (
+        "create_pairing_code",
+        "codingCreatePairing",
+        "desktop:vscode-pairing",
+    ):
+        assert forbidden not in code, (
+            f"the launch stage must not perform pairing itself (found {forbidden!r} in code)"
+        )
+    assert "PairingCode" not in code.replace("$PairingTimeoutSeconds", ""), (
+        "the launch stage must not request or handle a pairing code"
+    )
+    assert "no pairing code is requested" in text, (
+        "the script must state that it does not pair on the owner's behalf"
+    )
+
+
+def test_the_campaign_stops_at_a_real_owner_decision() -> None:
+    """A checkpoint that cannot refuse is not a checkpoint.
+
+    The driver previously printed the artifact identities and continued into the
+    launch, so an operator who was not watching saw the same run as one who was.
+    """
+
+    text = (TOOLS / "Invoke-MetadataOnlyCampaign.ps1").read_text(encoding="utf-8")
+
+    assert "$PrepareOnly" in text, "preparation must be separable from launch"
+    stop_index = text.index("if ($PrepareOnly)")
+    launch_index = text.index("Start-IsolatedSession.ps1", stop_index)
+    assert stop_index < launch_index, (
+        "the preparation-only return must precede any launch"
+    )
+    assert "owner-decision.json" in text, "the owner decision must be recorded"
+    assert text.count("exit 0", stop_index) >= 1
+
+    # And the driver must re-assert the accepted identity itself rather than
+    # relying on a downstream stage to be the only guard.
+    assert "WP03_VSIX_ARTIFACT_IDENTITY.json" in text
+    assert "acceptedCanonical" in text
+
+
+def test_preparation_enforces_the_accepted_identity() -> None:
+    """Describing an artifact and checking it against its own description is circular."""
+
+    text = (TOOLS / "Prepare-Candidate.ps1").read_text(encoding="utf-8")
+
+    assert "WP03_VSIX_ARTIFACT_IDENTITY.json" in text, (
+        "preparation must read the accepted identity record"
+    )
+    assert "acceptedCanonical" in text
+    assert "acceptedInventory" in text
+    assert "entry content mismatch" in text, (
+        "inventory entries must be recomputed from the archive, not trusted"
+    )
+    assert "the archive contains an entry the inventory does not describe" in text, (
+        "an undescribed archive entry must fail"
+    )
+    assert "recomput" in text, "the inventory digest must be recomputed from its entries"
+
+
+def test_the_campaigns_are_described_distinctly() -> None:
+    """The metadata-only driver launches Electron; it does not start VS Code."""
+
+    text = RUNBOOK.read_text(encoding="utf-8")
+
+    flat = " ".join(text.split())
+    assert "launches Electron, not VS Code" in flat, (
+        "the runbook must not imply native extension integration"
+    )
+    assert "RecordedVSCodeSha256" in flat, (
+        "the executable identity parameter must be named where it is distinguished"
+    )
+    assert "not an AppContainer runtime trust pin" in flat, (
+        "the executable identity must be distinguished from the runtime trust pin"
+    )
+    assert "UNAVAILABLE" in flat, "the native runner state must be stated"
+
+
 def test_syntax_stage_covers_every_campaign_script() -> None:
     """A script the syntax stage skips is a script that has never been parsed.
 
