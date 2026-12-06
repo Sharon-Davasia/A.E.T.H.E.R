@@ -55,6 +55,14 @@ passed, 35 skipped, 0 failed, 0 errors**, 274.11 s, complete execution.
 `FullBackendPassed: true`. Every previously identified Windows backend failure is
 closed (§2.16g of the evidence document).
 
+**That result is candidate-scoped to `28ea5bf` and does not carry to `72c27a5`.**
+No fresh complete backend run has been performed at `72c27a5`, and none is
+claimed. The two commits differ in no backend path — the changes are one desktop
+test script line, one desktop test file and three documents — so the result is
+unaffected in substance. That is an argument about which files changed, not
+evidence from a new run, and the distinction is deliberate: a result belongs to
+the bytes that produced it.
+
 The immediately preceding run at `d86ebb3` failed exactly one node
 (1715 passed, 1 failed, 35 skipped); that node was
 `test_retention_does_not_expire_a_snapshot_a_receipt_references`, a real-clock
@@ -91,6 +99,27 @@ The desktop harness now runs with `--test-concurrency=1`, preserving the complet
 test inventory and all concurrency internal to individual integration tests. No
 production transport, port, authentication or pairing behaviour was changed, and
 no test was deleted or newly skipped.
+
+**The serialized desktop TypeScript suite then passed complete on Windows at
+`72c27a5`: 194 passed, 0 failed, 0 skipped** (39.01 s; extension 8/8; lint,
+typecheck and renderer build passed; `CandidateClean` and
+`OriginalCheckoutPreserved` true; §2.23). All three corrected-run failures are
+resolved.
+
+**The desktop Python unittest stage failed 2 of 8 and blocked the wrapper.** Both
+failing nodes launch `aether.channel.service` with a hand-built replacement
+environment that omitted `SYSTEMROOT`/`WINDIR`; on Windows the child dies at
+`import asyncio` before writing a protocol byte, and both tests discarded stderr
+so the cause was invisible (§2.24). The two tests now build that environment
+through the shared `backend/tests/child_env_support.restricted_child_env` policy
+and retain bounded, redacted stderr for diagnosis. The six nodes that passed were
+not changed: `channel_child.py` imports no `asyncio`, so they never needed a
+system root.
+
+Consequently `DesktopPassed` was false for that run and the final desktop build,
+VSIX packaging and artifact-dependent backend regressions were not reached. The
+simulated workflow remains fake-provider supplemental evidence, not native
+Phase 3 acceptance.
 
 **Two dependency advisories are recorded, not fixed** — `cross-spawn` (high) and
 `minimatch` (low), both transitive and dev-only via ESLint, neither reachable from

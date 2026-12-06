@@ -248,17 +248,45 @@ def test_every_replacement_environment_site_is_covered() -> None:
     ``{"PATH": ...}`` on Windows reintroduces exactly this defect, and no
     in-process assertion would notice until a Windows run. The check is narrow:
     it looks for the hand-built base literal, not for the helper's name.
+
+    Both suites are scanned. The desktop channel tests are the reason: they
+    launched a real ``aether.channel.service`` child with a hand-built
+    ``{"PATH": os.environ.get("PATH")}`` environment for months, and because
+    that literal was spelled with ``os.environ.get`` rather than
+    ``os.path.dirname`` it slipped past the original version of this check --
+    which scanned only ``backend/tests``. A guard that exempts a directory the
+    defect actually lived in is not a guard.
     """
 
     # Judged per line, not per file. A file-wide "does it mention the helper
     # anywhere" test is defeated by the helper appearing once in a module that
     # also hand-builds an environment elsewhere -- which is exactly how the
     # original omission survived in a module that already called the helper.
+    scanned = [
+        BACKEND_ROOT / "tests",
+        BACKEND_ROOT.parent / "apps" / "desktop" / "tests",
+    ]
+    # This module necessarily contains the literals it looks for, so it cannot
+    # judge itself; its own construction is exercised behaviourally by the
+    # tests above.
+    self_path = Path(__file__).resolve()
     offenders: list[str] = []
-    for path in sorted((BACKEND_ROOT / "tests").rglob("test_*.py")):
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if '"PATH": os.path.dirname' in line and "path=os.path.dirname" not in line:
-                offenders.append(f"{path.relative_to(BACKEND_ROOT)}:{number}")
+    for root in scanned:
+        for path in sorted(root.rglob("test_*.py")):
+            if path.resolve() == self_path:
+                continue
+            source = path.read_text(encoding="utf-8")
+            # A module that supplies SYSTEMROOT itself has met the requirement,
+            # whether or not it does so through the helper. This recognises the
+            # pre-existing explicit Windows branches rather than demanding a
+            # rewrite of tests that already pass on Windows.
+            supplies_root = '"SYSTEMROOT"' in source or "'SYSTEMROOT'" in source
+            for number, line in enumerate(source.splitlines(), 1):
+                hand_built = '"PATH": os.path.dirname' in line or (
+                    '"PATH": os.environ' in line
+                )
+                if hand_built and "path=os.path.dirname" not in line and not supplies_root:
+                    offenders.append(f"{path.relative_to(BACKEND_ROOT.parent)}:{number}")
     assert not offenders, (
         "these modules build a child environment without the shared helper, so "
         f"they omit SYSTEMROOT on Windows: {offenders}"

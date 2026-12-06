@@ -804,6 +804,7 @@ The owner-host Windows run of the full backend suite passed.
 | --- | --- |
 | Candidate | `28ea5bfbe3bfefdf369a02e23c2bd9eaac779817` |
 | Tree | `e8a59f6a174974f2acc9cd10cffe121b9f399b3a` |
+| Carries to `72c27a5`? | **No** — candidate-scoped; no fresh backend run at `72c27a5` |
 | Timestamp | 2026-12-06T04:39:13.126113+00:00 |
 | Collection | **1751** |
 | Passed | **1716** |
@@ -1159,6 +1160,61 @@ production observer, synchronization, privacy-gate or shutdown logic was changed
 on the strength of the earlier interruption. A suite-order interaction is not
 excluded, so the next full Windows run streams live output and retains thread
 stacks.
+
+### 2.23 Desktop TypeScript suite: 194/194 on Windows
+
+The serialized desktop suite passed complete on Windows at candidate `72c27a5`.
+
+| Field | Value |
+| --- | --- |
+| Candidate | `72c27a5ec38df5a287b80670f5c9531813466e43` |
+| Tree | `748629ef91e8db9c3af801cdefd69ca31569d90c` |
+| Evidence directory | `desktop-vsix-serial-final-a9b7cb9048364a3288742ffa12de0427` |
+| Timestamp (UTC) | `2026-12-06T07:41:22.001938+00:00` |
+| TypeScript suite | **194 passed, 0 failed, 0 skipped, 0 cancelled, 0 todo** |
+| Suite duration | 39.0064953 s (wrapper stage 41.41 s) |
+| Extension | **8 passed**, 0 failed, 0 skipped |
+| Desktop lint / typecheck / renderer build | passed |
+| `CandidateClean` / `OriginalCheckoutPreserved` | `true` / `true` |
+| `IntegrityError` / `Interrupted` / `DependenciesReinstalled` | `null` / `false` / `false` |
+
+All three failures from the corrected run at `28ea5bf` are resolved: the two
+pairing-dependent nodes by serializing test files, and node 49 by the
+platform-native path assertion. Exclusive port probes passed, so no stray
+listener on 47652 is implicated in this run.
+
+**This is TypeScript test evidence, not native Phase 3 acceptance**, and
+`DesktopPassed` remained false in the wrapper because the separate desktop Python
+unittest stage failed (recorded in §2.24). The final desktop build, VSIX packaging
+and the artifact-dependent backend regressions were not reached.
+
+### 2.24 Desktop Python channel suite: 6/8, and why
+
+The desktop Python unittest stage ran 8, passed 6, failed 2:
+
+| Node | Line | Failure |
+| --- | --- | --- |
+| `test_phase3_channel.py::test_phase3_state_disabled_in_ordinary_mode` | 64 | `child did not emit a complete frame` |
+| `test_phase3_simulated_channel.py::test_full_simulated_fixture_workflow` | 83 | `child did not emit a complete frame` |
+
+**Diagnosis (source-level, independently reviewed).** Both tests constructed a
+replacement child environment containing `PATH` (taken from the ambient
+environment) and their explicit `AETHER_*` variables, and neither included
+`SYSTEMROOT` or `WINDIR`. Both launch `aether.channel.service`, which imports
+`asyncio`; on Windows that loads `_overlapped`, whose import fails with
+`OSError: [WinError 10106]` when the system root is absent from a replacement
+environment (python/cpython#118234). The child then dies at import, before any
+protocol byte is written, and the test reports a missing frame. Both also sent
+stderr to `DEVNULL`, so the exception was discarded.
+
+**The precise exception in these two executions was not captured.** The
+diagnosis is source-level and consistent with the mechanism previously measured in
+the backend harness; it is not a reading of these runs' stderr.
+
+The six `test_channel_child.py` nodes passed because `channel_child.py` imports
+no `asyncio` and needs no system root: the defect was specific to the two nodes
+that launch the async service module. That is consistent with the diagnosis
+rather than an exception to it.
 
 ---
 
