@@ -638,6 +638,51 @@ function Get-DescendantObservation {
     }
 }
 
+function ConvertTo-EvidenceLineage {
+    <#
+    .SYNOPSIS
+        The observed lineage, as a JSON-compatible record array.
+
+    .DESCRIPTION
+        $observedLineage is keyed by process id. Windows PowerShell 5.1 refuses
+        to serialize a dictionary whose keys are integers -- the JSON serializer
+        raises NonStringKeyInDictionary -- so passing the map itself to
+        Write-Evidence destroys the evidence line that was trying to record it.
+        That is exactly what happened on the native run: two execution samples
+        and three descendants were observed, and the write that should have
+        recorded them threw instead.
+
+        The map is deliberately NOT changed: it stays keyed by integer pid so
+        every identity comparison downstream reads it exactly as before. Only
+        the representation handed to the evidence writer is converted, and only
+        at that boundary.
+
+        Each record carries the pid and its exact creation ticks. The ticks stay
+        a [long]: they are what later proves a pid has not been recycled, and a
+        value that lost precision here would be a weaker claim than the one the
+        observation actually made. Reading them through [string] keys would be
+        fragile -- a hashtable's key order is not guaranteeable -- so the entries
+        are read with GetEnumerator() and simply do not depend on it.
+
+        The result is sorted by process id so two runs that observed the same
+        processes produce the same array, and so a diff of two evidence files is
+        readable.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$Lineage
+    )
+    $records = @()
+    foreach ($entry in $Lineage.GetEnumerator()) {
+        $records += [ordered]@{
+            processId     = [int]$entry.Key
+            creationTicks = $(if ($null -eq $entry.Value) { $null } else { [long]$entry.Value })
+        }
+    }
+    # Sort-Object is stable for a single integer key, and the pid is unique by
+    # construction (it is a hashtable key), so this is a total order.
+    return @($records | Sort-Object -Property processId)
+}
+
 function Get-ObservedLineage {
     <#
     .SYNOPSIS
@@ -870,16 +915,57 @@ if ($executionUnavailableSamples -gt 0) {
     Write-Observed ($executionUnavailableSamples + ' of ' + $executionSamples +
         ' execution samples could not enumerate the process table')
 }
-Write-Evidence -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'execution-observation' -Data @{
+$script:evidenceWriteFailures += Write-EvidenceOrReport -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'execution-observation' -Data @{
     wrapperBoundSeconds  = $wrapperBoundSeconds
     executionSamples     = $executionSamples
     unavailableSamples   = $executionUnavailableSamples
-    observedLineage      = $observedLineage
+    observedLineage      = @(ConvertTo-EvidenceLineage -Lineage $observedLineage)
     observedLineageCount = $observedLineage.Count
     note                 = ('descendants recorded by pid and creation time while the ' +
         'helper was running, retained so a process that outlives its parent stays ' +
         'attributable. No signal authority is derived from this record.')
 }
+
+<#
+.SYNOPSIS
+    Writes one evidence line, reporting rather than throwing when the write fails.
+
+.DESCRIPTION
+    Evidence is a record of what happened; it must not be able to destroy the
+    things it is recording. On the native run, the execution-observation line
+    threw NonStringKeyInDictionary, and because that write sits BEFORE the
+    helper's exit code is classified, the campaign died with a serialization
+    exception instead of reporting the classification it had already earned. The
+    authenticated hello was measured and then never printed.
+
+    So: a failed write is reported, counted, and reflected in the exit status --
+    never suppressed, never turned into a success, and never allowed to cost the
+    classification. The campaign fails; it does not go silent.
+
+    The failure count is returned rather than accumulated here, because a
+    function that mutates script state implicitly is the kind of hidden channel
+    this campaign keeps removing.
+#>
+function Write-EvidenceOrReport {
+    param(
+        [Parameter(Mandatory = $true)][string]$CampaignRoot,
+        [Parameter(Mandatory = $true)][string]$Stage,
+        [Parameter(Mandatory = $true)][string]$Status,
+        [hashtable]$Data = @{}
+    )
+    try {
+        Write-Evidence -CampaignRoot $CampaignRoot -Stage $Stage -Status $Status -Data $Data
+        return 0
+    }
+    catch {
+        # The status still reaches the operator. What is lost is the evidence
+        # line, and that loss is stated in the words that outlive it.
+        Write-Fail ('the ' + $Status + ' evidence line could not be written: ' + $_.Exception.Message)
+        return 1
+    }
+}
+
+
 
 # The helper returned from THIS script's point of view. That is a statement about
 # a wait, not about a process: verify against the identity captured at launch that
@@ -1068,6 +1154,9 @@ $script:lastObservation = [pscustomobject]@{
     Candidates = @()
 }
 $script:observationErrors = 0
+# Evidence writes that failed. Nonzero means the campaign status is 'failed' even
+# if every measurement succeeded: an unrecorded run is not a clean run.
+$script:evidenceWriteFailures = 0
 
 $absenceWindowSeconds = 10
 $sustained = Test-Sustained -DurationSeconds $absenceWindowSeconds `
@@ -1162,7 +1251,7 @@ if ($descendantDetail) { Write-Observed $descendantDetail }
 
 if ($descendantAbsent) {
     Write-Pass ('no descendant attributable to this campaign over ' + $absenceWindowSeconds + ' s')
-    Write-Evidence -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'descendant-absent' -Data @{
+    $script:evidenceWriteFailures += Write-EvidenceOrReport -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'descendant-absent' -Data @{
         observationWindowSeconds = $absenceWindowSeconds
         samples                  = $sustained.Samples
         failures                 = $sustained.Failures
@@ -1170,7 +1259,7 @@ if ($descendantAbsent) {
         baselineProcessCount     = $baselineIdentities.Count
         helperIdentity           = $helperIdentity
         runtimePath              = $runtimePath
-        observedLineage          = $observedLineage
+        observedLineage          = @(ConvertTo-EvidenceLineage -Lineage $observedLineage)
         observedLineageCount     = $observedLineage.Count
         observationErrors        = $script:observationErrors
         executionSamples         = $executionSamples
@@ -1190,7 +1279,7 @@ else {
     # re-measuring a process immediately before signalling it only proves it is
     # itself. Both are defects this campaign already corrected elsewhere.
     Write-Fail ('descendant cleanup is UNVERIFIED (' + $descendantState + '); nothing was terminated')
-    Write-Evidence -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'descendant-unverified' -Data @{
+    $script:evidenceWriteFailures += Write-EvidenceOrReport -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'descendant-unverified' -Data @{
         observationWindowSeconds = $absenceWindowSeconds
         samples                  = $sustained.Samples
         failures                 = $sustained.Failures
@@ -1201,7 +1290,7 @@ else {
         helperIdentity           = $helperIdentity
         runtimePath              = $runtimePath
         candidates               = @($descendantCandidates)
-        observedLineage          = $observedLineage
+        observedLineage          = @(ConvertTo-EvidenceLineage -Lineage $observedLineage)
         observedLineageCount     = $observedLineage.Count
         observationErrors        = $script:observationErrors
         executionSamples         = $executionSamples
@@ -1239,6 +1328,19 @@ if (-not $descendantAbsent -or -not $helperAbsent) {
     Write-Host '  Do not reuse this campaign root. Preserve it for owner review.' -ForegroundColor Red
     Write-Host ''
     exit 18
+}
+
+# A campaign whose evidence could not be recorded did not pass, whatever it
+# measured. The measurements above are still printed -- that is the whole point
+# of writing evidence defensively -- but the exit status must not join a run that
+# lost its record to a run that kept one.
+if ($script:evidenceWriteFailures -gt 0) {
+    Write-Host ''
+    Write-Host ('  VERDICT: ' + $script:evidenceWriteFailures + ' evidence line(s) could not be written; ' +
+        'the measurements above were taken but are not recorded.') -ForegroundColor Red
+    Write-Host '  This campaign status is FAILED and must not be treated as evidence.' -ForegroundColor Red
+    Write-Host ''
+    exit 19
 }
 
 exit $exitCode

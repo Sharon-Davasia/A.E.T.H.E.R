@@ -1029,6 +1029,94 @@ several suites exist specifically to catch that drift.
 
 ---
 
+## 3a. Native backend authentication at `12ab439`
+
+The standalone backend diagnostic now has an **owner-executed Windows result**.
+It is recorded here at exact candidate scope, and it is not generalized past the
+commit it was produced against.
+
+**Candidate.** `12ab43924af0d4bd675bb935a29bcbd6549a4ab6`, tree
+`a16e1507d18d0e900795f472df23c9ab2fcfc10f`.
+
+**Native PowerShell parser (owner-reported, Windows).** 17/17 passed.
+
+**Native descendant observation regression (owner-reported, Windows).** 36/36
+passed.
+
+**Carried forward unchanged:** process identity 31/31 at `ffde986`, shutdown
+verdict 16/16 at `ffde986`. Neither was re-run for this candidate and neither is
+re-claimed here.
+
+### The one authorized backend diagnostic
+
+A single disposable metadata-only backend diagnostic was separately authorized
+and executed by the owner. Recovered original stdout, verbatim:
+
+```
+classification  verified
+frameOutcome        complete
+bytesReceived       440
+frameBytes          440
+bodyBytes           436
+pythonVersionMatches  True
+elapsedMs           593
+exitedNaturally     True
+terminated          True
+readerStopped       True
+bytesDiscardedBeyondFrame  0
+stderrStopped       True
+stderrBytesDiscarded  0
+stderrBytesDrained  0
+cleanupOk           True
+a correctly authenticated channel.hello was received
+```
+
+`STDOUT_BYTES=478`, `STDERR_BYTES=0`, `RELEVANT_RUNTIME_PROCESSES=0`,
+`CHANNEL_LISTENERS=0`.
+
+Ordinary storage and extended ordinary storage fingerprints were unchanged.
+Approved artifacts, lockfiles and historical evidence were unchanged. The final
+candidate checkout remained clean. The recovery was read-only; no backend
+relaunch occurred.
+
+Evidence root (owner host):
+
+```
+D:\AETHER-A-Evidence-5b02b5d18c3c4e649c469a7920b63c6a\wp03-backend-diagnostic-12ab439-8b1b26ed2d094686acb82d888e9e58a3
+```
+
+Campaign: `campaigns\AETHER-Phase2-MetadataOnly-startup-diag-20261206T204406Z`
+
+Owner-reported digests, reverified locally during read-only recovery:
+
+| file | SHA-256 |
+| --- | --- |
+| `startup-diagnostic.stdout.txt` | `F930CFA338B6C05ED82DB5CA363A844A226E5F30A63BFF7B598FE64F58AD2C5F` |
+| `startup-diagnostic.stderr.txt` | `E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855` |
+| `campaign.jsonl` | `0F358320ABAED15AA84D57657FDA390BDD4FB7D0AB6CB030151B3F4E26C1C18B` |
+| `native-backend-diagnostic.log` | `5A26FDAC32D7BD62B2915C98FDE07AC1DCC525AEF0F9F46248231FB130A0D1C3` |
+
+### What this establishes, and what it does not
+
+**Established.** The real backend, launched by the real native wrapper on the
+owner's Windows host, emitted a correctly authenticated `channel.hello` and
+cleaned up its Python child naturally.
+
+**Established, separately.** The PowerShell wrapper itself failed on that run,
+and its full structured cleanup assessment was not completed. The failure was
+`NonStringKeyInDictionary` while writing the execution-observation evidence line,
+raised **after** two execution samples and three descendants had been observed and
+**before** the classification was reported. The classification was therefore
+measured and then lost.
+
+**NOT established.** The original failed Electron startup verdict and the failed
+automated shutdown verdict stand exactly as recorded. They are not rewritten
+here, and this diagnostic does not supersede them. A standalone harness that
+reads stdout itself is a different execution path from Electron's
+`BackendClient`; success in the former is not evidence about the latter.
+
+---
+
 ## 4. Blocking limitations
 
 1. **No pinned-interpreter acceptance.** 3.12.10 is not installed here. All

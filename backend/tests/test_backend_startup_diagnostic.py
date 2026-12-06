@@ -29,6 +29,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1290,3 +1291,107 @@ def test_the_natural_exit_grace_is_bounded_and_modest() -> None:
     # The grace is what the waiter is given, capped by the caller's timeout.
     source = Path(diag.__file__).read_text(encoding="utf-8")
     assert "min(NATURAL_EXIT_GRACE_SECONDS, terminate_timeout)" in source
+
+# ---------------------------------------------------------------------------
+# The evidence-serialization boundary -- the NonStringKeyInDictionary defect
+# ---------------------------------------------------------------------------
+# The native run observed two execution samples and three descendants, then died
+# with NonStringKeyInDictionary: `$observedLineage` is keyed by integer pid, and
+# Windows PowerShell 5.1's ConvertTo-Json refuses integer dictionary keys. The
+# write that existed to record the observation destroyed the run instead.
+#
+# These are STRUCTURAL guards. PowerShell is not available in this environment,
+# so they prove what the source says, not what PowerShell does; the behavioural
+# proof is the owner-side native re-run that has not happened yet.
+
+
+def _diagnostic_script() -> str:
+    return (TOOLS / "windows" / "Test-BackendStartupDiagnostic.ps1").read_text(encoding="utf-8-sig")
+
+
+def _ps_function_body(script: str, name: str) -> str:
+    """The text of one PowerShell function, brace-matched from its declaration."""
+
+    start = script.index(f"function {name} ")
+    brace = script.index("{", start)
+    depth = 0
+    for index in range(brace, len(script)):
+        if script[index] == "{":
+            depth += 1
+        elif script[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return script[start : index + 1]
+    raise AssertionError(f"unbalanced function body for {name}")
+
+
+def test_the_lineage_map_is_never_handed_to_the_evidence_writer() -> None:
+    """The integer-keyed map must not reach ConvertTo-Json, at any site."""
+
+    script = _diagnostic_script()
+    # Every place the map is passed as evidence data must go through the
+    # converter. A bare `observedLineage = $observedLineage` is the defect.
+    assert "observedLineage      = $observedLineage" not in script
+    assert "observedLineage          = $observedLineage" not in script
+    converted = script.count("observedLineage      = @(ConvertTo-EvidenceLineage -Lineage $observedLineage)")
+    converted += script.count(
+        "observedLineage          = @(ConvertTo-EvidenceLineage -Lineage $observedLineage)"
+    )
+    # The defect was reported at three evidence-writing sites; all three are fixed.
+    assert converted == 3
+
+
+def test_the_converter_preserves_integer_precision() -> None:
+    """Creation ticks are [long]; a lossy conversion would weaken the identity claim."""
+
+    body = _ps_function_body(_diagnostic_script(), "ConvertTo-EvidenceLineage")
+    assert "[long]$entry.Value" in body
+    assert "[int]$entry.Key" in body
+    # Deliberately NOT a second serializer: hand-building JSON here would be one,
+    # which is the thing this campaign keeps removing. The docstring may NAME
+    # ConvertTo-Json to explain the defect; the code may not call it.
+    code = re.sub(r"<#.*?#>", "", body, flags=re.DOTALL)
+    code = "\n".join(line for line in code.splitlines() if not line.strip().startswith("#"))
+    assert "ConvertTo-Json" not in code
+    assert "ToString()" not in code
+
+
+def test_the_observation_map_keeps_its_integer_keys() -> None:
+    """The fix is at the evidence boundary only; comparisons are unchanged."""
+
+    script = _diagnostic_script()
+    # Get-ObservedLineage still keys by [int] pid and stores [long] ticks.
+    assert "$Known[[int]$row.ProcessId] = $ticks" in script or "$Known[$rowId] = $ticks" in script
+    # Downstream identity comparisons still read the map directly.
+    assert "-ObservedLineage $observedLineage" in script
+    # The .Count reads that gate lineage reporting are untouched.
+    assert "$lineageCaptured = ($observedLineage.Count -gt 0)" in script
+
+
+def test_a_failed_evidence_write_cannot_cost_the_classification() -> None:
+    """The classification is written after the evidence line; the write must not throw."""
+
+    script = _diagnostic_script()
+    # The three in-scope sites route through the failing-open wrapper.
+    assert script.count("$script:evidenceWriteFailures += Write-EvidenceOrReport") == 3
+    body = _ps_function_body(script, "Write-EvidenceOrReport")
+    # It reports, it counts, and it does not swallow silently.
+    assert "Write-Fail" in body
+    assert "catch" in body
+    # And it must not turn a failure into success.
+    assert "return 0" in body and "return 1" in body
+    assert "return 0" in body.split("catch")[0]
+    assert "return 1" in body.split("catch")[1]
+
+
+def test_a_failed_evidence_write_fails_the_campaign() -> None:
+    """Preserved status: an unrecorded run is not a clean run."""
+
+    script = _diagnostic_script()
+    assert "$script:evidenceWriteFailures = 0" in script
+    # The tally gates the exit status with its own code, after cleanup verdicts.
+    assert "if ($script:evidenceWriteFailures -gt 0)" in script
+    gate = script[script.index("if ($script:evidenceWriteFailures -gt 0)") :]
+    assert "exit 19" in gate.split("exit 18")[0] or "exit 19" in gate[:1200]
+    # Cleanup-unverified still outranks it: the evidence gate comes after it.
+    assert script.index("exit 18") < script.index("if ($script:evidenceWriteFailures -gt 0)")
