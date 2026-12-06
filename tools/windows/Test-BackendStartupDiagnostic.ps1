@@ -256,18 +256,24 @@ $stderrPath = Join-Path $layout.Evidence 'startup-diagnostic.stderr.txt'
 # path to the production arguments to make it match would change the launch
 # contract to suit a diagnostic, which is the wrong direction.
 #
-# Three signals, in decreasing strength:
+# Two signals establish a descendant:
 #
-#   1. LINEAGE. A process whose ancestor chain reaches the helper, or a pid that
-#      was observed as a child of the helper during execution. This is the only
-#      signal that establishes "this run produced it".
-#   2. RUNTIME IDENTITY. Same executable path and content digest as the
-#      interpreter the campaign verified.
-#   3. MODULE ARGUMENTS. `-m aether.channel.service` in the command line.
+#   1. LINEAGE, now.  A process whose ancestor chain reaches the helper in the
+#      snapshot being examined.
+#   2. LINEAGE, remembered.  A process whose RECORDED parent was an observed
+#      descendant. This is what keeps a grandchild attributable after the
+#      intermediate launcher has exited: once the parent is gone the ancestor
+#      chain no longer reaches the helper, but the relationship was observed
+#      while both were present, and a retained observation is evidence.
 #
-# A process matching only 2 and 3 could still be another campaign's backend, so
-# those two together yield UNCERTAINTY rather than an assertion. Nothing is ever
-# signalled on any of them.
+# Runtime path/digest and `-m aether.channel.service` corroborate, but they are
+# properties a DIFFERENT campaign's backend shares, so on their own they yield
+# uncertainty, never an assertion.
+#
+# Nothing here is ever signalled on. A match is evidence, not authority, and
+# authority only ever comes from a VALIDATED RECORD OF A PRIOR CAPTURE -- never
+# from a fresh measurement taken just before a signal, never from a name, a
+# command line or a pid.
 
 function Get-ObservationSnapshot {
     <#
@@ -302,10 +308,14 @@ function Get-ProcessAncestry {
 
     .DESCRIPTION
         Walks ParentProcessId upward through a supplied snapshot. Bounded at 32
-        hops: a corrupt or recycled parent chain must not walk forever. Returns an
-        empty list when the parent is not in the snapshot, which is indistinguishable
-        from "the parent exited" -- the caller treats that as "not attributable by
-        lineage", never as absence.
+        hops: a corrupt or recycled parent chain must not walk forever.
+
+        The caller MUST wrap the result: PowerShell unrolls a returned array, so
+        zero ancestors come back as $null and exactly one comes back as a bare
+        int. As a bare int it has no .Contains(), and on $null the method call
+        throws outright -- which is how a helper with no observable parent turned
+        into an exception rather than an answer. Callers therefore use
+        `@(Get-ProcessAncestry ...)` and test with -contains.
     #>
     param(
         [Parameter(Mandatory = $true)][int]$ProcessId,
@@ -334,15 +344,24 @@ function Get-DescendantObservation {
     .DESCRIPTION
         Returns State, which is exactly one of:
 
-          ConfirmedAbsent    -- observation worked, and nothing attributable is present
+          ConfirmedAbsent    -- observation worked, nothing attributable is present
           ContinuedPresence  -- something attributable is present
-          IdentityMismatch   -- the expected process exists but is not the same process
-                                (pid reused, different start time)
+          IdentityMismatch   -- the expected process exists but is not the same one
+                                (pid reused: a different creation time)
           Unavailable        -- observation could not be performed
-          Incomplete         -- observation worked but metadata was missing/unreadable
+          Incomplete         -- observation worked but metadata was missing or
+                                unreadable, or a lineage could not be traced
 
         Unavailable is NEVER folded into ConfirmedAbsent. Neither is Incomplete.
-        Those are the two conversions that make a diagnostic lie.
+        Those are the two conversions that make a diagnostic lie: a failed
+        enumeration returns no rows, and reading that as "nothing found" proves a
+        cleanliness nobody checked. The same rule covers a descendant whose
+        ancestry cannot be traced because an intermediate parent was never seen:
+        that is uncertainty, not absence.
+
+        IdentityMismatch exists because the baseline is creation-BOUND. A pid that
+        is present both before and after may be a different process wearing the
+        same number, and that is a definite observation rather than a failed one.
     #>
     param(
         [Parameter(Mandatory = $true)]$Snapshot,
@@ -352,7 +371,11 @@ function Get-DescendantObservation {
         # The verified runtime's digest, when one is known. It strengthens the
         # runtime signal; without it that signal is path-only and correspondingly
         # weaker, which is why the two-signal path yields uncertainty regardless.
-        [string]$RuntimeSha256
+        [string]$RuntimeSha256,
+        # Lineage observed DURING execution, as pid -> creation ticks. Passing it
+        # lets a process remain attributable after its intermediate parent exits,
+        # which is the whole point of observing during execution instead of after.
+        [hashtable]$ObservedLineage = $null
     )
 
     if (-not $Snapshot.Available) {
@@ -360,54 +383,78 @@ function Get-DescendantObservation {
             State      = 'Unavailable'
             Detail     = ('the process table could not be enumerated: ' + $Snapshot.Detail)
             Candidates = @()
+            Lineage    = @{}
         }
     }
+    if ($null -eq $ObservedLineage) { $ObservedLineage = @{} }
 
     $parentOf = @{}
-    foreach ($row in $Snapshot.Rows) { $parentOf[[int]$row.ProcessId] = [int]$row.ParentProcessId }
+    $createTicksOf = @{}
+    foreach ($row in $Snapshot.Rows) {
+        $parentOf[[int]$row.ProcessId] = [int]$row.ParentProcessId
+        $created = $null
+        if ($null -ne $row.CreationDate) {
+            try { $created = ([datetime]$row.CreationDate).ToUniversalTime().Ticks } catch { $created = $null }
+        }
+        $createTicksOf[[int]$row.ProcessId] = $created
+    }
 
     $helperPid = $HelperProcessId
     $lineage = @()
     $ambiguous = @()
     $incomplete = @()
+    $mismatched = @()
 
     foreach ($row in $Snapshot.Rows) {
         $rowId = [int]$row.ProcessId
         if ($rowId -eq $helperPid) { continue }
 
         $commandLine = [string]$row.CommandLine
-        if ([string]::IsNullOrWhiteSpace($commandLine)) {
-            # A process we cannot describe cannot be excluded. If it appeared
-            # after the baseline it is an incomplete observation, not a clean bill.
-            if (-not $BaselineIdentities.ContainsKey($rowId)) {
-                $incomplete += [pscustomobject]@{ processId = $rowId; reason = 'command line unreadable' }
-            }
-            continue
-        }
+        $rowTicks = $createTicksOf[$rowId]
 
-        # A baseline pid that has been REUSED is a new process: comparing pid
-        # alone would exclude it, which is exactly the miss this replaces. Compare
-        # creation time when the baseline recorded one.
+        # Is this the same process the baseline recorded? A pid match alone is not
+        # enough: the same number may belong to a process created later.
         $inBaseline = $false
+        $pidReused = $false
         if ($BaselineIdentities.ContainsKey($rowId)) {
             $recorded = $BaselineIdentities[$rowId]
-            $inBaseline = $true
-            if ($null -ne $recorded -and $null -ne $recorded.creationTicks) {
-                $createdNow = $null
-                if ($null -ne $row.CreationDate) {
-                    try { $createdNow = ([datetime]$row.CreationDate).ToUniversalTime().Ticks } catch { $createdNow = $null }
+            $recordedTicks = $null
+            if ($null -ne $recorded) { $recordedTicks = $recorded.creationTicks }
+            if ($null -eq $recordedTicks) {
+                # A baseline record with no creation time can only be compared by
+                # pid, which is exactly the comparison that misses a reused pid.
+                # Report it instead of guessing.
+                $incomplete += [pscustomobject]@{
+                    processId = $rowId
+                    reason    = 'the baseline recorded no creation time for this pid'
                 }
-                if ($null -eq $createdNow) {
-                    # Cannot tell whether the pid was reused. Report it rather
-                    # than guessing in either direction.
-                    $incomplete += [pscustomobject]@{ processId = $rowId; reason = 'creation time unreadable for a baseline pid' }
-                    continue
+                continue
+            }
+            if ($null -eq $rowTicks) {
+                $incomplete += [pscustomobject]@{
+                    processId = $rowId
+                    reason    = 'the creation time of a baseline pid could not be read'
                 }
-                if ($createdNow -ne [long]$recorded.creationTicks) {
-                    # Same pid, different process: NOT excluded by the baseline.
-                    $inBaseline = $false
+                continue
+            }
+            if ($rowTicks -eq [long]$recordedTicks) {
+                $inBaseline = $true
+            }
+            else {
+                # Same pid, different process. This is a definite observation.
+                $pidReused = $true
+            }
+        }
+
+        if ([string]::IsNullOrWhiteSpace($commandLine)) {
+            # A process we cannot describe cannot be excluded either.
+            if (-not $inBaseline) {
+                $incomplete += [pscustomobject]@{
+                    processId = $rowId
+                    reason    = 'the command line is unreadable, so this process cannot be attributed'
                 }
             }
+            continue
         }
 
         $matchesRuntime = $false
@@ -432,28 +479,62 @@ function Get-DescendantObservation {
             }
         }
         $matchesModule = $commandLine -match '-m\s+aether\.channel\.service(\s|$)'
+        # $commandLine is used HERE and nowhere else. It is deliberately not stored
+        # on $entry: a candidate list is written to evidence, and a command line
+        # belonging to an unrelated process is not this campaign's to record. What
+        # is recorded is the classification the match produced.
 
-        # 1. Lineage: the chain reaches the helper.
-        $ancestry = Get-ProcessAncestry -ProcessId $rowId -ParentOf $parentOf
-        $fromHelper = $ancestry.Contains($helperPid)
+        # 1. Lineage, now. @() is load-bearing: without it a single ancestor is a
+        # bare int with no .Contains(), and no ancestor is $null and throws.
+        $ancestry = @(Get-ProcessAncestry -ProcessId $rowId -ParentOf $parentOf)
+        $fromHelper = $ancestry -contains $helperPid
 
         $entry = [pscustomobject]@{
             processId       = $rowId
             parentProcessId = [int]$row.ParentProcessId
+            creationTicks   = $rowTicks
             executablePath  = [string]$row.ExecutablePath
-            commandLine     = $commandLine
             fromHelper      = $fromHelper
             matchesRuntime  = $matchesRuntime
             matchesModule   = $matchesModule
             inBaseline      = $inBaseline
+            pidReused       = $pidReused
         }
 
         if ($fromHelper) {
-            # Lineage is the strong signal: this run's helper is in its chain.
             $lineage += $entry
             continue
         }
+
+        # 2. Lineage, remembered: a recorded parent that was observed with this
+        # run is evidence even after that parent has exited. The parent's recorded
+        # creation time must still match, or the pid has been reused and the
+        # relationship is broken.
+        if ($ObservedLineage.Count -gt 0) {
+            $parentId = [int]$row.ParentProcessId
+            if ($ObservedLineage.ContainsKey($parentId)) {
+                $parentTicks = $ObservedLineage[$parentId]
+                if ($null -ne $parentTicks -and $null -ne $rowTicks -and
+                    [long]$rowTicks -eq [long]$parentTicks) {
+                    # The parent's creation time matching proves this row IS the
+                    # process that parent started, not a later process that
+                    # inherited the pid.
+                    $lineage += $entry
+                    continue
+                }
+            }
+        }
+
         if ($inBaseline) { continue }
+
+        if ($pidReused) {
+            # The pid was in the baseline but this is a different process. It is
+            # new to us, so it is a candidate; report the reuse rather than
+            # silently excluding it.
+            $mismatched += $entry
+            continue
+        }
+
         if ($matchesRuntime -and $matchesModule) {
             # Same interpreter AND the backend module, but not related to our
             # helper. It could be another campaign's backend. Uncertain.
@@ -464,14 +545,25 @@ function Get-DescendantObservation {
         $ambiguous += $entry
     }
 
-    # State precedence: a definite positive beats uncertainty, uncertainty beats
-    # absence, and an incomplete observation beats absence too.
+    # State precedence: a definite positive beats a pid ambiguity, an ambiguity
+    # that could be another campaign beats incomplete evidence, and any of them
+    # beats absence. Absence requires a clean, complete observation.
     if ($lineage.Count -gt 0) {
         return [pscustomobject]@{
             State      = 'ContinuedPresence'
             Detail     = ('a process descended from this run is still present: ' +
-                (($lineage | ForEach-Object { $_.processId }) -join ', '))
+                ((@($lineage | ForEach-Object { $_.processId })) -join ', '))
             Candidates = $lineage
+            Lineage    = $ObservedLineage
+        }
+    }
+    if ($mismatched.Count -gt 0) {
+        return [pscustomobject]@{
+            State      = 'IdentityMismatch'
+            Detail     = ('a pid present in the baseline now belongs to a different process: ' +
+                ((@($mismatched | ForEach-Object { $_.processId })) -join ', '))
+            Candidates = $mismatched
+            Lineage    = $ObservedLineage
         }
     }
     if ($ambiguous.Count -gt 0) {
@@ -479,23 +571,100 @@ function Get-DescendantObservation {
             State      = 'ContinuedPresence'
             Detail     = ('a process matching the backend runtime and module is present but is ' +
                 'NOT attributable to this helper: ' +
-                (($ambiguous | ForEach-Object { $_.processId }) -join ', '))
+                ((@($ambiguous | ForEach-Object { $_.processId })) -join ', '))
             Candidates = $ambiguous
+            Lineage    = $ObservedLineage
         }
     }
     if ($incomplete.Count -gt 0) {
         return [pscustomobject]@{
             State      = 'Incomplete'
             Detail     = ('metadata could not be read for: ' +
-                (($incomplete | ForEach-Object { $_.processId }) -join ', '))
+                ((@($incomplete | ForEach-Object { $_.processId })) -join ', ') +
+                '; absence cannot be claimed over an incomplete observation')
             Candidates = $incomplete
+            Lineage    = $ObservedLineage
         }
     }
     return [pscustomobject]@{
         State      = 'ConfirmedAbsent'
         Detail     = 'no process attributable to this run is present'
         Candidates = @()
+        Lineage    = $ObservedLineage
     }
+}
+
+function Get-ObservedLineage {
+    <#
+    .SYNOPSIS
+        The lineage seen in one snapshot: every descendant of the helper, and of
+        anything already known to be one, with its creation ticks.
+
+    .DESCRIPTION
+        Returns a hashtable of pid -> creation ticks. Entries are merged INTO a
+        running record and never removed: a process that exits is not forgotten,
+        because a grandchild that outlives its parent is still this run's
+        grandchild. The recorded creation time is what later proves a pid has not
+        been recycled in the meantime.
+
+        A process whose creation time cannot be read is not recorded, since the
+        record could not later be trusted to identify it.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$Snapshot,
+        [Parameter(Mandatory = $true)][int]$HelperProcessId,
+        [hashtable]$Known = $null
+    )
+    if ($null -eq $Known) { $Known = @{} }
+    if (-not $Snapshot.Available) { return $Known }
+
+    $parentOf = @{}
+    $ticksOf = @{}
+    foreach ($row in $Snapshot.Rows) {
+        $parentOf[[int]$row.ProcessId] = [int]$row.ParentProcessId
+        $created = $null
+        if ($null -ne $row.CreationDate) {
+            try { $created = ([datetime]$row.CreationDate).ToUniversalTime().Ticks } catch { $created = $null }
+        }
+        $ticksOf[[int]$row.ProcessId] = $created
+    }
+
+    # Iterate to a fixed point: a grandchild found in this pass can make a
+    # great-grandchild attributable in the next. Bounded, because the process
+    # table is finite and each pass can only add.
+    $changed = $true
+    $passes = 0
+    while ($changed -and $passes -lt 32) {
+        $changed = $false
+        $passes++
+        foreach ($row in $Snapshot.Rows) {
+            $rowId = [int]$row.ProcessId
+            if ($rowId -eq $HelperProcessId) { continue }
+            if ($Known.ContainsKey($rowId)) { continue }
+
+            $ticks = $ticksOf[$rowId]
+            if ($null -eq $ticks) { continue }
+
+            $isDescendant = $false
+            $ancestry = @(Get-ProcessAncestry -ProcessId $rowId -ParentOf $parentOf)
+            if ($ancestry -contains $HelperProcessId) {
+                $isDescendant = $true
+            }
+            else {
+                $parentId = [int]$row.ParentProcessId
+                if ($Known.ContainsKey($parentId) -and
+                    $null -ne $Known[$parentId] -and
+                    [long]$ticks -eq [long]$Known[$parentId]) {
+                    $isDescendant = $true
+                }
+            }
+            if ($isDescendant) {
+                $Known[$rowId] = $ticks
+                $changed = $true
+            }
+        }
+    }
+    return $Known
 }
 
 # --------------------------------------------------------------------------
@@ -573,7 +742,77 @@ Write-Evidence -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'h
     helperIdentity = $helperIdentity
 }
 
-$helperReturned = $process.WaitForExit($wrapperBoundSeconds * 1000)
+# Bounded polling, not one blocking wait.
+#
+# WaitForExit(milliseconds) blocks this script for the helper's whole lifetime.
+# By the time it returns, an intermediate launcher may have exited and been
+# reaped, so the process table no longer connects the backend to the helper and
+# the descendant becomes unattributable. Observing DURING execution is the only
+# way to retain the relationship.
+#
+# The overall bound is unchanged: the loop ends at the same deadline the single
+# wait used, and an expired deadline is still reported as a failure to return.
+$executionStarted = Get-Date
+$executionDeadline = $executionStarted.AddSeconds($wrapperBoundSeconds)
+$observedLineage = @{}
+$executionSamples = 0
+$executionUnavailableSamples = 0
+$helperReturned = $false
+
+while ((Get-Date) -lt $executionDeadline) {
+    # HasExited raises InvalidOperationException if the handle has been released.
+    # That is not "still running": the helper is this script's own child and its
+    # handle is only disposed at the end, so a throw here is a defect to surface,
+    # not a state to guess at.
+    try { $exitedNow = $process.HasExited }
+    catch { $exitedNow = $false }
+    if ($exitedNow) { $helperReturned = $true; break }
+
+    $sample = Get-ObservationSnapshot
+    $executionSamples++
+    if ($sample.Available) {
+        # Merged, never replaced: a process that exits between two samples keeps
+        # its entry, which is what lets a grandchild outlive its launcher and
+        # still be recognised as this run's.
+        $observedLineage = Get-ObservedLineage -Snapshot $sample `
+            -HelperProcessId ([int]$process.Id) -Known $observedLineage
+    }
+    else {
+        $executionUnavailableSamples++
+    }
+
+    # A short poll, because the point is to see the intermediate launcher while it
+    # exists. The remaining time is taken into account so the last poll cannot
+    # overrun the bound.
+    $remaining = [int](($executionDeadline - (Get-Date)).TotalMilliseconds)
+    if ($remaining -le 0) { break }
+    # Never sleep past the deadline, and never sleep a negative interval.
+    Start-Sleep -Milliseconds ([Math]::Max(0, [Math]::Min(250, $remaining)))
+}
+
+if (-not $helperReturned) {
+    # The deadline expired, or the loop ended exactly at it. One last check so a
+    # helper that finished during the final poll is not misreported as hung.
+    try { $helperReturned = $process.HasExited }
+    catch { $helperReturned = $false }
+}
+
+Write-Observed ('execution observed over ' + $executionSamples + ' samples; ' +
+    $observedLineage.Count + ' descendant(s) recorded while the helper ran')
+if ($executionUnavailableSamples -gt 0) {
+    Write-Observed ($executionUnavailableSamples + ' of ' + $executionSamples +
+        ' execution samples could not enumerate the process table')
+}
+Write-Evidence -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'execution-observation' -Data @{
+    wrapperBoundSeconds  = $wrapperBoundSeconds
+    executionSamples     = $executionSamples
+    unavailableSamples   = $executionUnavailableSamples
+    observedLineage      = $observedLineage
+    observedLineageCount = $observedLineage.Count
+    note                 = ('descendants recorded by pid and creation time while the ' +
+        'helper was running, retained so a process that outlives its parent stays ' +
+        'attributable. No signal authority is derived from this record.')
+}
 
 # The helper returned from THIS script's point of view. That is a statement about
 # a wait, not about a process: verify against the identity captured at launch that
@@ -730,7 +969,9 @@ switch ($exitCode) {
 #   helper      -- this script's own child (the diagnostic). Already returned;
 #                  its identity was captured at launch.
 #   launcher    -- $PythonExe, if it is a shim. Also already exited.
-#   descendant  -- whatever the launcher started. Nothing has observed it yet.
+#   descendant  -- whatever the launcher started. Observed DURING execution, by
+#                  pid and creation time, in $observedLineage. That record is what
+#                  keeps a descendant attributable now that its parent is gone.
 #
 # Absence is established by IDENTITY over a bounded window, never by name, never
 # by a single sample, and never by "the thing I watched exited".
@@ -747,31 +988,55 @@ if (Test-Path -LiteralPath $runtimePath -PathType Leaf) {
 # is truthy in PowerShell regardless of its contents, so `if ($result)` is always
 # true -- which would have reported absence for every run, including ones that
 # left a process behind.
+# EVERY piece of observation state is initialized before the first sample. A
+# condition that throws on its very first call -- an unreadable process table, a
+# malformed row -- otherwise leaves $script:lastObservation undefined, and under
+# StrictMode the reporting path then throws on an unset variable. That converts a
+# controlled "observation failed" into an unhandled exception, and buries the
+# original cause behind a second, unrelated one. The initialized value is
+# uncertainty, which is the honest answer for "no sample completed".
+$script:lastObservation = [pscustomobject]@{
+    State      = 'Unavailable'
+    Detail     = 'the sustained observation produced no sample'
+    Candidates = @()
+}
+$script:observationErrors = 0
+
 $absenceWindowSeconds = 10
 $sustained = Test-Sustained -DurationSeconds $absenceWindowSeconds `
     -Label 'no descendant attributable to this campaign' -PollMilliseconds 250 -Condition {
-    $snapshot = Get-ObservationSnapshot
-    $observation = Get-DescendantObservation -Snapshot $snapshot `
-        -HelperProcessId ([int]$process.Id) `
-        -BaselineIdentities $baselineIdentities `
-        -RuntimePath $runtimePath -RuntimeSha256 $runtimeSha256
+    try {
+        $snapshot = Get-ObservationSnapshot
+        $observation = Get-DescendantObservation -Snapshot $snapshot `
+            -HelperProcessId ([int]$process.Id) `
+            -BaselineIdentities $baselineIdentities `
+            -RuntimePath $runtimePath -RuntimeSha256 $runtimeSha256 `
+            -ObservedLineage $observedLineage
 
-    # Unavailable and Incomplete are NOT held: the condition is "absence was
-    # established", and neither state establishes it. They are retained so the
-    # reason survives to the report.
-    $state = [string]$observation.State
-    $script:lastObservation = $observation
-    return ($state -eq 'ConfirmedAbsent')
+        # Unavailable and Incomplete are NOT held: the condition is "absence was
+        # established", and neither state establishes it. They are retained so the
+        # reason survives to the report.
+        $state = [string]$observation.State
+        $script:lastObservation = $observation
+        return ($state -eq 'ConfirmedAbsent')
+    }
+    catch {
+        # A predicate that throws is an observation that failed. It is recorded as
+        # such and reported as not-held; it must never be read as absence, and it
+        # must not escape as an exception either.
+        $script:observationErrors++
+        $script:lastObservation = [pscustomobject]@{
+            State      = 'Unavailable'
+            Detail     = ('the observation predicate threw: ' + $_.Exception.Message)
+            Candidates = @()
+        }
+        return $false
+    }
 }
 
-$descendantState = 'Unavailable'
-$descendantDetail = 'the sustained observation produced no sample'
-if ($null -ne $script:lastObservation) {
-    $descendantState = [string]$script:lastObservation.State
-    $descendantDetail = [string]$script:lastObservation.Detail
-}
-$descendantCandidates = @()
-if ($null -ne $script:lastObservation) { $descendantCandidates = @($script:lastObservation.Candidates) }
+$descendantState = [string]$script:lastObservation.State
+$descendantDetail = [string]$script:lastObservation.Detail
+$descendantCandidates = @($script:lastObservation.Candidates)
 
 # The Result OBJECT is not the answer; its Held property is.
 $descendantAbsent = ([bool]$sustained.Held -and $descendantState -eq 'ConfirmedAbsent')
@@ -791,6 +1056,9 @@ if ($descendantAbsent) {
         baselineProcessCount     = $baselineIdentities.Count
         helperIdentity           = $helperIdentity
         runtimePath              = $runtimePath
+        observedLineage          = $observedLineage
+        observedLineageCount     = $observedLineage.Count
+        observationErrors        = $script:observationErrors
     }
 }
 else {
@@ -810,6 +1078,9 @@ else {
         helperIdentity           = $helperIdentity
         runtimePath              = $runtimePath
         candidates               = @($descendantCandidates)
+        observedLineage          = $observedLineage
+        observedLineageCount     = $observedLineage.Count
+        observationErrors        = $script:observationErrors
         note = ('observed but not terminated: identity was not established from a prior ' +
             'capture, so no signal authority exists. Owner review required.')
     }

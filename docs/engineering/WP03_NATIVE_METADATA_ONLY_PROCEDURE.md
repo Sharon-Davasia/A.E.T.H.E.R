@@ -1066,6 +1066,43 @@ process matching only those could belong to another campaign, so together they
 yield **uncertainty** rather than an assertion. Nothing observed is ever
 signalled: a match is evidence, not authority.
 
+**Lineage has to be observed while the run is still happening.** A single
+blocking `WaitForExit` returns only once the helper has gone, and on a Windows
+virtual environment `python.exe` is frequently a *launcher* that starts the real
+interpreter as its child. By the time such a wait returns, the launcher may have
+exited and been reaped, and the process table no longer connects the backend to
+the helper — so the descendant is unattributable precisely when it matters most.
+The wrapper therefore polls the table on a short interval *during* execution and
+merges what it sees into a retained record of pid → creation ticks. Entries are
+never removed: a grandchild that outlives its parent keeps its recorded parent
+relationship, and the parent's recorded creation time proves the pid has not been
+recycled in the meantime. The overall bound is unchanged — the loop ends at the
+same deadline the single wait used, and an expired deadline is still a failure to
+return, not a slow success.
+
+### Two PowerShell collection semantics that look like style and are not
+
+`Get-ProcessAncestry` returns `$chain.ToArray()`, and PowerShell **unrolls a
+returned array**. Zero ancestors therefore arrive as `$null`, and exactly one
+arrives as a bare `int`. As a bare `int` the value has no `.Contains()`, and on
+`$null` the method call throws outright. Both shapes are ordinary — a helper whose
+parent has exited has no observable ancestor, and a directly-spawned backend has
+exactly one — so `$ancestry.Contains($helperPid)` failed on the common cases and
+succeeded only on the multi-ancestor case nobody had tested.
+
+Call sites now write `@(Get-ProcessAncestry ...)` and test with `-contains`, which
+is a membership *operator* and works on an empty, single-element or multi-element
+array alike. The regression exercises all three shapes directly, because this is
+a property of the language rather than of any particular process tree.
+
+The second is initialization. Every piece of observation state is assigned before
+the first sample, including the `Unavailable` default for `$script:lastObservation`.
+Previously the first assignment happened *inside* the predicate, so a first call
+that threw left the variable unset and StrictMode 2.0 then threw again on the
+reporting path — replacing a controlled "observation failed" with an unhandled
+exception and burying the original cause. A throwing predicate is now caught,
+counted, recorded as `Unavailable` and treated as not-held.
+
 ### Observation has five outcomes, and only one of them is absence
 
 The observation reports exactly one of:
@@ -1152,20 +1189,53 @@ consistency test now requires the model and the script to agree on every status
 token, so the two cannot drift apart while both keep passing.
 
 `Test-DescendantObservation.ps1` follows the same pattern for the diagnostic's
-observation. It extracts `Get-ObservationSnapshot`, `Get-ProcessAncestry` and
-`Get-DescendantObservation` from the wrapper and runs them against harmless
-`Start-Sleep` children of the test script, whose command lines deliberately
-contain **no campaign root**. It asserts that lineage finds them anyway, that an
-unavailable snapshot is `Unavailable` and not absence, that a pid whose recorded
-creation time differs is not excluded by the baseline, and that a `Held=false`
-sustained result yields a non-success verdict. It launches no backend, creates no
-campaign and touches no evidence; the children are stopped through the `Process`
-objects it created, never by name.
+observation. It extracts `Get-ObservationSnapshot`, `Get-ProcessAncestry`,
+`Get-ObservedLineage` and `Get-DescendantObservation` from the wrapper and runs
+them against harmless, short-lived, naturally-exiting processes, none of whose
+command lines contains a campaign root.
+
+Its topology is a real two-generation chain, **verified before any check is
+counted**:
+
+    test script (helper) -> childA -> grandchild
+
+`grandchild` is started *by* childA and reports its own pid to a file, so the
+relationship is confirmed from the process table rather than assumed; an earlier
+fixture started both from the test script, which made them siblings and tested
+nothing about lineage. The cases are kept separate, because they have different
+correct answers:
+
+- a live descendant is detected despite an *unrelated* baseline (lineage wins);
+- a pre-existing unrelated process is excluded;
+- a pid whose recorded creation time differs is a different process, so the
+  baseline does not exclude it;
+- `ConfirmedAbsent` is reported only after the owned descendants have actually
+  exited, over a quiet window;
+- `Unavailable` and `Incomplete` snapshots are refused rather than read as absence.
+
+The grandchild surviving its launcher is exercised directly: the lineage is
+recorded while both processes are present, childA is allowed to go, and the
+grandchild must still be attributed from the retained record. That is the case a
+post-run-only observation cannot see, and it is why observation moved into the
+execution loop.
+
+**Cleanup is part of the verdict, not a footnote.** The earlier revision
+discarded its `WaitForExit` results and swallowed cleanup exceptions with a
+`catch` that then let the script exit 0. Now every owned process is stopped
+through the object the script created, after revalidation against an identity
+captured at launch with the accepted `Get-ProcessIdentity` / `Test-ProcessIdentity`
+pair — no new identity algorithm, and no signal by name or by pid alone. The wait
+result is required, not discarded, and an unresolved process or an exception
+prevents a successful run: success needs every assertion to pass *and* every owned
+process to be observed exiting.
 
 Native execution of both is reported separately and is **not** implied by the
 managed test suite. On a host where PowerShell is unavailable the native results
 are `NOT RUN`, and the structural checks in `backend/tests` are the only evidence
-that exists.
+that exists. Those checks are deliberately narrow — they assert properties the
+text can prove (that `@()` wraps the call, that the blocking wait is gone, that a
+catch yields `Unavailable`), and they cannot establish behaviour. Only
+`Test-DescendantObservation.ps1` and `Test-ScriptSyntax.ps1` run on Windows do.
 
 ### The startup diagnostic did not authenticate anything
 
