@@ -105,13 +105,21 @@ $scriptRoot = $PSScriptRoot
 # evaluated: values are read from the tree and compared as strings, so nothing in
 # the script can execute while it is being classified.
 #
-# $ApprovedScriptSuffixes is the complete reviewed set. Adding a stage to the
-# driver means adding it here, deliberately.
-$script:ApprovedScriptSuffixes = @(
-    'Wp03AcceptanceCommon.ps1',
-    'New-CampaignRoot.ps1',
-    'Prepare-Candidate.ps1'
-)
+# Each approved target is bound to exactly one invocation operator, because the
+# two operators are not interchangeable spellings. The common helper is
+# dot-sourced, which runs it in the driver's own scope and is what makes its
+# functions available there; the preparation stages are invoked with the call
+# operator, which runs them in their own scope. A swap -- dot-sourcing a stage,
+# or calling the helper -- would change what the driver means, so it is refused
+# rather than accepted as an equivalent form.
+#
+# This mapping is the complete reviewed set. Adding a stage to the driver means
+# adding it here with its operator, deliberately.
+$script:ApprovedScriptInvocations = [ordered]@{
+    'Wp03AcceptanceCommon.ps1' = [System.Management.Automation.Language.TokenKind]::Dot
+    'New-CampaignRoot.ps1'     = [System.Management.Automation.Language.TokenKind]::Ampersand
+    'Prepare-Candidate.ps1'    = [System.Management.Automation.Language.TokenKind]::Ampersand
+}
 
 function Test-ApprovedScriptInvocation {
     param(
@@ -127,8 +135,13 @@ function Test-ApprovedScriptInvocation {
         return $false
     }
 
+    # The operator is recorded separately in InvocationOperator, so it is not one
+    # of the elements: an argument-free invocation such as
+    #     . "$PSScriptRoot\Wp03AcceptanceCommon.ps1"
+    # has exactly one element, the command name. Requiring two here refused every
+    # legitimate invocation that carried no arguments.
     $elements = @($CommandAst.CommandElements)
-    if ($elements.Count -lt 2) { return $false }
+    if ($elements.Count -lt 1) { return $false }
 
     # The parser puts the command name in the first element and records the
     # operator separately, so the name is element zero. A double-quoted string
@@ -166,9 +179,14 @@ function Test-ApprovedScriptInvocation {
     if (-not $value.StartsWith($prefix, [System.StringComparison]::Ordinal)) { return $false }
 
     $remainder = $value.Substring($prefix.Length)
-    foreach ($suffix in $script:ApprovedScriptSuffixes) {
+    foreach ($suffix in $script:ApprovedScriptInvocations.Keys) {
         foreach ($separator in @('\', '/')) {
-            if ($remainder -ceq ($separator + $suffix)) { return $true }
+            if ($remainder -ceq ($separator + $suffix)) {
+                # The target is recognised. The operator must then be the one
+                # bound to that target, compared as an enum value so that any
+                # other operator -- including Unknown -- is a refusal.
+                return ($operator -eq $script:ApprovedScriptInvocations[$suffix])
+            }
         }
     }
     return $false
@@ -791,8 +809,16 @@ try {
     # Both are computed, not quoted from memory: $mutatedDigest is the replay
     # digest of the mutated rows, and $approvedInventory is the digest the real
     # archive actually has.
-    $observedDigestMismatch = 'inventory digest mismatch: recorded ' + $mutatedDigest +
-        ', got ' + $approvedInventory
+    #
+    # The prefix is part of the value that reaches this comparison. The
+    # canonicalizer writes the whole line to stderr, Invoke-Checked folds
+    # redirected stderr into its output and throws with that text, the catch
+    # copies the exception message into $nodeText, and the extraction there
+    # selects the line and trims it. So Failure is the canonicalizer's entire
+    # line, prefix included -- not the bare reason.
+    $verifyFailedPrefix = 'VERIFY FAILED: '
+    $observedDigestMismatch = $verifyFailedPrefix + 'inventory digest mismatch: recorded ' +
+        $mutatedDigest + ', got ' + $approvedInventory
     Write-Check 'the mutated digest is not the approved digest' (
         $mutatedDigest -ne $approvedInventory
     ) "mutated $mutatedDigest; approved $approvedInventory"
@@ -861,7 +887,7 @@ try {
             -ExpectedCanonicalSha256 $approvedCanonical `
             -ExpectedInventorySha256 $approvedInventory `
             -ExpectedEntryCount $approvedEntryCount -RepositoryRoot $repoRoot
-        $entryExpected = 'entry content changed: ' + $mutatedPath
+        $entryExpected = $verifyFailedPrefix + 'entry content changed: ' + $mutatedPath
         Write-Check 'a modified entry is refused by name once the digest agrees' (
             -not $entryResult.Ok -and
             ([string]$entryResult.Failure) -eq $entryExpected
@@ -1156,7 +1182,7 @@ $invokedScripts = @($scriptInvocations | ForEach-Object {
 Write-Check 'the driver invokes only approved sibling stages' (
     $scriptInvocations.Count -gt 0 -and
     $invokedScripts.Count -eq 3 -and
-    @($invokedScripts | Where-Object { $script:ApprovedScriptSuffixes -cnotcontains $_ }).Count -eq 0
+    @($invokedScripts | Where-Object { $script:ApprovedScriptInvocations.Keys -cnotcontains $_ }).Count -eq 0
 ) ("resolved structurally: " + ($invokedScripts -join ', '))
 
 Write-Check 'the driver invokes no launch or pairing stage' (
@@ -1178,6 +1204,12 @@ $recognitionCases = @(
     @{ Text = '& "$PSScriptRoot\Prepare-Candidate.ps1" @prepareArguments';           Expect = $true }
     @{ Text = '& "$PSScriptRoot/Prepare-Candidate.ps1"';                             Expect = $true }
     # Anything below must be refused.
+    #
+    # Each approved target is bound to one operator, so a swap is a refusal even
+    # though the target itself is approved and the shape is otherwise exact.
+    @{ Text = '& "$PSScriptRoot\Wp03AcceptanceCommon.ps1"';                          Expect = $false }
+    @{ Text = '. "$PSScriptRoot\New-CampaignRoot.ps1"';                              Expect = $false }
+    @{ Text = '. "$PSScriptRoot\Prepare-Candidate.ps1"';                              Expect = $false }
     @{ Text = '& "$PSScriptRoot\Start-IsolatedSession.ps1"';                         Expect = $false }
     @{ Text = '& "$PSScriptRoot\Test-IsolatedPairing.ps1"';                          Expect = $false }
     @{ Text = '& "$PSScriptRoot\Stop-IsolatedSession.ps1"';                          Expect = $false }
@@ -1222,7 +1254,7 @@ foreach ($case in $recognitionCases) {
 $recognitionPositives = @($recognitionCases | Where-Object { $_.Expect }).Count
 $recognitionNegatives = @($recognitionCases | Where-Object { -not $_.Expect }).Count
 Write-Check "the recognition rule accepts only the reviewed form ($recognitionNegatives refusals)" (
-    $recognitionWrong.Count -eq 0 -and $recognitionPositives -eq 4 -and $recognitionNegatives -eq 18
+    $recognitionWrong.Count -eq 0 -and $recognitionPositives -eq 4 -and $recognitionNegatives -eq 21
 ) ($recognitionWrong -join '; ')
 
 $driverText = Get-Content -LiteralPath (Join-Path $scriptRoot 'Invoke-MetadataOnlyCampaign.ps1') -Raw

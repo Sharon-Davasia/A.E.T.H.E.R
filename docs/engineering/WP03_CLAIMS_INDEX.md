@@ -386,6 +386,9 @@ The capability set is unchanged from CP16 and deliberately retains
 | The driver AST check recognises only `$PSScriptRoot` plus an approved suffix under the call or dot operator, structurally and without evaluation. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_recognition_rule_accepts_only_the_reviewed_form` |
 | The recognition rule is tested in both directions against parsed trees: four accepted shapes and sixteen refused. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_recognition_self_test_covers_both_directions` |
 | Unresolved invocations still fail closed, and the approved-stage count is pinned. | `tests/test_wp03_windows_acceptance_scripts.py::test_unresolved_invocations_still_fail_closed` |
+| The expected refusal carries the canonicalizer's `VERIFY FAILED: ` prefix, traced from stderr to the final comparison. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_expected_failure_carries_the_canonicalizer_prefix` |
+| An argument-free invocation has exactly one command element, because the operator is not an element. | `tests/test_wp03_windows_acceptance_scripts.py::test_an_argument_free_invocation_has_one_command_element` |
+| Each approved target is bound to exactly one invocation operator, and a swap is refused. | `tests/test_wp03_windows_acceptance_scripts.py::test_each_approved_target_is_bound_to_one_operator` |
 | The driver's launch-invocation check inspects the PowerShell AST, not prose. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_driver_launch_check_reads_the_ast` |
 | Refusal-message assertions capture the information stream, where `Write-Host` writes. | `tests/test_wp03_windows_acceptance_scripts.py::test_refusal_captures_include_the_information_stream` |
 | Startup readiness is process and storage only; database creation is never treated as authenticated readiness. | `tests/test_wp03_windows_acceptance_scripts.py::test_startup_readiness_is_not_the_same_as_channel_readiness` |

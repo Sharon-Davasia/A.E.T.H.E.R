@@ -3425,6 +3425,13 @@ def test_the_modified_entry_assertion_matches_the_real_verification_order() -> N
     # The expected message is the digest mismatch, built from both digests.
     assert "$observedDigestMismatch" in contract
     assert "inventory digest mismatch: recorded" in contract
+    # And it carries the canonicalizer's prefix. Failure is the whole trimmed
+    # line: the canonicalizer writes "VERIFY FAILED: <reason>" to stderr,
+    # Invoke-Checked folds stderr in and throws with that text, the catch copies
+    # the exception message into $nodeText, and the extraction picks the
+    # VERIFY FAILED line. Asserting the bare reason would fail on Windows.
+    assert "$verifyFailedPrefix = 'VERIFY FAILED: '" in contract
+    assert "$observedDigestMismatch = $verifyFailedPrefix + 'inventory digest mismatch: recorded '" in contract
     # Asserted by exact equality, not by a loose match.
     assert "([string]$mutatedResult.Failure) -eq $observedDigestMismatch" in contract
     # Both sides of the mismatch are pinned, not left free.
@@ -3449,7 +3456,7 @@ def test_the_digest_cannot_be_substituted_for_the_entry_check() -> None:
 
     # A fixture whose recorded digest is the approved one while its rows differ.
     assert "entry.inventory.json" in contract
-    assert "$entryExpected = 'entry content changed: ' + $mutatedPath" in contract
+    assert "$entryExpected = $verifyFailedPrefix + 'entry content changed: ' + $mutatedPath" in contract
     assert "inventorySha256 = $approvedInventory" in contract
     # It is gated on the archive, and reports rather than silently skipping.
     assert "the per-entry refusal did not run: no archive to agree with" in contract
@@ -3487,19 +3494,26 @@ def test_the_recognition_rule_accepts_only_the_reviewed_form() -> None:
     assert "$nameAst.NestedExpressions" in contract
     assert "VariableExpressionAst" in contract
     assert "$nested.Count -ne 1" in contract
+    # The operator is not a command element: an argument-free dot-source has one
+    # element, the command name. A minimum of two refused the driver's own
+    # dot-source and the argument-free positive case.
+    assert "$elements.Count -lt 1" in contract
+    assert "$elements.Count -lt 2" not in contract
     # Exactly $PSScriptRoot, by name and by extent.
     assert "$variable.VariablePath.UserPath -cne 'PSScriptRoot'" in contract
     assert "$variable.Extent.Text -cne '$PSScriptRoot'" in contract
-    # Only the approved leaves, from an explicit reviewed set.
-    assert "$script:ApprovedScriptSuffixes" in contract
+    # Each approved target is bound to one operator, in an explicit reviewed set.
+    assert "$script:ApprovedScriptInvocations" in contract
     for suffix in ("Wp03AcceptanceCommon.ps1", "New-CampaignRoot.ps1", "Prepare-Candidate.ps1"):
         assert f"'{suffix}'" in contract
-    # The whole remainder must be a separator plus an approved leaf.
+    # The whole remainder must be a separator plus an approved leaf, and the
+    # operator must then be the one bound to that leaf.
     assert "$remainder -ceq ($separator + $suffix)" in contract
+    assert "return ($operator -eq $script:ApprovedScriptInvocations[$suffix])" in contract
     # The launch, pairing and shutdown stages are not approved leaves.
     for staged in ("Start-IsolatedSession.ps1", "Test-IsolatedPairing.ps1", "Stop-IsolatedSession.ps1"):
         approved_row = f"'{staged}'"
-        assert approved_row not in contract.split("$script:ApprovedScriptSuffixes")[1][:260]
+        assert approved_row not in contract.split("$script:ApprovedScriptInvocations")[1][:400]
     # Never evaluated.
     assert "Invoke-Expression" not in contract
     assert "& $nameAst" not in contract
@@ -3512,7 +3526,7 @@ def test_the_recognition_self_test_covers_both_directions() -> None:
 
     assert "$recognitionCases = @(" in contract
     assert "$recognitionPositives -eq 4" in contract
-    assert "$recognitionNegatives -eq 18" in contract
+    assert "$recognitionNegatives -eq 21" in contract
     # The refusals include every launch, pairing and shutdown stage.
     for stage in ("Start-IsolatedSession.ps1", "Test-IsolatedPairing.ps1", "Stop-IsolatedSession.ps1"):
         assert f"'& \"$PSScriptRoot\\{stage}\"" in contract
@@ -3535,3 +3549,77 @@ def test_unresolved_invocations_still_fail_closed() -> None:
     assert "$invokedScripts.Count -eq 3" in contract
     # Launch stages are still refused on both paths: literal and structural.
     assert "Start-IsolatedSession|Test-IsolatedPairing|Stop-IsolatedSession" in contract
+
+
+def test_an_argument_free_invocation_has_one_command_element() -> None:
+    """B: the operator is not an element, so one element is a complete name.
+
+    ``. "$PSScriptRoot\\Wp03AcceptanceCommon.ps1"`` is the driver's own
+    dot-source and carries no arguments. ``CommandElements`` holds the command
+    name only; the operator lives in ``InvocationOperator``. A minimum of two
+    therefore refused a correct invocation, and refused the argument-free
+    forward-slash positive case for the same reason.
+
+    The minimum cannot be relaxed into "zero is fine" either: a command with no
+    elements has no name to recognise, so the floor stays at one.
+    """
+
+    contract = read_code(CONTRACT_TEST)
+
+    assert "$elements.Count -lt 1" in contract
+    assert "$elements.Count -lt 2" not in contract
+    # A floor of one still indexes element zero, which the rule depends on.
+    assert "$nameAst = $elements[0]" in contract
+    # Both positive cases that carry no arguments are present and expected to
+    # be accepted, so the floor is exercised in the direction that was broken.
+    assert r"""@{ Text = '. "$PSScriptRoot\Wp03AcceptanceCommon.ps1"';""" in contract
+    assert r"""@{ Text = '& "$PSScriptRoot/Prepare-Candidate.ps1"';""" in contract
+
+
+def test_each_approved_target_is_bound_to_one_operator() -> None:
+    """C: the two operators are not interchangeable spellings.
+
+    Dot-sourcing runs a script in the caller's scope, which is what makes the
+    helper's functions available to the driver; the call operator runs a stage
+    in its own scope. Swapping them would change what the driver means, so the
+    binding is exact per target rather than "either operator for any approved
+    leaf".
+    """
+
+    contract = read_code(CONTRACT_TEST)
+
+    assert "$script:ApprovedScriptInvocations = [ordered]@{" in contract
+    # The mapping, stated as the three exact bindings.
+    assert "'Wp03AcceptanceCommon.ps1' = [System.Management.Automation.Language.TokenKind]::Dot" in contract
+    assert "'New-CampaignRoot.ps1'     = [System.Management.Automation.Language.TokenKind]::Ampersand" in contract
+    assert "'Prepare-Candidate.ps1'    = [System.Management.Automation.Language.TokenKind]::Ampersand" in contract
+    # The matched target's binding decides, and the comparison is on the enum.
+    assert "return ($operator -eq $script:ApprovedScriptInvocations[$suffix])" in contract
+    # Negative parsed-AST cases cover the swaps, in both directions.
+    assert r"""@{ Text = '& "$PSScriptRoot\Wp03AcceptanceCommon.ps1"';                          Expect = $false }""" in contract
+    assert r"""@{ Text = '. "$PSScriptRoot\New-CampaignRoot.ps1"';                              Expect = $false }""" in contract
+    assert r"""@{ Text = '. "$PSScriptRoot\Prepare-Candidate.ps1"';                              Expect = $false }""" in contract
+
+
+def test_the_expected_failure_carries_the_canonicalizer_prefix() -> None:
+    """A: Failure is the whole VERIFY FAILED line, not the bare reason.
+
+    Traced end to end: the canonicalizer writes ``VERIFY FAILED: <reason>`` to
+    stderr; ``Invoke-Checked`` folds native stderr into its output and throws
+    with that text; the catch in ``Test-ArtifactIdentity`` assigns the exception
+    message to ``$nodeText``; the extraction selects the line matching
+    ``VERIFY FAILED`` and trims it. ``Failure`` is therefore the prefixed line,
+    and both expected strings must include the prefix or they can never match.
+    """
+
+    contract = read_code(CONTRACT_TEST)
+
+    assert "$verifyFailedPrefix = 'VERIFY FAILED: '" in contract
+    assert "$observedDigestMismatch = $verifyFailedPrefix + 'inventory digest mismatch: recorded '" in contract
+    assert "$entryExpected = $verifyFailedPrefix + 'entry content changed: ' + $mutatedPath" in contract
+    # Exact equality survives, and so do both digest identities.
+    assert "([string]$mutatedResult.Failure) -eq $observedDigestMismatch" in contract
+    assert "([string]$entryResult.Failure) -eq $entryExpected" in contract
+    assert "$mutatedDigest" in contract and "$approvedInventory" in contract
+    # The prefix is used to build the expectation, not stripped from the actual.
+    assert "$verifyFailedPrefix + 'inventory digest mismatch" in contract

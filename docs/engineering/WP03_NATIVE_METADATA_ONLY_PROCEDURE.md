@@ -281,6 +281,42 @@ were consequences of asserting a contract the code does not have:
   A twenty-two-case self-test runs inside the stage itself, so the next native
   run reports the rule's behaviour rather than a reviewer having to infer it.
 
+A second independent review of `492ac68` found three further defects in the
+same two corrections. All three were in the test, and each would have kept the
+stage from passing for a reason unrelated to the product:
+
+- **The expected refusal strings omitted the `VERIFY FAILED: ` prefix.** The
+  canonicalizer writes the whole prefixed line to stderr; `Invoke-Checked` folds
+  redirected stderr into its output and *throws* with that text; the catch in
+  `Test-ArtifactIdentity` assigns the exception message to `$nodeText`; the
+  extraction there selects the line matching `VERIFY FAILED` and trims it. So
+  `Failure` is the canonicalizer's entire line. Expecting the bare reason could
+  never have matched. Both expectations are now built from one
+  `$verifyFailedPrefix` constant, so the prefix cannot drift back out of one of
+  them.
+- **The minimum command-element count was two.** `CommandElements` does not
+  contain the operator — it is recorded separately in `InvocationOperator` — so
+  an argument-free invocation has exactly one element. The driver's own
+  dot-source and the argument-free forward-slash positive case were both
+  refused before reaching any later check. The floor is now one, and a floor of
+  one is still required, because zero elements means no name to recognise.
+- **Either operator was accepted for every target.** The two are not
+  interchangeable spellings: dot-sourcing runs a script in the caller's scope,
+  which is what makes the helper's functions available to the driver, while the
+  call operator runs a stage in its own scope. Each target is now bound to
+  exactly one operator — `Wp03AcceptanceCommon.ps1` to Dot, `New-CampaignRoot.ps1`
+  and `Prepare-Candidate.ps1` to Ampersand — and a swap is refused. Three
+  negative parsed-AST cases cover the swaps in both directions.
+
+The recognition self-test now runs twenty-five cases, four accepted and
+twenty-one refused, and every positive case was traced by hand through each
+early return in source order: all four reach the operator-binding check, which
+is the last condition, rather than being stopped by an earlier one.
+
+All of this is static reasoning plus simulation of the parser's documented
+shapes. **No PowerShell was available to run any of it**, so nothing here is a
+statement that the corrected stage passes.
+
 Both are re-verified by the owner at the next contract checkpoint. The table
 above is the state **before** that correction, and is not a claim that the
 corrected stage has run.
