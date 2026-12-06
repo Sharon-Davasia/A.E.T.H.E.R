@@ -243,6 +243,262 @@ $stdoutPath = Join-Path $layout.Evidence 'startup-diagnostic.stdout.txt'
 $stderrPath = Join-Path $layout.Evidence 'startup-diagnostic.stderr.txt'
 
 # --------------------------------------------------------------------------
+# How a descendant is recognised
+# --------------------------------------------------------------------------
+# NOT by campaign-root substring. The backend is launched as
+#
+#     python.exe -P -I -B -u -m aether.channel.service
+#
+# and its database arrives through the sanitized environment, not argv. An
+# earlier version filtered on the campaign root appearing in the command line,
+# which is true of the DIAGNOSTIC HELPER but never true of the backend -- so the
+# filter could not see the one process it existed to detect. Adding the database
+# path to the production arguments to make it match would change the launch
+# contract to suit a diagnostic, which is the wrong direction.
+#
+# Three signals, in decreasing strength:
+#
+#   1. LINEAGE. A process whose ancestor chain reaches the helper, or a pid that
+#      was observed as a child of the helper during execution. This is the only
+#      signal that establishes "this run produced it".
+#   2. RUNTIME IDENTITY. Same executable path and content digest as the
+#      interpreter the campaign verified.
+#   3. MODULE ARGUMENTS. `-m aether.channel.service` in the command line.
+#
+# A process matching only 2 and 3 could still be another campaign's backend, so
+# those two together yield UNCERTAINTY rather than an assertion. Nothing is ever
+# signalled on any of them.
+
+function Get-ObservationSnapshot {
+    <#
+    .SYNOPSIS
+        One enumeration of the process table, or an explicit "unavailable".
+
+    .DESCRIPTION
+        Returns an object with Available, Rows and Detail. Available=$false is a
+        first-class answer: CIM enumeration can fail (permissions, WMI service
+        stopped, a transient provider error), and treating that as "no processes
+        found" would turn an observation failure into proof of absence.
+    #>
+    $rows = $null
+    $detail = $null
+    try {
+        $rows = Get-CimInstance -ClassName Win32_Process -ErrorAction Stop
+    }
+    catch {
+        $detail = $_.Exception.Message
+    }
+    return [pscustomobject]@{
+        Available = ($null -ne $rows)
+        Rows      = @($rows)
+        Detail    = $detail
+    }
+}
+
+function Get-ProcessAncestry {
+    <#
+    .SYNOPSIS
+        The ancestor pids of a process, nearest first, bounded.
+
+    .DESCRIPTION
+        Walks ParentProcessId upward through a supplied snapshot. Bounded at 32
+        hops: a corrupt or recycled parent chain must not walk forever. Returns an
+        empty list when the parent is not in the snapshot, which is indistinguishable
+        from "the parent exited" -- the caller treats that as "not attributable by
+        lineage", never as absence.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][int]$ProcessId,
+        [Parameter(Mandatory = $true)][hashtable]$ParentOf
+    )
+    $chain = New-Object System.Collections.Generic.List[int]
+    $current = $ProcessId
+    $hops = 0
+    while ($hops -lt 32) {
+        $hops++
+        if (-not $ParentOf.ContainsKey($current)) { break }
+        $parent = [int]$ParentOf[$current]
+        if ($parent -le 0) { break }
+        if ($chain.Contains($parent)) { break }
+        $chain.Add($parent)
+        $current = $parent
+    }
+    return $chain.ToArray()
+}
+
+function Get-DescendantObservation {
+    <#
+    .SYNOPSIS
+        Classifies everything that could belong to this run.
+
+    .DESCRIPTION
+        Returns State, which is exactly one of:
+
+          ConfirmedAbsent    -- observation worked, and nothing attributable is present
+          ContinuedPresence  -- something attributable is present
+          IdentityMismatch   -- the expected process exists but is not the same process
+                                (pid reused, different start time)
+          Unavailable        -- observation could not be performed
+          Incomplete         -- observation worked but metadata was missing/unreadable
+
+        Unavailable is NEVER folded into ConfirmedAbsent. Neither is Incomplete.
+        Those are the two conversions that make a diagnostic lie.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$Snapshot,
+        [Parameter(Mandatory = $true)][int]$HelperProcessId,
+        [Parameter(Mandatory = $true)][hashtable]$BaselineIdentities,
+        [Parameter(Mandatory = $true)][string]$RuntimePath,
+        # The verified runtime's digest, when one is known. It strengthens the
+        # runtime signal; without it that signal is path-only and correspondingly
+        # weaker, which is why the two-signal path yields uncertainty regardless.
+        [string]$RuntimeSha256
+    )
+
+    if (-not $Snapshot.Available) {
+        return [pscustomobject]@{
+            State      = 'Unavailable'
+            Detail     = ('the process table could not be enumerated: ' + $Snapshot.Detail)
+            Candidates = @()
+        }
+    }
+
+    $parentOf = @{}
+    foreach ($row in $Snapshot.Rows) { $parentOf[[int]$row.ProcessId] = [int]$row.ParentProcessId }
+
+    $helperPid = $HelperProcessId
+    $lineage = @()
+    $ambiguous = @()
+    $incomplete = @()
+
+    foreach ($row in $Snapshot.Rows) {
+        $rowId = [int]$row.ProcessId
+        if ($rowId -eq $helperPid) { continue }
+
+        $commandLine = [string]$row.CommandLine
+        if ([string]::IsNullOrWhiteSpace($commandLine)) {
+            # A process we cannot describe cannot be excluded. If it appeared
+            # after the baseline it is an incomplete observation, not a clean bill.
+            if (-not $BaselineIdentities.ContainsKey($rowId)) {
+                $incomplete += [pscustomobject]@{ processId = $rowId; reason = 'command line unreadable' }
+            }
+            continue
+        }
+
+        # A baseline pid that has been REUSED is a new process: comparing pid
+        # alone would exclude it, which is exactly the miss this replaces. Compare
+        # creation time when the baseline recorded one.
+        $inBaseline = $false
+        if ($BaselineIdentities.ContainsKey($rowId)) {
+            $recorded = $BaselineIdentities[$rowId]
+            $inBaseline = $true
+            if ($null -ne $recorded -and $null -ne $recorded.creationTicks) {
+                $createdNow = $null
+                if ($null -ne $row.CreationDate) {
+                    try { $createdNow = ([datetime]$row.CreationDate).ToUniversalTime().Ticks } catch { $createdNow = $null }
+                }
+                if ($null -eq $createdNow) {
+                    # Cannot tell whether the pid was reused. Report it rather
+                    # than guessing in either direction.
+                    $incomplete += [pscustomobject]@{ processId = $rowId; reason = 'creation time unreadable for a baseline pid' }
+                    continue
+                }
+                if ($createdNow -ne [long]$recorded.creationTicks) {
+                    # Same pid, different process: NOT excluded by the baseline.
+                    $inBaseline = $false
+                }
+            }
+        }
+
+        $matchesRuntime = $false
+        if (-not [string]::IsNullOrWhiteSpace($RuntimePath) -and
+            -not [string]::IsNullOrWhiteSpace([string]$row.ExecutablePath) -and
+            ([string]$row.ExecutablePath -eq $RuntimePath)) {
+            $matchesRuntime = $true
+            if (-not [string]::IsNullOrWhiteSpace($RuntimeSha256)) {
+                # Path equality alone does not establish the same file. When the
+                # verified digest is known, hash the candidate: a replaced or
+                # renamed binary at the same path is not the campaign's runtime.
+                $rowDigest = $null
+                try { $rowDigest = Get-Sha256 -Path ([string]$row.ExecutablePath) } catch { $rowDigest = $null }
+                if ($null -eq $rowDigest) {
+                    $incomplete += [pscustomobject]@{
+                        processId = $rowId
+                        reason    = 'the executable digest could not be read'
+                    }
+                    continue
+                }
+                if ($rowDigest -ne $RuntimeSha256) { $matchesRuntime = $false }
+            }
+        }
+        $matchesModule = $commandLine -match '-m\s+aether\.channel\.service(\s|$)'
+
+        # 1. Lineage: the chain reaches the helper.
+        $ancestry = Get-ProcessAncestry -ProcessId $rowId -ParentOf $parentOf
+        $fromHelper = $ancestry.Contains($helperPid)
+
+        $entry = [pscustomobject]@{
+            processId       = $rowId
+            parentProcessId = [int]$row.ParentProcessId
+            executablePath  = [string]$row.ExecutablePath
+            commandLine     = $commandLine
+            fromHelper      = $fromHelper
+            matchesRuntime  = $matchesRuntime
+            matchesModule   = $matchesModule
+            inBaseline      = $inBaseline
+        }
+
+        if ($fromHelper) {
+            # Lineage is the strong signal: this run's helper is in its chain.
+            $lineage += $entry
+            continue
+        }
+        if ($inBaseline) { continue }
+        if ($matchesRuntime -and $matchesModule) {
+            # Same interpreter AND the backend module, but not related to our
+            # helper. It could be another campaign's backend. Uncertain.
+            $ambiguous += $entry
+            continue
+        }
+        if (-not $matchesRuntime -and -not $matchesModule) { continue }
+        $ambiguous += $entry
+    }
+
+    # State precedence: a definite positive beats uncertainty, uncertainty beats
+    # absence, and an incomplete observation beats absence too.
+    if ($lineage.Count -gt 0) {
+        return [pscustomobject]@{
+            State      = 'ContinuedPresence'
+            Detail     = ('a process descended from this run is still present: ' +
+                (($lineage | ForEach-Object { $_.processId }) -join ', '))
+            Candidates = $lineage
+        }
+    }
+    if ($ambiguous.Count -gt 0) {
+        return [pscustomobject]@{
+            State      = 'ContinuedPresence'
+            Detail     = ('a process matching the backend runtime and module is present but is ' +
+                'NOT attributable to this helper: ' +
+                (($ambiguous | ForEach-Object { $_.processId }) -join ', '))
+            Candidates = $ambiguous
+        }
+    }
+    if ($incomplete.Count -gt 0) {
+        return [pscustomobject]@{
+            State      = 'Incomplete'
+            Detail     = ('metadata could not be read for: ' +
+                (($incomplete | ForEach-Object { $_.processId }) -join ', '))
+            Candidates = $incomplete
+        }
+    }
+    return [pscustomobject]@{
+        State      = 'ConfirmedAbsent'
+        Detail     = 'no process attributable to this run is present'
+        Candidates = @()
+    }
+}
+
+# --------------------------------------------------------------------------
 # 2a. Pre-launch process baseline
 # --------------------------------------------------------------------------
 # Taken BEFORE anything is started, so a process that was already running is
@@ -250,12 +506,35 @@ $stderrPath = Join-Path $layout.Evidence 'startup-diagnostic.stderr.txt'
 # would look like a leaked descendant and be reported as a cleanup failure the
 # diagnostic did not cause -- or worse, a genuine leak would be excused as
 # pre-existing.
-$baselineIds = @{}
-$baselineRows = Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue
-if ($null -ne $baselineRows) {
-    foreach ($row in $baselineRows) { $baselineIds[[int]$row.ProcessId] = $true }
+# Keyed by pid, valued with the creation time. A pid-only baseline would EXCLUDE
+# a process that merely reused a baseline pid -- and pid reuse is ordinary on a
+# long-lived Windows host, so that is a miss, not a corner case. Recording the
+# creation ticks lets the comparison distinguish "the same process as before" from
+# "a new process wearing the same number".
+$baselineIdentities = @{}
+$baselineSnapshot = Get-ObservationSnapshot
+if ($baselineSnapshot.Available) {
+    foreach ($row in $baselineSnapshot.Rows) {
+        $created = $null
+        if ($null -ne $row.CreationDate) {
+            try { $created = ([datetime]$row.CreationDate).ToUniversalTime().Ticks } catch { $created = $null }
+        }
+        $baselineIdentities[[int]$row.ProcessId] = [pscustomobject]@{
+            processId       = [int]$row.ProcessId
+            creationTicks   = $created
+            executablePath  = [string]$row.ExecutablePath
+        }
+    }
+    Write-Observed ("pre-launch process baseline: " + $baselineIdentities.Count + ' processes')
 }
-Write-Observed ("pre-launch process baseline: " + $baselineIds.Count + ' processes')
+else {
+    # Without a baseline, every process that is already running becomes either a
+    # false candidate or an excuse. Refuse to guess: this is a prerequisite, and
+    # a diagnostic that cannot describe the machine before it starts cannot say
+    # what it changed.
+    Stop-Campaign -Message ('the pre-launch process baseline could not be taken: ' +
+        $baselineSnapshot.Detail) -Code 4
+}
 
 # --------------------------------------------------------------------------
 # 2b. Launch under a wrapper bound
@@ -301,22 +580,55 @@ $helperReturned = $process.WaitForExit($wrapperBoundSeconds * 1000)
 # nothing still matches it before treating the helper as gone. A pid that has been
 # recycled is refused by the identity test, which is why the identity -- not the
 # pid -- is what gets checked.
-$helperAbsent = $false
+# The helper's post-return state is one of five things, and they are not
+# interchangeable. In particular "I could not find out" must never become "it is
+# gone": the previous form caught an exception, set stillMatches=$false, and then
+# derived helperAbsent=$true -- so any failure of the observation read as a clean
+# cleanup.
+$helperState = 'Unavailable'
+$helperDetail = 'the helper was not observed after it returned'
 if ($helperReturned) {
-    $stillMatches = $false
-    try {
-        # No -Process: the owned object has exited, so there is no object to
-        # compare. The identity test alone decides, and it fails closed.
-        $stillMatches = Test-ProcessIdentity -Identity $helperIdentity -ProcessId ([int]$process.Id)
+    $helperSnapshot = Get-ObservationSnapshot
+    if (-not $helperSnapshot.Available) {
+        $helperState = 'Unavailable'
+        $helperDetail = ('the process table could not be enumerated after the helper returned: ' +
+            $helperSnapshot.Detail)
     }
-    catch {
-        $stillMatches = $false
+    else {
+        $helperRow = $null
+        foreach ($row in $helperSnapshot.Rows) {
+            if ([int]$row.ProcessId -eq [int]$process.Id) { $helperRow = $row; break }
+        }
+        if ($null -eq $helperRow) {
+            $helperState = 'ConfirmedAbsent'
+            $helperDetail = 'no process holds the helper pid'
+        }
+        else {
+            # A pid that exists is not necessarily the same process. Compare
+            # against the identity captured at launch.
+            try {
+                if (Test-ProcessIdentity -Identity $helperIdentity -ProcessId ([int]$process.Id)) {
+                    $helperState = 'ContinuedPresence'
+                    $helperDetail = 'the helper pid still matches its launch identity'
+                }
+                else {
+                    $helperState = 'IdentityMismatch'
+                    $helperDetail = 'the helper pid now belongs to a different process (pid reuse)'
+                }
+            }
+            catch {
+                # The comparison itself failed. That is not a mismatch and not an
+                # absence -- it is a failed observation.
+                $helperState = 'Unavailable'
+                $helperDetail = ('the helper identity could not be compared: ' + $_.Exception.Message)
+            }
+        }
     }
-    $helperAbsent = -not $stillMatches
-    if (-not $helperAbsent) {
-        Write-Fail 'the helper process still matches its launch identity after WaitForExit returned'
+    if ($helperState -ne 'ConfirmedAbsent') {
+        Write-Fail ('the helper is not confirmed absent (' + $helperState + '): ' + $helperDetail)
     }
 }
+$helperAbsent = ($helperState -eq 'ConfirmedAbsent')
 if (-not $helperReturned) {
     # The wrapper's own bound expired. Do NOT kill the launcher and call it
     # cleanup: the helper may still be working, and a descendant may hold the
@@ -424,73 +736,80 @@ switch ($exitCode) {
 # by a single sample, and never by "the thing I watched exited".
 Write-Banner 'Process observation'
 
-# Every process that could plausibly be part of this run: present now, not in the
-# pre-launch baseline, and sharing the campaign's command line. A name match is
-# NOT sufficient on its own -- the campaign root is what distinguishes this run's
-# descendants from an unrelated python.exe -- and no signal is ever sent on the
-# strength of this list. It is an observation, not an authority.
-$observedNow = Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue
-$candidates = @()
-if ($null -ne $observedNow) {
-    foreach ($row in $observedNow) {
-        $rowId = [int]$row.ProcessId
-        if ($baselineIds.ContainsKey($rowId)) { continue }
-        if ($rowId -eq [int]$process.Id) { continue }
-        $commandLine = [string]$row.CommandLine
-        if ($commandLine -like ('*' + $layout.Root + '*')) {
-            $candidates += [pscustomobject]@{
-                processId       = $rowId
-                parentProcessId = [int]$row.ParentProcessId
-                executablePath  = [string]$row.ExecutablePath
-                commandLine     = $commandLine
-            }
-        }
-    }
+$runtimePath = [System.IO.Path]::GetFullPath($PythonExe)
+$runtimeSha256 = $null
+if (Test-Path -LiteralPath $runtimePath -PathType Leaf) {
+    try { $runtimeSha256 = Get-Sha256 -Path $runtimePath } catch { $runtimeSha256 = $null }
 }
-Write-Observed ('post-run candidates attributable to this campaign: ' + $candidates.Count)
 
-# Absence is claimed only when the candidate set is EMPTY and stays empty for a
-# sustained window. A set that is non-empty at the first sample and empty a
-# moment later is a process that was exiting anyway; a set that never empties is
-# unverified cleanup.
+# Sustained observation. The predicate is evaluated repeatedly; the verdict is the
+# Held PROPERTY of the returned object, never the object itself. A PSCustomObject
+# is truthy in PowerShell regardless of its contents, so `if ($result)` is always
+# true -- which would have reported absence for every run, including ones that
+# left a process behind.
 $absenceWindowSeconds = 10
-$descendantAbsent = $false
-if ($candidates.Count -eq 0) {
-    $descendantAbsent = Test-Sustained -DurationSeconds $absenceWindowSeconds `
-        -Label 'no descendant attributable to this campaign' -Condition {
-        $still = Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue
-        if ($null -eq $still) { return $true }
-        foreach ($row in $still) {
-            $rowId = [int]$row.ProcessId
-            if ($baselineIds.ContainsKey($rowId)) { continue }
-            if ($rowId -eq [int]$process.Id) { continue }
-            if ([string]$row.CommandLine -like ('*' + $layout.Root + '*')) { return $false }
-        }
-        return $true
-    }
+$sustained = Test-Sustained -DurationSeconds $absenceWindowSeconds `
+    -Label 'no descendant attributable to this campaign' -PollMilliseconds 250 -Condition {
+    $snapshot = Get-ObservationSnapshot
+    $observation = Get-DescendantObservation -Snapshot $snapshot `
+        -HelperProcessId ([int]$process.Id) `
+        -BaselineIdentities $baselineIdentities `
+        -RuntimePath $runtimePath -RuntimeSha256 $runtimeSha256
+
+    # Unavailable and Incomplete are NOT held: the condition is "absence was
+    # established", and neither state establishes it. They are retained so the
+    # reason survives to the report.
+    $state = [string]$observation.State
+    $script:lastObservation = $observation
+    return ($state -eq 'ConfirmedAbsent')
 }
+
+$descendantState = 'Unavailable'
+$descendantDetail = 'the sustained observation produced no sample'
+if ($null -ne $script:lastObservation) {
+    $descendantState = [string]$script:lastObservation.State
+    $descendantDetail = [string]$script:lastObservation.Detail
+}
+$descendantCandidates = @()
+if ($null -ne $script:lastObservation) { $descendantCandidates = @($script:lastObservation.Candidates) }
+
+# The Result OBJECT is not the answer; its Held property is.
+$descendantAbsent = ([bool]$sustained.Held -and $descendantState -eq 'ConfirmedAbsent')
+
+Write-Observed ('post-run observation: ' + $descendantState +
+    ' (samples ' + $sustained.Samples + ', failures ' + $sustained.Failures + ')')
+if ($sustained.FirstFailure) { Write-Observed ('first failing sample: ' + $sustained.FirstFailure) }
+if ($descendantDetail) { Write-Observed $descendantDetail }
 
 if ($descendantAbsent) {
-    Write-Pass ('no descendant attributable to this campaign was observed over ' +
-        $absenceWindowSeconds + ' s')
+    Write-Pass ('no descendant attributable to this campaign over ' + $absenceWindowSeconds + ' s')
     Write-Evidence -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'descendant-absent' -Data @{
         observationWindowSeconds = $absenceWindowSeconds
-        baselineProcessCount     = $baselineIds.Count
+        samples                  = $sustained.Samples
+        failures                 = $sustained.Failures
+        state                    = $descendantState
+        baselineProcessCount     = $baselineIdentities.Count
         helperIdentity           = $helperIdentity
+        runtimePath              = $runtimePath
     }
 }
 else {
-    # NOT terminated. Terminating a process because its name or path matched
-    # would be establishing authority from an observation, and re-measuring a
-    # process immediately before signalling it only proves it is itself. Both are
-    # the defects this campaign already corrected elsewhere.
-    Write-Fail ('descendants attributable to this campaign were still present after ' +
-        $absenceWindowSeconds + ' s; they were NOT terminated')
+    # NOT terminated. Terminating a process because its name, path or arguments
+    # matched would be establishing authority from an observation, and
+    # re-measuring a process immediately before signalling it only proves it is
+    # itself. Both are defects this campaign already corrected elsewhere.
+    Write-Fail ('descendant cleanup is UNVERIFIED (' + $descendantState + '); nothing was terminated')
     Write-Evidence -CampaignRoot $layout.Root -Stage 'startup-diagnostic' -Status 'descendant-unverified' -Data @{
         observationWindowSeconds = $absenceWindowSeconds
-        baselineProcessCount     = $baselineIds.Count
+        samples                  = $sustained.Samples
+        failures                 = $sustained.Failures
+        firstFailure             = $sustained.FirstFailure
+        state                    = $descendantState
+        detail                   = $descendantDetail
+        baselineProcessCount     = $baselineIdentities.Count
         helperIdentity           = $helperIdentity
-        candidates               = @($candidates)
+        runtimePath              = $runtimePath
+        candidates               = @($descendantCandidates)
         note = ('observed but not terminated: identity was not established from a prior ' +
             'capture, so no signal authority exists. Owner review required.')
     }

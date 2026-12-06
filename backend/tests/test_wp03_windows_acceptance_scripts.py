@@ -57,6 +57,22 @@ def read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def ps_function_body(text: str, name: str) -> str:
+    """The text of one PowerShell function, brace-matched from its declaration."""
+
+    start = text.index(f"function {name}")
+    brace = text.index("{", start)
+    depth = 0
+    for i in range(brace, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]
+    raise AssertionError(f"{name} has no matching closing brace")
+
+
 def read_code(path: Path) -> str:
     """Script text with comments and block help removed.
 
@@ -3864,11 +3880,16 @@ def test_the_wrapper_records_a_pre_launch_baseline() -> None:
     """A process already running must not be attributed to this run."""
 
     text = read(WRAPPER)
-    baseline = text.index("$baselineIds")
+    baseline = text.index("$baselineIdentities")
     launch = text.index("Start-Process -FilePath $PythonExe")
     assert baseline < launch, "the baseline must be taken before anything is launched"
-    assert "Get-CimInstance -ClassName Win32_Process" in text
-    assert "$baselineIds.ContainsKey($rowId)" in text
+    assert "Get-ObservationSnapshot" in text
+    # Keyed by pid, VALUED with creation ticks, so a reused pid is not excluded.
+    assert "$baselineIdentities[[int]$row.ProcessId] = [pscustomobject]@{" in text
+    assert "creationTicks   = $created" in text
+    # A baseline that cannot be taken is a prerequisite failure, not an empty
+    # baseline that would excuse every process.
+    assert "the pre-launch process baseline could not be taken" in text
 
 
 def test_the_wrapper_distinguishes_helper_from_descendant() -> None:
@@ -3878,8 +3899,14 @@ def test_the_wrapper_distinguishes_helper_from_descendant() -> None:
     # The helper's identity is captured at launch and preserved as evidence.
     assert re.search(r"\$helperIdentity\s*=\s*Get-ProcessIdentity\s+-ProcessId", text)
     assert "helper-identity" in text
-    # A descendant is identified by the campaign it is bound to, not by name.
-    assert "CommandLine -like" in text
+    # A descendant is identified by LINEAGE, not by name and not by a campaign
+    # root substring -- which the backend's argv does not contain.
+    assert "Get-ProcessAncestry" in text
+    assert "fromHelper" in text
+    assert "matchesModule" in text
+    assert "-like ('*' + $layout.Root" not in text, (
+        "the campaign root must not be a necessary condition for identification"
+    )
     assert "python.exe" not in read_code(WRAPPER).lower(), (
         "descendants must not be recognised by image name"
     )
@@ -3900,7 +3927,7 @@ def test_the_wrapper_never_terminates_an_unverified_descendant() -> None:
     assert ".CloseMainWindow(" not in text
     # Uncertainty is reported as such, not resolved by killing.
     assert "descendant-unverified" in read(WRAPPER)
-    assert "were NOT terminated" in read(WRAPPER)
+    assert "nothing was terminated" in read(WRAPPER)
 
 
 def test_unverified_descendant_cleanup_outranks_a_clean_frame() -> None:
@@ -3948,3 +3975,241 @@ def test_the_wrapper_verifies_the_helper_is_absent() -> None:
     # And its absence gates the verdict alongside the descendants.
     gate = text[text.index("if (-not $descendantAbsent -or -not $helperAbsent)"):]
     assert "exit 18" in gate
+
+
+# ---------------------------------------------------------------------------
+# Descendant observation semantics
+# ---------------------------------------------------------------------------
+
+OBSERVATION_TEST = TOOLS / "Test-DescendantObservation.ps1"
+
+
+def test_a_native_observation_regression_exists() -> None:
+    """The observation predicate must be executable, not only inspectable.
+
+    A structural check cannot tell that a PSCustomObject is truthy, or that a
+    campaign-root substring never appears in the backend's argv. Those were the
+    three defects; only running the PowerShell finds them.
+    """
+
+    assert OBSERVATION_TEST.is_file(), "the native observation regression is missing"
+    text = read(OBSERVATION_TEST)
+    # It exercises the REAL functions, extracted from the wrapper.
+    for name in ("Get-ObservationSnapshot", "Get-ProcessAncestry", "Get-DescendantObservation"):
+        assert f"'{name}'" in text, f"the regression must call {name}"
+    # It creates harmless owned processes and stops only those.
+    assert "Start-Process" in text
+    assert "-WindowStyle Hidden" in text
+    assert ".Kill()" in text
+    # Nothing is terminated by name.
+    assert "Stop-Process" not in read_code(OBSERVATION_TEST)
+
+
+def test_the_observation_never_uses_the_campaign_root_as_a_filter() -> None:
+    """The backend's argv does not contain the campaign root.
+
+    `python.exe -P -I -B -u -m aether.channel.service` -- the database arrives
+    through the environment. Filtering on a root substring could not match the
+    process the filter existed for.
+    """
+
+    observation = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
+
+    # No campaign-root substring test anywhere in the predicate. The check is for
+    # the OPERATOR, not the word: prose in the function's help legitimately says
+    # "would be like".
+    assert "-like" not in observation, (
+        "the predicate must not use a command-line -like match"
+    )
+    assert "Root" not in observation, (
+        "the predicate must not reference the campaign root at all"
+    )
+    # Lineage is the primary signal.
+    assert "Get-ProcessAncestry" in observation
+    assert "fromHelper" in observation
+    # And the runtime/module signals are present as corroboration.
+    assert "matchesRuntime" in observation
+    assert "matchesModule" in observation
+
+
+def test_the_backend_arguments_are_unchanged_for_the_diagnostic() -> None:
+    """The production launch contract must not gain a database path to fit a filter."""
+
+    helper = (REPO / "tools" / "backend_startup_diagnostic.py").read_text(encoding="utf-8")
+    assert 'BACKEND_ARGUMENTS = ("-P", "-I", "-B", "-u", "-m", "aether.channel.service")' in helper
+    # The database is passed through the environment, not argv.
+    assert "AETHER_APP_DB" in helper
+    assert "aether.channel.service" in helper
+
+
+def test_the_sustained_result_is_interpreted_through_held() -> None:
+    """A PSCustomObject is truthy whatever it contains."""
+
+    text = read(WRAPPER)
+    # The object is assigned, and the verdict comes from its Held property.
+    assert re.search(r"\$sustained\s*=\s*Test-Sustained", text)
+    assert re.search(r"\$descendantAbsent\s*=\s*\(\[bool\]\$sustained\.Held", text), (
+        "the verdict must be derived from Held, not from the object"
+    )
+    # Sample counts and failure detail are preserved.
+    assert "$sustained.Samples" in text
+    assert "$sustained.Failures" in text
+    assert "FirstFailure" in text
+    # The bare-object form must not appear.
+    assert not re.search(r"if\s*\(\s*\$sustained\s*\)", text), (
+        "testing the result object directly is always true"
+    )
+
+
+def test_unavailable_observation_is_never_absence() -> None:
+    observation = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
+
+    # The five states exist.
+    for state in ("ConfirmedAbsent", "ContinuedPresence", "IdentityMismatch",
+                  "Unavailable", "Incomplete"):
+        assert state in observation, f"the {state} state must be representable"
+
+    # An unavailable snapshot returns Unavailable, before any absence claim.
+    at = observation.index("if (-not $Snapshot.Available) {")
+    close = observation.index("return [pscustomobject]@{", at)
+    branch = observation[at:observation.index("}", observation.index("}", close) + 1) + 1]
+    assert "Unavailable" in branch
+    assert "ConfirmedAbsent" not in branch
+
+    # And the caller requires ConfirmedAbsent, not merely "not present".
+    assert "descendantState -eq 'ConfirmedAbsent'" in read(WRAPPER)
+
+
+def test_a_failed_identity_comparison_is_not_absence() -> None:
+    """catch { $stillMatches = $false } then derived absence was the defect."""
+
+    text = read(WRAPPER)
+    start = text.index("$helperState = 'Unavailable'")
+    helper_block = text[start:text.index("$helperAbsent = ($helperState", start) + 80]
+
+    # The catch produces Unavailable, not a mismatch and not an absence. Scope the
+    # slice to the catch's own braces: the assertion after it legitimately mentions
+    # 'ConfirmedAbsent', and a wider slice would read that as a violation.
+    catch_start = helper_block.index("catch {")
+    depth = 0
+    catch_end = catch_start
+    for i in range(catch_start, len(helper_block)):
+        if helper_block[i] == "{":
+            depth += 1
+        elif helper_block[i] == "}":
+            depth -= 1
+            if depth == 0:
+                catch_end = i + 1
+                break
+    catch_block = helper_block[catch_start:catch_end]
+    assert "Unavailable" in catch_block
+    assert "ConfirmedAbsent" not in catch_block
+    assert "IdentityMismatch" not in catch_block
+    # Absence is exactly one of the five states, and nothing else.
+    assert "$helperAbsent = ($helperState -eq 'ConfirmedAbsent')" in helper_block
+    # All five states are distinguishable.
+    for state in ("ConfirmedAbsent", "ContinuedPresence", "IdentityMismatch",
+                  "Unavailable"):
+        assert state in helper_block, f"{state} must be reachable for the helper"
+
+
+def test_the_baseline_is_creation_bound_not_pid_only() -> None:
+    text = read(WRAPPER)
+    baseline = text[text.index("$baselineIdentities = @{}"):]
+    baseline = baseline[:baseline.index("Write-Observed (\"pre-launch")]
+    assert "creationTicks" in baseline, "a pid-only baseline cannot detect pid reuse"
+    assert "CreationDate" in baseline
+
+
+def test_a_held_false_sustained_result_produces_a_non_success_verdict() -> None:
+    """B, at the level the defect actually lived.
+
+    `Test-Sustained` returns a PSCustomObject. PowerShell treats any non-null
+    object as true, so `$descendantAbsent = Test-Sustained ...` followed by
+    `if ($descendantAbsent)` reported absence for EVERY run -- including one that
+    left a process behind. The wrapper now derives the verdict from `.Held`.
+
+    This asserts the derived expression directly, using the real return shape, so
+    that reverting to the object form fails here.
+    """
+
+    text = read(WRAPPER)
+
+    # The result is captured, and the verdict is a function of Held.
+    captured = re.search(r"\$sustained\s*=\s*Test-Sustained[^\n]*", text)
+    assert captured, "the wrapper must capture the sustained result"
+    verdict = re.search(r"\$descendantAbsent\s*=\s*\((.+)\)", text)
+    assert verdict, "the wrapper must derive the verdict"
+    assert "$sustained.Held" in verdict.group(1), (
+        "the verdict must be derived from the Held property, not the object itself"
+    )
+
+    # Reproduce the two expressions over the real return shape with Held=false.
+    result = {
+        "Held": False,
+        "Label": "no descendant attributable to this campaign",
+        "Samples": 40,
+        "Failures": 40,
+        "FirstFailure": "a descendant was present",
+        "ElapsedSeconds": 10,
+    }
+    # The old form: the object is the answer. Truthy regardless of contents.
+    assert bool(result) is True, "a PSCustomObject is truthy even with Held=false"
+    # The corrected form.
+    assert (bool(result["Held"]) and True) is False
+
+    # And the sample counts survive into the report, so the reason is not lost.
+    for field in ("$sustained.Samples", "$sustained.Failures", "firstFailure"):
+        assert field in read(WRAPPER), f"the report must preserve {field}"
+
+
+def test_the_wrapper_reports_a_non_success_verdict_when_held_is_false() -> None:
+    """The verdict branch is the failure branch, not a write-then-ignore."""
+
+    text = read(WRAPPER)
+    # After the verdict, the absence claim is conditional on it.
+    at = text.index("$descendantAbsent = ([bool]$sustained.Held")
+    tail = text[at:]
+    assert re.search(r"if\s*\(\s*\$descendantAbsent\s*\)", tail), (
+        "the verdict must actually gate the outcome"
+    )
+    assert "descendant-unverified" in tail, "a false verdict must record a failure"
+    assert "Write-Fail" in tail
+    # The failure branch must not terminate anything it merely observed.
+    failure_branch = tail[tail.index("else {"):]
+    for forbidden in ("Stop-Process", ".Kill(", ".CloseMainWindow("):
+        assert forbidden not in failure_branch, (
+            f"the failure branch must not signal anything: {forbidden}"
+        )
+
+
+def test_no_native_test_passes_null_to_a_mandatory_parameter() -> None:
+    """PS 5.1 refuses `$null` for a Mandatory parameter before the check runs.
+
+    This is a native-execution blocker of the same class as the undefined
+    `Write-Note`: the script parses, the call looks reasonable, and it throws at
+    the call. It is asserted structurally because a Mandatory parameter's
+    behaviour cannot be observed without PowerShell.
+    """
+
+    text = read(OBSERVATION_TEST)
+    assert "-HelperIdentity $null" not in text
+    # The digest is optional, so it is omitted rather than passed as $null.
+    assert "-RuntimeSha256 $null" not in text
+
+
+def test_the_observation_test_uses_harmless_owned_processes() -> None:
+    """It must create nothing the application would create, and stop only its own."""
+
+    text = read(OBSERVATION_TEST)
+    # Sleeps, not backends.
+    assert "Start-Sleep -Seconds 120" in text
+    code = read_code(OBSERVATION_TEST)
+    assert "backend_startup_diagnostic.py" not in code, "no backend is launched"
+    assert "aether.channel" not in code, "the observation test must not run the backend"
+    # Cleanup goes through the owned Process objects.
+    assert "foreach ($process in $owned)" in text
+    assert ".Kill()" in text
+    assert ".Dispose()" in text
+    # And it says so.
+    assert "never by name" in text

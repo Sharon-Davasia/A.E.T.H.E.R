@@ -584,7 +584,16 @@ def test_an_out_of_bounds_length_is_malformed_not_a_wait() -> None:
     )
     result, elapsed = _run_against_child(script, hello_timeout=10.0)
     assert result.classification == "malformed", result.measurements
-    assert elapsed < 5.0, f"the deadline was consumed: {elapsed}"
+    # elapsedMs is the exchange itself (set at the top of the finally block), so
+    # it isolates "did framing fail fast" from "how long did cleanup then take".
+    # Cleanup legitimately waits out terminate_timeout for a child that ignores
+    # EOF, and charging that to the framing decision would measure the wrong thing.
+    assert result.measurements["elapsedMs"] < 2000, (
+        f"the deadline was consumed before framing failed: {result.measurements['elapsedMs']} ms"
+    )
+    # And the whole call still completed, with the child gone.
+    assert elapsed < 30.0, elapsed
+    assert result.measurements["terminated"] is True
 
 
 @pytest.mark.parametrize("bad", [0, -1, float("nan"), float("inf"), 10_000])
@@ -1229,3 +1238,55 @@ def test_a_cleanup_failure_preserves_the_frame_verdict_separately() -> None:
     preserved = result.measurements["frameClassification"]
     assert preserved != "cleanup-failed"
     assert preserved == "malformed", preserved
+
+
+# ---------------------------------------------------------------------------
+# D: a bounded natural exit is preferred over termination
+# ---------------------------------------------------------------------------
+
+
+def test_a_cooperating_child_exits_naturally_and_is_not_terminated() -> None:
+    """The helper closes stdin; service.py exits at EOF.
+
+    Terminating first is not merely impolite: on a Windows virtual environment the
+    direct child may be an interpreter launcher, and killing it can leave the real
+    backend running with nothing watching it. A natural exit is the only path
+    where "the process ended" and "the work finished" are the same event.
+    """
+
+    script = (
+        "import sys\n"
+        "# A real backend's request loop: exit when stdin reports EOF.\n"
+        "while True:\n"
+        "    if not sys.stdin.buffer.read(1):\n"
+        "        break\n"
+    )
+    result, elapsed = _run_against_child(script, hello_timeout=5.0)
+
+    assert result.measurements["exitedNaturally"] is True, result.measurements
+    # It exited, so cleanup is complete without any signal.
+    assert result.measurements["terminated"] is True
+    assert result.measurements["cleanupOk"] is True
+    assert elapsed < 15.0, elapsed
+
+
+def test_a_child_that_ignores_eof_is_still_terminated() -> None:
+    """The natural exit is bounded; the fallback is retained."""
+
+    script = "import time; time.sleep(60)"
+    result, elapsed = _run_against_child(script, hello_timeout=0.3, terminate_timeout=2.0)
+
+    assert result.measurements["exitedNaturally"] is False, result.measurements
+    # The fallback stopped it, and the three-condition gate still holds.
+    assert result.measurements["terminated"] is True
+    assert result.measurements["cleanupOk"] is True
+    assert elapsed < 20.0, elapsed
+
+
+def test_the_natural_exit_grace_is_bounded_and_modest() -> None:
+    """A stuck run must not pay the full termination timeout first."""
+
+    assert 0 < diag.NATURAL_EXIT_GRACE_SECONDS <= 5.0
+    # The grace is what the waiter is given, capped by the caller's timeout.
+    source = Path(diag.__file__).read_text(encoding="utf-8")
+    assert "min(NATURAL_EXIT_GRACE_SECONDS, terminate_timeout)" in source

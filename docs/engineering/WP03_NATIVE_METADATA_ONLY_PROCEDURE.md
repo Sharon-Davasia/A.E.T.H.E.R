@@ -1038,17 +1038,70 @@ What this means, stated plainly so no later step overstates it:
 The wrapper now performs that observation rather than only describing it. Before
 anything starts it records a process baseline, so a `python.exe` that was already
 running is never attributed to this run -- and a genuine leak cannot hide behind
-one. It captures the helper's identity once, at launch, while the process is
-known to be the one just started, and preserves that record as evidence. After the
-helper returns it re-observes for processes that are new since the baseline **and
-bound to this campaign root on their command line**; a name or path match alone is
-not sufficient, and nothing it finds is signalled. Absence is claimed only when
-that set is empty over a sustained window, because one empty sample is equally
-consistent with a process that is still exiting. When the set is not empty the
-wrapper records the candidates, says they were **not** terminated, and exits
-`18` -- the frame classification is reported, but it cannot carry the verdict,
-since a successful hello says nothing about a surviving process still holding the
-campaign's storage.
+one. The baseline is keyed by pid but **valued with the process creation time**,
+because a pid-only baseline would exclude a new process that merely reused a
+baseline pid, and pid reuse is ordinary on a long-lived Windows host.
+
+It captures the helper's identity once, at launch, while the process is known to
+be the one just started, and preserves that record as evidence. After the helper
+returns it re-observes.
+
+### Why the campaign root is not how a descendant is recognised
+
+An earlier revision identified descendants by the campaign root appearing in
+their command line. That filter could never match the process it existed for:
+the backend is launched as `python.exe -P -I -B -u -m aether.channel.service`
+and receives its database through the sanitized **environment**, not argv. Only
+the Python helper carries the root, and the helper is verified separately. Adding
+the database path to the production arguments to make the filter match would
+change the launch contract to serve a diagnostic, which is the wrong direction,
+so it was not done.
+
+Descendants are identified by **lineage**: a process whose ancestor chain reaches
+the helper pid, walked from a snapshot taken during the same observation and
+bounded at 32 hops. That establishes *this run produced it*, which no command-line
+inspection can. Two weaker signals corroborate — the interpreter's path matching
+the verified runtime, and `-m aether.channel.service` in the arguments — but a
+process matching only those could belong to another campaign, so together they
+yield **uncertainty** rather than an assertion. Nothing observed is ever
+signalled: a match is evidence, not authority.
+
+### Observation has five outcomes, and only one of them is absence
+
+The observation reports exactly one of:
+
+| State | Meaning | Cleanup |
+| --- | --- | --- |
+| `ConfirmedAbsent` | observation worked; nothing attributable is present | verified |
+| `ContinuedPresence` | something attributable, or matching, is present | unverified |
+| `IdentityMismatch` | the pid exists but is a different process (reuse) | unverified |
+| `Unavailable` | the process table could not be enumerated | unverified |
+| `Incomplete` | metadata for a new process was missing or unreadable | unverified |
+
+Only `ConfirmedAbsent` counts as absence. `Unavailable` and `Incomplete` are
+first-class answers that must never be folded into it: a failed `Get-CimInstance`
+returns no rows, and reading that as "no processes found" turns an observation
+failure into proof of a clean cleanup. The same rule applies to the helper, where
+a failed `Test-ProcessIdentity` comparison previously produced
+`$stillMatches = $false` and therefore "the helper is gone".
+
+Absence is claimed only when `ConfirmedAbsent` holds across a sustained window,
+because one empty sample is equally consistent with a process that is still
+exiting. When the verdict is not clean the wrapper records the candidates, its
+sample counts and the first failing sample, says they were **not** terminated, and
+exits `18` -- the frame classification is reported, but it cannot carry the
+verdict, since a successful hello says nothing about a surviving process still
+holding the campaign's storage.
+
+### The sustained result is an object, not a Boolean
+
+`Test-Sustained` returns `[pscustomobject]` with `Held`, `Samples`, `Failures`,
+`FirstFailure` and `ElapsedSeconds`. In PowerShell any non-null object is truthy,
+so the former `$descendantAbsent = Test-Sustained ...` followed by
+`if ($descendantAbsent)` was **always true**: every run reported a clean
+descendant cleanup, including runs that left a process behind. The verdict now
+reads the `Held` property, and the sample counts and first failure are carried
+into the evidence so a non-clean result explains itself.
 
 The wrapper also bounds **itself**. `Start-Process -Wait` waits until the launched
 process exits, which a helper stuck in pipe teardown, or a descendant holding a
@@ -1097,6 +1150,22 @@ authority predicate with constructed facts. The Python model in the test suite
 is **supplementary**: it restates the rules and cannot prove the PowerShell. A
 consistency test now requires the model and the script to agree on every status
 token, so the two cannot drift apart while both keep passing.
+
+`Test-DescendantObservation.ps1` follows the same pattern for the diagnostic's
+observation. It extracts `Get-ObservationSnapshot`, `Get-ProcessAncestry` and
+`Get-DescendantObservation` from the wrapper and runs them against harmless
+`Start-Sleep` children of the test script, whose command lines deliberately
+contain **no campaign root**. It asserts that lineage finds them anyway, that an
+unavailable snapshot is `Unavailable` and not absence, that a pid whose recorded
+creation time differs is not excluded by the baseline, and that a `Held=false`
+sustained result yields a non-success verdict. It launches no backend, creates no
+campaign and touches no evidence; the children are stopped through the `Process`
+objects it created, never by name.
+
+Native execution of both is reported separately and is **not** implied by the
+managed test suite. On a host where PowerShell is unavailable the native results
+are `NOT RUN`, and the structural checks in `backend/tests` are the only evidence
+that exists.
 
 ### The startup diagnostic did not authenticate anything
 
@@ -1243,6 +1312,24 @@ is now wrapped, a refusal means "this did not stop it", and pipes are closed on
 every path through a single `finally`. The forced `kill()` fallback is covered on
 its own: a process that refuses both primitives yields `cleanup-failed` and exit
 17, never 0.
+
+**A natural exit is preferred, and bounded.** The helper closes the child's stdin
+after writing the bootstrap, and `service.py`'s request loop exits when
+`read_frame` returns `None` at EOF. A backend that has read the bootstrap and
+answered the hello therefore finishes on its own, releasing storage, sockets and
+log handles in the order it chose. Terminating first is not merely impolite: on a
+Windows virtual environment the direct child may be an interpreter **launcher**,
+and killing it can leave the real backend alive with nothing watching it. Only a
+natural exit makes "the process ended" and "the work finished" the same event.
+
+The wait is therefore `process.wait` for `NATURAL_EXIT_GRACE_SECONDS` (2 s, capped
+by `terminate_timeout`) before the termination path is considered. A child that
+ignores EOF is exactly what the fallback exists for, so the grace is a grace and
+not the primary wait — the child already had the whole `hello_timeout` to do its
+work, and charging the full termination timeout to every stuck run would buy no
+information. `measurements["exitedNaturally"]` records which path was taken, and
+the three-condition cleanup gate is unchanged: success still requires
+`terminated`, `readerStopped` and `stderrStopped` together.
 
 **What a `refused` result establishes, and what it does not.** It reproduces the
 framed non-envelope refusal `{"reason":"campaign_storage_unavailable"}` and

@@ -101,6 +101,18 @@ STDERR_REPORT_CAP = 256 * 1024
 #: diagnostic for hours.
 MAX_TIMEOUT_SECONDS = 600.0
 
+#: How long the child is given to finish on its own once its stdin has been
+#: closed, before termination is considered.
+#:
+#: This is a GRACE period, not the primary wait: the child has already had the
+#: whole ``hello_timeout`` to do its work. A backend that has read the bootstrap
+#: exits promptly at EOF -- it is sitting in a blocking read that returns None --
+#: so a couple of seconds is generous for that path. A child still running after
+#: it is one that is not going to exit on its own, and waiting the full
+#: termination timeout first would add that delay to every stuck run for no
+#: information.
+NATURAL_EXIT_GRACE_SECONDS = 2.0
+
 
 class DiagnosticError(RuntimeError):
     """A prerequisite of the diagnostic itself is not satisfied."""
@@ -765,15 +777,44 @@ def run_diagnostic(
     finally:
         measurements["elapsedMs"] = int((time.monotonic() - started) * 1000)
 
-        # The child is terminated FIRST. Its reader thread is parked in a
-        # blocking read on the child's stdout, and that read only returns when
-        # the child's end of the pipe closes -- which is what terminating the
-        # child does. Releasing the reader before terminating leaves it blocked
-        # for the full grace period and reports a leak that is not one.
+        # Prefer a bounded NATURAL exit before terminating anything.
         #
-        # _terminate closes the pipes on every path, including its own failure
-        # paths, so the release below is unblocked even when termination failed.
-        terminated = _terminate(process, terminate_timeout)
+        # The bootstrap write above already closed the child's stdin, and
+        # service.py exits its request loop when stdin reaches EOF (the
+        # `raw is None: break` in its main loop). So a backend that has read the
+        # bootstrap and answered the hello will finish on its own and release its
+        # own resources -- storage, sockets, log handles -- in the order it chose.
+        #
+        # Terminating first is not merely impolite: on a Windows virtual
+        # environment the direct child may be an interpreter LAUNCHER, and killing
+        # it can leave the real backend running with no parent watching it. A
+        # natural exit is the only path where "the process ended" and "the work
+        # finished" are the same event.
+        #
+        # Bounded, because a child that does not exit on EOF is exactly the case
+        # the termination fallback exists for.
+        natural = _await_natural_exit(
+            process, min(NATURAL_EXIT_GRACE_SECONDS, terminate_timeout)
+        )
+        measurements["exitedNaturally"] = natural
+
+        if natural:
+            # It ended on its own, so its pipes are already at EOF and the reader
+            # threads can finish without anything being signalled.
+            terminated = True
+            _close_streams(process)
+        else:
+            # The child is terminated FIRST here. Its reader thread is parked in a
+            # blocking read on the child's stdout, and that read only returns when
+            # the child's end of the pipe closes -- which is what terminating the
+            # child does. Releasing the reader before terminating leaves it
+            # blocked for the full grace period and reports a leak that is not
+            # one.
+            #
+            # _terminate closes the pipes on every path, including its own failure
+            # paths, so the release below is unblocked even when termination
+            # failed.
+            terminated = _terminate(process, terminate_timeout)
         measurements["terminated"] = terminated
 
         if reader is not None:
@@ -891,6 +932,28 @@ def _terminate(process: subprocess.Popen[bytes], timeout: float) -> bool:
         # unblocks the reader thread: this is deliberately ordered before the
         # reader is joined.
         _close_streams(process)
+
+
+def _await_natural_exit(process: subprocess.Popen[bytes], timeout: float) -> bool:
+    """Wait up to ``timeout`` for the child to exit on its own.
+
+    Returns whether it did. Never signals, never raises: a child that does not
+    exit is a normal answer here, and the caller falls back to termination. This
+    is deliberately separate from ``_terminate`` so that "it finished" and "we
+    stopped it" are distinguishable after the fact -- they are different claims,
+    and only the first one means the child released its own resources.
+    """
+
+    try:
+        process.wait(timeout=timeout)
+        return True
+    except subprocess.TimeoutExpired:
+        return False
+    except OSError:
+        # The OS refused the wait (an already-reaped handle, for instance). That
+        # is not evidence the child exited, so the answer is "not observed to
+        # have exited" and the caller falls through to the guarded termination.
+        return False
 
 
 def _close_streams(process: subprocess.Popen[bytes]) -> None:
