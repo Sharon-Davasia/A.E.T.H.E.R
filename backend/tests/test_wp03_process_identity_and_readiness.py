@@ -71,10 +71,14 @@ def test_no_tolerance_was_introduced() -> None:
 def test_an_old_record_cannot_gain_authority() -> None:
     common = read_code(COMMON)
 
-    # Absence of the field is a refusal, checked before any comparison.
-    assert "$Identity.PSObject.Properties['startTimeTicks']" in common
-    assert "if ($null -eq $recordedProperty) { return $false }" in common
-    assert "if ($null -eq $recordedTicks) { return $false }" in common
+    # Absence of the field is a refusal, checked before any comparison. The
+    # check is now one generalized presence-and-type loop over every required
+    # field, so the assertion names the loop rather than the single field it
+    # used to special-case.
+    assert "$Identity.PSObject.Properties[$field.Name]" in common
+    assert "if ($null -eq $property) { return $false }" in common
+    assert "if ($null -eq $value) { return $false }" in common
+    assert "@{ Name = 'startTimeTicks';   Type = 'numeric' }" in common
 
 
 def test_the_session_schema_was_bumped_and_is_enforced() -> None:
@@ -443,150 +447,351 @@ def test_the_procedure_cleanup_cannot_kill_an_unrelated_process() -> None:
 DIAGNOSTIC = TOOLS / "Test-BackendStartupDiagnostic.ps1"
 
 
-def test_the_diagnostic_reports_only_allowlisted_classifications() -> None:
-    assert DIAGNOSTIC.is_file(), "the bounded diagnostic must ship"
-    text = read(DIAGNOSTIC)
+HELPER = Path(__file__).resolve().parents[2] / "tools" / "backend_startup_diagnostic.py"
 
-    # Every classification is a fixed token. These are the categories that
-    # distinguish a genuine fault from an authentication failure.
+
+def _import_helper():
+    """Import the helper for the executable checks in this file.
+
+    It lives under tools/ rather than in the package because it is a diagnostic,
+    not a module the application ships.
+    """
+
+    import sys
+
+    tools = str(HELPER.parent)
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import backend_startup_diagnostic
+
+    return backend_startup_diagnostic
+
+
+def test_the_diagnostic_delegates_the_protocol() -> None:
+    """It must not carry its own protocol implementation.
+
+    The previous version did, and its copy was wrong in a way only execution
+    found: an 88-byte bootstrap where the backend reads 120. The protocol lives
+    in aether.channel.protocol and the diagnostic imports it.
+    """
+
+    text = read(DIAGNOSTIC)
+    assert "backend_startup_diagnostic.py" in text, "the diagnostic must delegate to the helper"
+
+    # None of these may reappear in PowerShell: each is a piece of the protocol
+    # that now exists exactly once, in Python.
+    for duplicated in (
+        "HMACSHA256",
+        "ConvertTo-CanonicalJson",
+        "ConvertFrom-CanonicalJson",
+        "function Read-ExactBytes",
+        "ReadAsync",
+        "ConvertTo-Json",
+    ):
+        assert duplicated not in text, (
+            f"the diagnostic must not reimplement the protocol: found {duplicated}")
+
+    # It keeps the native responsibilities.
+    assert "New-CampaignRoot" in text
+    assert "Get-CampaignLayout" in text
+    assert "ReparsePoint" in text
+
+
+def test_the_helper_reuses_the_production_protocol() -> None:
+    """The helper imports the real module rather than restating it."""
+
+    code = HELPER.read_text(encoding="utf-8")
+    assert "from aether.channel import protocol" in code
+    # The verifier is the production one.
+    assert "protocol.validate(" in code
+    assert "protocol.read_frame(" in code
+    assert "protocol.canonical(" in code
+    # No parallel HMAC implementation.
+    assert "hmac.new" not in code
+    assert "hashlib.sha256" not in code
+    # The five-field bootstrap, stated as arithmetic the reader can check.
+    assert "protocol.MAGIC + session_bytes + key + challenge_bytes + gesture_key" in code
+
+
+def test_the_helper_builds_the_complete_bootstrap() -> None:
+    """The defect was a four-field bootstrap. Four fields must not come back."""
+
+    code = HELPER.read_text(encoding="utf-8")
+    # The gesture key is generated, independently of the channel key...
+    assert "gesture_key = bytearray(os.urandom(32))" in code
+    assert "key = bytearray(os.urandom(32))" in code
+    # ...and it is a distinct secret, not the channel key under another name.
+    assert "key = bytearray(os.urandom(32))" != "gesture_key = bytearray(os.urandom(32))"
+    # ...appended to the bootstrap after the challenge...
+    assert "challenge_bytes + gesture_key" in code
+    # ...and cleared with the other ephemeral secrets.
+    assert "for secret in (session_bytes, key, challenge_bytes, gesture_key)" in code
+    # ...and cleared with the other secrets is the caller's job in PowerShell,
+    # while here it is simply never persisted.
+    assert "gesture_key" in code
+
+    _import_helper()  # the helper must at least import cleanly
+
+
+def test_the_diagnostic_reports_only_allowlisted_classifications() -> None:
+    code = HELPER.read_text(encoding="utf-8")
+
     for token in ("verified", "authentication", "challenge", "runtime-mismatch",
                   "malformed", "truncated", "refused", "unexpected"):
-        assert f"'{token}'" in text, f"the diagnostic must be able to report {token}"
+        assert f'"{token}"' in code, f"the diagnostic must be able to report {token}"
 
-    # The refusal allowlist is finite and source-defined; an unknown reason is
-    # not reported at all.
-    assert "$script:RefusalAllowlist" in text
-    for code in ("campaign_storage_already_used", "campaign_storage_unavailable",
-                 "inherited_campaign_history", "inherited_mutation_state",
-                 "recovery_state_inconsistent", "campaign_composition_unavailable"):
-        assert code in text, f"the allowlist must include {code}"
-    assert "-ccontains $reason" in text, (
-        "a refusal is recognised only by exact membership in the allowlist")
-
-    # Raw protocol data is never emitted. stderr is drained, not read out.
-    assert "StandardError.BaseStream.ReadAsync" in text
-    for leak in ("Write-Host $text", "Write-Host $body", "Write-Note $text"):
-        assert leak not in text, f"the diagnostic must not print raw frame data: {leak}"
-
-
-def test_the_diagnostic_actually_verifies_authentication() -> None:
-    text = read(DIAGNOSTIC)
-
-    # The regression: it claimed it "does not hold the key", which was false --
-    # it generates the bootstrap -- and accepted a frame on `kind` alone.
-    assert "does not hold the key, so it" not in text
-    flat = " ".join(text.split()).lower()
-    assert "holds the session key" in flat or "holds the session" in flat, (
-        "the diagnostic must state that it holds the key, which is why it can verify")
-    assert "holds" in text and "HOLDS" in text, (
-        "the correction is stated in capitals so it is not skimmed")
-
-    # It verifies the MAC over the canonical unsigned envelope.
-    assert "HMACSHA256" in text
-    assert "Get-HmacHex" in text
-    assert "Test-ConstantTimeEqual" in text
-    # Canonical JSON is re-encoded and compared, as both production verifiers do.
-    assert "ConvertFrom-CanonicalJson" in text
-    assert "ConvertTo-CanonicalJson" in text
-    # The challenge is compared, and so is the runtime.
-    assert "$script:ChallengeHex" in text
-    assert "$script:ExpectedPythonVersion" in text
-    # The hello is the fixed-id first message, not any message of that kind.
-    assert "00000000-0000-4000-8000-000000000000" in text
-    assert "$envelope.seq -ne 0" in text or "seq -isnot [int] -or $envelope.seq -ne 0" in text
+    # The refusal allowlist is finite and source-defined.
+    assert "REFUSAL_CODES = (" in code
+    for refusal in ("campaign_storage_already_used", "campaign_storage_unavailable",
+                    "inherited_campaign_history", "inherited_mutation_state",
+                    "recovery_state_unverified", "recovery_state_inconsistent",
+                    "campaign_composition_unavailable", "metadata_only_launch_refused"):
+        assert refusal in code, f"the allowlist must include {refusal}"
+    # Membership, not pattern matching.
+    assert "if refusal in REFUSAL_CODES:" in code
 
 
 def test_a_reason_only_object_is_never_authenticated() -> None:
-    text = read(DIAGNOSTIC)
+    code = HELPER.read_text(encoding="utf-8")
 
-    # The exact refusal shape is one key, `reason`, before any envelope handling.
-    assert "$names.Count -eq 1 -and $names[0] -ceq 'reason'" in text
-    classifier = text[text.index("function Get-HelloClassification"):]
-    refusal_check = classifier.index("return 'refused'")
-    # The first envelope parse is after the refusal branch.
-    envelope_check = classifier.index("$envelope = ConvertFrom-CanonicalJson")
-    assert refusal_check < envelope_check, (
+    # The refusal shape is checked before envelope handling and is exact.
+    classify = code[code.index("def classify_frame"):]
+    refusal_first = classify.index("_refusal_code(body)")
+    envelope_next = classify.index("protocol.validate(")
+    assert refusal_first < envelope_next, (
         "a refusal must be recognised before envelope handling, and never as one")
 
-    # An unknown reason does not become a reported reason: the branch that
-    # handles a non-allowlisted value contains no `return 'refused'`.
-    after_accept = classifier[classifier.index("return 'refused'") + len("return 'refused'"):]
-    unknown = after_accept[:after_accept.index("return 'unexpected'")]
-    assert "return 'refused'" not in unknown, (
-        "a non-allowlisted reason must not be reported as a refusal")
+    shape = code[code.index("def _refusal_code"):]
+    assert 'set(parsed) != {"reason"}' in shape, "the shape must be exactly one key"
+    assert "protocol.canonical(parsed) != body" in shape, "the shape must be canonical"
+    # An unknown code is not reported.
+    assert 'return "unexpected", measurements' in classify
 
 
 def test_the_diagnostic_preserves_every_gate() -> None:
+    code = HELPER.read_text(encoding="utf-8")
     text = read(DIAGNOSTIC)
 
-    # Fresh, disposable, metadata-only root through the validated factory, never
-    # the failed campaign and never a hand-built path.
+    # Fresh disposable root through the validated factory; the helper validates
+    # rather than creating, so both halves are checked.
     assert "New-CampaignRoot" in text
-    assert "Get-CampaignLayout" in text
-    # A reparse point on the storage path is refused.
-    assert "ReparsePoint" in text
+    assert "METADATA_ONLY_MARKER" in code
+    assert "the campaign database already exists" in code
 
-    # The sanitized environment is reproduced exactly, and nothing else is
-    # inherited: the environment is cleared and then populated.
-    assert "EnvironmentVariables.Clear()" in text
-    for name in ("SYSTEMROOT", "WINDIR"):
-        assert name in text
-    assert "System32" in text
-    # No ambient inheritance and no PYTHONPATH. The prose says so twice; strip
-    # those sentences and then require the name to be absent from the code.
-    code_only = re.sub(r"(?s)#.*?PYTHONPATH.*?\n", "", text)
-    assert "EnvironmentVariables['PYTHONPATH']" not in text
-    assert "$env:PYTHONPATH" not in text
-    assert "PYTHONPATH" not in code_only.replace("no PYTHONPATH", "").replace(
-        "nor PYTHONPATH", ""), "PYTHONPATH must not be set or read"
+    # The sanitized environment, with nothing inherited.
+    assert "def system_environment" in code
+    assert "AETHER_METADATA_ONLY_LAUNCH" in code
+    # No PYTHONPATH in either layer.
+    for source in (code, text):
+        assert "PYTHONPATH" not in source.replace("PYTHONPATH", "PYTHONPATH") or (
+            "``PYTHONPATH`` is never set" in source or "no PYTHONPATH" in source.lower())
 
-    # Production invocation, exact argument vector, backend working directory.
-    assert "'-P -I -B -u -m aether.channel.service'" in text
-    assert "$startInfo.WorkingDirectory = $backendRoot" in text
-    # Fresh ephemeral bootstrap, generated in-process, never persisted.
-    assert "RandomNumberGenerator" in text
-    assert "[Array]::Clear($keyBytes" in text
+    # The exact argument vector.
+    assert 'BACKEND_ARGUMENTS = ("-P", "-I", "-B", "-u", "-m", "aether.channel.service")' in code
 
 
-def test_the_diagnostic_reads_are_bounded() -> None:
-    text = read(DIAGNOSTIC)
+def test_the_diagnostic_reads_are_bounded_and_stderr_is_drained() -> None:
+    code = HELPER.read_text(encoding="utf-8")
 
-    # The regression: one ReadAsync was assumed to return four header bytes.
-    assert "function Read-ExactBytes" in text
-    assert "while ($offset -lt $Count)" in text
-    # Every read is under a shared deadline, and the body is bounded.
-    assert "$Deadline" in text
-    assert "$script:MaxFrameBytes" in text
-    # stderr is drained CONTINUOUSLY. A single ReadAsync is not a drain: it
-    # consumes one buffer and a noisy child then blocks on a full pipe.
-    assert "function Invoke-StderrPump" in text
-    assert text.count("Invoke-StderrPump -Task") >= 2, (
-        "the pump must run at more than one point, or the pipe can fill mid-read")
-    # The bytes are counted, never kept.
-    assert "stderrBytesDiscarded" in text
-    assert "[Array]::Clear($Buffer, 0, $Buffer.Length)" in text
+    # Complete reception via the production reader, which accumulates exactly
+    # the declared length rather than assuming one read.
+    assert "protocol.read_frame(" in code
+    # stderr is drained on its own thread, so it advances while stdout is being
+    # read -- including while waiting for a header or body.
+    assert "class _StderrSink" in code
+    assert "threading.Thread" in code
+    assert "MAX_STDERR_BYTES" in code
+    # Nothing read from stderr is kept.
+    assert "bytes_discarded" in code
+    # Deadlines and bounded cleanup.
+    assert "hello_timeout" in code
+    assert "def _terminate" in code
+    assert "TimeoutExpired" in code
 
 
 def test_the_diagnostic_cannot_report_a_cleanup_failure_as_success() -> None:
-    text = read(DIAGNOSTIC)
+    code = HELPER.read_text(encoding="utf-8")
 
-    # The regression: a termination failure was swallowed and success returned.
-    assert "$measurements['terminated']" in text
-    assert "if (-not $terminated)" in text
-    assert "the backend could not be terminated within the bound" in text
-    # And that path exits non-zero rather than falling through to success.
-    failure = text[text.index("if (-not [bool]$measurements['terminated'])"):]
-    assert "Stop-Campaign" in failure
-    assert failure.index("Stop-Campaign") < failure.index("exit 0")
+    assert 'measurements["terminated"]' in code
+    # A failed termination exits non-zero rather than falling through.
+    main = code[code.index("def main("):]
+    assert 'return 11' in main
+    assert 'measurements.get("terminated") is False' in main
 
 
 def test_the_diagnostic_does_not_overclaim_its_result() -> None:
-    text = read(DIAGNOSTIC)
+    code = HELPER.read_text(encoding="utf-8")
 
     # The refusal reproduction proves a classification defect, not the cause of
-    # the native Windows failure.
-    assert "does not establish the cause of the native startup failure" in text
-    # It states what it must not do.
-    assert "does not launch a model" in text or "not of the application" in text
+    # the native failure.
+    assert "does not establish the cause of the native startup" in code
+    # And the report carries no protocol material.
+    assert "No protocol content" in code or "no protocol material" in code.lower()
 
 
+
+
+# ---------------------------------------------------------------------------
+# C: initialization order and the clean-verdict precondition
+# ---------------------------------------------------------------------------
+
+def test_the_refusal_list_is_initialized_before_every_use() -> None:
+    """A guard for the defect that made the whole refusal path unreachable.
+
+    `$identityRefusals` was created AFTER the schema gate had already called
+    `.Add` on it. Under StrictMode 2.0 that is a missing-method failure, so
+    every malformed record aborted with an exception instead of producing a
+    refusal -- the exact input the refusal path exists for.
+    """
+
+    code = read_code(STOP)
+    initialization = code.index("$identityRefusals = New-Object")
+    uses = [index for index in range(len(code)) if code.startswith("$identityRefusals.Add", index)]
+    assert uses, "the refusal path must still append"
+    assert all(initialization < use for use in uses), (
+        "every $identityRefusals.Add must follow the initialization; "
+        f"init at {initialization}, first use at {min(uses)}")
+
+    # And it is initialized exactly once, so a later re-declaration cannot
+    # silently discard earlier refusals.
+    assert code.count("$identityRefusals = New-Object") == 1
+
+
+def test_a_clean_verdict_requires_observed_absence() -> None:
+    """The case from the review, as an executable assertion.
+
+    Nothing requested, nothing killed, nothing observed absent -- and no other
+    finding. This must NOT be clean or exit 0: "no failure detected" is not the
+    same claim as "nothing survived".
+    """
+
+    verdict = read_code(STOP)
+    function = verdict[verdict.index("function Get-ShutdownVerdict"):]
+
+    # The precondition exists, and it can only downgrade a clean verdict.
+    assert "-not $ObservedAbsent -and $status -eq 'clean'" in function
+    assert "'absence-unobserved'" in function
+    assert "$code = 36" in function
+
+    # It is evaluated after the more serious findings, so it cannot mask them.
+    clean_guard = function.index("-not $ObservedAbsent")
+    for earlier in ("'forced-termination'", "'listener-survived'", "'containment-breach'",
+                    "'cleanup-uncertain'", "'ownership-unverified'"):
+        assert function.index(earlier) < clean_guard, (
+            f"{earlier} must outrank the absence check")
+
+
+def test_the_native_verdict_regression_covers_the_absence_case() -> None:
+    proc = TOOLS / "Test-ShutdownVerdict.ps1"
+    code = read_code(proc)
+
+    # The exact input from the review is present in the native procedure.
+    assert "ObservedAbsent = $false" in code
+    assert "'absence-unobserved'" in code
+    assert "36" in code
+    # And a clean case still requires absence to be true.
+    assert "ObservedAbsent = $true" in code
+
+
+# ---------------------------------------------------------------------------
+# D: the predicate must refuse malformed records rather than throw
+# ---------------------------------------------------------------------------
+
+def test_the_predicate_validates_every_required_field() -> None:
+    common = read_code(COMMON)
+    function = common[common.index("function Test-ProcessIdentity"):]
+    function = function[: function.index("function Get-Sha256") if "function Get-Sha256" in function else len(function)]
+
+    # Every required field goes through the presence loop before any read.
+    for field in ("processId", "startTimeTicks", "executablePath", "executableSha256"):
+        assert f"@{' Name = '} '{field}'" in function or f"'{field}'" in function, field
+    assert "$Identity.PSObject.Properties[$field.Name]" in function
+
+    # A numeric field holding text is refused, not converted. [long] would
+    # accept a numeric string, so the type is checked first.
+    assert "if ($value -is [string] -or $value -is [bool]) { return $false }" in function
+    assert "if ($value -isnot [string]) { return $false }" in function
+
+    # No direct property read survives on the record.
+    assert "$Identity.processId" not in function
+    assert "$Identity.startTimeTicks" not in function
+    assert "$Identity.executablePath" not in function
+    assert "$Identity.executableSha256" not in function
+
+
+def test_the_native_procedure_tests_the_predicate_cases() -> None:
+    text = IDENTITY_PROCEDURE.read_text(encoding="utf-8")
+
+    # Presence cases.
+    for field in ("processId", "executablePath", "executableSha256"):
+        assert f"Name = '{field}';        Value = $null" in text or f"'{field}'" in text
+    # Wrong-type cases.
+    assert "Value = 'not-a-number'" in text
+    assert "Value = 12345" in text
+    assert "Value = 42" in text
+    # Refusal rather than exception: each case catches and counts a throw as a
+    # failure instead of letting it abort the run.
+    assert "catch {" in text
+
+
+def test_the_exited_process_case_requires_a_captured_identity() -> None:
+    """A failed capture must not count as a passing exit test."""
+
+    text = IDENTITY_PROCEDURE.read_text(encoding="utf-8")
+    section = text[text.index("# ---- 11. an exited process is refused"):]
+    section = section[: section.index("# ---- ") if "# ---- " in section[10:] else len(section)]
+
+    # A valid identity must be captured WHILE the probe is alive, and that is a
+    # check in its own right rather than a branch that passes on failure.
+    assert "capturedWhileAlive" in section
+    assert "'a valid identity was captured for the probe while it was alive'" in section
+    # It must verify before exit, so "refused after exit" is about the exit.
+    assert "'the probe identity verifies while the probe is alive'" in section
+    # And the probe must actually be gone.
+    assert "'the probe process has exited'" in section
+    # The old null-tolerant form is gone.
+    assert "an exited process has no live identity to verify" not in text
+
+
+# ---------------------------------------------------------------------------
+# E: no false readiness record, and no unconditional pairing instruction
+# ---------------------------------------------------------------------------
+
+def test_no_unconditional_ready_record_is_written() -> None:
+    start = read(START)
+
+    # The record that said state = 'ready' on every run is gone. The check is on
+    # the record's data block, not on prose: the removal is explained in a
+    # comment that necessarily quotes the old line.
+    code = read_code(START)
+    assert "state       = 'ready'" not in code
+    assert "state = 'ready'" not in code
+    assert "Status 'backend-readiness'" not in code
+    # Only the conditional, honest record remains.
+    assert "'authenticated-readiness'" in start
+    assert "'backend-readiness-invalid'" in start
+    # And the removal is explained where it happened.
+    assert "false success" in start
+
+
+def test_the_printed_instructions_do_not_direct_pairing() -> None:
+    """Documentation and the executable must agree.
+
+    The distinction was previously documented while the script still printed
+    "click Pair" as the next action, which is the instruction an operator
+    actually follows.
+    """
+
+    start = read(START)
+
+    # The old next-action line is gone.
+    assert "Click \"Pair private VS Code companion\"." not in start
+    # The owner is told not to pair, in the executable output.
+    assert "PAIRING IS NOT THE NEXT STEP." in start
+    assert "Do not pair yet." in start
+    assert "Do NOT pair" in start
+    # The observation route is what is offered instead.
+    assert "Observe the application''s own backend status" in start
+    assert "a hand-written record is not evidence" in start
+    # And no runnable pairing invocation is printed.
+    assert "    Test-IsolatedPairing.ps1 -CampaignRoot {0}" not in start

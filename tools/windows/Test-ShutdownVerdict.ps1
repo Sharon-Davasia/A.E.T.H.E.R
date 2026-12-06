@@ -90,6 +90,13 @@ Write-Host ''
 # --------------------------------------------------------------------------
 $cases = @(
     @{
+        Name = 'nothing requested, nothing killed, but absence not observed'
+        Args = @{ GracefulRequested = $false; GracefulSucceeded = $false; ForcedTermination = $false
+                  ObservedAbsent = $false; OwnerCount = 0; ContainmentOk = $true
+                  UnverifiedCount = 0; IdentityRefusalCount = 0 }
+        Status = 'absence-unobserved'; Code = 36; Graceful = $false
+    },
+    @{
         Name = 'nothing requested, nothing alive is clean'
         Args = @{ GracefulRequested = $false; GracefulSucceeded = $false; ForcedTermination = $false
                   ObservedAbsent = $true; OwnerCount = 0; ContainmentOk = $true
@@ -178,6 +185,29 @@ try {
         'the verdict claimed a graceful shutdown that was never requested'
 }
 catch { Write-Check 'a refusal without a request does not report graceful' $false $_.Exception.Message }
+
+# "No failure detected" is not "nothing survived". With no observation of
+# absence, and nothing else wrong, the verdict must not be clean.
+try {
+    $r = Get-ShutdownVerdict -GracefulRequested $false -GracefulSucceeded $false `
+        -ForcedTermination $false -ObservedAbsent $false -OwnerCount 0 `
+        -ContainmentOk $true -UnverifiedCount 0 -IdentityRefusalCount 0
+    Write-Check 'a clean verdict requires observed process absence' (
+        ([string]$r.Status -ne 'clean') -and ([int]$r.ExitCode -ne 0)
+    ) ("status was " + $r.Status + "/" + $r.ExitCode)
+}
+catch { Write-Check 'a clean verdict requires observed process absence' $false $_.Exception.Message }
+
+# And an observed absence still yields clean, so the gate is not unsatisfiable.
+try {
+    $r = Get-ShutdownVerdict -GracefulRequested $false -GracefulSucceeded $false `
+        -ForcedTermination $false -ObservedAbsent $true -OwnerCount 0 `
+        -ContainmentOk $true -UnverifiedCount 0 -IdentityRefusalCount 0
+    Write-Check 'an observed absence with no other finding is clean' (
+        ([string]$r.Status -eq 'clean') -and ([int]$r.ExitCode -eq 0)
+    ) ("status was " + $r.Status + "/" + $r.ExitCode)
+}
+catch { Write-Check 'an observed absence with no other finding is clean' $false $_.Exception.Message }
 
 # A request that was never accepted must not be described as forced.
 try {

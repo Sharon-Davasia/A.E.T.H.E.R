@@ -116,6 +116,16 @@ $sessionRecordUsable = ($null -ne $sessionElectronPid)
 $rootProcess = $null
 $identityKnown = $null -ne $sessionIdentity
 
+# Initialised BEFORE any branch can append to it.
+#
+# This list used to be created further down the file, after the schema gate had
+# already called .Add on it. Under StrictMode 2.0 that is not an empty-list
+# append, it is a missing-method failure: every malformed record -- exactly the
+# input the refusal path exists for -- aborted with an exception instead of
+# producing a refusal and a verdict. The guard test below reads this file and
+# fails if the initialization ever moves back below a use.
+$identityRefusals = New-Object System.Collections.Generic.List[string]
+
 # Record schema is checked BEFORE any identity decision, because the identity
 # contract changed with it. A wp03-session/2 record stores only CIM CreationDate,
 # which is not comparable to Process.StartTime; treating it as usable identity
@@ -146,7 +156,6 @@ function Test-MaySignalProcesses {
     if (-not $schemaSupported) { return $false }
     return $true
 }
-$identityRefusals = New-Object System.Collections.Generic.List[string]
 
 # Four separate facts, previously collapsed into one boolean.
 #
@@ -443,14 +452,24 @@ if ($unverified.Count -gt 0) {
 # for. In the native run the process tree was in fact gone -- the operator had
 # closed the window -- while identity checks had refused every process. Both are
 # true and the record must be able to say both.
-$observedAbsent = $true
-foreach ($candidateId in $candidates) {
-    if ($null -ne (Get-Process -Id $candidateId -ErrorAction SilentlyContinue)) {
-        $observedAbsent = $false
-        break
-    }
+# An empty candidate set would leave $true vacuously true, which is the same
+# "absence of evidence treated as evidence of absence" error in another form, so
+# it is handled explicitly: with no candidate there is nothing to be absent, and
+# the verdict says so rather than claiming a clean observation.
+$observedAbsent = $false
+if ($candidates.Count -eq 0) {
+    Write-Observed 'no campaign process was recorded or reachable, so absence was not observed'
 }
-if ($observedAbsent) { Write-Observed 'no recorded campaign process is alive at shutdown' }
+else {
+    $observedAbsent = $true
+    foreach ($candidateId in $candidates) {
+        if ($null -ne (Get-Process -Id $candidateId -ErrorAction SilentlyContinue)) {
+            $observedAbsent = $false
+            break
+        }
+    }
+    if ($observedAbsent) { Write-Observed 'no recorded campaign process is alive at shutdown' }
+}
 
 # --------------------------------------------------------------------------
 # 3. Listener cleanup
@@ -646,9 +665,14 @@ function Get-ShutdownVerdict {
         [bool]$GracefulRequested,
         [bool]$GracefulSucceeded,
         [bool]$ForcedTermination,
-        # Reported alongside the verdict, not used to derive it. Absence is how
-        # "the operator already closed it" is distinguished from "we shut it
-        # down"; it never outranks a breach, so it takes no branch here.
+        # Required for a clean verdict, not merely recorded alongside it.
+        #
+        # This used to be an unused parameter that documented itself as "reported
+        # alongside the verdict, not used to derive it". That made a clean verdict
+        # mean "no failure was detected", which is not the same claim as "nothing
+        # survived". A shutdown that could not observe that the process was gone
+        # -- because it had no authority to look, or the wait was never reached --
+        # reported clean while nothing had been established at all.
         [bool]$ObservedAbsent = $false,
         [int]$OwnerCount,
         [bool]$ContainmentOk,
@@ -686,6 +710,18 @@ function Get-ShutdownVerdict {
         # Nothing needed terminating, but identity could not be asserted.
         $status = 'ownership-unverified'
         $code = 35
+    }
+    if (-not $ObservedAbsent -and $status -eq 'clean') {
+        # The strongest claim this script can make is that nothing from the
+        # campaign survives. That claim is only available if absence was
+        # actually observed. Without it the honest verdict is that cleanup is
+        # unproven, not that it succeeded -- the same "absence of failure is not
+        # success" error that produced the original graceful-verdict defect.
+        #
+        # Evaluated last so it can only downgrade a verdict that would otherwise
+        # be clean, never override a more serious finding above it.
+        $status = 'absence-unobserved'
+        $code = 36
     }
 
     return [pscustomobject]@{

@@ -1014,6 +1014,11 @@ constant-time compare, the echoed challenge, and the expected Python version.
 Categories are distinct: `verified`, `authentication`, `challenge`,
 `runtime-mismatch`, `malformed`, `truncated`, `refused`, `unexpected`.
 
+These checks live in `tools/backend_startup_diagnostic.py`, which imports
+`aether.channel.protocol` rather than restating it; the PowerShell layer invokes
+it. See "Deterministic defects resolved in the native diagnostics" below for why
+the duplicated implementation was removed.
+
 A reason-only object is recognised **only** in its exact form — one key,
 `reason`, with a value drawn from a finite allowlist of codes the backend source
 can emit before the hello (`campaign_storage_already_used`,
@@ -1047,3 +1052,155 @@ confirms that the client reports it as a malformed protocol frame. That is an
 error-classification defect. It does **not** establish the cause of the native
 Windows startup failure, which remains unknown. Production frame handling was
 not altered, and the metadata-only refusal gates were not weakened.
+
+## Deterministic defects resolved in the native diagnostics
+
+Review of the corrected procedures found four defects that did not depend on any
+policy decision — each was deterministically wrong, and each is fixed here with a
+regression that fails against the old code. The native runtime remains
+unavailable, so **native PowerShell execution is NOT RUN**. The delegated
+protocol helper, however, executes against the real backend on any platform, and
+that is what the regressions exercise.
+
+### The bootstrap was four bytes short
+
+`Test-BackendStartupDiagnostic.ps1` built an 88-byte bootstrap:
+
+```
+MAGIC(8) | session(16) | channel key(32) | challenge(32)
+```
+
+The backend reads five fields:
+
+```
+MAGIC(8) | session(16) | channel key(32) | challenge(32) | gesture key(32) = 120
+```
+
+The gesture key is an independent per-launch secret (`Decision A`), separate
+from the channel key. Whatever the diagnostic proved, it was not a finding about
+backend startup: it killed the child inside `read_exact`, before the metadata-only
+gate, before storage was opened and before any hello could be emitted.
+
+This was reproduced against the real reader rather than argued from the source:
+
+```
+production requires: 120 bytes (8 magic + 16 + 32 + 32 + 32 gesture)
+diagnostic writes:    88 bytes, then closes stdin
+read_exact raised EOFError: incomplete channel bootstrap
+```
+
+Production Electron already sent all five fields; the defect was in the
+diagnostic only. The corrected helper generates the gesture key independently and
+overwrites every ephemeral secret once verification is complete.
+
+### The diagnostic was a second protocol implementation
+
+The PowerShell layer carried its own frame reader, canonical JSON encoder,
+envelope schema and HMAC comparison — a security-critical wire format
+reimplemented in a language with no execution coverage on the host that runs the
+tests. That is how an 88-byte bootstrap shipped twice without being noticed.
+
+The protocol now comes from `aether.channel.protocol` — the module the backend
+itself uses — through `tools/backend_startup_diagnostic.py`, which *imports*
+rather than restates: `protocol.validate()` for the envelope, `protocol.read_frame()`
+for exact-length reception, `protocol.canonical()` for the MAC pre-image, and the
+production `signed`/`verify` for authentication. PowerShell keeps only what
+requires a native Windows host: verifying prerequisites, creating a genuinely
+fresh disposable root through the validated factory, refusing a reparse point,
+and controlling the launch environment.
+
+Two further corrections came with it:
+
+- **stderr is drained on its own thread.** The previous pump advanced only
+  between reads, so a child that wrote while a header or body was being
+  accumulated could fill the pipe and block forever. The thread reads to EOF and
+  keeps only a byte count.
+- **a virtualenv interpreter is not resolved through its symlink.** `resolve()`
+  on POSIX selects the *base* interpreter, dropping the environment's packages;
+  the child then dies on an import and the diagnostic reports its own mistake as
+  a backend finding. `abspath` is used instead. The resolver this mirrors uses
+  `resolve()` and is safe because a Windows virtual environment copies the
+  executable rather than linking it.
+
+All eight classifications are retained — `verified`, `authentication`,
+`challenge`, `runtime-mismatch`, `malformed`, `truncated`, `refused`,
+`unexpected` — with the same finite refusal allowlist and the same rule that a
+reason-only object is never authenticated and an unknown reason is never echoed.
+
+### The refusal list was used before it was initialized
+
+`Stop-IsolatedSession.ps1` called `$identityRefusals.Add(...)` in the schema gate
+and then created the list further down the file. Under `StrictMode 2.0` that is
+not an append to an empty list, it is a missing-method failure: **every malformed
+record** — precisely the input the refusal path exists for — aborted with an
+exception instead of producing a refusal and a verdict. The initialization now
+precedes every use, and a guard test reads the script and fails if it ever moves
+back.
+
+### A clean verdict did not require observing anything
+
+`Get-ShutdownVerdict` accepted `ObservedAbsent` and never used it, so `clean`
+meant "no failure was detected" rather than "nothing survived". With
+
+```
+GracefulRequested false, GracefulSucceeded false, ForcedTermination false,
+ObservedAbsent false, OwnerCount 0, ContainmentOk true,
+UnverifiedCount 0, IdentityRefusalCount 0
+```
+
+the verdict was `clean` and exit 0 — a clean shutdown that had observed nothing.
+A clean verdict now requires observed absence, containment, no surviving
+listener and no unresolved ownership failure; the absence check is evaluated last
+so it can only downgrade a verdict, never mask a more serious finding. The new
+`absence-unobserved` status exits 36. An empty candidate set is treated as *not
+observed* rather than vacuously clean.
+
+The close chain remains four separate facts — attempted, accepted, observed exit,
+forced termination — so a request the API refused is never counted as requested,
+an unrelated exit is never counted as a graceful shutdown, and no force is
+claimed when no `Kill` was issued.
+
+### The identity predicate threw on malformed records
+
+`Test-ProcessIdentity` read `processId`, `executablePath`, `executableSha256` and
+`startTimeTicks` directly. A record missing one raised
+`PropertyNotFoundException`; a `startTimeTicks` holding text raised on the cast
+to `[long]`. This is the gate that decides whether a process may be signalled, so
+an exception there unwinds the caller and can skip the verdict entirely.
+
+Every required field is now checked for presence and type before it is read or
+converted, and a malformed record is refused. A numeric field holding a numeric
+*string* is refused too: `[long]` would accept it, and a string that happens to
+parse is not a recorded measurement.
+
+The exited-process test previously counted a failed identity capture as a pass —
+`if ($null -eq $probeRecorded) { Write-Check ... $true }`. It proved nothing of
+the kind: it reported success for never having had an identity to test with. It
+now requires a valid identity captured **while the probe is alive**, asserts that
+identity verifies against the live process, then asserts the probe has exited,
+and only then asserts the recorded identity is refused. Cleanup uses the original
+owned `Process` object and the original captured identity, never a baseline
+re-established immediately before signalling.
+
+### A false readiness record contradicted the honest one
+
+`Start-IsolatedSession.ps1` emitted an unconditional
+`backend-readiness` record with `state = 'ready'` on every run — including when
+the separately recorded authenticated state was `unproven`. A record that says
+ready while the only other record says unproven is a false success.
+
+The record is removed. Only the conditional `authenticated-readiness` record
+remains, carrying `unproven`, `ready` or `invalid`. Because no application-side
+producer for a readiness file exists, the procedure now takes the owner-observation
+route end to end, and the executable output matches it:
+
+1. The process/storage checkpoint completes and is reported as such.
+2. Authenticated desktop/backend readiness is reported as **NOT YET ESTABLISHED**
+   (`unproven`), which is an absence rather than a failure.
+3. The owner is told to observe the application's own backend status and report
+   it — and explicitly **not to pair** and **not to create or edit a readiness
+   file**, because a hand-written record is not evidence.
+4. Pairing is a separate, authorized step after that evidence has been reviewed.
+
+The script no longer prints a runnable pairing invocation, because the
+instruction an operator actually follows is the one printed.

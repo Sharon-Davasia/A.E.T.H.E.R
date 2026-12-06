@@ -1021,11 +1021,14 @@ Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'authenticated
         'docs/engineering/WP03_NATIVE_METADATA_ONLY_PROCEDURE.md')
 }
 
-Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'backend-readiness' -Data @{
-    electronPid = $process.Id
-    state       = 'ready'
-    source      = $readinessPath
-}
+# No unconditional 'backend-readiness' record is written here.
+#
+# There used to be one, emitting state = 'ready' on every run -- including when
+# the separately recorded authenticated state was 'unproven'. A record that says
+# ready while the only other record says unproven is not evidence of readiness;
+# it is a false success that a reader would reasonably rely on. The
+# 'authenticated-readiness' record above is the honest one, and it is the only
+# one this stage emits.
 
 # Absence of a listener is the expected state before pairing, and it is recorded
 # as an observation rather than merely assumed. If something IS listening before
@@ -1051,35 +1054,44 @@ Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'awaiting-pair
     electronPid     = $process.Id
     channelPort     = $script:ChannelPort
     listenerPresent = ($prePairingListeners.Count -gt 0)
-    ownerAction     = 'click "Pair private VS Code companion" in the running desktop window'
-    nextStage       = 'Test-IsolatedPairing.ps1 (separate invocation, same session)'
+    authenticatedReadiness = $authenticatedReadiness
+    # Pairing is NOT the next action. The next action is the owner observing the
+    # running application's own backend status; pairing requires separate owner
+    # authorization after readiness evidence exists.
+    ownerAction     = ('observe the backend status in the running desktop window and report it; ' +
+        'do NOT pair yet')
+    nextStage       = ('owner observation of authenticated readiness, then separate owner ' +
+        'authorization before Test-IsolatedPairing.ps1')
     scope           = 'process/storage startup, isolation and workspace integrity; NOT transport readiness'
 }
 
-Write-Banner 'Checkpoint 1 complete: isolated session started, awaiting owner pairing'
+Write-Banner 'Checkpoint 1 complete: process/storage startup verified'
 Write-Host ''
 Write-Host '  Verified: artifacts, source, isolated startup, profile and storage' -ForegroundColor Green
 Write-Host '  containment, ordinary-storage baseline, workspace hashes.' -ForegroundColor Green
 Write-Host ''
-Write-Host '  NOT yet verified: the channel listener. It does not exist until you pair,' -ForegroundColor Yellow
-Write-Host '  because production starts it lazily:' -ForegroundColor Yellow
+Write-Host ('  Authenticated desktop/backend readiness: ' + $authenticatedReadiness.ToUpperInvariant()) -ForegroundColor Yellow
+if ($authenticatedReadiness -eq 'unproven') {
+    Write-Host '  No authenticated-readiness observation exists for this campaign. That is' -ForegroundColor Yellow
+    Write-Host '  reported as an absence, not as a failure, and not as a success. A live' -ForegroundColor Yellow
+    Write-Host '  process, a database file and a bound port are not authenticated readiness.' -ForegroundColor Yellow
+}
 Write-Host ''
-Write-Host '    backend/aether/channel/service.py  create_pairing_code()' -ForegroundColor Gray
+Write-Host '  PAIRING IS NOT THE NEXT STEP.' -ForegroundColor Yellow
+Write-Host '  Do not pair yet. Readiness evidence must exist and be reviewed first,' -ForegroundColor Yellow
+Write-Host '  and pairing requires separate owner authorization after that review.' -ForegroundColor Yellow
 Write-Host ''
 Write-Host '  OWNER ACTION REQUIRED (this stage does not do it for you):' -ForegroundColor Yellow
 Write-Host '    1. Bring the isolated desktop window to the foreground.' -ForegroundColor Yellow
-Write-Host '    2. Click "Pair private VS Code companion".' -ForegroundColor Yellow
-Write-Host '    3. Read the one-time code in the dialog and type it into the isolated' -ForegroundColor Yellow
-Write-Host '       VS Code when it prompts. Do NOT copy it into a terminal, a chat, a' -ForegroundColor Yellow
-Write-Host '       log or this repository: it is a session credential.' -ForegroundColor Yellow
+Write-Host '    2. Observe the application''s own backend status in that window, and' -ForegroundColor Yellow
+Write-Host '       report what it shows. Do NOT pair, and do not create or edit any' -ForegroundColor Yellow
+Write-Host '       readiness file: a hand-written record is not evidence.' -ForegroundColor Yellow
+Write-Host '    3. Stop and wait for review. This procedure does not tell you to pair.' -ForegroundColor Yellow
 Write-Host ''
-Write-Host '  Then, in THIS shell, verify the result against this same session:' -ForegroundColor Yellow
-Write-Host ''  
-Write-Host ("    Test-IsolatedPairing.ps1 -CampaignRoot {0} -CandidateCommit {1} -AcknowledgeNotAuthorized" -f $layout.Root, $CandidateCommit) -ForegroundColor White
-Write-Host ''
-Write-Host '  That stage starts nothing. It never relaunches, never recreates storage' -ForegroundColor Gray
-Write-Host '  and never rewrites session.json. Do not re-run THIS script: it would' -ForegroundColor Gray
-Write-Host '  start a second isolated instance.' -ForegroundColor Gray
+Write-Host '  No pairing command is printed here on purpose. Pairing is a separate,' -ForegroundColor Gray
+Write-Host '  authorized step after readiness evidence has been reviewed:' -ForegroundColor Gray
+Write-Host '    Test-IsolatedPairing.ps1 -CampaignRoot <this campaign> -CandidateCommit <candidate>' -ForegroundColor Gray
+Write-Host '  Do not run it from this output.' -ForegroundColor Gray
 Write-Host ''
 Write-Host '  Shutdown is separate and stays under your control:' -ForegroundColor Gray
 Write-Host "    Stop-IsolatedSession.ps1 -CampaignRoot $($layout.Root)" -ForegroundColor Gray

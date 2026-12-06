@@ -1230,21 +1230,58 @@ function Test-ProcessIdentity {
         $Process
     )
 
-    if ($Identity.processId -ne $ProcessId) { return $false }
-
+    # Every required field is checked for PRESENCE and TYPE before it is read or
+    # converted.
+    #
+    # Reading them directly was a strict-mode hazard, not a nicety: a record
+    # missing processId threw PropertyNotFoundException, and a record whose
+    # startTimeTicks was a string threw on the cast to [long]. This function is
+    # the gate that decides whether a process may be signalled, so a malformed
+    # record has to produce a refusal, not an exception -- an exception unwinds
+    # the caller and can skip the verdict entirely.
+    #
     # Schema compatibility, and it is a refusal rather than a default.
     #
-    # Records written before this field existed carry only creationTicks (CIM).
-    # That value CANNOT be compared against StartTime, so such a record has no
-    # usable creation-time evidence at all. It must therefore not acquire
+    # Records written before startTimeTicks existed carry only creationTicks
+    # (CIM). That value CANNOT be compared against StartTime, so such a record
+    # has no usable creation-time evidence at all. It must therefore not acquire
     # termination authority by falling back to a comparison that the previous
     # build got wrong. Absence is "cannot prove", and cannot prove means no
     # signal. Historical evidence is left untouched on disk: this reads it and
     # refuses it, it does not migrate or rewrite it.
-    $recordedProperty = $Identity.PSObject.Properties['startTimeTicks']
-    if ($null -eq $recordedProperty) { return $false }
-    $recordedTicks = $recordedProperty.Value
-    if ($null -eq $recordedTicks) { return $false }
+    if ($null -eq $Identity) { return $false }
+
+    # Required, and required to be the right kind of thing.
+    $requiredFields = @(
+        @{ Name = 'processId';        Type = 'numeric' }
+        @{ Name = 'startTimeTicks';   Type = 'numeric' }
+        @{ Name = 'executablePath';   Type = 'text' }
+        @{ Name = 'executableSha256'; Type = 'text' }
+    )
+    $values = @{}
+    foreach ($field in $requiredFields) {
+        $property = $Identity.PSObject.Properties[$field.Name]
+        if ($null -eq $property) { return $false }
+        $value = $property.Value
+        if ($null -eq $value) { return $false }
+        if ($field.Type -eq 'numeric') {
+            # [long] accepts a numeric string, so the type is checked first: a
+            # string that happens to parse is not a recorded measurement.
+            if ($value -is [string] -or $value -is [bool]) { return $false }
+            if (-not ($value -is [int] -or $value -is [long] -or $value -is [int16] -or
+                      $value -is [uint32] -or $value -is [uint64] -or $value -is [double] -or
+                      $value -is [decimal])) { return $false }
+        }
+        else {
+            if ($value -isnot [string]) { return $false }
+        }
+        $values[$field.Name] = $value
+    }
+
+    if ([string]::IsNullOrWhiteSpace([string]$values['executablePath'])) { return $false }
+    if ([string]::IsNullOrWhiteSpace([string]$values['executableSha256'])) { return $false }
+    if ([long]$values['processId'] -ne $ProcessId) { return $false }
+    $recordedTicks = [long]$values['startTimeTicks']
 
     $live = Get-ProcessIdentity -ProcessId $ProcessId
     if ($null -eq $live) { return $false }
@@ -1257,9 +1294,8 @@ function Test-ProcessIdentity {
     if ($null -eq $live.startTimeTicks) { return $false }
     if ([long]$recordedTicks -ne [long]$live.startTimeTicks) { return $false }
 
-    if ([string]$Identity.executablePath -ne [string]$live.executablePath) { return $false }
-    if ([string]::IsNullOrWhiteSpace([string]$Identity.executableSha256)) { return $false }
-    if ([string]$Identity.executableSha256 -ne [string]$live.executableSha256) { return $false }
+    if ([string]$values['executablePath'] -ne [string]$live.executablePath) { return $false }
+    if ([string]$values['executableSha256'] -ne [string]$live.executableSha256) { return $false }
 
     if ($null -ne $Process) {
         # The object we hold must still be the process the identity describes.

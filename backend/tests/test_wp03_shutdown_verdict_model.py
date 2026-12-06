@@ -194,6 +194,10 @@ def build_verdict(facts: ShutdownFacts) -> tuple[str, int, bool]:
         status, code = "cleanup-uncertain", 34
     if facts.identity_refused and status == "clean":
         status, code = "ownership-unverified", 35
+    if not facts.observed_absent and status == "clean":
+        # "No failure detected" is not "nothing survived". Without an observed
+        # absence the honest verdict is that cleanup is unproven.
+        status, code = "absence-unobserved", 36
 
     graceful = facts.graceful_requested and facts.graceful_succeeded
     return status, code, graceful
@@ -313,3 +317,38 @@ def test_the_model_and_the_script_agree_on_every_status_token() -> None:
     # The corrected label is in both.
     assert "graceful-incomplete" in ps_tokens
     assert "graceful-incomplete" in py_tokens
+
+
+def test_a_clean_verdict_requires_observed_absence() -> None:
+    """The exact case from the review.
+
+    Nothing requested, nothing killed, nothing observed absent, no other
+    finding. This must not be clean and must not exit 0.
+    """
+
+    status, code, graceful = build_verdict(
+        ShutdownFacts(
+            graceful_requested=False,
+            graceful_succeeded=False,
+            forced_termination=False,
+            observed_absent=False,
+            owners_after=0,
+            containment_ok=True,
+            unverified=0,
+            identity_refused=False,
+        )
+    )
+    assert graceful is False
+    assert status != "clean", status
+    assert code != 0, code
+    assert status == "absence-unobserved"
+    assert code == 36
+
+
+def test_observed_absence_with_no_other_finding_is_still_clean() -> None:
+    """The gate must not be unsatisfiable."""
+
+    status, code, graceful = build_verdict(ShutdownFacts(observed_absent=True))
+    assert status == "clean"
+    assert code == 0
+    assert graceful is False

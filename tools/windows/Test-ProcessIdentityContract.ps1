@@ -212,6 +212,55 @@ try {
         -not (Test-ProcessIdentity -Identity $noDigest -ProcessId $childProcessId -Process $child)
     ) 'an absent digest was accepted'
 
+    # ---- 9b. field presence and type --------------------------------
+    # Every required field is validated before it is read or converted. A
+    # malformed record must be refused, not thrown: this is the gate that
+    # decides whether a signal may be sent.
+    $malformedCases = @(
+        @{ Name = 'processId';        Value = $null },
+        @{ Name = 'executablePath';   Value = $null },
+        @{ Name = 'executableSha256'; Value = $null }
+    )
+    foreach ($case in $malformedCases) {
+        $removed = Remove-RecordField -Record $reloaded -Name $case.Name
+        $refused = $false
+        try {
+            $refused = -not (Test-ProcessIdentity -Identity $removed -ProcessId $childProcessId)
+        }
+        catch {
+            $refused = $false
+        }
+        Write-Check ("a record with no '" + $case.Name + "' is refused, not thrown") $refused `
+            'an absent required field raised or was accepted'
+    }
+
+    # A value of the wrong type must also be refused rather than converted.
+    $typedCases = @(
+        @{ Name = 'processId';        Value = 'not-a-number'; Why = 'a numeric field holding text' }
+        @{ Name = 'startTimeTicks';   Value = 'not-a-number'; Why = 'a tick count holding text' }
+        @{ Name = 'executablePath';   Value = 12345;           Why = 'a path holding a number' }
+        @{ Name = 'executableSha256'; Value = 42;              Why = 'a digest holding a number' }
+    )
+    foreach ($case in $typedCases) {
+        $typed = Set-RecordField -Record $reloaded -Name $case.Name -Value $case.Value
+        $refused = $false
+        try {
+            $refused = -not (Test-ProcessIdentity -Identity $typed -ProcessId $childProcessId -Process $child)
+        }
+        catch {
+            $refused = $false
+        }
+        Write-Check ("a record whose " + $case.Name + " is the wrong type is refused") $refused `
+            ($case.Why + ' was accepted or raised')
+    }
+
+    # An empty digest is not a digest. This was already checked, but it is the
+    # case a "present but blank" record produces.
+    $blank = Set-RecordField -Record $reloaded -Name 'executableSha256' -Value '   '
+    Write-Check 'a blank executable digest is refused' (
+        -not (Test-ProcessIdentity -Identity $blank -ProcessId $childProcessId -Process $child)
+    ) 'a whitespace digest was accepted'
+
     # ---- 10. observation, not a prerequisite ------------------------
     # The two interfaces are reported so the operator can see them. Whether they
     # differ is a property of this host; the check above already proves the
@@ -230,20 +279,47 @@ try {
     }
 
     # ---- 11. an exited process is refused ---------------------------
+    #
+    # The identity must be captured WHILE the process is alive, and must be
+    # shown to verify against it first. A capture that failed and then "passed"
+    # this test would prove nothing: it would report success for never having
+    # had an identity to test with. That is the trap the previous version fell
+    # into, treating $null as a passing result.
     $probe = Start-Process -FilePath $psExe `
-        -ArgumentList '-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Milliseconds 150' `
+        -ArgumentList '-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 30' `
         -PassThru -WindowStyle Hidden
     $probeId = [int]$probe.Id
-    $probeRecorded = Get-ProcessIdentity -ProcessId $probeId
-    [void]$probe.WaitForExit(20000)
-    Start-Sleep -Milliseconds 500
-    if ($null -eq $probeRecorded) {
-        Write-Check 'an exited process has no live identity to verify' $true
-    }
-    else {
+
+    $probeRecorded = $null
+    $probeDeadline = (Get-Date).AddSeconds(15)
+    do {
+        Start-Sleep -Milliseconds 150
+        $probeRecorded = Get-ProcessIdentity -ProcessId $probeId
+    } while (($null -eq $probeRecorded -or $null -eq $probeRecorded.startTimeTicks) -and
+             (Get-Date) -lt $probeDeadline)
+
+    $capturedWhileAlive = ($null -ne $probeRecorded -and $null -ne $probeRecorded.startTimeTicks)
+    Write-Check 'a valid identity was captured for the probe while it was alive' $capturedWhileAlive `
+        'no identity could be captured, so the exited-process case cannot be tested'
+
+    if ($capturedWhileAlive) {
+        # It must verify BEFORE exit, or "refused after exit" proves nothing
+        # about the exit check -- it could simply be an invalid record.
+        $verifiedAlive = Test-ProcessIdentity -Identity $probeRecorded -ProcessId $probeId -Process $probe
+        Write-Check 'the probe identity verifies while the probe is alive' $verifiedAlive `
+            'the captured identity did not verify against a live process'
+
+        [void]$probe.WaitForExit(30000)
+        Start-Sleep -Milliseconds 300
+        Write-Check 'the probe process has exited' ([bool]$probe.HasExited) `
+            'the probe did not exit within the bound'
+
         Write-Check 'a record for an exited process is refused' (
             -not (Test-ProcessIdentity -Identity $probeRecorded -ProcessId $probeId)
         ) 'an exited process verified'
+        Write-Check 'a record for an exited process is refused with its Process object' (
+            -not (Test-ProcessIdentity -Identity $probeRecorded -ProcessId $probeId -Process $probe)
+        ) 'an exited process verified through its object'
     }
 }
 catch {
