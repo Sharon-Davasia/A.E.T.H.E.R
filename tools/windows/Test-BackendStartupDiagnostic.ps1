@@ -130,7 +130,40 @@ if ([string]::IsNullOrWhiteSpace($ExpectedPythonVersion)) {
     Stop-Campaign -Message 'an expected Python version must be supplied explicitly' -Code 4
 }
 
-$campaignRoot = New-CampaignRoot -Parent $CampaignParent -Label 'startup-diag'
+# The parent is validated before anything is created under it.
+#
+# New-CampaignRoot throws for a missing or relative parent, which would surface
+# as an unhandled exception rather than a diagnostic refusal -- and a throw
+# before the campaign exists leaves no evidence record explaining why. The checks
+# below also cover what the factory does not: a reparse point anywhere between the
+# parent and the volume root, and a parent that is not genuinely a directory.
+if ([string]::IsNullOrWhiteSpace($CampaignParent)) {
+    Stop-Campaign -Message 'a campaign parent must be supplied' -Code 4
+}
+if (-not [System.IO.Path]::IsPathRooted($CampaignParent)) {
+    Stop-Campaign -Message "the campaign parent must be an absolute path: $CampaignParent" -Code 4
+}
+if (-not (Test-Path -LiteralPath $CampaignParent -PathType Container)) {
+    Stop-Campaign -Message ("the campaign parent does not exist: " + $CampaignParent +
+        ' (create it explicitly; this diagnostic does not create parents)') -Code 4
+}
+
+# A reparse point anywhere on the parent's own path could redirect the whole
+# campaign -- its storage, its evidence and the database the backend validates --
+# somewhere the operator did not choose. Refused before creation, not after.
+$parentPath = (Resolve-Path -LiteralPath $CampaignParent).Path
+$walk = $parentPath
+while ($walk) {
+    $item = Get-Item -LiteralPath $walk -Force -ErrorAction SilentlyContinue
+    if ($null -ne $item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        Stop-Campaign -Message "a reparse point is on the campaign parent path: $walk" -Code 4
+    }
+    $up = Split-Path -Parent $walk
+    if ($up -eq $walk) { break }
+    $walk = $up
+}
+
+$campaignRoot = New-CampaignRoot -Parent $parentPath -Label 'startup-diag'
 $layout = Get-CampaignLayout -CampaignRoot $campaignRoot
 Write-Note "disposable root  $($layout.Root)"
 
@@ -170,14 +203,41 @@ if ($null -eq $systemRoot) {
 # protocol implementation it uses is the one shipped with this repository.
 Write-Step 'launching the backend through the production protocol implementation'
 
-$arguments = @(
-    $script:DiagnosticHelper
-    '--python', $PythonExe
-    '--expect-python', $ExpectedPythonVersion
-    '--campaign-root', $layout.Root
-    '--hello-timeout', [string]$HelloTimeoutSeconds
-    '--terminate-timeout', [string]$TerminateTimeoutSeconds
+# The helper runs under the same candidate-local interpreter, in isolated mode.
+#
+#   -I  ignore PYTHONPATH and user site-packages, so the helper imports the
+#       protocol from this repository and nothing an operator happens to have
+#       installed
+#   -B  do not write .pyc files into the checkout
+#   -u  unbuffered, so the report is not lost if the process is stopped
+#
+# Arguments are passed as an array to Start-Process, and every path is a
+# separate element: a campaign root containing a space therefore arrives as one
+# argument rather than being split. Start-Process joins the array with spaces and
+# quotes nothing, so elements that could contain spaces are quoted explicitly.
+function Format-Argument {
+    param([string]$Value)
+    if ($Value -match '[\s"]') {
+        # Escape embedded quotes by doubling, then wrap.
+        return '"' + ($Value -replace '"', '""') + '"'
+    }
+    return $Value
+}
+
+$argumentValues = @(
+    (Format-Argument $script:DiagnosticHelper)
+    '--python'
+    (Format-Argument $PythonExe)
+    '--expect-python'
+    (Format-Argument $ExpectedPythonVersion)
+    '--campaign-root'
+    (Format-Argument $layout.Root)
+    '--hello-timeout'
+    (Format-Argument ([string]$HelloTimeoutSeconds))
+    '--terminate-timeout'
+    (Format-Argument ([string]$TerminateTimeoutSeconds))
 )
+$arguments = @('-I', '-B', '-u') + $argumentValues
 
 $stdoutPath = Join-Path $layout.Evidence 'startup-diagnostic.stdout.txt'
 $stderrPath = Join-Path $layout.Evidence 'startup-diagnostic.stderr.txt'
@@ -190,12 +250,25 @@ $process = Start-Process -FilePath $PythonExe -ArgumentList $arguments `
     -NoNewWindow -PassThru -Wait `
     -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
 
-$exitCode = 0
-if ($null -ne $process) { $exitCode = [int]$process.ExitCode }
+# Absence of a process or of a report is NOT a success.
+#
+# `$exitCode = 0` followed by `if ($null -ne $process)` left the default in place
+# when the process never started, so a launch that produced nothing at all would
+# have been reported as a verified hello.
+if ($null -eq $process) {
+    Stop-Campaign -Message ('the diagnostic helper did not start; no result was produced') -Code 4
+}
+$exitCode = [int]$process.ExitCode
 
 $report = @()
 if (Test-Path -LiteralPath $stdoutPath -PathType Leaf) {
     $report = @(Get-Content -LiteralPath $stdoutPath)
+}
+# A zero exit accompanied by no output is not a verified result: the helper always
+# prints a classification line, so its absence means the report was lost.
+if ($exitCode -eq 0 -and $report.Count -eq 0) {
+    Stop-Campaign -Message ('the diagnostic reported success but produced no classification; ' +
+        'an empty report is not evidence of an authenticated hello') -Code 4
 }
 
 Write-Banner 'Classification'
@@ -210,9 +283,15 @@ if ($exitCode -eq 3) {
     Write-Fail 'a native prerequisite was not satisfied (see the report above)'
     Stop-Campaign -Message 'the diagnostic could not run' -Code 4
 }
-if ($exitCode -eq 11) {
+if ($exitCode -eq 17) {
+    # cleanup-failed. This outranks whatever classification was reached: a child
+    # that is still running may still hold the campaign's storage.
     Write-Fail 'the backend could not be terminated within the bound; it may still be running'
-    Stop-Campaign -Message 'cleanup did not complete' -Code 11
+    Stop-Campaign -Message 'cleanup did not complete' -Code 17
+}
+if ($exitCode -eq 16) {
+    Write-Fail 'the backend child could not be started'
+    Stop-Campaign -Message 'the diagnostic could not launch the backend' -Code 16
 }
 
 switch ($exitCode) {
@@ -224,12 +303,26 @@ switch ($exitCode) {
         Write-Note 'this confirms the client misclassifies a refusal as a malformed frame;'
         Write-Note 'it does not establish the cause of the native startup failure'
     }
+    15 { Write-Fail 'reading the backend child stdout failed' }
+    12 {
+        Write-Fail ('the backend emitted no frame within ' + $HelloTimeoutSeconds + ' s; ' +
+            'it started and then said nothing')
+    }
+    13 {
+        Write-Fail ('the backend sent part of a frame header and then stalled within ' +
+            $HelloTimeoutSeconds + ' s')
+    }
+    14 {
+        Write-Fail ('the backend sent a header and an incomplete body, then stalled within ' +
+            $HelloTimeoutSeconds + ' s')
+    }
     5 { Write-Fail 'the frame did not authenticate under this session key' }
     6 { Write-Fail 'the hello did not echo this session challenge' }
     7 { Write-Fail 'the backend Python runtime is not the expected one' }
     8 { Write-Fail 'the first frame was not a conforming protocol frame' }
     9 { Write-Fail 'the first frame was incomplete' }
-    default { Write-Fail 'the first frame was neither an authenticated hello nor a bounded refusal' }
+    10 { Write-Fail 'the first frame was neither an authenticated hello nor a bounded refusal' }
+    default { Write-Fail ('an unrecognised exit code was returned: ' + $exitCode) }
 }
 
 Write-Host ''

@@ -41,7 +41,9 @@ fixed token and measurements carry sizes and durations only.
 from __future__ import annotations
 
 import argparse
+import io
 import json
+import math
 import os
 import subprocess
 import sys
@@ -51,18 +53,30 @@ from pathlib import Path
 
 from aether.channel import protocol
 
-#: Every pre-hello refusal the backend source can emit, taken by reading the
-#: `_error_payload(...)` call sites that precede the hello write in
-#: `aether.channel.service.main`. A code not in this tuple is not reported.
+#: Every refusal the backend can emit BEFORE the hello, derived from the
+#: `_emit_bounded(_error_payload(...))` call sites that precede the hello write
+#: in `aether.channel.service.main`, including the two computed values of the
+#: `refusal_reason` expression.
+#:
+#: Derived, not recalled: a test in backend/tests/test_backend_startup_diagnostic.py
+#: re-reads service.py, extracts these same call sites, and fails if this tuple
+#: and the source disagree in either direction. That is what caught a misspelling
+#: of the recovery refusal (the source says ..._unverifiable, and an earlier
+#: revision of this file used a shorter word the backend never emits). A code
+#: that is not emitted is dead weight; a code that is emitted but missing here
+#: turns a real refusal into "unexpected".
+#:
+#: `metadata_only_launch_refused` is deliberately absent: it is emitted per
+#: request after the hello (service.py, the request dispatch), not during
+#: startup, so it cannot appear as the first frame.
 REFUSAL_CODES = (
     "campaign_storage_already_used",
     "campaign_storage_unavailable",
     "inherited_campaign_history",
     "inherited_mutation_state",
-    "recovery_state_unverified",
+    "recovery_state_unverifiable",
     "recovery_state_inconsistent",
     "campaign_composition_unavailable",
-    "metadata_only_launch_refused",
 )
 
 #: The metadata-only campaign marker. The backend refuses a database that does
@@ -76,9 +90,16 @@ HELLO_REQUEST_ID = protocol.HELLO_REQUEST_ID
 #: The exact argument vector the launch resolver uses.
 BACKEND_ARGUMENTS = ("-P", "-I", "-B", "-u", "-m", "aether.channel.service")
 
-#: How much of the child's stderr is read and discarded. Bounded so a child that
-#: writes without end cannot consume the host or the deadline.
-MAX_STDERR_BYTES = 256 * 1024
+#: The largest stderr byte count that will be REPORTED. This is a reporting cap,
+#: not a reading cap: the drain continues to EOF regardless, because stopping at
+#: the cap lets a child that keeps writing refill the pipe and block again --
+#: which is the deadlock the drain exists to prevent. Only the number is capped.
+STDERR_REPORT_CAP = 256 * 1024
+
+#: Upper bound on any single timeout a caller may request. Ten minutes is far
+#: beyond any honest startup exchange and keeps a mistyped value from parking the
+#: diagnostic for hours.
+MAX_TIMEOUT_SECONDS = 600.0
 
 
 class DiagnosticError(RuntimeError):
@@ -96,6 +117,198 @@ class Result:
     @property
     def verified(self) -> bool:
         return self.classification == "verified"
+
+
+class _BoundedFrameReader:
+    """Read one protocol frame under a hard deadline, on Windows pipes.
+
+    Why this exists
+    ---------------
+    ``protocol.read_frame`` is a *blocking* call. On a silent child it blocks
+    forever; on a child that sends a header and then stalls mid-body it blocks
+    after the header. The diagnostic accepted a ``hello_timeout`` and never
+    applied it, so the one failure mode it most needs to bound -- a backend that
+    starts and then says nothing -- would hang the run instead of being
+    classified.
+
+    Why not select()
+    ---------------
+    POSIX ``select`` cannot wait on a Windows anonymous pipe: ``select()`` there
+    accepts only sockets, and the handle is not one. The portable mechanism is a
+    reader thread with a deadline, which is what this uses. The thread does a
+    plain blocking ``read`` and publishes bytes as they arrive; the caller waits
+    on a condition with a timeout, so the deadline is enforced by the waiting
+    side rather than by anything platform-specific.
+
+    Why the production reader is retained
+    -------------------------------------
+    The bytes are handed to ``protocol.read_frame`` unchanged. This class decides
+    only *when to stop waiting* and *what kind of nothing happened*; it does not
+    parse a length prefix, frame an envelope, or judge bounds. Reimplementing the
+    parser here is the mistake this module was created to undo.
+    """
+
+    #: How long the reader thread may take to finish once EOF has been reached.
+    JOIN_GRACE_SECONDS = 1.0
+
+    def __init__(self, stream: object) -> None:
+        import threading
+
+        self._stream = stream
+        self._condition = threading.Condition()
+        self._buffer = bytearray()
+        self._eof = False
+        self._error: str | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            while True:
+                chunk = self._stream.read(4096)  # type: ignore[attr-defined]
+                if not chunk:
+                    break
+                with self._condition:
+                    self._buffer.extend(chunk)
+                    self._condition.notify_all()
+        except (OSError, ValueError) as exc:
+            # The stream failed rather than ended. That is a reader failure and
+            # is reported as one; it is not silently treated as end of stream.
+            with self._condition:
+                self._error = type(exc).__name__
+        finally:
+            with self._condition:
+                self._eof = True
+                self._condition.notify_all()
+
+    def read_frame(self, timeout: float) -> FrameOutcome:
+        """Wait up to ``timeout`` for one frame.
+
+        Returns an outcome rather than raising, because every way of failing here
+        is a classification the diagnostic must report -- and an exception thrown
+        out of this function would skip the cleanup and the verdict.
+        """
+
+        deadline = time.monotonic() + timeout
+        with self._condition:
+            while True:
+                if self._error is not None:
+                    return FrameOutcome(
+                        kind="reader-error",
+                        received=len(self._buffer),
+                        detail=self._error,
+                    )
+
+                # Try to frame what has arrived so far. A short buffer is not an
+                # error: it means more is still coming, or the child stopped.
+                outcome = _try_frame(bytes(self._buffer))
+                if outcome is not None:
+                    return outcome
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return self._timeout_outcome()
+                if self._eof:
+                    # Nothing more is coming, so decide now rather than waiting
+                    # out a deadline that can no longer be met.
+                    return self._eof_outcome()
+
+                self._condition.wait(timeout=min(remaining, 0.05))
+
+    def _timeout_outcome(self) -> FrameOutcome:
+        received = len(self._buffer)
+        if received == 0:
+            return FrameOutcome(kind="timeout-no-frame", received=0)
+        if received < 4:
+            return FrameOutcome(kind="timeout-partial-header", received=received)
+        return FrameOutcome(kind="timeout-partial-body", received=received)
+
+    def _eof_outcome(self) -> FrameOutcome:
+        received = len(self._buffer)
+        if received == 0:
+            return FrameOutcome(kind="eof-before-frame", received=0)
+        if received < 4:
+            return FrameOutcome(kind="eof-partial-header", received=received)
+        return FrameOutcome(kind="eof-partial-body", received=received)
+
+    def join(self, timeout: float) -> None:
+        self._thread.join(timeout=timeout)
+
+
+@dataclass(frozen=True)
+class FrameOutcome:
+    """What came back from one bounded frame read.
+
+    ``kind`` is a fixed token. ``body`` is only populated when a complete frame
+    was parsed by the production reader.
+    """
+
+    kind: str
+    received: int = 0
+    body: bytes | None = None
+    detail: str | None = None
+
+
+#: Map a bounded-read token to the diagnostic classification it belongs to.
+#: Kept explicit so no caller can invent a token that the report cannot explain.
+FRAME_OUTCOME_CLASSES = {
+    "frame": "complete",
+    "timeout-no-frame": "no-frame-within-deadline",
+    "timeout-partial-header": "header-incomplete-within-deadline",
+    "timeout-partial-body": "body-incomplete-within-deadline",
+    "eof-before-frame": "eof-before-any-frame",
+    "eof-partial-header": "header-truncated-at-eof",
+    "eof-partial-body": "body-truncated-at-eof",
+    "reader-error": "reader-failed",
+    "malformed": "malformed-framing",
+}
+
+
+def _try_frame(buffer: bytes) -> FrameOutcome | None:
+    """Return a completed outcome if ``buffer`` holds one, else None.
+
+    The decision that a frame is *complete* is delegated to the production
+    reader: it is called on a BytesIO of the bytes received so far, and its
+    raising EOFError is the definition of "not yet complete". Nothing about the
+    length prefix is interpreted here.
+    """
+
+    try:
+        body = protocol.read_frame(io.BytesIO(buffer))
+    except EOFError:
+        # read_frame raises EOFError for a short buffer -- that is "not yet".
+        return None
+    except ValueError:
+        # A length outside 2..65536. The production decoder refuses it, and so
+        # does this: it is malformed framing, not something to wait for.
+        return FrameOutcome(kind="malformed", received=len(buffer))
+    if body is None:
+        # read_frame returns None only when the FIRST read is empty, which for a
+        # non-empty buffer cannot happen; treat it as still-incomplete.
+        return None
+    return FrameOutcome(kind="frame", received=len(buffer), body=body)
+
+
+def _validated_timeout(value: object, name: str) -> float:
+    """A timeout that is finite, positive and bounded.
+
+    A NaN comparison is always False, so an unvalidated NaN would silently make
+    every deadline check pass; an infinity would park the run. Both are refused
+    here rather than producing a diagnostic that never returns.
+    """
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise DiagnosticError(f"{name} must be a number of seconds")
+    number = float(value)
+    if math.isnan(number) or math.isinf(number):
+        raise DiagnosticError(f"{name} must be finite")
+    if number <= 0:
+        raise DiagnosticError(f"{name} must be positive")
+    if number > MAX_TIMEOUT_SECONDS:
+        raise DiagnosticError(f"{name} must not exceed {MAX_TIMEOUT_SECONDS:g} seconds")
+    return number
 
 
 def system_environment(python_executable: str) -> dict[str, str]:
@@ -142,7 +355,11 @@ def metadata_only_environment(base: dict[str, str], database: Path) -> dict[str,
 
     conflicting = sorted(
         name
-        for name in ("AETHER_ACCEPTANCE_MODE", "AETHER_FIXTURE_DB", "AETHER_CONTROLLED_ENTRY")
+        for name in (
+            "AETHER_ACCEPTANCE_MODE",
+            "AETHER_FIXTURE_DB",
+            "AETHER_CONTROLLED_ENTRY",
+        )
         if os.environ.get(name)
     )
     if conflicting:
@@ -154,8 +371,13 @@ def metadata_only_environment(base: dict[str, str], database: Path) -> dict[str,
     return {**base, "AETHER_METADATA_ONLY_LAUNCH": "1", "AETHER_APP_DB": str(database)}
 
 
-def classify_frame(body: bytes, key: bytes | bytearray, session: str, challenge: str,
-                   expected_python: str) -> tuple[str, dict[str, object]]:
+def classify_frame(
+    body: bytes,
+    key: bytes | bytearray,
+    session: str,
+    challenge: str,
+    expected_python: str,
+) -> tuple[str, dict[str, object]]:
     """Classify one frame body using the production verifiers.
 
     The envelope is validated by ``protocol.validate`` -- the same function the
@@ -193,8 +415,10 @@ def classify_frame(body: bytes, key: bytes | bytearray, session: str, challenge:
         # which one, and the message is source-defined rather than peer-supplied,
         # so it is safe to branch on.
         detail = str(exc)
-        if "not canonical" in detail or "must be an object" in detail or (
-            "unexpected envelope fields" in detail
+        if (
+            "not canonical" in detail
+            or "must be an object" in detail
+            or ("unexpected envelope fields" in detail)
         ):
             return "malformed", measurements
         if "bad message authentication code" in detail:
@@ -272,6 +496,16 @@ class _StderrSink:
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def _run(self) -> None:
+        """Read to EOF, discarding every chunk.
+
+        There is deliberately no byte limit on the loop. An earlier version
+        stopped once it had counted MAX_STDERR_BYTES, which reintroduced exactly
+        the deadlock it was written to avoid: the child kept writing into a pipe
+        nobody was reading, filled it, and blocked -- while this diagnostic sat
+        in the frame read waiting for stdout that could never come. The cap now
+        applies only to the number reported.
+        """
+
         try:
             while True:
                 chunk = self._stream.read(8192)  # type: ignore[attr-defined]
@@ -279,8 +513,6 @@ class _StderrSink:
                     break
                 with self._lock:
                     self._count += len(chunk)
-                if self._count >= MAX_STDERR_BYTES:
-                    break
         except (OSError, ValueError):
             # A closed pipe at teardown is expected; it is not a finding. Only
             # the two exception types a read on a closed stream can raise are
@@ -292,6 +524,15 @@ class _StderrSink:
 
     @property
     def bytes_discarded(self) -> int:
+        """The exact count drained, or the reporting cap -- whichever is smaller."""
+
+        with self._lock:
+            return min(self._count, STDERR_REPORT_CAP)
+
+    @property
+    def bytes_drained(self) -> int:
+        """The true total, for tests that need to see the whole stream."""
+
         with self._lock:
             return self._count
 
@@ -315,6 +556,11 @@ def run_diagnostic(
     the campaign is the caller's job -- in the native procedure that is the
     PowerShell layer, using the same validated factory the campaign uses.
     """
+
+    # Validated before anything is created or launched: a bad bound must fail
+    # as a prerequisite, not as a hang.
+    hello_timeout = _validated_timeout(hello_timeout, "hello_timeout")
+    terminate_timeout = _validated_timeout(terminate_timeout, "terminate_timeout")
 
     root = Path(campaign_root)
     if not root.is_dir():
@@ -352,19 +598,42 @@ def run_diagnostic(
     # any startup gate, which is a defect in the diagnostic rather than a finding
     # about the backend.
     gesture_key = bytearray(os.urandom(32))
-    bootstrap = bytes(protocol.MAGIC + session_bytes + key + challenge_bytes + gesture_key)
+    bootstrap = bytes(
+        protocol.MAGIC + session_bytes + key + challenge_bytes + gesture_key
+    )
 
     measurements: dict[str, object] = {}
     started = time.monotonic()
-    process = subprocess.Popen(
-        [executable, *BACKEND_ARGUMENTS],
-        cwd=str(backend_root),
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        bufsize=0,
-    )
+    try:
+        process = subprocess.Popen(
+            [executable, *BACKEND_ARGUMENTS],
+            cwd=str(backend_root),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+    except OSError as exc:
+        # A launch that cannot even start is a controlled outcome, not a crash.
+        # The exception type is reported; its message is not, because it can
+        # contain a path outside the campaign.
+        #
+        # The secrets are cleared here too. This return leaves before the finally
+        # block below, so without it a failed launch would keep a session key and
+        # a challenge alive in the caller's frame -- the one path where the
+        # bootstrap is never even written, and therefore easy to overlook.
+        for secret in (session_bytes, key, challenge_bytes, gesture_key):
+            secret[:] = b"\x00" * len(secret)
+        return Result(
+            classification="launch-failed",
+            measurements={
+                "elapsedMs": int((time.monotonic() - started) * 1000),
+                "failureType": type(exc).__name__,
+                "terminated": True,
+            },
+            exit_code=_EXIT_CODES["launch-failed"],
+        )
     stderr_sink = _StderrSink(process.stderr)
     stderr_sink.start()
 
@@ -383,12 +652,30 @@ def run_diagnostic(
             classification = "truncated"
 
         if classification != "truncated":
+            # The whole startup exchange is bounded by hello_timeout, measured
+            # from before the bootstrap is written: a child that never emits a
+            # header, emits a partial header, or stalls mid-body all reach a
+            # classification instead of blocking this process.
+            reader = _BoundedFrameReader(process.stdout)
+            reader.start()
             try:
-                body = protocol.read_frame(process.stdout)
-            except EOFError:
-                classification = "truncated"
-            except ValueError:
+                outcome = reader.read_frame(hello_timeout)
+            finally:
+                reader.join(timeout=_BoundedFrameReader.JOIN_GRACE_SECONDS)
+            measurements["frameOutcome"] = FRAME_OUTCOME_CLASSES.get(
+                outcome.kind, outcome.kind
+            )
+            measurements["bytesReceived"] = outcome.received
+            if outcome.body is not None:
+                body = outcome.body
+            elif outcome.kind == "malformed":
                 classification = "malformed"
+            elif outcome.kind == "reader-error":
+                classification = "reader-failed"
+            elif outcome.kind.startswith("timeout"):
+                classification = "timeout-" + outcome.kind.split("-", 1)[1]
+            else:
+                classification = "truncated"
 
         if body is not None:
             classification, extra = classify_frame(
@@ -406,6 +693,14 @@ def run_diagnostic(
         measurements["terminated"] = terminated
         stderr_sink.join(timeout=terminate_timeout)
         measurements["stderrBytesDiscarded"] = stderr_sink.bytes_discarded
+        measurements["stderrBytesDrained"] = stderr_sink.bytes_drained
+
+        # A child left running makes EVERY other conclusion unsafe: whatever was
+        # classified, a live orphan may still be holding the campaign's storage.
+        # So a cleanup failure replaces the classification rather than being
+        # reported beside a success.
+        if not terminated:
+            classification = "cleanup-failed"
 
         # The ephemeral secrets are overwritten once verification is over. This
         # is defence in depth rather than a guarantee -- Python may have copied
@@ -454,6 +749,9 @@ def _terminate(process: subprocess.Popen[bytes], timeout: float) -> bool:
                 continue
 
 
+#: Every classification and its exit code. Nothing outside this table can be
+#: reported, and 0 appears exactly once, on "verified" -- so no failure path can
+#: accidentally share the success code.
 _EXIT_CODES = {
     "verified": 0,
     "refused": 4,
@@ -463,6 +761,15 @@ _EXIT_CODES = {
     "malformed": 8,
     "truncated": 9,
     "unexpected": 10,
+    # The bounded-exchange outcomes. Distinct from "truncated" (which means the
+    # stream ended) and from each other, so "the child said nothing at all" is
+    # never confused with "the child sent a broken frame".
+    "timeout-no-frame": 12,
+    "timeout-partial-header": 13,
+    "timeout-partial-body": 14,
+    "reader-failed": 15,
+    "launch-failed": 16,
+    "cleanup-failed": 17,
 }
 
 _DESCRIPTIONS = {
@@ -472,8 +779,14 @@ _DESCRIPTIONS = {
     "challenge": "the hello did not echo this session challenge",
     "runtime-mismatch": "the backend Python runtime is not the expected one",
     "malformed": "the first frame was not a conforming protocol frame",
-    "truncated": "the first frame was incomplete",
+    "truncated": "the stream ended before a complete frame arrived",
     "unexpected": "the first frame was neither an authenticated hello nor a bounded refusal",
+    "timeout-no-frame": "the child emitted no frame within the deadline",
+    "timeout-partial-header": "the child sent part of a frame header and then stalled",
+    "timeout-partial-body": "the child sent a header and part of a body and then stalled",
+    "reader-failed": "reading the child's stdout failed",
+    "launch-failed": "the backend child could not be started",
+    "cleanup-failed": "the child could not be terminated within the bound",
 }
 
 
@@ -512,9 +825,20 @@ def main(argv: list[str] | None = None) -> int:
             "  malformed frame. It does not establish the cause of the native startup\n"
             "  failure, which remains unknown."
         )
-    if result.measurements.get("terminated") is False:
+    # Three independent guarantees that no failure can be reported as success:
+    # the classification itself, the termination measurement, and the exit code.
+    # Any one of them disagreeing with "verified" wins.
+    if result.measurements.get("terminated") is not True:
         print("  the child could not be terminated within the bound", file=sys.stderr)
-        return 11
+        return _EXIT_CODES["cleanup-failed"]
+    if result.classification != "verified" and result.exit_code == 0:
+        # Unreachable by construction, and asserted anyway: a non-success
+        # classification returning 0 would be the worst possible bug here.
+        print(
+            "  internal: a non-success classification produced exit code 0",
+            file=sys.stderr,
+        )
+        return _EXIT_CODES["unexpected"]
     return result.exit_code
 
 

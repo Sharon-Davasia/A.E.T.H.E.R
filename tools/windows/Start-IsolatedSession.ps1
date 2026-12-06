@@ -898,10 +898,14 @@ Write-Pass "synthetic workspace hashes are unchanged ($($workspaceHashes.Count) 
 # requires one, from a sanctioned source, and blocks the pairing checkpoint
 # until it has one.
 #
-# Sanctioned source: the isolated Electron application's own IPC answer to
-# 'desktop:backend-status', read from the campaign's isolated user-data profile.
-# That answer is produced by the same BackendClient that owns the session, so
-# state 'ready' can only be reached after the signed hello verified.
+# Sanctioned source, and there is none yet: the intended answer is the isolated
+# Electron application's own IPC reply to 'desktop:backend-status', produced by
+# the BackendClient that owns the session. NOTHING WRITES THAT ANSWER TO DISK.
+# Until something does, the file below has no legitimate producer, and a file
+# with no legitimate producer cannot be evidence no matter what it contains --
+# which is why a readiness file found here is reported as a finding rather than
+# accepted. Readiness stays unproven, and the owner observation at the next
+# checkpoint remains the only authenticated account.
 $readinessPath = Join-Path $layout.Evidence 'backend-readiness.json'
 
 # --------------------------------------------------------------------------
@@ -923,13 +927,15 @@ $readinessPath = Join-Path $layout.Evidence 'backend-readiness.json'
 #   * the process/storage checkpoint is required, and is what checkpoint 1
 #     certifies -- the scope line below already said it was not transport
 #     readiness, and now the code agrees with the words;
-#   * authenticated readiness is reported as its own fact, with three possible
-#     values: 'unproven' (no sanctioned observation), 'ready' (an observation
-#     exists and validates), or 'invalid' (one exists and does not validate);
+#   * authenticated readiness is reported as its own fact, with two values that
+#     this stage can actually reach: 'unproven' (no sanctioned observation was
+#     recorded) and 'invalid' (a readiness file exists that cannot be
+#     authenticated). There is deliberately no 'ready': no producer exists, so a
+#     file claiming readiness is a finding, never evidence;
 #   * 'unproven' does NOT stop the campaign, because the application is healthy
 #     and the next checkpoint is where the owner can observe the truth;
-#   * 'invalid' DOES stop it, because a record that exists and contradicts the
-#     expected shape is evidence of a fault, not an absence of evidence.
+#   * 'invalid' DOES stop it, because a readiness file that cannot be
+#     authenticated is a fault to be understood, not an absence of evidence.
 #
 # Nothing here writes a readiness record. An absence is reported as an absence.
 # --------------------------------------------------------------------------
@@ -944,21 +950,24 @@ if (Test-Path -LiteralPath $readinessPath -PathType Leaf) {
         if ($null -ne $readiness.PSObject.Properties['electronPid']) {
             $pidMatches = ([int]$readiness.electronPid -eq [int]$process.Id)
         }
-        if ($state -ceq 'ready' -and $pidMatches) {
-            # 'ready' is the terminal state BackendClient sets only after hello
-            # verification, so this is authenticated evidence -- but only if the
-            # record is bound to THIS process. A record naming another pid is
-            # stale output, and a stale 'ready' is not this launch's readiness.
-            $authenticatedReadiness = 'ready'
-            $authenticatedDetail = 'authenticated backend channel reported ready by the session itself'
-            Write-Pass 'authenticated desktop/backend readiness observed (state: ready, pid bound)'
-        }
-        else {
-            $authenticatedReadiness = 'invalid'
-            $authenticatedDetail = ("observation present but not acceptable: state '$state', " +
-                "pid matches: $pidMatches")
-            Write-Fail $authenticatedDetail
-        }
+        # A file is NOT authenticated evidence, however it is shaped.
+        #
+        # This previously accepted `state: ready` bound to this pid as proof that
+        # the hello verified. It is not: nothing in the application writes this
+        # file, so the only way it can exist is that a human or a script created
+        # it, and a hand-written record that says "ready" is an assertion rather
+        # than an observation. Accepting it would make the gate satisfiable by
+        # writing one line of JSON -- which is precisely the fabrication this
+        # gate exists to prevent.
+        #
+        # So the file is read for DIAGNOSTIC value only: it is reported, and its
+        # presence is recorded as a finding about the campaign rather than as
+        # readiness. It never yields 'ready'.
+        $authenticatedReadiness = 'invalid'
+        $authenticatedDetail = ("an unproduced readiness file exists " +
+            "(state '$state', pid matches: $pidMatches). No producer writes this file, so its " +
+            'content cannot be authenticated evidence; it is reported as a finding, not accepted')
+        Write-Fail $authenticatedDetail
     }
     catch {
         $authenticatedReadiness = 'invalid'

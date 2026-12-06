@@ -1252,11 +1252,25 @@ function Test-ProcessIdentity {
     if ($null -eq $Identity) { return $false }
 
     # Required, and required to be the right kind of thing.
+    #
+    # An integer field must hold an EXACT integer. [long] silently truncates, so
+    # accepting [double] or [decimal] let a value like 1234.5 become 1234 and
+    # 8.2e18 wrap negative -- turning a malformed record into a comparison
+    # result instead of a refusal. Each field therefore names the integral types
+    # it may arrive as, and anything else is refused before any cast.
     $requiredFields = @(
-        @{ Name = 'processId';        Type = 'numeric' }
-        @{ Name = 'startTimeTicks';   Type = 'numeric' }
-        @{ Name = 'executablePath';   Type = 'text' }
-        @{ Name = 'executableSha256'; Type = 'text' }
+        @{ Name = 'processId'
+           Kind = 'integer'
+           Min  = 0
+           Max  = 4294967295 }                       # a process id on Windows
+        @{ Name = 'startTimeTicks'
+           Kind = 'integer'
+           Min  = 0
+           Max  = 3155378975999999999 }              # DateTime.MaxValue.Ticks
+        @{ Name = 'executablePath'
+           Kind = 'text' }
+        @{ Name = 'executableSha256'
+           Kind = 'text' }
     )
     $values = @{}
     foreach ($field in $requiredFields) {
@@ -1264,24 +1278,48 @@ function Test-ProcessIdentity {
         if ($null -eq $property) { return $false }
         $value = $property.Value
         if ($null -eq $value) { return $false }
-        if ($field.Type -eq 'numeric') {
-            # [long] accepts a numeric string, so the type is checked first: a
-            # string that happens to parse is not a recorded measurement.
+
+        if ($field.Kind -eq 'integer') {
+            # Only exact integral types are acceptable.
+            #
+            #   * [string] is refused even when it parses: that is a serialized
+            #     value, not a measurement, and accepting it makes the type check
+            #     meaningless.
+            #   * [bool] is an integer in .NET and must not be accepted here.
+            #   * [double]/[decimal] are refused outright rather than checked for
+            #     a zero fractional part: 9007199254740993 cannot be represented
+            #     as a double at all, so "it has no fraction" is not the same as
+            #     "it is the value that was recorded".
             if ($value -is [string] -or $value -is [bool]) { return $false }
-            if (-not ($value -is [int] -or $value -is [long] -or $value -is [int16] -or
-                      $value -is [uint32] -or $value -is [uint64] -or $value -is [double] -or
-                      $value -is [decimal])) { return $false }
+            $isIntegral = ($value -is [int] -or $value -is [long] -or
+                           $value -is [int16] -or $value -is [uint16] -or
+                           $value -is [uint32] -or $value -is [byte] -or $value -is [sbyte])
+            if (-not $isIntegral) { return $false }
+
+            # Range, checked without casting: a [uint64] above [long]::MaxValue
+            # would throw on the cast, and a throw is not a refusal.
+            $asLong = 0L
+            if ($value -is [uint64]) {
+                if ([uint64]$value -gt [uint64][long]::MaxValue) { return $false }
+                $asLong = [long]$value
+            }
+            else {
+                $asLong = [long]$value
+            }
+            if ($asLong -lt [long]$field.Min -or $asLong -gt [long]$field.Max) { return $false }
+            $values[$field.Name] = $asLong
         }
         else {
             if ($value -isnot [string]) { return $false }
+            $values[$field.Name] = $value
         }
-        $values[$field.Name] = $value
     }
 
     if ([string]::IsNullOrWhiteSpace([string]$values['executablePath'])) { return $false }
     if ([string]::IsNullOrWhiteSpace([string]$values['executableSha256'])) { return $false }
-    if ([long]$values['processId'] -ne $ProcessId) { return $false }
-    $recordedTicks = [long]$values['startTimeTicks']
+    if ($values['processId'] -ne [long]$ProcessId) { return $false }
+    # Already a validated [long], so no cast can throw here.
+    $recordedTicks = $values['startTimeTicks']
 
     $live = Get-ProcessIdentity -ProcessId $ProcessId
     if ($null -eq $live) { return $false }

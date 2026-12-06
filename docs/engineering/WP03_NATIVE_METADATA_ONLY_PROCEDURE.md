@@ -1023,10 +1023,12 @@ A reason-only object is recognised **only** in its exact form — one key,
 `reason`, with a value drawn from a finite allowlist of codes the backend source
 can emit before the hello (`campaign_storage_already_used`,
 `campaign_storage_unavailable`, `inherited_campaign_history`,
-`inherited_mutation_state`, `recovery_state_unverified`,
-`recovery_state_inconsistent`, `campaign_composition_unavailable`,
-`metadata_only_launch_refused`). It is never accepted as authenticated, and an
-unknown reason is classified `unexpected` rather than echoed.
+`inherited_mutation_state`, `recovery_state_unverifiable`,
+`recovery_state_inconsistent`, `campaign_composition_unavailable`). It is never
+accepted as authenticated, and an unknown reason is classified `unexpected`
+rather than echoed. The list is derived from the source and cross-checked by a
+test; an earlier revision listed `recovery_state_unverified` (never emitted) and
+`metadata_only_launch_refused` (emitted only after the hello).
 
 The child environment is the launch resolver's sanitized environment and nothing
 else: `SYSTEMROOT`, `WINDIR`, a `PATH` of the runtime directory plus `System32`,
@@ -1038,13 +1040,66 @@ directory as the working directory, matching the resolver. The campaign root
 comes from the validated metadata-only factory, is genuinely fresh, and a
 reparse point anywhere on the storage path refuses the run.
 
-Reads are bounded. A single `ReadAsync` is not a drain: the earlier version
-consumed at most one stderr buffer, after which a chatty child would block on a
-full pipe while the diagnostic waited on stdout. stderr is now pumped between
-stdout reads, discarded, and only its byte count is reported.
+The wrapper validates before it creates. `New-CampaignRoot` throws for a missing
+or relative parent, which used to surface as an unhandled exception before any
+evidence existed; the parent's existence, absoluteness and reparse-free path are
+now checked first, so the operator gets a stated refusal. The helper itself runs
+under the candidate-local interpreter with `-I -B -u`, so it imports the protocol
+from this repository and not from whatever an operator happens to have installed.
+Arguments are passed as an array with each path quoted separately, so a campaign
+root containing a space arrives as one argument. And the absence of a process or
+of a report is never success: `$exitCode` no longer defaults to 0 behind a null
+check, and a zero exit with no classification is refused rather than read as a
+verified hello.
 
-A termination that does not complete is reported and exits non-zero; it is not
-swallowed into a success.
+The readiness gate no longer accepts a file as authenticated evidence. A
+`state: ready` record bound to this pid used to pass, but nothing in the
+application writes that file — so the only way it can exist is that a human or a
+script created it, and a hand-written record saying "ready" is an assertion, not
+an observation. Readiness is now reported as `unproven` (no record) or `invalid`
+(an unauthenticated record, reported as a finding), and there is deliberately no
+`ready`: authenticated readiness stays unproven pending the separately reviewed
+owner observation.
+
+Reads are bounded, and the bound is now actually applied. `hello_timeout` was
+accepted, defaulted to 20 s, and never used: `protocol.read_frame` is a blocking
+call, so a child that started and then said nothing hung the diagnostic instead
+of being classified. The frame read now runs against a deadline that covers the
+whole exchange, from before the bootstrap is written:
+
+* `_BoundedFrameReader` runs a thread that does a plain blocking `read` and
+  publishes bytes as they arrive; the caller waits on a condition with the
+  remaining time. That is the portable mechanism — POSIX `select` cannot wait on
+  a Windows anonymous pipe, and a `select`-based fix would not transfer.
+* The bytes are still handed to `protocol.read_frame`, unchanged. The class
+  decides *when to stop waiting* and *what kind of nothing happened*; it does not
+  parse a length prefix or re-frame an envelope. There is one protocol
+  implementation, and it is the production one.
+* Four nothing-shapes are distinguished, because they point at different causes:
+  `timeout-no-frame` (nothing at all), `timeout-partial-header` (fewer than four
+  bytes), `timeout-partial-body` (a header and a short body), and the EOF
+  variants `eof-before-any-frame` / `header-truncated-at-eof` /
+  `body-truncated-at-eof`. End-of-stream is not the same event as a deadline, and
+  neither is malformed framing — a length the production decoder refuses fails
+  immediately rather than consuming the deadline.
+* Timeouts are validated before anything is created: finite, positive, and no
+  more than 600 s. A `NaN` compares false against everything, so an unvalidated
+  one would silently disable every deadline check.
+
+stderr is drained to EOF on its own thread. The earlier version stopped reading
+once it had counted 256 KiB, which reintroduced the deadlock it was written to
+avoid: the child kept writing into a pipe nobody was reading, filled it, and
+blocked while the diagnostic waited on stdout. The cap now applies only to the
+number *reported* (`stderrBytesDiscarded`); the true total is `stderrBytesDrained`.
+Contents are counted and discarded, never reported.
+
+Launch failure, a broken pipe before the bootstrap, a reader failure and a
+termination failure are each a controlled outcome with its own code
+(`launch-failed` 16, `reader-failed` 15, `cleanup-failed` 17). A cleanup failure
+*replaces* the classification rather than sitting beside it: a child left running
+holds the campaign's storage, so no other conclusion is safe, and no exit code of
+0 can be produced. A regression covers a child writing 600 KB to stderr before
+its stdout frame: the frame still arrives, intact, in milliseconds.
 
 **What a `refused` result establishes, and what it does not.** It reproduces the
 framed non-envelope refusal `{"reason":"campaign_storage_unavailable"}` and

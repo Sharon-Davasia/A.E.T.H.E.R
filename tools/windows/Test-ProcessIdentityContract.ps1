@@ -125,6 +125,15 @@ $psExe = Join-Path $PSHOME 'powershell.exe'
 if (-not (Test-Path -LiteralPath $psExe -PathType Leaf)) { $psExe = (Get-Process -Id $PID).Path }
 
 Write-Host '  starting one owned child (powershell -Command Start-Sleep)' -ForegroundColor DarkGray
+# Everything the cleanup block reads is initialised here. The capture inside the
+# try can fail -- that is one of the conditions this procedure tests -- and a
+# StrictMode read of an unset variable in the finally block would replace a
+# reported cleanup result with an exception.
+$recorded = $null
+$probe = $null
+$probeRecorded = $null
+$probeId = $null
+
 $child = Start-Process -FilePath $psExe `
     -ArgumentList '-NoProfile', '-NonInteractive', '-Command', ("Start-Sleep -Seconds " + $ChildLifetimeSeconds) `
     -PassThru -WindowStyle Hidden
@@ -139,7 +148,6 @@ Write-Host ''
 try {
     # Settle: StartTime is available at once, but CIM can lag a new process.
     $deadline = (Get-Date).AddSeconds(15)
-    $recorded = $null
     do {
         Start-Sleep -Milliseconds 200
         $recorded = Get-ProcessIdentity -ProcessId $childProcessId
@@ -235,11 +243,26 @@ try {
     }
 
     # A value of the wrong type must also be refused rather than converted.
+    #
+    # The last three are the ones a "numeric" check that merely casts to [long]
+    # would accept: [long] truncates a fractional double and a decimal, and an
+    # 18-digit double is accepted by the cast even though it is not the integer
+    # that was recorded -- 638000000000000001 and 638000000000000000 are the same
+    # double. A record holding a float is a record whose provenance is unknown.
     $typedCases = @(
         @{ Name = 'processId';        Value = 'not-a-number'; Why = 'a numeric field holding text' }
         @{ Name = 'startTimeTicks';   Value = 'not-a-number'; Why = 'a tick count holding text' }
         @{ Name = 'executablePath';   Value = 12345;           Why = 'a path holding a number' }
         @{ Name = 'executableSha256'; Value = 42;              Why = 'a digest holding a number' }
+        @{ Name = 'processId';        Value = 4321.5;          Why = 'a pid holding a fractional double' }
+        @{ Name = 'processId';        Value = [decimal]4321.5; Why = 'a pid holding a fractional decimal' }
+        @{ Name = 'startTimeTicks';   Value = [double]638000000000000000;
+           Why = 'an 18-digit tick count represented as a double' }
+        @{ Name = 'startTimeTicks';   Value = 638000000000000000.5;
+           Why = 'a tick count holding a fraction' }
+        @{ Name = 'startTimeTicks';   Value = [uint64]::MaxValue;
+           Why = 'a tick count that overflows Int64' }
+        @{ Name = 'processId';        Value = -1;              Why = 'a negative pid' }
     )
     foreach ($case in $typedCases) {
         $typed = Set-RecordField -Record $reloaded -Name $case.Name -Value $case.Value
@@ -327,10 +350,16 @@ catch {
 }
 finally {
     # ---------------------------------------------------------------------
-    # Cleanup. The child is expected to exit on its own. If it has not, it is
-    # terminated ONLY after re-verifying the identity through the real helper,
-    # and only through the original Process object -- never by re-acquiring a
-    # pid and killing whatever now holds that number.
+    # Cleanup. Both harmless children are expected to exit on their own; the
+    # probe's short sleep makes that the normal path. Anything still running is
+    # terminated ONLY after re-verifying against the identity captured when it
+    # was first measured, and only through the ORIGINAL Process object -- never
+    # by re-acquiring a pid, and never by establishing a fresh baseline here.
+    #
+    # Re-capturing the identity immediately before signalling would verify the
+    # process against itself: whatever now holds that pid would compare equal to
+    # its own fresh measurement, so the check would pass for a recycled pid.
+    # The captured value is the only thing that can detect that.
     # ---------------------------------------------------------------------
     $cleanupOk = $true
     try {
@@ -339,11 +368,11 @@ finally {
         }
         else {
             Write-Host ("  owned child pid " + $childProcessId + " still running; revalidating before terminating") -ForegroundColor DarkGray
+            # The ORIGINAL captured identity, not a fresh one.
             $stillOurs = $false
             try {
-                $currentIdentity = Get-ProcessIdentity -ProcessId $childProcessId
-                if ($null -ne $currentIdentity) {
-                    $stillOurs = Test-ProcessIdentity -Identity $currentIdentity -ProcessId $childProcessId -Process $child
+                if ($null -ne $recorded) {
+                    $stillOurs = Test-ProcessIdentity -Identity $recorded -ProcessId $childProcessId -Process $child
                 }
             }
             catch {
@@ -372,6 +401,57 @@ finally {
     }
     finally {
         try { $child.Dispose() } catch { }
+
+        # -----------------------------------------------------------------
+        # The second harmless child, cleaned up whether or not its capture or
+        # testing succeeded. It is started with a 30 s sleep so the exited-test
+        # can wait it out naturally; if the run aborted before that wait, it is
+        # still running here and must not be left behind.
+        # -----------------------------------------------------------------
+        if ($null -ne $probe) {
+            try {
+                if (-not $probe.HasExited) {
+                    # Prefer a bounded natural exit: the probe is a
+                    # Start-Sleep, so asking it to stop is enough.
+                    Write-Host ('  probe pid ' + $probeId + ' still running; waiting for natural exit') -ForegroundColor DarkGray
+                    if (-not $probe.WaitForExit(5000)) {
+                        # Only now, and only against the ORIGINAL captured
+                        # identity, through the ORIGINAL object.
+                        $probeStillOurs = $false
+                        try {
+                            if ($null -ne $probeRecorded) {
+                                $probeStillOurs = Test-ProcessIdentity -Identity $probeRecorded -ProcessId $probeId -Process $probe
+                            }
+                        }
+                        catch {
+                            $probeStillOurs = $false
+                        }
+                        if ($probeStillOurs) {
+                            $probe.Kill()
+                            if (-not $probe.WaitForExit(10000)) {
+                                $cleanupOk = $false
+                                $script:CleanupProblem = 'the probe did not exit within 10 s of termination'
+                            }
+                        }
+                        else {
+                            # Report the uncertainty explicitly rather than
+                            # claiming a cleanup that was not performed.
+                            $cleanupOk = $false
+                            $script:CleanupProblem = ('the probe could not be revalidated against its ' +
+                                'original identity, so it was NOT terminated; pid ' + $probeId +
+                                ' may still be running')
+                        }
+                    }
+                }
+            }
+            catch {
+                $cleanupOk = $false
+                if ($null -eq $script:CleanupProblem) {
+                    $script:CleanupProblem = 'probe cleanup raised: ' + $_.Exception.Message
+                }
+            }
+            try { $probe.Dispose() } catch { }
+        }
     }
 
     if (-not $cleanupOk) {
