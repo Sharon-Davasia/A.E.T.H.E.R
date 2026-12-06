@@ -42,6 +42,7 @@ STOP = TOOLS / "Stop-IsolatedSession.ps1"
 ROOT = TOOLS / "New-CampaignRoot.ps1"
 DRIVER = TOOLS / "Invoke-MetadataOnlyCampaign.ps1"
 VSCODE = TOOLS / "Prepare-VSCodeCampaign.ps1"
+NEW_ROOT = TOOLS / "New-CampaignRoot.ps1"
 VERIFY = TOOLS / "Test-CandidateVerification.ps1"
 PAIRING = TOOLS / "Test-IsolatedPairing.ps1"
 CONTRACT_TEST = TOOLS / "Test-CampaignContract.ps1"
@@ -388,21 +389,26 @@ def test_the_contract_stage_deletes_only_its_own_scratch() -> None:
     # Targets are either scratch-rooted literals/variables or local variables
     # that were themselves derived from the scratch tree ($extraPath, $notesPath).
     scratch_roots = ("$scratch", "$syntheticDb", '"$syntheticDb', "(Join-Path $workspace")
-    derived = ("$extraPath", "$notesPath", "$metadataPath")
+    derived = ("$extraPath", "$notesPath", "$metadataPath", "$prepTmp")
     for target in targets:
-        assert target.startswith(scratch_roots) or target in derived, (
+        # The captured text carries any -Recurse/-Force flags after the path.
+        bare = target.split(" -")[0].strip()
+        assert bare.startswith(scratch_roots) or bare in derived, (
             f"the contract stage deletes {target!r}, which is not provably scratch-local"
         )
 
     # Every derived variable must be assigned inside the scratch tree, so a
     # rename that pointed one of them at a campaign path would fail here.
     for name in derived:
-        if f"Remove-Item -LiteralPath {name}" in code:
+        if f"Remove-Item -LiteralPath {name} " in code or f"Remove-Item -LiteralPath {name}," in code:
             assignment = re.search(rf"^\s*{re.escape(name)} = (.+)$", code, re.MULTILINE)
             assert assignment, f"{name} is deleted but never assigned"
-            assert "$scratch" in assignment.group(1) or "$workspace" in assignment.group(1), (
-                f"{name} is assigned outside the scratch tree: {assignment.group(1)!r}"
-            )
+            # Assigned under a GUID-named temp scratch tree, never under a
+            # campaign root: the point is that a deletion target is disposable.
+            value = assignment.group(1)
+            assert ("GetTempPath()" in value and "[guid]::NewGuid()" in value) or (
+                "$scratch" in value or "$workspace" in value
+            ), f"{name} is assigned outside a disposable scratch tree: {value!r}"
 
     # The scratch root is a GUID-named directory under the OS temp path, so two
     # runs cannot collide and no campaign root is ever named this way.
@@ -1819,7 +1825,7 @@ def test_the_quoting_check_reads_the_ast_not_the_text() -> None:
 def test_no_display_site_joins_difference_objects() -> None:
     """Differences are objects now; joining them prints the type name."""
 
-    for path in (LAUNCH, STOP):
+    for path in (LAUNCH, STOP, PAIRING):
         code = read_code(path)
         assert "Format-StorageDifferences" in code, (
             f"{path.name} must render differences through the helper"
@@ -1827,6 +1833,150 @@ def test_no_display_site_joins_difference_objects() -> None:
         assert "$storageComparison.Differences) { Write-" not in code, (
             f"{path.name} still interpolates raw difference objects"
         )
+
+    # The pairing stage must also report the Error field, because an invalid
+    # baseline carries no differences at all and the reason would be lost.
+    pairing = read_code(PAIRING)
+    assert "$storageComparison.Error" in pairing, (
+        "an invalid baseline must report why it is invalid"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 8. The measured Windows preparation defects
+# ---------------------------------------------------------------------------
+# Measured at candidate d527ed0: PreparationExitCode 14, the canonical archive
+# correct and all 30 entry hashes matching, but the inventory digest recomputed
+# as 2d8ec5f0... where the accepted value is 6c291e1a...
+
+
+def test_the_inventory_digest_is_not_recomputed_in_powershell() -> None:
+    """Two implementations of JSON.stringify is one too many.
+
+    The preparation stage sorted with Sort-Object (culture-sensitive, so
+    case-insensitive) and serialised with ConvertTo-Json. The canonicalizer
+    sorts ordinal by byte and serialises with JSON.stringify. Those are not
+    interchangeable, and the measured digest proves it: the archive was correct
+    and the check was wrong.
+    """
+
+    common = read_code(COMMON)
+    prepare = read_code(PREPARE)
+
+    # No second serialisation of the entry list anywhere that computes a digest.
+    assert "inventorySha256" in common, "the shared helper must exist"
+    digest = common[common.index("function Get-InventoryDigest") :]
+    nxt = digest.find("\nfunction ", 1)
+    if nxt != -1:
+        digest = digest[:nxt]
+    assert "ConvertTo-Json" in digest, "the payload is passed as input, not as a digest"
+    # It must delegate, not compute: the digest comes back from node.
+    assert "'--input-type=module'" in digest or '"-e"' in digest or "-e" in digest
+    assert "inventorySha256" in digest, "the canonicalizer's own primitive must be used"
+
+    # And the preparation stage must not sort-then-serialise to a digest.
+    assert "Sort-Object -Property path" not in prepare, (
+        "Sort-Object is culture-sensitive; the canonicalizer compares ordinal"
+    )
+    assert "Get-InventoryDigest" in prepare or "Test-ArtifactIdentity" in prepare
+
+
+def test_the_artifact_verification_delegates_to_the_canonicalizer() -> None:
+    """--verify re-canonicalises, so a digest of a non-canonical archive fails."""
+
+    common = read_code(COMMON)
+    helper = common[common.index("function Test-ArtifactIdentity") :]
+    helper = helper[: helper.index("\nfunction ", 1)]
+
+    assert "'--verify'" in helper, "the archive must be re-canonicalised"
+    assert "'--expect'" in helper and "'--inventory'" in helper
+    assert "ExpectedCanonicalSha256" in helper and "ExpectedInventorySha256" in helper
+
+    # The expected identity is a parameter, never read from the record.
+    assert "ExpectedInventorySha256" in helper.split("$checks = New-Object", 1)[0], (
+        "the expected digest must be a parameter, not read from the record"
+    )
+    assert "inventoryRecord.inventorySha256 -eq $ExpectedInventorySha256" in helper, (
+        "the record is compared to the caller's expectation, not trusted"
+    )
+
+
+def test_the_helper_keeps_the_checks_a_map_would_lose() -> None:
+    """The canonicalizer's Map comparison absorbs a duplicated row."""
+
+    common = read_code(COMMON)
+    helper = common[common.index("function Test-ArtifactIdentity") :]
+    helper = helper[: helper.index("\nfunction ", 1)]
+
+    # Duplicate, schema, count and recorded-digest guards, each explicit.
+    assert "records no path twice" in helper
+    assert "more than once" in helper
+    assert "every entry is exactly path/bytes/sha256" in helper
+    assert "has the expected entry count" in helper
+    assert "ExpectedEntryCount" in helper
+
+    # Ordering: duplicates and schema are decided before node is invoked, so a
+    # malformed record is explained without a subprocess.
+    assert helper.index("records no path twice") < helper.index("'--verify'")
+    assert helper.index("has the expected entry count") < helper.index("'--verify'")
+
+
+def test_the_root_stage_reports_on_the_success_stream() -> None:
+    """Write-Host is the host stream; a pipeline cannot capture it."""
+
+    root = read_code(NEW_ROOT)
+    assert "WP03-CAMPAIGN-ROOT=" in root, "a deliberate machine-readable contract"
+    assert "Write-Output \"WP03-CAMPAIGN-ROOT=" in root
+
+    driver = read_code(DRIVER)
+    assert "WP03-CAMPAIGN-ROOT=" in driver
+    assert "$rootLines.Count -ne 1" in driver, "absent or ambiguous must be fatal"
+    assert "exit 41" in driver
+    # The old heuristic -- any string that looks like a drive path -- is gone.
+    assert "^-match '^[A-Za-z]:" not in driver
+
+
+def test_vscode_preparation_adopts_and_never_creates_a_root() -> None:
+    """New-CampaignRoot refuses an existing root and stamps a fresh timestamp."""
+
+    text = read_code(VSCODE)
+    assert "New-CampaignRoot -Parent" not in text, (
+        "the stage must adopt the prepared root, not create a second one"
+    )
+    assert "Get-CampaignLayout -CampaignRoot $campaignFull" in text
+
+    # It must refuse a root that has already launched, and one that was never
+    # prepared, rather than staging into either.
+    assert "identity.json" in text, "the prepared identity must be required"
+    assert "already been launched" in text or "launch" in text.lower()
+
+    # It must not write a .py fixture: the launcher refuses those.
+    assert "'app.py'" not in text
+    assert ".py'" not in text or "executable" in text
+
+
+def test_preparation_leaves_the_workspace_to_the_launcher() -> None:
+    """Two writers of one baseline is one writer too many."""
+
+    text = read_code(VSCODE)
+    assert "CampaignWorkspaceName" in text, "it still inspects the workspace"
+    # It asserts non-executability but does not populate.
+    assert "Set-Content -LiteralPath $target" not in text
+    assert "executable artifacts" in text
+
+
+def test_an_existing_artifact_path_does_not_repackage() -> None:
+    """-SkipBuild still packages; verification of existing artifacts must not."""
+
+    prepare = read_code(PREPARE)
+    assert "VerifyExistingArtifacts" in prepare
+    # The packaging commands are inside the branch that verification skips.
+    pkg = prepare.index("package:vsix")
+    first_guard = prepare.index("if ($VerifyExistingArtifacts)")
+    assert first_guard < pkg, "packaging must be guarded by the verify-only path"
+
+    # And the claim about npm ci must not be made when nothing was installed.
+    assert "dependencies      not installed" in prepare
 
 
 def test_the_campaigns_are_described_distinctly() -> None:

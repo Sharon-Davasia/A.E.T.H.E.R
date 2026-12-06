@@ -16,6 +16,49 @@ stages refuse an abbreviation.
 
 ---
 
+## Measured Windows preparation evidence at candidate `d527ed0`
+
+Preparation was run on Windows PowerShell 5.1.26100.9818 at
+`2026-12-06T12:40:53.9007085Z`:
+
+- Campaign root created; source checkout guard passed; Node 22.22.3, npm 10.9.8,
+  Python 3.12.10 verified; all three lockfiles verified.
+- VSIX packaging, canonicalization and internal verification passed. The approved
+  canonical archive hash matched exactly, and all 30 archive entry sizes and
+  content hashes passed.
+- The inventory digest did not reproduce: recomputed `2d8ec5f0…`, accepted
+  `6c291e1a…`. **PreparationExitCode 14.**
+- Candidate clean, original checkout preserved, parent policy unchanged, no
+  launch records.
+
+The cause was a second implementation of the canonicalizer's serialisation.
+`Prepare-Candidate.ps1` sorted the entry list with `Sort-Object -Property path`
+and serialised it with `ConvertTo-Json`. The canonicalizer sorts ordinal by byte
+and serialises with `JSON.stringify`. Neither step is interchangeable, so a
+correct archive was failed by an incorrect check.
+
+Preparation now calls one shared helper, `Test-ArtifactIdentity`, which delegates
+the digest and the archive comparison to the reviewed canonicalizer with the
+expected identity passed in explicitly. It keeps the duplicate, schema, count
+and completeness checks that the canonicalizer's Map-based comparison would
+otherwise absorb, and it is exercised by the non-launch contract stage.
+
+Two integration defects were also corrected:
+
+- `New-CampaignRoot.ps1` emitted the root with `Write-Host`, which is the host
+  stream, so the driver captured nothing. It now emits a single
+  `WP03-CAMPAIGN-ROOT=<path>` line on the success stream, and the driver treats
+  an absent, ambiguous, empty, relative or non-existent root as fatal (exit 41).
+- `Prepare-VSCodeCampaign.ps1` called `New-CampaignRoot` again instead of
+  adopting the prepared root, and wrote an `app.py` fixture into the synthetic
+  workspace that `Start-IsolatedSession.ps1` refuses (exit 20). It now adopts
+  the exact existing root, refuses a root that was never prepared or has already
+  launched, writes no workspace content, and stages only the approved VSIX.
+
+A `-VerifyExistingArtifacts` path verifies previously approved artifacts without
+building, packaging, canonicalising or installing anything, and records what was
+reused rather than claiming a build.
+
 ## Measured Windows evidence at candidate `20c5334`
 
 The contract stage was run on Windows PowerShell 5.1.26100.9818 at

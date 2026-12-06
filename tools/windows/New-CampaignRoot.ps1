@@ -68,5 +68,17 @@ Write-Evidence -CampaignRoot $layout.Root -Stage 'root' -Status 'created' -Data 
 }
 
 Write-Host ''
-Write-Host $layout.Root
+Write-Host "campaign root: $($layout.Root)" -ForegroundColor Gray
+
+# The machine-readable contract, on the success stream and on one line.
+#
+# The path used to be emitted with Write-Host, which is the host stream, not the
+# success stream. A caller that captured this script's output therefore saw
+# nothing usable, while a human saw the path perfectly well -- the failure was
+# invisible from the console and fatal to the pipeline.
+#
+# The prefix makes the line unambiguous: an embedded transcript, a warning or a
+# banner cannot be mistaken for it, and a caller that finds no such line has an
+# error it can state rather than a $null it can pass downstream.
+Write-Output "WP03-CAMPAIGN-ROOT=$($layout.Root)"
 exit 0

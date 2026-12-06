@@ -54,6 +54,10 @@
 param(
     [Parameter(Mandatory = $true)][string]$CandidateCommit,
     [Parameter(Mandatory = $true)][string]$CampaignRoot,
+    # Verify previously approved artifacts without building, packaging,
+    # canonicalising or installing anything. -SkipBuild still packages the VSIX
+    # (a rebuild of one artifact is not "no build"); this does not.
+    [switch]$VerifyExistingArtifacts,
     [switch]$SkipBuild
 )
 
@@ -199,16 +203,28 @@ foreach ($module in @('apps\desktop', 'apps\vscode-extension')) {
 Write-Pass 'all lockfiles present, hashed and structurally valid'
 
 # npm ci (not install) is the only acceptable mode: it refuses a lockfile
-# that disagrees with package.json instead of quietly rewriting it.
-Write-Pass 'dependency installation uses `npm ci` for desktop and extension'
+# that disagrees with package.json instead of quietly rewriting it. On the
+# verify-only path nothing is installed, so the claim is narrower and exact.
+if ($VerifyExistingArtifacts) {
+    Write-Observed 'dependencies      not installed (-VerifyExistingArtifacts); lockfiles only'
+}
+else {
+    Write-Pass 'dependency installation uses `npm ci` for desktop and extension'
+}
 
 # --------------------------------------------------------------------------
 # 4. Reproducible build
 # --------------------------------------------------------------------------
 Write-Banner '4. Reproducible build'
 
-if ($SkipBuild) {
-    Write-Skip 'build skipped (-SkipBuild); identities of existing artifacts will be re-verified'
+if ($VerifyExistingArtifacts) {
+    # Reusing an artifact is not the same as trusting it. Nothing is executed
+    # that produces bytes; everything is still verified below, and the digests
+    # that come out are recorded as measured rather than assumed.
+    Write-Skip 'build skipped (-VerifyExistingArtifacts); existing artifacts are verified, not rebuilt'
+}
+elseif ($SkipBuild) {
+    Write-Skip 'build skipped (-SkipBuild); extension is still packaged, existing artifacts re-verified'
 }
 else {
     Push-Location (Join-Path $repo 'apps\desktop')
@@ -263,20 +279,34 @@ $vsixPath = Join-Path $extensionDir $vsixName
 $canonicalPath = Join-Path $extensionDir 'aether-private-companion-0.1.0.canonical.vsix'
 $inventoryPath = Join-Path $extensionDir 'aether-private-companion-0.1.0.inventory.json'
 
-Push-Location $extensionDir
-try {
-    Write-Step 'extension: npm run package:vsix'
-    Invoke-Checked -FilePath 'npm' -Arguments @('run', 'package:vsix') | Out-Null
-    Write-Step 'extension: npm run artifact:canonicalize'
-    Invoke-Checked -FilePath 'node' -Arguments @('scripts/canonicalize-vsix.mjs', $vsixName) | Out-Null
-    Write-Step 'extension: npm run artifact:verify'
-    Invoke-Checked -FilePath 'npm' -Arguments @('run', 'artifact:verify') | Out-Null
+if ($VerifyExistingArtifacts) {
+    # No vsce, no canonicalization, no npm script. The archive must already
+    # exist, and its absence is a failure rather than a reason to build one.
+    Write-Skip 'packaging skipped (-VerifyExistingArtifacts); verifying the artifacts already present'
+    foreach ($required in @($vsixPath, $canonicalPath, $inventoryPath)) {
+        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+            Stop-Campaign -Message ("existing-artifact verification needs $required, which is absent; " +
+                'run without -VerifyExistingArtifacts to build it') -Code 14
+        }
+    }
+    Write-Observed 'reused            existing raw VSIX, canonical archive and inventory'
 }
-catch {
-    Stop-Campaign -Message "VSIX packaging failed: $($_.Exception.Message)" -Code 14
-}
-finally {
-    Pop-Location
+else {
+    Push-Location $extensionDir
+    try {
+        Write-Step 'extension: npm run package:vsix'
+        Invoke-Checked -FilePath 'npm' -Arguments @('run', 'package:vsix') | Out-Null
+        Write-Step 'extension: npm run artifact:canonicalize'
+        Invoke-Checked -FilePath 'node' -Arguments @('scripts/canonicalize-vsix.mjs', $vsixName) | Out-Null
+        Write-Step 'extension: npm run artifact:verify'
+        Invoke-Checked -FilePath 'npm' -Arguments @('run', 'artifact:verify') | Out-Null
+    }
+    catch {
+        Stop-Campaign -Message "VSIX packaging failed: $($_.Exception.Message)" -Code 14
+    }
+    finally {
+        Pop-Location
+    }
 }
 
 if (-not (Test-Path -LiteralPath $canonicalPath) -or -not (Test-Path -LiteralPath $inventoryPath)) {
@@ -396,35 +426,37 @@ finally { $archive.Dispose() }
 
 Write-Pass "every inventory entry matches the archive it describes ($($paths.Count) entries)"
 
-# Recompute the inventory digest from its entries, in the canonicalizer's exact
-# form: sha256 over the compact JSON of the sorted entry list. Then compare that
-# to both the inventory's own field and the accepted value.
-$sortedEntries = @($inventory.entries | Sort-Object -Property path)
-$recomputedInventory = $null
-try {
-    # ConvertTo-Json -Compress emits the same separators as JSON.stringify.
-    $compactJson = ConvertTo-Json -InputObject @($sortedEntries) -Depth 6 -Compress
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($compactJson)
-    $sha2 = [System.Security.Cryptography.SHA256]::Create()
-    try { $recomputedInventory = -join ($sha2.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) }
-    finally { $sha2.Dispose() }
+# Verify the artifact identity through the shared helper, which delegates the
+# digest to the reviewed canonicalizer rather than reproducing it here.
+#
+# This used to recompute the digest with Sort-Object and ConvertTo-Json. Both
+# are the wrong contract: Sort-Object -Property path compares case-insensitively
+# by culture where the canonicalizer compares ordinal by byte, and ConvertTo-Json
+# is not JSON.stringify. The preparation stage therefore computed 2d8ec5f0...
+# where the accepted value is 6c291e1a..., and failed a correct archive.
+#
+# The helper also runs the canonicalizer in --verify mode, which re-canonicalises
+# the archive and refuses one that does not reproduce itself -- so a correct
+# digest of a non-canonical archive cannot pass. That check did not exist here
+# before, and it is the one that makes the digest meaningful.
+$artifactVerification = Test-ArtifactIdentity -ArchivePath $canonicalPath `
+    -InventoryPath $inventoryPath `
+    -ExpectedCanonicalSha256 $acceptedCanonical `
+    -ExpectedInventorySha256 $acceptedInventory `
+    -ExpectedEntryCount $acceptedEntryCount `
+    -RepositoryRoot $repo
+
+foreach ($check in $artifactVerification.Checks) {
+    if (-not $check.Ok) { Write-Fail "  $($check.Name): $($check.Detail)" }
 }
-catch {
-    Stop-Campaign -Message "could not recompute the inventory digest: $($_.Exception.Message)" -Code 14
+if (-not $artifactVerification.Ok) {
+    Write-Fail "the packaged artifact does not verify against the accepted identity"
+    Stop-Campaign -Message ("artifact verification failed: $($artifactVerification.Failure)") -Code 14
 }
-Write-Observed "inventory recorded  $($inventory.inventorySha256)"
-Write-Observed "inventory recomputed $recomputedInventory"
-if ($recomputedInventory -ne $inventory.inventorySha256) {
-    Stop-Campaign -Message ("the inventory's recorded digest is not the digest of its own entries " +
-        "(recorded $($inventory.inventorySha256), recomputed $recomputedInventory)") -Code 14
-}
-if ($recomputedInventory -ne $acceptedInventory) {
-    Write-Fail "the inventory is not the accepted inventory"
-    Write-Fail "  accepted $acceptedInventory"
-    Write-Fail "  built    $recomputedInventory"
-    Stop-Campaign -Message 'the packaged content inventory does not match the accepted identity' -Code 14
-}
-Write-Pass 'the inventory digest reproduces from its entries and matches the accepted identity'
+Write-Observed "canonical VSIX     $($artifactVerification.CanonicalSha)"
+Write-Observed "content inventory  $($artifactVerification.InventorySha)"
+Write-Pass ("the archive, its $($artifactVerification.EntryCount)-entry inventory and the accepted " +
+    'identity agree, verified by the canonicalizer itself')
 
 # --------------------------------------------------------------------------
 # 6. Artifact identity record

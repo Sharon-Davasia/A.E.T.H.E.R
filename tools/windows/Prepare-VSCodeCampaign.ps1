@@ -172,23 +172,19 @@ if ($recordedInventory -ne $expectedInventory) {
 }
 Write-Pass 'the inventory matches the approved identity'
 
-# --- 3. Build the layout ---------------------------------------------------
+# --- 3. Refuse a root inside the operator's profile -----------------------
 
 if (([string]::IsNullOrWhiteSpace($CampaignRoot))) {
     Write-Fail 'a campaign root is required'
     exit $exitUsage
 }
 
-# Refuse to build inside the owner's profile. The isolation of this campaign
-# rests on every path being inside one root that the owner chose; nesting it in
-# %USERPROFILE% makes "isolated" a matter of interpretation.
+# The isolation of this campaign rests on every path being inside one root that
+# the owner chose; nesting it in %USERPROFILE% makes "isolated" a matter of
+# interpretation. This uses the absolute form because the path may not exist
+# yet, so it catches the intended mistake rather than following junctions;
+# reparse points on the existing part are refused immediately after.
 $profileRoot = $env:USERPROFILE
-# Test-CanonicalContainment resolves the child with Get-Item, which fails for a
-# path that does not exist yet, so this uses the absolute form. It is a weaker
-# check than canonical containment and the comment says so: it catches the
-# intended mistake (choosing a path under the profile) but it does not follow
-# junctions. Reparse points on the existing part of the path are refused
-# separately below, and New-CampaignRoot refuses a non-empty parent.
 $campaignFull = [System.IO.Path]::GetFullPath($CampaignRoot)
 $profileFull = [System.IO.Path]::GetFullPath($profileRoot).TrimEnd([char[]]@('\', '/'))
 $profilePrefix = $profileFull + [System.IO.Path]::DirectorySeparatorChar
@@ -201,12 +197,82 @@ if (Test-ReparsePointOnPath -Path (Split-Path -Parent $campaignFull)) {
     exit $exitBlocked
 }
 
-# The parent must exist and the root must not; New-CampaignRoot enforces both
-# and names the root with the fixture marker the backend recognises.
-$parent = Split-Path -Parent ([System.IO.Path]::GetFullPath($CampaignRoot))
-$leaf = Split-Path -Leaf ([System.IO.Path]::GetFullPath($CampaignRoot))
-$created = New-CampaignRoot -Parent $parent -Label $leaf
-$layout = Get-CampaignLayout -CampaignRoot $created
+# --- 3. Adopt the exact prepared campaign root -----------------------------
+#
+# This stage used to call New-CampaignRoot again, deriving parent and leaf from
+# -CampaignRoot. That is not adoption: New-CampaignRoot stamps a fresh UTC
+# timestamp into the name and refuses an existing directory, so the stage could
+# only ever create a *second* root -- and passing a relative path turned the
+# whole root name into the label, which fails the label pattern outright.
+#
+# The root is not this stage's to choose. It must already exist, must be the one
+# preparation recorded, and must not have been launched. Anything else is
+# refused rather than corrected.
+
+$campaignFull = [System.IO.Path]::GetFullPath($CampaignRoot)
+
+if (-not (Test-Path -LiteralPath $campaignFull -PathType Container)) {
+    Write-Fail "the campaign root does not exist: $campaignFull"
+    Write-Fail 'this stage adopts a prepared root; it does not create one. Run New-CampaignRoot.ps1 '
+    Write-Fail 'and Prepare-Candidate.ps1 first.'
+    exit $exitBlocked
+}
+
+# The marker is what the backend recognises as a metadata-only fixture. A root
+# without it is not a campaign root, however plausible the path looks.
+$rootLeaf = Split-Path -Leaf $campaignFull
+if ($rootLeaf -notlike "$($script:MetadataOnlyMarker)*") {
+    Write-Fail "the campaign root is not a metadata-only root: $rootLeaf"
+    Write-Fail "  expected a name beginning $($script:MetadataOnlyMarker)"
+    exit $exitBlocked
+}
+
+# Everything below is inside this root; if any part of it resolves through a
+# reparse point, "inside the root" is an assumption rather than a fact.
+if (Test-ReparsePointOnPath -Path $campaignFull) {
+    Write-Fail "the campaign root path contains a reparse point: $campaignFull"
+    exit $exitBlocked
+}
+
+$layout = Get-CampaignLayout -CampaignRoot $campaignFull
+Write-Observed "campaign root  $($layout.Root)"
+
+# --- 3a. The prepared candidate must be the one this stage stages for ------
+#
+# Preparation writes identity.json naming the candidate and the artifact. If it
+# is absent, preparation did not complete and staging a VSIX into this root would
+# manufacture a half-prepared campaign that looks ready.
+
+$preparedIdentityPath = Join-Path $layout.Root 'identity.json'
+if (-not (Test-Path -LiteralPath $preparedIdentityPath -PathType Leaf)) {
+    Write-Fail "no prepared identity record: $preparedIdentityPath"
+    Write-Fail 'run Prepare-Candidate.ps1 against this root first; this stage does not prepare.'
+    exit $exitBlocked
+}
+try {
+    $preparedIdentity = Get-Content -LiteralPath $preparedIdentityPath -Raw | ConvertFrom-Json
+}
+catch {
+    Write-Fail "the prepared identity record is not valid JSON: $($_.Exception.Message)"
+    exit $exitBlocked
+}
+Write-Pass 'the root carries a prepared identity record'
+
+# --- 3b. A launched root is not adoptable ----------------------------------
+# A campaign is single-use. Staging into a root that has already launched would
+# change the environment underneath evidence that has already been recorded.
+
+$launchEvidencePath = Join-Path $layout.Evidence 'launch.json'
+$launchRecords = @(Get-ChildItem -LiteralPath $layout.Evidence -Filter '*.jsonl' -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -like '*launch*' })
+if ((Test-Path -LiteralPath $launchEvidencePath -PathType Leaf) -or $launchRecords.Count -gt 0) {
+    Write-Fail "the campaign root has already been launched: $($layout.Root)"
+    Write-Fail 'this campaign is single-use; stage into a freshly prepared root.'
+    exit $exitBlocked
+}
+Write-Pass 'the root has not been launched'
+
+# --- 3c. The extension directories -----------------------------------------
 
 foreach ($dir in @($layout.VSCodeData, $layout.VSCodeExt)) {
     if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
@@ -214,37 +280,51 @@ foreach ($dir in @($layout.VSCodeData, $layout.VSCodeExt)) {
     }
 }
 
-# --- 4. Synthetic workspace ------------------------------------------------
-# Small, deterministic, and containing no owner content. The campaign observes
-# this workspace only.
+# --- 4. Do not create workspace content ------------------------------------
+#
+# This stage used to write README.md, notes.txt and app.py here. app.py is the
+# defect that matters: Start-IsolatedSession refuses any .py file in the
+# synthetic workspace (exit 20), so preparation guaranteed a launch failure.
+#
+# Workspace creation is now Start-IsolatedSession's job alone. It writes two
+# non-executable files, only when they are absent, and then asserts the whole
+# directory contains no executable artifact. Duplicating that here would mean two
+# writers of one baseline, and a second place for the policy to drift.
+#
+# What this stage does assert is that it is not about to stage on top of a
+# workspace someone else has already populated with something executable.
 
-# Shared with Start-IsolatedSession.ps1 and with the backend constant, so all
-# three paths designate the same directory rather than three similar ones.
 $synthetic = Join-Path $layout.Project $script:CampaignWorkspaceName
-if (-not (Test-Path -LiteralPath $synthetic -PathType Container)) {
-    New-Item -ItemType Directory -Path $synthetic -Force | Out-Null
-}
-$resolvedSynthetic = (Resolve-Path -LiteralPath $synthetic).Path
-if ($resolvedSynthetic -ne (Join-Path $layout.Project $script:CampaignWorkspaceName)) {
-    throw "synthetic workspace resolved outside the designated campaign path: $resolvedSynthetic"
-}
-if ((Get-Item -LiteralPath $synthetic -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-    throw "synthetic workspace is a reparse point, not a real directory: $synthetic"
-}
-$files = @{
-    'README.md' = "# Synthetic acceptance workspace`n`nCreated by WP03 CP14-D. Not owner content.`n"
-    'app.py'    = "def main() -> None:`n    print('synthetic')`n`n`nif __name__ == '__main__':`n    main()`n"
-    'notes.txt' = "metadata-only observation target`n"
-}
-foreach ($name in $files.Keys) {
-    $target = Join-Path $synthetic $name
-    Set-Content -LiteralPath $target -Value $files[$name] -NoNewline -Encoding utf8
-}
+if (Test-Path -LiteralPath $synthetic -PathType Container) {
+    # Resolve before using it: a junction at this path would mean "the
+    # workspace" is somewhere outside the campaign, and the file scan below
+    # would be inspecting the wrong directory.
+    $resolvedSynthetic = (Resolve-Path -LiteralPath $synthetic).Path
+    if ($resolvedSynthetic -ne (Join-Path $layout.Project $script:CampaignWorkspaceName)) {
+        Write-Fail "the synthetic workspace resolves outside the designated path: $resolvedSynthetic"
+        exit $exitBlocked
+    }
+    if ((Get-Item -LiteralPath $synthetic -Force).Attributes -band
+        [System.IO.FileAttributes]::ReparsePoint) {
+        Write-Fail "the synthetic workspace is a reparse point, not a real directory: $synthetic"
+        exit $exitBlocked
+    }
 
-$workspaceHashes = [ordered]@{}
-foreach ($name in ($files.Keys | Sort-Object)) {
-    $workspaceHashes[$name] = Get-Sha256 -Path (Join-Path $synthetic $name)
-    Write-Observed "workspace $name = $($workspaceHashes[$name])"
+    $existingFiles = @(Get-ChildItem -LiteralPath $synthetic -File -Recurse -ErrorAction SilentlyContinue)
+    $executable = @($existingFiles | Where-Object {
+        $_.Extension.ToLowerInvariant() -in @('.ps1', '.bat', '.cmd', '.exe', '.dll', '.py', '.js',
+            '.vbs', '.msi', '.com')
+    })
+    if ($executable.Count -gt 0) {
+        Write-Fail ("the synthetic workspace already contains executable artifacts: " +
+            (($executable | ForEach-Object { $_.Name }) -join ', '))
+        exit $exitBlocked
+    }
+    Write-Observed "workspace files  $($existingFiles.Count) (left untouched)"
+    Write-Pass 'any existing workspace content is non-executable and is not modified'
+}
+else {
+    Write-Observed 'workspace         absent; Start-IsolatedSession creates it'
 }
 
 # --- 5. Place the exact VSIX in the isolated extension directory -----------

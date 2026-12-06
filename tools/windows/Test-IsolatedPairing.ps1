@@ -383,7 +383,14 @@ $baselineNow = Get-StorageFingerprint -Path ([string]$baseline.path)
 $storageComparison = Compare-StorageFingerprint -Expected $baseline -Actual $baselineNow
 if (-not $storageComparison.Ok) {
     Write-Fail 'the ordinary application storage baseline did not survive'
-    foreach ($difference in $storageComparison.Differences) { Write-Fail "  $difference" }
+    # Differences are now structured {Kind, Path, Detail} objects, so they are
+    # rendered through the shared formatter. An invalid baseline carries no
+    # differences at all -- only .Error -- so that reason is reported first;
+    # without it the operator would see a bare "did not survive" and no cause.
+    if ($storageComparison.Error) { Write-Fail "  $($storageComparison.Error)" }
+    foreach ($line in (Format-StorageDifferences -Differences $storageComparison.Differences)) {
+        Write-Fail "  $line"
+    }
     Stop-Campaign -Message ('the campaign is supposed to leave ordinary storage untouched; ' +
         'this is a containment finding, not a transient error') -Code 46
 }

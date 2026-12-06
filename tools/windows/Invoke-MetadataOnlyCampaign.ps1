@@ -56,6 +56,9 @@
     coexist with a human pairing step.
 
     Exit codes are those of the stage that failed; see each script's help.
+      41  the campaign root stage did not produce exactly one valid root line
+          (absent, ambiguous, empty, relative, or naming a directory that does
+          not exist). A preparation must not proceed without a root it can name.
 #>
 [CmdletBinding()]
 param(
@@ -94,13 +97,38 @@ $stageExitCodes = [ordered]@{}
 # --------------------------------------------------------------------------
 # Stage 0: campaign root
 # --------------------------------------------------------------------------
-& "$PSScriptRoot\New-CampaignRoot.ps1" -Parent $Parent -Label $Label | ForEach-Object {
-    if ($_ -is [string] -and $_ -match '^[A-Za-z]:\\') { $root = $_.Trim() }
-}
+# Capture the tagged success-stream line, not "any string that looks like a
+# path". The stage prints its own observations too, and a bare pattern match can
+# accept a path it merely mentions. The prefix is the contract; anything else is
+# not a root.
+$rootStageOutput = & "$PSScriptRoot\New-CampaignRoot.ps1" -Parent $Parent -Label $Label
 $stageExitCodes['root'] = $LASTEXITCODE
-if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrEmpty($root)) {
-    Write-Fail 'campaign root stage failed'
+if ($LASTEXITCODE -ne 0) {
+    Write-Fail "campaign root stage failed (exit $LASTEXITCODE)"
     exit $LASTEXITCODE
+}
+
+$rootLines = @($rootStageOutput | Where-Object { $_ -is [string] -and $_ -match '^WP03-CAMPAIGN-ROOT=' })
+if ($rootLines.Count -ne 1) {
+    # Zero means the stage did not honour its contract; more than one means the
+    # driver cannot tell which root was created. Both are fatal, and neither may
+    # fall through to a preparation that would create its own root instead.
+    Write-Fail ("the campaign root stage produced $($rootLines.Count) root lines; exactly one " +
+        'WP03-CAMPAIGN-ROOT= line is required')
+    exit 41
+}
+$root = ([string]$rootLines[0]).Substring('WP03-CAMPAIGN-ROOT='.Length).Trim()
+if ([string]::IsNullOrWhiteSpace($root)) {
+    Write-Fail 'the campaign root stage reported an empty root'
+    exit 41
+}
+if (-not [System.IO.Path]::IsPathRooted($root)) {
+    Write-Fail "the campaign root stage reported a non-absolute root: $root"
+    exit 41
+}
+if (-not (Test-Path -LiteralPath $root -PathType Container)) {
+    Write-Fail "the campaign root stage reported a root that does not exist: $root"
+    exit 41
 }
 Write-Observed "campaign root  $root"
 

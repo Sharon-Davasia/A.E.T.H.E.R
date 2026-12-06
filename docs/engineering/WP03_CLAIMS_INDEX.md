@@ -347,6 +347,13 @@ The capability set is unchanged from CP16 and deliberately retains
 | Six-member and five-member duplicate cases are separate regressions, and the validator ordering is unchanged. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_contract_stage_separates_six_and_five_member_duplicates` |
 | The quoting check evaluates executable string literals from the AST rather than scanning commentary. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_quoting_check_reads_the_ast_not_the_text` |
 | No display site interpolates raw difference objects. | `tests/test_wp03_windows_acceptance_scripts.py::test_no_display_site_joins_difference_objects` |
+| The inventory digest is delegated to the reviewed canonicalizer, not recomputed in PowerShell. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_inventory_digest_is_not_recomputed_in_powershell` |
+| Artifact verification runs the canonicalizer in `--verify` mode, so a digest of a non-canonical archive cannot pass. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_artifact_verification_delegates_to_the_canonicalizer` |
+| The shared helper keeps the duplicate, schema and count checks that the canonicalizer's Map comparison would lose. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_helper_keeps_the_checks_a_map_would_lose` |
+| The campaign root stage reports its root on the success stream, and the driver treats an absent or ambiguous root as fatal. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_root_stage_reports_on_the_success_stream` |
+| VS Code preparation adopts the prepared root and never creates a second one. | `tests/test_wp03_windows_acceptance_scripts.py::test_vscode_preparation_adopts_and_never_creates_a_root` |
+| Preparation asserts the workspace is non-executable but leaves populating it to the launcher. | `tests/test_wp03_windows_acceptance_scripts.py::test_preparation_leaves_the_workspace_to_the_launcher` |
+| An existing-artifact verification path exists that does not build or package. | `tests/test_wp03_windows_acceptance_scripts.py::test_an_existing_artifact_path_does_not_repackage` |
 | Startup readiness is process and storage only; database creation is never treated as authenticated readiness. | `tests/test_wp03_windows_acceptance_scripts.py::test_startup_readiness_is_not_the_same_as_channel_readiness` |
 | The launch stage holds no pairing key and cannot pair on the owner's behalf. | `tests/test_wp03_windows_acceptance_scripts.py::test_no_campaign_stage_pairs_on_the_owner_behalf` |
 | Preparation can stop before any launch, and records which action the owner took. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_campaign_stops_at_a_real_owner_decision` |

@@ -478,15 +478,24 @@ Write-Check 'the printed pairing command is one literal carrying the full comman
 ) "found $($commandLiterals.Count) literal(s) naming the pairing stage"
 
 # --------------------------------------------------------------------------
-# 5. Approved artifact identity
+# 5. Approved artifact identity, verified by the preparation helper itself
 # --------------------------------------------------------------------------
 Write-Host ''
 Write-Host '5. Approved artifact identity' -ForegroundColor White
 
+# The preparation stage recomputed the inventory digest in PowerShell and got
+# 2d8ec5f0... where the accepted value is 6c291e1a... The archive was correct;
+# the second implementation was not. These checks run the same helper the
+# preparation stage now runs, so a drift in that helper fails here rather than
+# after a Windows build.
 $approvedCanonical = '0edd3d7dc9f6ef0d2bf33b2f23e20225bcf0a6e1ef07b95ecd4f6a2223d0ff1d'
 $approvedInventory = '6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6'
+$approvedEntryCount = 30
 $repoRoot = Split-Path -Parent (Split-Path -Parent $scriptRoot)
 $identityPath = Join-Path $repoRoot 'docs\engineering\WP03_VSIX_ARTIFACT_IDENTITY.json'
+$referencePath = Join-Path $repoRoot 'docs\engineering\WP03_VSIX_REFERENCE_INVENTORY.json'
+$stagedInventoryPath = Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.inventory.json'
+$stagedArchivePath = Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix'
 
 if (-not (Test-Path -LiteralPath $identityPath -PathType Leaf)) {
     Write-Check 'the accepted identity record exists' $false $identityPath
@@ -500,17 +509,265 @@ else {
     Write-Check 'the record carries the approved inventory digest' (
         [string]$record.artifact.inventorySha256 -eq $approvedInventory
     ) ([string]$record.artifact.inventorySha256)
+    Write-Check 'the record carries the approved entry count' (
+        [int]$record.artifact.entryCount -eq $approvedEntryCount
+    ) ([string]$record.artifact.entryCount)
+}
 
-    $inventoryPath = Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.inventory.json'
-    if (Test-Path -LiteralPath $inventoryPath -PathType Leaf) {
-        $inventory = Get-Content -LiteralPath $inventoryPath -Raw | ConvertFrom-Json
-        Write-Check 'the staged inventory matches the approved digest' (
-            [string]$inventory.inventorySha256 -eq $approvedInventory
-        ) ([string]$inventory.inventorySha256)
+# The committed reference inventory is the audit surface: it is present in
+# every checkout, while the generated inventory only exists after a package.
+Write-Check 'the committed reference inventory exists' (
+    Test-Path -LiteralPath $referencePath -PathType Leaf
+) $referencePath
+
+# --- the real approved 30-entry inventory --------------------------------
+# Against the committed reference. This is the check that would have caught the
+# preparation defect: same helper, same archive-independent contract.
+if (Test-Path -LiteralPath $referencePath -PathType Leaf) {
+    $reference = Get-Content -LiteralPath $referencePath -Raw | ConvertFrom-Json
+    $referenceEntries = @($reference.entries)
+    Write-Check 'the reference inventory carries 30 entries' (
+        $referenceEntries.Count -eq $approvedEntryCount
+    ) "$($referenceEntries.Count) entries"
+
+    Write-Check 'the reference inventory records the approved digest' (
+        [string]$reference.inventorySha256 -eq $approvedInventory
+    ) ([string]$reference.inventorySha256)
+
+    # The digest reproduces from the committed entry list, in byte order, via
+    # the canonicalizer's own primitive. Computed here the same way the
+    # canonicalizer does it, so an ordering or serialisation change shows up.
+    $referenceDigest = Get-InventoryDigest -Entries $referenceEntries -RepositoryRoot $repoRoot
+    Write-Check 'the reference digest reproduces from its entries' (
+        $referenceDigest -eq $approvedInventory
+    ) $referenceDigest
+
+    # A reordering must change the digest, and the case-insensitive sort must
+    # not be the ordering: Sort-Object -Property path is culture-sensitive in
+    # 5.1, and the canonicalizer compares ordinal by byte.
+    $ordinalPaths = @($referenceEntries.path)
+    $sortedOrdinal = [string[]]@($ordinalPaths | Sort-Object -CaseSensitive)
+    $sortedCaseInsensitive = [string[]]@($ordinalPaths | Sort-Object)
+    Write-Check 'the committed order is the ordinal order' (
+        (($ordinalPaths -join "`n") -ceq ($sortedOrdinal -join "`n"))
+    ) 'compared ordinal, case-sensitively'
+
+    # Mixed case and punctuation are where the two orders disagree. These paths
+    # come from the real inventory plus a synthetic case-only pair, because the
+    # real 30 entries do not contain one.
+    $probe = @('[Content_Types].xml', 'extension/.gitignore', 'extension/Dist/a.js',
+               'extension/dist/B.js', 'extension/vsixmanifest', 'Extension/Manifest.xml')
+    $probeOrdinal = [string[]]@($probe | Sort-Object -CaseSensitive)
+    $probeInsensitive = [string[]]@($probe | Sort-Object)
+    $probeDigestOrdinal = Get-InventoryDigest -RepositoryRoot $repoRoot -Entries @($probeOrdinal | ForEach-Object {
+        [pscustomobject]@{ path = $_; bytes = 0; sha256 = ("0" * 64) }
+    })
+    $probeDigestInsensitive = Get-InventoryDigest -RepositoryRoot $repoRoot -Entries @($probeInsensitive | ForEach-Object {
+        [pscustomobject]@{ path = $_; bytes = 0; sha256 = ("0" * 64) }
+    })
+    Write-Check 'a case-insensitive sort produces a different digest' (
+        $probeDigestOrdinal -ne $probeDigestInsensitive
+    ) 'the two orders must not be interchangeable'
+}
+else {
+    Write-Check 'the reference digest reproduces from its entries' $false 'no reference inventory'
+}
+
+# --- the helper refuses what it must -------------------------------------
+# Each of these mutates a copy of the real inventory and asserts that the
+# helper refuses it, naming what it refused. A helper that accepted every one
+# of these would also accept the defect it exists to catch.
+$scratch = Join-Path ([System.IO.Path]::GetTempPath()) ("wp03-contract-artifact-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $scratch -Force | Out-Null
+try {
+    $referenceRecord = Get-Content -LiteralPath $referencePath -Raw | ConvertFrom-Json
+    $baseEntries = @($referenceRecord.entries)
+
+    # These three mutation fixtures carry the *approved* recorded digest while
+    # their entry list is wrong. That is deliberate and it is what makes them
+    # sharp: the cheap recorded-digest check passes, so the failure must come
+    # from the entry-level guard being asserted. A fixture that fails for two
+    # reasons at once proves neither.
+    #
+    # None of them contacts the archive, so they also run on a checkout with no
+    # build -- the exact situation where the preparation defect went unnoticed.
+
+    # A duplicate row: 29 distinct rows plus a repeat of the first, 30 rows
+    # total. The count is right, so only the duplicate guard can catch it. The
+    # canonicalizer's Map would absorb the repeat and report no problem.
+    $duplicateRecord = [ordered]@{
+        schema          = [string]$referenceRecord.schema
+        entries         = @(@($baseEntries[0..28]) + @($baseEntries[0]))
+        inventorySha256 = $approvedInventory
+    }
+    $duplicateFile = Join-Path $scratch 'duplicate.inventory.json'
+    ConvertTo-Json -InputObject $duplicateRecord -Depth 8 |
+        Set-Content -LiteralPath $duplicateFile -Encoding utf8
+    $duplicateResult = Test-ArtifactIdentity -ArchivePath $stagedArchivePath `
+        -InventoryPath $duplicateFile `
+        -ExpectedCanonicalSha256 $approvedCanonical `
+        -ExpectedInventorySha256 $approvedInventory `
+        -ExpectedEntryCount $approvedEntryCount -RepositoryRoot $repoRoot
+    Write-Check 'the helper refuses a duplicated inventory row' (
+        -not $duplicateResult.Ok -and $duplicateResult.Failure -match 'more than once'
+    ) ([string]$duplicateResult.Failure)
+
+    # A truncated inventory: 29 rows. The count is wrong and the digest is
+    # wrong, and the count is what must be reported -- the operator needs to
+    # know an entry is missing, not that a hash disagrees.
+    $shortRecord = [ordered]@{
+        schema          = [string]$referenceRecord.schema
+        entries         = @($baseEntries[0..28])
+        inventorySha256 = $approvedInventory
+    }
+    $shortFile = Join-Path $scratch 'short.inventory.json'
+    ConvertTo-Json -InputObject $shortRecord -Depth 8 |
+        Set-Content -LiteralPath $shortFile -Encoding utf8
+    $shortResult = Test-ArtifactIdentity -ArchivePath $stagedArchivePath `
+        -InventoryPath $shortFile `
+        -ExpectedCanonicalSha256 $approvedCanonical `
+        -ExpectedInventorySha256 $approvedInventory `
+        -ExpectedEntryCount $approvedEntryCount -RepositoryRoot $repoRoot
+    Write-Check 'the helper refuses a truncated inventory' (
+        -not $shortResult.Ok -and $shortResult.Failure -match '29 entries'
+    ) ([string]$shortResult.Failure)
+
+    # An extra row: 31 rows, 30 distinct plus one new path. Count catches it.
+    $extraRecord = [ordered]@{
+        schema          = [string]$referenceRecord.schema
+        entries         = @(@($baseEntries) + @([pscustomobject]@{
+            path = 'extension/dist/src/injected.js'; bytes = 1; sha256 = ('0' * 64)
+        }))
+        inventorySha256 = $approvedInventory
+    }
+    $extraFile = Join-Path $scratch 'extra.inventory.json'
+    ConvertTo-Json -InputObject $extraRecord -Depth 8 |
+        Set-Content -LiteralPath $extraFile -Encoding utf8
+    $extraResult = Test-ArtifactIdentity -ArchivePath $stagedArchivePath `
+        -InventoryPath $extraFile `
+        -ExpectedCanonicalSha256 $approvedCanonical `
+        -ExpectedInventorySha256 $approvedInventory `
+        -ExpectedEntryCount $approvedEntryCount -RepositoryRoot $repoRoot
+    Write-Check 'the helper refuses an extra inventory entry' (
+        -not $extraResult.Ok -and $extraResult.Failure -match '31 entries'
+    ) ([string]$extraResult.Failure)
+
+    # A modified entry: right count, right paths, one content hash changed. The
+    # approved digest is recorded, so the digest and count checks both pass and
+    # only the archive comparison can find it. Without a build there is no
+    # archive, which is itself the correct refusal: the helper must not accept
+    # the inventory on its own say-so.
+    $mutated = @($baseEntries | ForEach-Object {
+        [pscustomobject]@{ path = [string]$_.path; bytes = [int64]$_.bytes; sha256 = [string]$_.sha256 }
+    })
+    $mutated[1].sha256 = ('f' * 64)
+    $mutatedRecord = [ordered]@{
+        schema          = [string]$referenceRecord.schema
+        entries         = $mutated
+        inventorySha256 = $approvedInventory
+    }
+    $mutatedFile = Join-Path $scratch 'mutated.inventory.json'
+    ConvertTo-Json -InputObject $mutatedRecord -Depth 8 |
+        Set-Content -LiteralPath $mutatedFile -Encoding utf8
+    $mutatedResult = Test-ArtifactIdentity -ArchivePath $stagedArchivePath `
+        -InventoryPath $mutatedFile `
+        -ExpectedCanonicalSha256 $approvedCanonical `
+        -ExpectedInventorySha256 $approvedInventory `
+        -ExpectedEntryCount $approvedEntryCount -RepositoryRoot $repoRoot
+    if (Test-Path -LiteralPath $stagedArchivePath -PathType Leaf) {
+        # A wrong content hash changes the digest, so the record check fires
+        # first; the archive comparison is the backstop when the record was
+        # recomputed over the mutated rows.
+        Write-Check 'the helper refuses a modified entry' (-not $mutatedResult.Ok) (
+            [string]$mutatedResult.Failure)
     }
     else {
-        Write-Check 'the staged inventory exists' $false $inventoryPath
+        Write-Check 'the helper refuses a modified entry without an archive to check it against' (
+            -not $mutatedResult.Ok -and $mutatedResult.Failure -match 'archive is missing'
+        ) ([string]$mutatedResult.Failure)
     }
+
+    # A malformed record: an entry with no sha256 at all.
+    $malformedRecord = [ordered]@{
+        schema          = [string]$referenceRecord.schema
+        entries         = @(@($baseEntries[0..27]) + @([pscustomobject]@{ path = 'extension/x.js'; bytes = 1 }))
+        inventorySha256 = $approvedInventory
+    }
+    $malformedFile = Join-Path $scratch 'malformed.inventory.json'
+    ConvertTo-Json -InputObject $malformedRecord -Depth 8 |
+        Set-Content -LiteralPath $malformedFile -Encoding utf8
+    $malformedResult = Test-ArtifactIdentity -ArchivePath $stagedArchivePath `
+        -InventoryPath $malformedFile `
+        -ExpectedCanonicalSha256 $approvedCanonical `
+        -ExpectedInventorySha256 $approvedInventory `
+        -ExpectedEntryCount $approvedEntryCount -RepositoryRoot $repoRoot
+    Write-Check 'the helper refuses an entry missing a field' (
+        -not $malformedResult.Ok -and $malformedResult.Failure -match 'schema is wrong'
+    ) ([string]$malformedResult.Failure)
+
+    # A wrong expected digest, on a record whose own digest matches its rows.
+    # The caller supplies the identity; a self-consistent record is not enough.
+    $wrongDigestResult = Test-ArtifactIdentity -ArchivePath $stagedArchivePath `
+        -InventoryPath $referencePath `
+        -ExpectedCanonicalSha256 $approvedCanonical `
+        -ExpectedInventorySha256 ('0' * 64) `
+        -ExpectedEntryCount $approvedEntryCount -RepositoryRoot $repoRoot
+    Write-Check 'the helper refuses a wrong expected digest' (
+        -not $wrongDigestResult.Ok -and $wrongDigestResult.Failure -match 'expected digest is'
+    ) ([string]$wrongDigestResult.Failure)
+
+    # A non-positive entry count must be refused as a caller error, not
+    # interpreted as "do not check the count".
+    $noCountResult = Test-ArtifactIdentity -ArchivePath $stagedArchivePath `
+        -InventoryPath $referencePath `
+        -ExpectedCanonicalSha256 $approvedCanonical `
+        -ExpectedInventorySha256 $approvedInventory `
+        -ExpectedEntryCount 0 -RepositoryRoot $repoRoot
+    Write-Check 'the helper refuses an unusable expected identity' (
+        -not $noCountResult.Ok -and $noCountResult.Failure -match 'did not supply'
+    ) ([string]$noCountResult.Failure)
+}
+finally {
+    Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- the staged artifacts, when a build has produced them ----------------
+if (Test-Path -LiteralPath $stagedInventoryPath -PathType Leaf) {
+    $staged = Get-Content -LiteralPath $stagedInventoryPath -Raw | ConvertFrom-Json
+    Write-Check 'the staged inventory matches the approved digest' (
+        [string]$staged.inventorySha256 -eq $approvedInventory
+    ) ([string]$staged.inventorySha256)
+
+    if (Test-Path -LiteralPath $stagedArchivePath -PathType Leaf) {
+        $stagedResult = Test-ArtifactIdentity -ArchivePath $stagedArchivePath `
+            -InventoryPath $stagedInventoryPath `
+            -ExpectedCanonicalSha256 $approvedCanonical `
+            -ExpectedInventorySha256 $approvedInventory `
+            -ExpectedEntryCount $approvedEntryCount -RepositoryRoot $repoRoot
+        Write-Check 'the staged archive verifies against the approved identity' (
+            $stagedResult.Ok
+        ) ([string]$stagedResult.Failure)
+
+        # And against the committed reference, which is an independent copy of
+        # the expected entry list.
+        $againstReference = Test-ArtifactIdentity -ArchivePath $stagedArchivePath `
+            -InventoryPath $referencePath `
+            -ExpectedCanonicalSha256 $approvedCanonical `
+            -ExpectedInventorySha256 $approvedInventory `
+            -ExpectedEntryCount $approvedEntryCount -RepositoryRoot $repoRoot
+        Write-Check 'the staged archive verifies against the reference inventory' (
+            $againstReference.Ok
+        ) ([string]$againstReference.Failure)
+    }
+    else {
+        Write-Check 'the staged canonical archive exists' $false $stagedArchivePath
+    }
+}
+else {
+    # Not a failure: a contract run does not package, and refusing to run
+    # without a build would make this stage unusable on a clean checkout. It is
+    # reported so the operator knows which checks did not execute.
+    Write-Skip 'the generated inventory is absent (no build); staged-artifact checks did not run'
 }
 
 if ($CandidateCommit) {
@@ -521,6 +778,132 @@ if ($CandidateCommit) {
         Write-Check 'the supplied candidate is a full 40-hex SHA' $true
     }
 }
+
+# --------------------------------------------------------------------------
+# 6. Preparation integration: root adoption and non-executable workspaces
+# --------------------------------------------------------------------------
+Write-Host ''
+Write-Host '6. Preparation integration' -ForegroundColor White
+
+# These run the real scripts against a scratch parent. Nothing is launched and
+# nothing is installed; each check asserts the exit code and, where relevant,
+# that no directory was created.
+
+$prepTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("wp03-contract-prep-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $prepTmp -Force | Out-Null
+try {
+    # --- the root stage reports its root on the success stream -------------
+    # Write-Host is the host stream and cannot be captured; this is the defect
+    # that made the driver see nothing.
+    $rootOutput = & (Join-Path $scriptRoot 'New-CampaignRoot.ps1') -Parent $prepTmp -Label 'contractprobe' 2>&1
+    $rootExit = $LASTEXITCODE
+    $rootLine = @($rootOutput | Where-Object { $_ -is [string] -and $_ -match '^WP03-CAMPAIGN-ROOT=' })
+
+    Write-Check 'the root stage exits 0' ($rootExit -eq 0) "exit $rootExit"
+    Write-Check 'the root stage emits exactly one tagged root line' (
+        $rootLine.Count -eq 1
+    ) "$($rootLine.Count) lines"
+
+    $probeRoot = ''
+    if ($rootLine.Count -eq 1) {
+        $probeRoot = ([string]$rootLine[0]).Substring('WP03-CAMPAIGN-ROOT='.Length).Trim()
+    }
+    Write-Check 'the reported root is an absolute existing directory' (
+        $probeRoot -ne '' -and [System.IO.Path]::IsPathRooted($probeRoot) -and
+        (Test-Path -LiteralPath $probeRoot -PathType Container)
+    ) $probeRoot
+
+    Write-Check 'the reported root carries the metadata-only marker' (
+        (Split-Path -Leaf $probeRoot) -like 'AETHER-Phase2-MetadataOnly-*'
+    ) (Split-Path -Leaf $probeRoot)
+
+    # --- VS Code preparation adopts, never creates -------------------------
+    if ($probeRoot -ne '') {
+        $before = @(Get-ChildItem -LiteralPath $prepTmp -Directory).Count
+        $adoptOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
+            -CampaignRoot $probeRoot `
+            -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
+            -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') 2>&1
+        $adoptExit = $LASTEXITCODE
+        $after = @(Get-ChildItem -LiteralPath $prepTmp -Directory).Count
+
+        # It must fail here -- the root has no prepared identity record -- and
+        # it must fail without creating anything. A nested root is the exact
+        # defect being corrected.
+        Write-Check 'staging into an unprepared root is refused' (
+            $adoptExit -ne 0
+        ) "exit $adoptExit"
+        Write-Check 'staging does not create a second campaign root' (
+            $after -eq $before
+        ) "$before directories before, $after after"
+
+        # And it names the missing preparation rather than the missing root,
+        # so the operator is not sent to re-run the wrong stage.
+        $adoptText = ($adoptOutput | ForEach-Object { [string]$_ }) -join "`n"
+        Write-Check 'the refusal names the missing preparation' (
+            $adoptText -match 'prepared identity record'
+        ) 'expects a message about identity.json'
+
+        # --- an executable fixture in the workspace is refused -------------
+        # Build a root that passes the identity check, then plant a .py file.
+        $plantedRoot = Join-Path $prepTmp (Split-Path -Leaf $probeRoot)
+        if (-not (Test-Path -LiteralPath $plantedRoot)) {
+            Copy-Item -LiteralPath $probeRoot -Destination $plantedRoot -Recurse -Force
+        }
+        $plantedIdentity = Join-Path $plantedRoot 'identity.json'
+        [System.IO.File]::WriteAllText($plantedIdentity,
+            '{"schema":"wp03-candidate-identity/1","candidateCommit":"' + ('0' * 40) + '"}',
+            (New-Object System.Text.UTF8Encoding($false)))
+
+        $plantedWorkspace = Join-Path $plantedRoot 'project\synthetic-workspace'
+        New-Item -ItemType Directory -Path $plantedWorkspace -Force | Out-Null
+        $planted = Join-Path $plantedWorkspace 'app.py'
+        [System.IO.File]::WriteAllText($planted, "print('should never be staged')",
+            (New-Object System.Text.UTF8Encoding($false)))
+
+        $plantedOutput = & (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') `
+            -CampaignRoot $plantedRoot `
+            -VSCodeExe (Join-Path $env:WINDIR 'System32\notepad.exe') `
+            -VsixPath (Join-Path $repoRoot 'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix') 2>&1
+        $plantedExit = $LASTEXITCODE
+        $plantedText = ($plantedOutput | ForEach-Object { [string]$_ }) -join "`n"
+
+        Write-Check 'an executable workspace fixture is refused' (
+            $plantedExit -ne 0 -and $plantedText -match 'executable artifacts'
+        ) "exit $plantedExit"
+
+        # The refusal must leave the fixture alone: refusing is not cleaning up
+        # someone else's file.
+        Write-Check 'the refusal does not delete the existing workspace file' (
+            Test-Path -LiteralPath $planted -PathType Leaf
+        ) 'app.py must still be present'
+    }
+}
+finally {
+    Remove-Item -LiteralPath $prepTmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- static: the preparation stage no longer creates a root or a .py file --
+$vscodePrep = Get-Content -LiteralPath (Join-Path $scriptRoot 'Prepare-VSCodeCampaign.ps1') -Raw
+$vscodeCode = ($vscodePrep -split "`n" | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+
+Write-Check 'the staging script does not call New-CampaignRoot' (
+    $vscodeCode -notmatch 'New-CampaignRoot\s+-'
+) 'it must adopt the prepared root'
+
+Write-Check 'the staging script writes no .py fixture' (
+    $vscodeCode -notmatch "'app\.py'"
+) 'Start-IsolatedSession refuses .py in the synthetic workspace'
+
+# --- the driver captures a tagged line, not any path-like string ----------
+$driver = Get-Content -LiteralPath (Join-Path $scriptRoot 'Invoke-MetadataOnlyCampaign.ps1') -Raw
+Write-Check 'the driver captures the tagged root line' (
+    $driver -match 'WP03-CAMPAIGN-ROOT=' -and $driver -match '\$rootLines\.Count -ne 1'
+) 'an ambiguous or absent root must be fatal'
+
+Write-Check 'the driver fails rather than proceeding without a root' (
+    $driver -match 'exit 41'
+) 'a root-less preparation must not run'
 
 # --------------------------------------------------------------------------
 # Verdict
