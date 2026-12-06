@@ -89,7 +89,53 @@ param(
 . "$PSScriptRoot\Wp03AcceptanceCommon.ps1"
 
 # --------------------------------------------------------------------------
-Write-Banner '0. Environment refusal checks'
+# 0a. Initialization -- before anything is written, logged or hashed
+# --------------------------------------------------------------------------
+# $repo and $layout are used throughout this script. They were initialized here
+# and the lines were lost in an editing pass, so every later use read an
+# undefined variable: $repo would be $null in `Join-Path $repo ...` and $layout
+# in `$layout.Root`. Under strict mode that is a runtime failure after evidence
+# had already been written; without it, it silently produced paths relative to
+# the process working directory. Neither is acceptable before a launch.
+#
+# They are also NOT inherited from a dot-sourced caller: Wp03AcceptanceCommon
+# defines functions only, so anything this script needs it must bind itself.
+Write-Banner '0a. Initialization'
+
+# Full 40-hex only. An abbreviated value cannot be compared for equality against
+# a 40-hex record, and a prefix match would accept a different commit.
+if ($CandidateCommit -notmatch '^[0-9a-fA-F]{40}$') {
+    Stop-Campaign -Message ("-CandidateCommit must be the full 40-hex commit; got " +
+        "'$CandidateCommit'. An abbreviated SHA is refused because a prefix match accepts " +
+        'a different commit.') -Code 21
+}
+$CandidateCommit = $CandidateCommit.ToLowerInvariant()
+
+$repo = Get-RepoRoot -ScriptRoot $PSScriptRoot
+$layout = Get-CampaignLayout -CampaignRoot $CampaignRoot
+
+# A campaign root that has already been launched must not be relaunched into.
+# This is checked HERE, before baselines are captured, before launch evidence is
+# written and before any process starts, because every one of those would
+# destroy the first attempt's evidence. See section 0b for the rationale.
+$sessionRecordPath = Join-Path $layout.Evidence 'session.json'
+$contractRecordPath = Join-Path $layout.Evidence 'launch-contract.json'
+foreach ($existing in @($sessionRecordPath, $contractRecordPath)) {
+    if (Test-Path -LiteralPath $existing -PathType Leaf) {
+        Stop-Campaign -Message ("this campaign root has already been launched: " +
+            "$existing exists. A campaign is single-use. Relaunching would overwrite the " +
+            'session record and the launch baselines, which are the evidence the first attempt ' +
+            'produced. Use a fresh campaign root for a new attempt.') -Code 27
+    }
+}
+Write-Pass 'campaign root has not been launched before'
+
+Write-Observed "repository  $repo"
+Write-Observed "campaign    $($layout.Root)"
+Write-Pass 'candidate and campaign layout validated before any evidence is written'
+
+# --------------------------------------------------------------------------
+Write-Banner '0b. Environment refusal checks'
 
 $forbiddenVariables = @(
     'AETHER_PHASE3_AUTHORIZATION',   # controlled-activation backend
@@ -780,26 +826,31 @@ Write-Pass 'Electron profile and backend storage are both canonically inside the
 # It is compared, never rewritten: a baseline refreshed here would be the
 # campaign grading itself, and the later checkpoints have nothing to compare to.
 $ordinaryNow = Get-StorageFingerprint -Path $ordinaryAppDb
-if ([string]$ordinaryNow.databaseSha256 -ne [string]$storageBaseline.databaseSha256) {
-    Write-Fail 'the ordinary application database changed during startup'
-    Write-Fail "  before launch $($storageBaseline.databaseSha256)"
-    Write-Fail "  after  startup $($ordinaryNow.databaseSha256)"
-    Stop-Campaign -Message 'ordinary application storage was modified by the isolated launch' -Code 32
+$storageComparison = Compare-StorageFingerprint -Expected $storageBaseline -Actual $ordinaryNow
+if (-not $storageComparison.Ok) {
+    Write-Fail 'the ordinary application storage baseline did not survive startup'
+    foreach ($difference in $storageComparison.Differences) { Write-Fail "  $difference" }
+    Stop-Campaign -Message ('ordinary application storage was modified during startup, or the ' +
+        'recorded baseline is malformed; either way containment is unproven') -Code 32
 }
-Write-Pass 'ordinary application storage is untouched by the launch'
+Write-Pass "ordinary application storage is untouched by the launch ($(@($storageBaseline.files).Count) members)"
 
 # Synthetic workspace must be untouched: the campaign observes, it does not edit.
-$workspaceDrift = @()
-foreach ($expected in @($workspaceHashes.GetEnumerator())) {
-    if (-not (Test-Path -LiteralPath $expected.Key -PathType Leaf)) {
-        $workspaceDrift += "missing:$($expected.Key)"
-        continue
-    }
-    if ((Get-Sha256 -Path $expected.Key) -ne $expected.Value) { $workspaceDrift += $expected.Key }
+#
+# A hash-only check over the recorded keys detects modification but not
+# addition: a file created during launch leaves every recorded hash intact. The
+# comparison is therefore two-directional -- recorded files must survive
+# unchanged AND nothing new may appear.
+$workspaceComparison = Compare-WorkspaceInventory -WorkspacePath $workspace -Baseline $workspaceHashes
+if ($workspaceComparison.Error) {
+    Stop-Campaign -Message "the workspace baseline is unusable: $($workspaceComparison.Error)" -Code 25
 }
-if ($workspaceDrift.Count -gt 0) {
-    Write-Fail "the synthetic workspace changed during launch: $($workspaceDrift -join ', ')"
-    Stop-Campaign -Message 'synthetic workspace hashes drifted; the campaign is not observation-only' -Code 25
+if (-not $workspaceComparison.Ok) {
+    Write-Fail 'the synthetic workspace changed during launch'
+    foreach ($item in @($workspaceComparison.Added)) { Write-Fail "  added:   $item" }
+    foreach ($item in @($workspaceComparison.Removed)) { Write-Fail "  removed: $item" }
+    foreach ($item in @($workspaceComparison.Changed)) { Write-Fail "  changed: $item" }
+    Stop-Campaign -Message 'synthetic workspace inventory drifted; the campaign is not observation-only' -Code 25
 }
 Write-Evidence -CampaignRoot $layout.Root -Stage 'launch' -Status 'workspace-integrity' -Data @{
     files  = @($workspaceHashes.Count)
@@ -855,10 +906,7 @@ Write-Host '       log or this repository: it is a session credential.' -Foregro
 Write-Host ''
 Write-Host '  Then, in THIS shell, verify the result against this same session:' -ForegroundColor Yellow
 Write-Host ''  
-Write-Host "    Test-IsolatedPairing.ps1 ``" -ForegroundColor White
-Write-Host "        -CampaignRoot $($layout.Root) ``" -ForegroundColor White
-Write-Host "        -CandidateCommit $CandidateCommit ``" -ForegroundColor White
-Write-Host '        -AcknowledgeNotAuthorized' -ForegroundColor White
+Write-Host ("    Test-IsolatedPairing.ps1 -CampaignRoot {0} -CandidateCommit {1} -AcknowledgeNotAuthorized" -f $layout.Root, $CandidateCommit) -ForegroundColor White
 Write-Host ''
 Write-Host '  That stage starts nothing. It never relaunches, never recreates storage' -ForegroundColor Gray
 Write-Host '  and never rewrites session.json. Do not re-run THIS script: it would' -ForegroundColor Gray

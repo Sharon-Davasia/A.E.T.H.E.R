@@ -44,8 +44,9 @@ DRIVER = TOOLS / "Invoke-MetadataOnlyCampaign.ps1"
 VSCODE = TOOLS / "Prepare-VSCodeCampaign.ps1"
 VERIFY = TOOLS / "Test-CandidateVerification.ps1"
 PAIRING = TOOLS / "Test-IsolatedPairing.ps1"
+CONTRACT_TEST = TOOLS / "Test-CampaignContract.ps1"
 
-CAMPAIGN_SCRIPTS = (COMMON, PREPARE, LAUNCH, STOP, ROOT, DRIVER, PAIRING)
+CAMPAIGN_SCRIPTS = (COMMON, PREPARE, LAUNCH, STOP, ROOT, DRIVER, PAIRING, CONTRACT_TEST)
 
 
 def read(path: Path) -> str:
@@ -354,13 +355,55 @@ def test_scripts_never_download_or_execute_project_code() -> None:
 
 
 def test_scripts_never_delete_recursively_outside_their_own_root() -> None:
-    """``Remove-Item -Recurse`` on an operator path is unrecoverable."""
+    """``Remove-Item -Recurse`` on an operator path is unrecoverable.
+
+    Campaign stages must not delete anything at all: cleanup of a campaign root
+    is the owner's, so that no accepted evidence is destroyed by a script.
+    """
     for script in CAMPAIGN_SCRIPTS:
+        if script is CONTRACT_TEST:
+            continue
         text = read_code(script)
         assert "Remove-Item" not in text, (
             f"{script.name} deletes content; campaign cleanup must be manual "
             "and explicit so no accepted evidence is destroyed"
         )
+
+
+def test_the_contract_stage_deletes_only_its_own_scratch() -> None:
+    """The one exception, bounded.
+
+    Test-CampaignContract.ps1 creates synthetic files to exercise the storage
+    contract, and must remove them. That is not a campaign-root deletion, and it
+    is only allowed because every target is provably inside its own temporary
+    directory -- never a campaign root, never evidence, never a user path.
+    """
+
+    code = read_code(CONTRACT_TEST)
+    # Capture the whole target expression, including quoted and parenthesised
+    # forms such as "$syntheticDb-wal" and (Join-Path $workspace 'extra.txt').
+    targets = re.findall(r"Remove-Item -LiteralPath (.+?) -Force", code)
+    assert targets, "the stage no longer cleans up; either restore it or drop this test"
+
+    for target in targets:
+        allowed = (
+            target.startswith(("$scratch", "$syntheticDb", '"$syntheticDb')),
+            target.startswith("(Join-Path $workspace"),
+        )
+        assert any(allowed), (
+            f"the contract stage deletes {target!r}, which is not its own scratch file"
+        )
+        # Every target is rooted in the scratch directory, directly or by name.
+        assert "$workspace" in target or "$scratch" in target or "$syntheticDb" in target, (
+            f"the contract stage deletes {target!r}, which is not provably scratch-local"
+        )
+
+    # The scratch root is a GUID-named directory under the OS temp path, so two
+    # runs cannot collide and no campaign root is ever named this way.
+    assert "[System.IO.Path]::GetTempPath()" in code
+    assert "[guid]::NewGuid()" in code
+    # And it is removed with -Recurse only as the whole scratch directory.
+    assert "Remove-Item -LiteralPath $scratch -Recurse" in code
 
 
 # ---------------------------------------------------------------------------
@@ -701,7 +744,8 @@ def test_workspace_hashes_are_verified_after_launch() -> None:
     launch = read(LAUNCH)
     assert "$workspaceHashes" in launch
     assert "synthetic workspace hashes are unchanged" in launch
-    assert "hashes drifted" in launch
+    assert "workspace inventory drifted" in launch
+    assert "Compare-WorkspaceInventory" in launch
 
 
 def test_containment_is_canonical_not_string_prefix() -> None:
@@ -1040,7 +1084,11 @@ def test_the_launch_stage_has_no_resume_path() -> None:
     assert code.count("Start-Process -FilePath $electronExe") == 1, (
         "the launch stage must start exactly one Electron process"
     )
-    assert code.count("'session.json'") == 1, (
+    assert code.count("'session.json'") == 2, (
+        "the launch stage reads the session record once (single-use guard) "
+        "and writes it once"
+    )
+    assert code.count("Set-Content -LiteralPath $sessionPath") == 1, (
         "the launch stage must write the session record exactly once"
     )
 
@@ -1256,8 +1304,11 @@ def test_shutdown_verifies_the_original_workspace_baseline() -> None:
 
     code = read_code(STOP)
     assert "workspaceHashes" in code
-    assert "workspace baseline is unchanged" in code
+    # Compared through the one shared helper, both directions, so an added file
+    # is a finding rather than an invisible extra.
+    assert "Compare-WorkspaceInventory" in code
     assert "the synthetic workspace changed during the campaign" in code
+    assert "files, none added" in code
     # A shutdown that hashed the workspace and stored it would be a new baseline.
     assert "workspaceHashes = " not in code
 
@@ -1309,9 +1360,11 @@ def test_every_documented_command_carries_the_full_candidate() -> None:
         )
 
     # The printed next-stage commands name the running root and the full SHA.
+    # They are single-line format strings now, so the candidate appears as a
+    # format argument rather than an interpolated literal.
     launch = read(LAUNCH)
-    assert "-CandidateCommit $CandidateCommit" in launch
-    assert "Test-IsolatedPairing.ps1" in launch
+    assert "Test-IsolatedPairing.ps1 -CampaignRoot {0} -CandidateCommit {1}" in launch
+    assert "-f $layout.Root, $CandidateCommit" in launch
 
 
 def test_the_owner_procedure_states_the_required_native_exchange() -> None:
@@ -1347,6 +1400,201 @@ def test_the_owner_procedure_states_the_required_native_exchange() -> None:
     # And the gate requirement is stated, not left to the reader.
     assert "extension-integration gate" in flat
     assert "NOT" in procedure.upper()
+
+
+# ---------------------------------------------------------------------------
+# 7. Initialization, the storage contract, and single-use launch
+# ---------------------------------------------------------------------------
+
+
+def test_every_stage_initializes_repo_and_layout_before_use() -> None:
+    """An undefined $repo is not a style problem, it is a wrong path.
+
+    `Join-Path $repo 'apps\...'` with $repo = $null resolves relative to the
+    process working directory. Under strict mode it fails later; without strict
+    mode it silently hashes the wrong file. Both stages must bind these
+    themselves rather than inherit them from a dot-sourced caller, because
+    Wp03AcceptanceCommon defines functions only.
+    """
+
+    for path in (LAUNCH, PAIRING):
+        text = read(path)
+        assert re.search(r"^\$repo = Get-RepoRoot -ScriptRoot \$PSScriptRoot$", text, re.MULTILINE), (
+            f"{path.name} never initializes $repo"
+        )
+        assert re.search(r"^\$layout = Get-CampaignLayout -CampaignRoot \$CampaignRoot$", text, re.MULTILINE), (
+            f"{path.name} never initializes $layout"
+        )
+
+    # The common module must not be providing them: it defines functions only.
+    common = read(COMMON)
+    assert "$repo = " not in common and "$layout = " not in common
+
+    # And in the pairing stage, initialization must precede the first evidence
+    # write, or the write itself uses an unbound path. Compared in code only: the
+    # .DESCRIPTION prose names Write-Evidence before the call appears.
+    pairing = read_code(PAIRING)
+    assert pairing.index("$repo = Get-RepoRoot") < pairing.index("Write-Evidence")
+
+
+def test_the_candidate_is_validated_before_any_evidence_is_written() -> None:
+    """A malformed candidate must fail before the campaign records anything."""
+
+    for path in (LAUNCH, PAIRING):
+        text = read(path)
+        sha_check = text.index("[0-9a-fA-F]{40}")
+        assert sha_check < text.index("Write-Evidence"), (
+            f"{path.name} writes evidence before validating the candidate"
+        )
+
+
+def test_no_script_reads_a_storage_property_that_does_not_exist() -> None:
+    """The whole storage check was vacuous because of this.
+
+    Get-StorageFingerprint returns { path, files[] }. Three consumers read
+    applicationDatabase, databaseSha256 and sidecarFingerprints. In PowerShell
+    those reads return $null, and `$null -ne $null` is false, so every storage
+    comparison passed without examining a file.
+    """
+
+    for path in (LAUNCH, PAIRING, STOP):
+        code = read_code(path)
+        for phantom in ("applicationDatabase", "databaseSha256", "sidecarFingerprints"):
+            assert phantom not in code, (
+                f"{path.name} reads {phantom!r}, which Get-StorageFingerprint never returns"
+            )
+
+    # And the schema is documented where it is produced.
+    common = read(COMMON)
+    fingerprint = common[common.index("function Get-StorageFingerprint") :]
+    fingerprint = fingerprint[: fingerprint.index("\nfunction ", 1)]
+    assert "path  = $Path" in fingerprint
+    assert "files = $files.ToArray()" in fingerprint
+
+
+def test_all_three_stages_use_the_one_shared_comparison() -> None:
+    """One schema, one comparator. Divergent copies are how this drifted."""
+
+    common = read(COMMON)
+    assert "function Test-StorageFingerprintShape" in common
+    assert "function Compare-StorageFingerprint" in common
+    assert "function Compare-WorkspaceInventory" in common
+
+    # The comparator must cover presence, path, bytes and digest.
+    compare = common[common.index("function Compare-StorageFingerprint") :]
+    compare = compare[: compare.index("\nfunction ", 1)]
+    for field in ("present", "path", "bytes", "sha256"):
+        assert field in compare, f"the comparator ignores {field!r}"
+
+    # It validates both sides before comparing, so a malformed baseline is
+    # reported rather than compared field-by-field into a vacuous match.
+    assert compare.index("Test-StorageFingerprintShape -Fingerprint $Expected") < compare.index("$actualByPath")
+
+    for path in (LAUNCH, PAIRING, STOP):
+        assert "Compare-StorageFingerprint" in read_code(path), (
+            f"{path.name} does not use the shared storage comparison"
+        )
+
+
+def test_the_shape_check_refuses_every_malformed_baseline() -> None:
+    """Fail closed on missing, truncated, duplicated and incomplete records."""
+
+    common = read(COMMON)
+    shape = common[common.index("function Test-StorageFingerprintShape") :]
+    shape = shape[: shape.index("\nfunction ", 1)]
+
+    assert "$files.Count -ne 5" in shape, "a truncated record must be refused"
+    assert "-not $seen.Add(" in shape, "a duplicate member must be refused"
+    assert "no '$field' property" in shape, "a member missing a field must be refused"
+    assert "is not 64 hex characters" in shape, "a malformed digest must be refused"
+    assert "not '$ExpectedPath'" in shape, "a record for another path must be refused"
+    # An absent member carrying a digest is an inconsistent record.
+    assert "an absent member carries a sha256" in shape
+
+
+def test_the_workspace_comparison_detects_added_files() -> None:
+    """A hash-only check cannot see a file that was added.
+
+    Everything recorded still verifies, so the campaign would report an
+    unchanged workspace that now contains something else.
+    """
+
+    common = read(COMMON)
+    inventory = common[common.index("function Compare-WorkspaceInventory") :]
+    inventory = inventory[: inventory.index("\nfunction ", 1)]
+
+    assert "Added" in inventory and "Removed" in inventory and "Changed" in inventory
+    # Both directions: recorded files checked, then current files checked.
+    assert inventory.index("foreach ($property in $recorded)") < inventory.index("foreach ($path in $current.Keys)")
+    assert "$Baseline.PSObject.Properties[$path]" in inventory
+    assert "contains no files" in inventory
+
+
+def test_a_launched_campaign_root_cannot_be_relaunched() -> None:
+    """A campaign is single-use. Relaunching destroys the first attempt's evidence.
+
+    The refusal must come before baselines are captured, before launch evidence
+    is written and before any process starts -- all three would overwrite what
+    the first attempt recorded.
+    """
+
+    text = read(LAUNCH)
+    guard = text.index("has already been launched")
+    assert guard < text.index("Get-StorageFingerprint -Path $ordinaryAppDb"), (
+        "the single-use guard must precede baseline capture"
+    )
+    assert guard < text.index("Start-Process -FilePath $electronExe"), (
+        "the single-use guard must precede the launch"
+    )
+    assert guard < text.index("$contract | ConvertTo-Json"), (
+        "the single-use guard must precede writing the launch contract"
+    )
+    assert "-Code 27" in text
+    assert "Use a fresh campaign root" in text
+
+
+def test_the_owner_stage_verifies_contracts_without_launching() -> None:
+    """Static checks cannot establish parsing or a runtime data contract."""
+
+    stage = read(CONTRACT_TEST)
+
+    # Real parser, not a Python approximation of one.
+    assert "Parser]::ParseFile" in stage
+    assert "[$PSVersionTable.PSVersion.Major -ne 5]" in stage or "$PSVersionTable.PSVersion.Major -ne 5" in stage
+
+    # It exercises the actual functions.
+    for function in (
+        "Get-StorageFingerprint",
+        "Test-StorageFingerprintShape",
+        "Compare-StorageFingerprint",
+        "Compare-WorkspaceInventory",
+    ):
+        assert function in stage, f"the owner stage does not exercise {function}"
+
+    # The six storage situations and the added/removed/changed cases.
+    for situation in (
+        "database creation is detected",
+        "database mutation is detected",
+        "database deletion is detected",
+        "sidecar creation is detected",
+        "sidecar deletion is detected",
+        "an unchanged database compares equal",
+    ):
+        assert situation in stage, f"the owner stage does not test {situation!r}"
+    assert "an ADDED workspace file is detected" in stage
+    assert "a REMOVED workspace file is detected" in stage
+
+    # It must never start an application or touch a real profile. Judged with
+    # quoted content removed: the stage legitimately contains 'Start-Process' as
+    # the literal it searches the driver text for, and a check that tripped over
+    # the guard would be asking the guard to stop existing.
+    code = read_code(CONTRACT_TEST)
+    code = re.sub(r"'[^'\n]*'", "''", code)
+    bare = re.sub(r'"[^"\n]*"', '""', code)
+    assert "Start-Process" not in bare, "the owner stage starts a process"
+    assert "electron.exe" not in code.lower(), "the owner stage resolves Electron"
+    assert "Code.exe" not in bare, "the owner stage starts VS Code"
+    assert "Remove-Item -LiteralPath $scratch" in code, "the stage must clean up its scratch dir"
 
 
 def test_the_campaigns_are_described_distinctly() -> None:

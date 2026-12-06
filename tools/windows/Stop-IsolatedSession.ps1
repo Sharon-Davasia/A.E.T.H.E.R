@@ -125,9 +125,23 @@ $contractPath = Join-Path $layout.Evidence 'launch-contract.json'
 if (Test-Path -LiteralPath $contractPath -PathType Leaf) {
     $launchContract = Read-JsonFile $contractPath
     if ($null -ne $launchContract.PSObject.Properties['storageBaseline']) {
-        $realDb = [string]$launchContract.storageBaseline.applicationDatabase
-        $realDbBefore = [string]$launchContract.storageBaseline.databaseSha256
-        if ([string]::IsNullOrWhiteSpace($realDbBefore)) { $realDbBefore = $null }
+        # The fingerprint's own schema: path plus a five-member files[] array.
+        # This block used to read applicationDatabase and databaseSha256, which
+        # Get-StorageFingerprint has never returned, so $realDb was $null and the
+        # containment comparison below reported "UNVERIFIED" without ever looking
+        # at a file.
+        $shapeError = Test-StorageFingerprintShape -Fingerprint $launchContract.storageBaseline
+        if ($shapeError) {
+            Write-Fail "the launch contract's storage baseline is invalid: $shapeError"
+        }
+        else {
+            $realDb = [string]$launchContract.storageBaseline.path
+            $databaseMember = @($launchContract.storageBaseline.files |
+                Where-Object { [string]$_.path -eq $realDb }) | Select-Object -First 1
+            if ($null -ne $databaseMember -and [bool]$databaseMember.present) {
+                $realDbBefore = [string]$databaseMember.sha256
+            }
+        }
     }
 }
 if ([string]::IsNullOrWhiteSpace($realDb)) {
@@ -321,30 +335,19 @@ if ([string]::IsNullOrWhiteSpace($realDb)) {
     $containmentOk = $false
 }
 else {
-    # Compare against the baseline captured BEFORE launch, including the
-    # sidecars the store keeps beside the database. A shutdown-time baseline
-    # would compare the campaign against itself and always pass.
+    # Compare against the baseline captured BEFORE launch, all five members:
+    # the database and its -journal, -wal, -shm and -wal-journal sidecars, with
+    # presence, exact path, byte count and digest. A shutdown-time baseline would
+    # compare the campaign against itself and always pass.
     $after = Get-StorageFingerprint -Path $realDb
-    $beforeFiles = @($launchContract.storageBaseline.sidecarFingerprints)
-    $mismatches = New-Object System.Collections.Generic.List[string]
-    foreach ($member in @($beforeFiles)) {
-        if ([string]::IsNullOrWhiteSpace([string]$member)) { continue }
-        $afterMember = $after.files | Where-Object { $_.path -eq $member.path } | Select-Object -First 1
-        if ($null -eq $afterMember) {
-            if ($member.present) { $mismatches.Add("$($member.path) disappeared") }
-            continue
-        }
-        if ($member.present -ne $afterMember.present) { $mismatches.Add("$($member.path) presence changed") }
-        elseif ($member.present -and $member.sha256 -ne $afterMember.sha256) {
-            $mismatches.Add("$($member.path) content changed")
-        }
-    }
-    if ($mismatches.Count -eq 0) {
-        Write-Pass "the application storage baseline is unchanged ($((@($beforeFiles)).Count) file(s))"
+    $storageComparison = Compare-StorageFingerprint -Expected $launchContract.storageBaseline -Actual $after
+    if ($storageComparison.Ok) {
+        Write-Pass ("the application storage baseline is unchanged " +
+            "($(@($launchContract.storageBaseline.files).Count) members)")
     }
     else {
         Write-Fail 'the application storage baseline changed during the campaign'
-        foreach ($item in $mismatches) { Write-Observed $item }
+        foreach ($difference in $storageComparison.Differences) { Write-Observed $difference }
         $containmentOk = $false
     }
     Write-Observed "baseline path  $realDb"
@@ -383,28 +386,21 @@ if ($null -eq $workspaceBaseline) {
     $containmentOk = $false
 }
 else {
-    $workspaceDrift = New-Object System.Collections.Generic.List[string]
-    $workspaceCount = 0
-    foreach ($property in $workspaceBaseline.PSObject.Properties) {
-        $workspaceCount++
-        if (-not (Test-Path -LiteralPath $property.Name -PathType Leaf)) {
-            $workspaceDrift.Add("$($property.Name) disappeared")
-            continue
-        }
-        if ((Get-Sha256 -Path $property.Name) -ne [string]$property.Value) {
-            $workspaceDrift.Add("$($property.Name) content changed")
-        }
-    }
-    if ($workspaceCount -eq 0) {
-        Write-Fail 'the launch contract recorded no workspace files to verify'
+    $workspacePath = Join-Path $layout.Project $script:CampaignWorkspaceName
+    $workspaceComparison = Compare-WorkspaceInventory -WorkspacePath $workspacePath -Baseline $workspaceBaseline
+    if ($workspaceComparison.Error) {
+        Write-Fail "the launch contract's workspace baseline is unusable: $($workspaceComparison.Error)"
         $containmentOk = $false
     }
-    elseif ($workspaceDrift.Count -eq 0) {
-        Write-Pass "the synthetic workspace baseline is unchanged ($workspaceCount file(s))"
+    elseif ($workspaceComparison.Ok) {
+        Write-Pass ("the synthetic workspace inventory is unchanged " +
+            "($(@($workspaceBaseline.PSObject.Properties).Count) files, none added)")
     }
     else {
         Write-Fail 'the synthetic workspace changed during the campaign'
-        foreach ($item in $workspaceDrift) { Write-Observed $item }
+        foreach ($item in @($workspaceComparison.Added)) { Write-Observed "added:   $item" }
+        foreach ($item in @($workspaceComparison.Removed)) { Write-Observed "removed: $item" }
+        foreach ($item in @($workspaceComparison.Changed)) { Write-Observed "changed: $item" }
         $containmentOk = $false
     }
 }

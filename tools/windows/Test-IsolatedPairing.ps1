@@ -99,6 +99,16 @@ if ($CandidateCommit -notmatch '^[0-9a-fA-F]{40}$') {
 }
 $CandidateCommit = $CandidateCommit.ToLowerInvariant()
 
+# Initialized before the first Write-Evidence call. $repo is used in section 2 to
+# revalidate the checkout; it was previously never assigned here, so the resume
+# stage hashed and resolved paths against an undefined value. Like the launch
+# stage, this script binds what it needs rather than assuming a dot-sourced
+# caller left it in scope.
+$repo = Get-RepoRoot -ScriptRoot $PSScriptRoot
+$layout = Get-CampaignLayout -CampaignRoot $CampaignRoot
+Write-Observed "repository  $repo"
+Write-Observed "campaign    $($layout.Root)"
+
 if (-not $AcknowledgeNotAuthorized) {
     Stop-Campaign -Message 'this switch is required; the campaign is prepared but not authorized' -Code 40
 }
@@ -129,7 +139,6 @@ Write-Evidence -CampaignRoot (Resolve-Path -LiteralPath $CampaignRoot).Path -Sta
 # --------------------------------------------------------------------------
 Write-Banner '1. Existing session records'
 
-$layout = Get-CampaignLayout -CampaignRoot $CampaignRoot
 $sessionPath = Join-Path $layout.Evidence 'session.json'
 $contractPath = Join-Path $layout.Evidence 'launch-contract.json'
 
@@ -357,67 +366,50 @@ Write-Banner '5. Baseline reproduction'
 # Recomputing it now and comparing is the check; recomputing it and *writing it
 # back* would be how a drifting system launders its own drift. Nothing below
 # writes to these files.
+#
+# The comparison uses the one shared helper, against the schema the fingerprint
+# actually has: path plus a five-member files[] array. The previous version of
+# this block read applicationDatabase, databaseSha256 and sidecarFingerprints -
+# none of which Get-StorageFingerprint has ever returned - so it compared $null
+# with $null and passed unconditionally.
 $baseline = $contract.storageBaseline
-if ($null -eq $baseline) {
-    Stop-Campaign -Message 'the launch contract has no storageBaseline; the ordinary-storage comparison cannot be audited' -Code 46
+$baselineShapeError = Test-StorageFingerprintShape -Fingerprint $baseline
+if ($baselineShapeError) {
+    Stop-Campaign -Message ("the launch contract's storageBaseline is unusable: " +
+        "$baselineShapeError. A baseline that cannot be validated is not a weaker check, " +
+        'it is no check at all.') -Code 46
 }
-$baselineDb = [string]$baseline.applicationDatabase
-if ([string]::IsNullOrWhiteSpace($baselineDb)) {
-    Stop-Campaign -Message 'the storage baseline has no applicationDatabase path' -Code 46
+$baselineNow = Get-StorageFingerprint -Path ([string]$baseline.path)
+$storageComparison = Compare-StorageFingerprint -Expected $baseline -Actual $baselineNow
+if (-not $storageComparison.Ok) {
+    Write-Fail 'the ordinary application storage baseline did not survive'
+    foreach ($difference in $storageComparison.Differences) { Write-Fail "  $difference" }
+    Stop-Campaign -Message ('the campaign is supposed to leave ordinary storage untouched; ' +
+        'this is a containment finding, not a transient error') -Code 46
 }
-$baselineNow = Get-StorageFingerprint -Path $baselineDb
-if ([string]$baselineNow.databaseSha256 -ne [string]$baseline.databaseSha256) {
-    Stop-Campaign -Message ("the ordinary application database changed since launch`n" +
-        "  at launch $($baseline.databaseSha256)`n  now       $($baselineNow.databaseSha256)`n" +
-        'The campaign is supposed to leave ordinary storage untouched.') -Code 46
-}
-$membersBefore = @($baseline.sidecarFingerprints)
-$membersNow = @($baselineNow.sidecarFingerprints)
-if ($membersBefore.Count -ne $membersNow.Count) {
-    Stop-Campaign -Message ("the ordinary storage sidecar set changed from $($membersBefore.Count) to " +
-        "$($membersNow.Count) members") -Code 46
-}
-for ($i = 0; $i -lt $membersBefore.Count; $i++) {
-    $before = $membersBefore[$i]
-    $now = $membersNow | Where-Object { [string]$_.path -eq [string]$before.path } | Select-Object -First 1
-    if ($null -eq $now) {
-        Stop-Campaign -Message "ordinary storage sidecar disappeared: $($before.path)" -Code 46
-    }
-    if ([bool]$now.present -ne [bool]$before.present -or [string]$now.sha256 -ne [string]$before.sha256) {
-        Stop-Campaign -Message ("ordinary storage sidecar changed: $($before.path)`n" +
-            "  at launch present=$($before.present) $($before.sha256)`n  now       present=$($now.present) $($now.sha256)") -Code 46
-    }
-}
-Write-Observed "ordinary db unchanged  $($baseline.databaseSha256)"
-Write-Pass 'the ordinary application storage baseline still reproduces'
+$presentCount = @($baseline.files | Where-Object { [bool]$_.present }).Count
+Write-Observed ("ordinary db unchanged  {0} ({1}/5 members present)" -f $baseline.path, $presentCount)
+Write-Pass 'the ordinary application storage baseline still reproduces, all five members'
 
 # The workspace baseline was hashed before launch. An observation-only campaign
 # has no reason to modify it; drift here means either the application wrote when
-# it should not have, or something reached in from outside.
+# it should not have, or something reached in from outside. Compared in both
+# directions so an added file is a finding, not an invisible extra.
 $workspaceBaseline = $contract.workspaceHashes
-if ($null -eq $workspaceBaseline) {
-    Stop-Campaign -Message ('the launch contract has no workspaceHashes; the workspace integrity ' +
-        'check cannot be audited') -Code 46
+$workspaceComparison = Compare-WorkspaceInventory -WorkspacePath $recordedWorkspace -Baseline $workspaceBaseline
+if ($workspaceComparison.Error) {
+    Stop-Campaign -Message ("the launch contract's workspace baseline is unusable: " +
+        "$($workspaceComparison.Error)") -Code 46
 }
-$workspaceChecked = 0
-foreach ($property in $workspaceBaseline.PSObject.Properties) {
-    $path = $property.Name
-    $expectedHash = [string]$property.Value
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-        Stop-Campaign -Message "a synthetic workspace file recorded at launch is missing: $path" -Code 46
-    }
-    $actualHash = Get-Sha256 -Path $path
-    if ($actualHash -ne $expectedHash) {
-        Stop-Campaign -Message ("synthetic workspace file drifted: $path`n" +
-            "  at launch $expectedHash`n  now       $actualHash") -Code 46
-    }
-    $workspaceChecked++
+if (-not $workspaceComparison.Ok) {
+    Write-Fail 'the synthetic workspace changed since launch'
+    foreach ($item in @($workspaceComparison.Added)) { Write-Fail "  added:   $item" }
+    foreach ($item in @($workspaceComparison.Removed)) { Write-Fail "  removed: $item" }
+    foreach ($item in @($workspaceComparison.Changed)) { Write-Fail "  changed: $item" }
+    Stop-Campaign -Message 'the synthetic workspace inventory drifted during the campaign' -Code 46
 }
-if ($workspaceChecked -eq 0) {
-    Stop-Campaign -Message 'the launch contract recorded no workspace files to verify' -Code 46
-}
-Write-Observed "workspace files verified  $workspaceChecked"
-Write-Pass 'the synthetic workspace baseline still reproduces'
+Write-Observed "workspace files verified  $(@($workspaceBaseline.PSObject.Properties).Count)"
+Write-Pass 'the synthetic workspace inventory still reproduces exactly'
 
 # --------------------------------------------------------------------------
 # 6. Listener ownership and sustained transport readiness

@@ -48,6 +48,14 @@ asking to observe the consequence of a step it had not yet reached.
 | 4 | Authenticated isolated VS Code metadata exchange | **owner, manually** | *none* | extension-side records | - |
 | 5 | Disconnect, invalidation, shutdown, verified cleanup | script | `Stop-IsolatedSession.ps1` | cleanup verification | 30–35 |
 
+**Verify the contracts before anything is prepared.** `Test-CampaignContract.ps1`
+parses every campaign script with the real Windows PowerShell 5.1 parser and
+exercises `Get-StorageFingerprint`, `Compare-StorageFingerprint` and
+`Compare-WorkspaceInventory` against synthetic files. It starts no Electron or
+VS Code process. It exists because the repository's own tests run on Linux without
+PowerShell and can only read the scripts as text — they cannot establish that a
+script parses or that a runtime data contract holds.
+
 **Each checkpoint is a separate invocation, and only one of them launches.**
 `Start-IsolatedSession.ps1` has no resume mode: it reaches its port precheck, its
 `Start-Process` call and its `session.json` write before anything else could
@@ -60,6 +68,13 @@ process by creation time and executable digest, and starts nothing.
 Preparation is likewise a separate act: `Invoke-MetadataOnlyCampaign.ps1` prepares
 and stops unconditionally, with no countdown into a launch and no automatic
 shutdown. The owner invokes the launch stage after reviewing the digests.
+
+**A campaign root is single-use.** `Start-IsolatedSession.ps1` refuses a root that
+already holds `session.json` or `launch-contract.json` and exits 27 before
+capturing baselines, writing launch evidence or starting a process. A failed
+attempt is diagnosed in the evidence it left and then re-attempted in a **fresh**
+root; relaunching into the old one would overwrite exactly the records that
+explain the failure.
 
 **Database creation is not authenticated readiness.** The isolated database is
 written by the first migration, which happens whether or not any channel exists.

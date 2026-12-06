@@ -182,10 +182,11 @@ Write-Host ''
 Write-Host '  Nothing has been launched, and this invocation cannot launch.' -ForegroundColor Yellow
 Write-Host '  Review the digests above, then run the launch stage yourself:' -ForegroundColor Yellow
 Write-Host ''
-Write-Host '    Start-IsolatedSession.ps1 `' -ForegroundColor White
-Write-Host "        -CampaignRoot $root `" -ForegroundColor White
-Write-Host "        -CandidateCommit $CandidateCommit `" -ForegroundColor White
-Write-Host '        -AcknowledgeNotAuthorized' -ForegroundColor White
+# One formatted line per command. Building a copyable command out of backtick
+# continuation strings is fragile: inside a double-quoted string a backtick is an
+# escape character, so `" emits a literal quote instead of continuing the line.
+# The operator copied a command that could not run.
+Write-Host ("    Start-IsolatedSession.ps1 -CampaignRoot {0} -CandidateCommit {1} -AcknowledgeNotAuthorized" -f $root, $CandidateCommit) -ForegroundColor White
 Write-Host ''
 Write-Host '  That stage launches the isolated session and stops at checkpoint 1,' -ForegroundColor Gray
 Write-Host '  waiting for you to pair. It does not resume, so do not run it twice.' -ForegroundColor Gray

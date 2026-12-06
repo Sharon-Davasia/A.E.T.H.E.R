@@ -330,6 +330,14 @@ The capability set is unchanged from CP16 and deliberately retains
 | No stage reads, accepts, prints or records a pairing credential. | `tests/test_wp03_windows_acceptance_scripts.py::test_no_stage_records_a_pairing_credential` |
 | Every documented command carries the full 40-hex candidate; no printed command uses an abbreviation. | `tests/test_wp03_windows_acceptance_scripts.py::test_every_documented_command_carries_the_full_candidate` |
 | The owner procedure requires the isolated extension exchange for the extension-integration gate and states that an Electron-only run omits it. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_owner_procedure_states_the_required_native_exchange` |
+| Every stage that uses `$repo` or `$layout` initializes it before use, and the candidate is validated before any evidence is written. | `tests/test_wp03_windows_acceptance_scripts.py::test_every_stage_initializes_repo_and_layout_before_use` |
+| No stage reads a storage-fingerprint property that the producer does not return. | `tests/test_wp03_windows_acceptance_scripts.py::test_no_script_reads_a_storage_property_that_does_not_exist` |
+| Storage comparison is one shared implementation covering presence, path, bytes and digest, and all three stages use it. | `tests/test_wp03_windows_acceptance_scripts.py::test_all_three_stages_use_the_one_shared_comparison` |
+| A missing, truncated, duplicated or path-mismatched baseline is refused rather than compared. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_shape_check_refuses_every_malformed_baseline` |
+| Workspace verification detects added files as well as removed and changed ones. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_workspace_comparison_detects_added_files` |
+| A launched campaign root cannot be relaunched, and the refusal precedes baseline capture and launch. | `tests/test_wp03_windows_acceptance_scripts.py::test_a_launched_campaign_root_cannot_be_relaunched` |
+| The owner contract stage parses every script and exercises the real data contracts without launching anything. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_owner_stage_verifies_contracts_without_launching` |
+| The contract stage deletes only provably scratch-local files. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_contract_stage_deletes_only_its_own_scratch` |
 | Startup readiness is process and storage only; database creation is never treated as authenticated readiness. | `tests/test_wp03_windows_acceptance_scripts.py::test_startup_readiness_is_not_the_same_as_channel_readiness` |
 | The launch stage holds no pairing key and cannot pair on the owner's behalf. | `tests/test_wp03_windows_acceptance_scripts.py::test_no_campaign_stage_pairs_on_the_owner_behalf` |
 | Preparation can stop before any launch, and records which action the owner took. | `tests/test_wp03_windows_acceptance_scripts.py::test_the_campaign_stops_at_a_real_owner_decision` |

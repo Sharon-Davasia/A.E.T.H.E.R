@@ -604,6 +604,249 @@ function Get-StorageFingerprint {
 
 <#
 .SYNOPSIS
+    Compares a directory's current files against a recorded workspace inventory.
+
+.DESCRIPTION
+    The recorded baseline is a map of full path -> sha256 captured before launch.
+    Checking only the recorded keys detects modification but not ADDITION: a file
+    created in the synthetic workspace during the campaign leaves every recorded
+    hash intact, so a hash-only check passes on a directory that is no longer the
+    one that was baselined.
+
+    This compares both directions:
+      * every recorded file must still exist, unchanged in length and content;
+      * every file now present must have been recorded.
+
+    Returns Ok plus Added, Removed, Changed and an Error string for a malformed
+    baseline. Never throws.
+#>
+function Compare-WorkspaceInventory {
+    param(
+        [Parameter(Mandatory = $true)][string]$WorkspacePath,
+        [Parameter(Mandatory = $true)][AllowNull()]$Baseline
+    )
+
+    $added = New-Object System.Collections.Generic.List[string]
+    $removed = New-Object System.Collections.Generic.List[string]
+    $changed = New-Object System.Collections.Generic.List[string]
+
+    if ($null -eq $Baseline -or $null -eq $Baseline.PSObject.Properties) {
+        return [pscustomobject]@{
+            Ok = $false; Added = @(); Removed = @(); Changed = @()
+            Error = 'the recorded workspace baseline is missing or unreadable'
+        }
+    }
+    $recorded = @($Baseline.PSObject.Properties)
+    if ($recorded.Count -eq 0) {
+        return [pscustomobject]@{
+            Ok = $false; Added = @(); Removed = @(); Changed = @()
+            Error = 'the recorded workspace baseline contains no files'
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $WorkspacePath -PathType Container)) {
+        return [pscustomobject]@{
+            Ok = $false; Added = @(); Removed = @(); Changed = @()
+            Error = "the synthetic workspace is gone: $WorkspacePath"
+        }
+    }
+
+    # Enumerate exactly as the baseline did: top-level files only, since the
+    # synthetic workspace is flat and a recursive walk would report files the
+    # baseline was never meant to describe.
+    $current = @{}
+    foreach ($file in @(Get-ChildItem -LiteralPath $WorkspacePath -File)) {
+        $current[$file.FullName] = $file
+    }
+
+    foreach ($property in $recorded) {
+        $path = [string]$property.Name
+        $expectedHash = [string]$property.Value
+        if ([string]::IsNullOrWhiteSpace($expectedHash)) {
+            return [pscustomobject]@{
+                Ok = $false; Added = @(); Removed = @(); Changed = @()
+                Error = "the recorded baseline has no hash for $path"
+            }
+        }
+        if (-not $current.ContainsKey($path)) {
+            $removed.Add($path)
+            continue
+        }
+        if ((Get-Sha256 -Path $path) -ne $expectedHash) {
+            $changed.Add($path)
+        }
+    }
+
+    foreach ($path in $current.Keys) {
+        if ($null -eq $Baseline.PSObject.Properties[$path]) {
+            $added.Add([string]$path)
+        }
+    }
+
+    return [pscustomobject]@{
+        Ok      = ($added.Count -eq 0 -and $removed.Count -eq 0 -and $changed.Count -eq 0)
+        Added   = $added.ToArray()
+        Removed = $removed.ToArray()
+        Changed = $changed.ToArray()
+        Error   = $null
+    }
+}
+
+<#
+.SYNOPSIS
+    Validates a recorded storage fingerprint against its own required shape.
+
+.DESCRIPTION
+    Get-StorageFingerprint returns one object:
+
+        path   - the database path the fingerprint was taken for
+        files  - exactly five members, in order: the database, -journal, -wal,
+                 -shm and -wal-journal, each with path, present, sha256, bytes
+
+    Consumers previously read applicationDatabase, databaseSha256 and
+    sidecarFingerprints - three properties this function has never returned. In
+    PowerShell those reads yield $null, and `$null -ne $null` is false, so every
+    storage comparison silently passed. A baseline that cannot be validated is
+    not a weaker check, it is no check.
+
+    This returns an error string, or $null when the record is well formed.
+#>
+function Test-StorageFingerprintShape {
+    param(
+        [Parameter(Mandatory = $true)][AllowNull()]$Fingerprint,
+        [string]$ExpectedPath
+    )
+
+    if ($null -eq $Fingerprint) { return 'the fingerprint is missing' }
+
+    foreach ($field in @('path', 'files')) {
+        if ($null -eq $Fingerprint.PSObject.Properties[$field]) {
+            return "the fingerprint has no '$field' property"
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$Fingerprint.path)) {
+        return 'the fingerprint records no database path'
+    }
+    if ($ExpectedPath -and [string]$Fingerprint.path -ne $ExpectedPath) {
+        return ("the fingerprint is for '$($Fingerprint.path)', not '$ExpectedPath'")
+    }
+
+    $files = @($Fingerprint.files)
+    # Five fixed members. Fewer means the record was written by something else or
+    # truncated; more means a second, incompatible schema is in circulation.
+    if ($files.Count -ne 5) {
+        return "the fingerprint has $($files.Count) members; exactly 5 are required"
+    }
+
+    $seen = New-Object System.Collections.Generic.HashSet[string] (([System.StringComparer]::OrdinalIgnoreCase))
+    foreach ($member in $files) {
+        if ($null -eq $member) { return 'the fingerprint contains a null member' }
+        foreach ($field in @('path', 'present', 'sha256', 'bytes')) {
+            if ($null -eq $member.PSObject.Properties[$field]) {
+                return "a fingerprint member has no '$field' property"
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace([string]$member.path)) {
+            return 'a fingerprint member records no path'
+        }
+        if (-not $seen.Add([string]$member.path)) {
+            return "the fingerprint records the path twice: $($member.path)"
+        }
+        $present = [bool]$member.present
+        if ($present) {
+            if ([string]::IsNullOrWhiteSpace([string]$member.sha256)) {
+                return "a present member has no sha256: $($member.path)"
+            }
+            if ($member.sha256 -notmatch '^[0-9a-fA-F]{64}$') {
+                return "a member sha256 is not 64 hex characters: $($member.path)"
+            }
+            if ($null -eq $member.bytes -or [long]$member.bytes -lt 0) {
+                return "a present member has no byte count: $($member.path)"
+            }
+        }
+        else {
+            if ($null -ne $member.sha256) {
+                return "an absent member carries a sha256: $($member.path)"
+            }
+            if ($null -ne $member.bytes) {
+                return "an absent member carries a byte count: $($member.path)"
+            }
+        }
+    }
+    return $null
+}
+
+<#
+.SYNOPSIS
+    Compares two storage fingerprints member by member. Fail-closed.
+
+.DESCRIPTION
+    Both records are validated first, so a malformed baseline is reported as
+    malformed rather than being compared field-by-field into a vacuous match.
+    The comparison covers all five members: presence, exact path, byte count and
+    digest. A sidecar appearing, disappearing, growing or changing content is a
+    difference.
+
+    Returns an object with Ok and a list of Differences. Never throws.
+#>
+function Compare-StorageFingerprint {
+    param(
+        [Parameter(Mandatory = $true)][AllowNull()]$Expected,
+        [Parameter(Mandatory = $true)][AllowNull()]$Actual
+    )
+
+    $differences = New-Object System.Collections.Generic.List[string]
+
+    $expectedError = Test-StorageFingerprintShape -Fingerprint $Expected
+    if ($expectedError) {
+        return [pscustomobject]@{
+            Ok          = $false
+            Differences = @("the recorded baseline is invalid: $expectedError")
+        }
+    }
+    $actualError = Test-StorageFingerprintShape -Fingerprint $Actual -ExpectedPath ([string]$Expected.path)
+    if ($actualError) {
+        return [pscustomobject]@{
+            Ok          = $false
+            Differences = @("the current fingerprint is invalid: $actualError")
+        }
+    }
+
+    $actualByPath = @{}
+    foreach ($member in @($Actual.files)) {
+        $actualByPath[[string]$member.path] = $member
+    }
+
+    foreach ($before in @($Expected.files)) {
+        $path = [string]$before.path
+        if (-not $actualByPath.ContainsKey($path)) {
+            $differences.Add("$path is no longer part of the fingerprint")
+            continue
+        }
+        $after = $actualByPath[$path]
+        if ([bool]$before.present -ne [bool]$after.present) {
+            $differences.Add("$path presence changed from $([bool]$before.present) to $([bool]$after.present)")
+            continue
+        }
+        if (-not [bool]$before.present) {
+            continue
+        }
+        if ([long]$before.bytes -ne [long]$after.bytes) {
+            $differences.Add("$path size changed from $($before.bytes) to $($after.bytes) bytes")
+        }
+        if ([string]$before.sha256 -ne [string]$after.sha256) {
+            $differences.Add("$path content changed")
+        }
+    }
+
+    return [pscustomobject]@{
+        Ok          = ($differences.Count -eq 0)
+        Differences = $differences.ToArray()
+    }
+}
+
+<#
+.SYNOPSIS
     Captures the durable identity of one process, not merely its numeric id.
 
 .DESCRIPTION
