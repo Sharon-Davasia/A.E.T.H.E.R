@@ -446,16 +446,6 @@ function Get-DescendantObservation {
             }
         }
 
-        if ([string]::IsNullOrWhiteSpace($commandLine)) {
-            # A process we cannot describe cannot be excluded either.
-            if (-not $inBaseline) {
-                $incomplete += [pscustomobject]@{
-                    processId = $rowId
-                    reason    = 'the command line is unreadable, so this process cannot be attributed'
-                }
-            }
-            continue
-        }
 
         $matchesRuntime = $false
         if (-not [string]::IsNullOrWhiteSpace($RuntimePath) -and
@@ -478,7 +468,10 @@ function Get-DescendantObservation {
                 if ($rowDigest -ne $RuntimeSha256) { $matchesRuntime = $false }
             }
         }
-        $matchesModule = $commandLine -match '-m\s+aether\.channel\.service(\s|$)'
+        $matchesModule = $false
+        if (-not [string]::IsNullOrWhiteSpace($commandLine)) {
+            $matchesModule = $commandLine -match '-m\s+aether\.channel\.service(\s|$)'
+        }
         # $commandLine is used HERE and nowhere else. It is deliberately not stored
         # on $entry: a candidate list is written to evidence, and a command line
         # belonging to an unrelated process is not this campaign's to record. What
@@ -506,6 +499,12 @@ function Get-DescendantObservation {
             reason          = $null
         }
 
+        # Identity is evaluated BEFORE any command-line inspection. An already
+        # observed descendant with a matching pid and creation time is
+        # attributable on its own record; whether its command line can be read is
+        # irrelevant to that, and gating on it first discarded a process we had
+        # positive evidence about. Every branch below that needs the command line
+        # checks for it explicitly.
         if ($fromHelper) {
             $entry.reason = 'live-ancestry'
             $lineage += $entry
@@ -566,13 +565,27 @@ function Get-DescendantObservation {
             continue
         }
 
+        # The runtime/module fallback is OPTIONAL classification, and it needs a
+        # readable command line. Reaching here without one means identity did not
+        # attribute the process (or there was no record to check against), so it
+        # cannot be described and cannot be excluded either.
+        if ([string]::IsNullOrWhiteSpace($commandLine)) {
+            $incomplete += [pscustomobject]@{
+                processId = $rowId
+                reason    = 'the command line is unreadable, so this process cannot be classified'
+            }
+            continue
+        }
+
         if ($matchesRuntime -and $matchesModule) {
             # Same interpreter AND the backend module, but not related to our
             # helper. It could be another campaign's backend. Uncertain.
+            $entry.reason = 'fallback'
             $ambiguous += $entry
             continue
         }
         if (-not $matchesRuntime -and -not $matchesModule) { continue }
+        $entry.reason = 'fallback'
         $ambiguous += $entry
     }
 
@@ -1112,6 +1125,14 @@ $executionEstablished = ($executionSamples -gt 0 -and
 $executionComplete = ($executionUnavailableSamples -eq 0)
 $lineageResolved = ($null -eq $script:unresolvedLineage)
 
+# Having usable samples is NOT the same as having observed any descendant. A
+# helper that never produced a launcher, or that finished before the backend could
+# appear, yields success on every sample while capturing no lineage at all -- and
+# "we sampled successfully" must not be reported as "we covered the descendants".
+# This is a stated LIMITATION of the observation, not a verdict input: the run can
+# still be clean, but only with the narrower claim that nothing was attributable.
+$lineageCaptured = ($observedLineage.Count -gt 0)
+
 $descendantAbsent = ([bool]$sustained.Held -and
     $descendantState -eq 'ConfirmedAbsent' -and
     $executionEstablished -and
@@ -1128,6 +1149,11 @@ elseif (-not $executionComplete) {
 }
 if (-not $lineageResolved) {
     Write-Observed ('the retained lineage has an unresolved entry: ' + $script:unresolvedLineage)
+}
+if (-not $lineageCaptured) {
+    Write-Observed ('LIMITATION: no backend lineage was captured during execution; ' +
+        'snapshot-based observation establishes only that no process was attributable ' +
+        'to this helper, not that no descendant existed at any instant')
 }
 Write-Observed ('post-run observation: ' + $descendantState +
     ' (samples ' + $sustained.Samples + ', failures ' + $sustained.Failures + ')')
@@ -1152,6 +1178,10 @@ if ($descendantAbsent) {
         executionEstablished     = $executionEstablished
         executionComplete        = $executionComplete
         lineageResolved          = $lineageResolved
+        lineageCaptured          = $lineageCaptured
+        observationLimitation    = $(if ($lineageCaptured) { $null } else {
+            'no backend lineage was captured; absence means nothing was attributable from a snapshot, not that no descendant existed'
+        })
     }
 }
 else {
@@ -1179,6 +1209,10 @@ else {
         executionEstablished     = $executionEstablished
         executionComplete        = $executionComplete
         lineageResolved          = $lineageResolved
+        lineageCaptured          = $lineageCaptured
+        observationLimitation    = $(if ($lineageCaptured) { $null } else {
+            'no backend lineage was captured; absence means nothing was attributable from a snapshot, not that no descendant existed'
+        })
         note = ('observed but not terminated: identity was not established from a prior ' +
             'capture, so no signal authority exists. Owner review required.')
     }

@@ -280,6 +280,37 @@ Write-Check 'an unidentifiable descendant is not silently recorded' `
 Write-Check 'an unidentifiable descendant is reported as unresolved lineage' `
     ($null -ne $script:unresolvedLineage)
 
+# --- a retained descendant whose command line is unreadable --------------
+# Identity is evaluated BEFORE the optional command-line classification. A process
+# whose pid and creation time match a previously observed descendant is
+# attributable on its own record; whether its command line can be read has no
+# bearing on that. Gating on the command line first discarded a process there was
+# positive evidence about.
+$noCommandLine = @(
+    [pscustomobject]@{
+        ProcessId       = 500
+        ParentProcessId = 1
+        CreationDate    = [datetime]::new([long]$T2, [System.DateTimeKind]::Utc)
+        ExecutablePath  = $runtimePath
+        CommandLine     = $null
+    }
+)
+$blind = Get-DescendantObservation -Snapshot (New-Snapshot $noCommandLine) `
+    -HelperProcessId $HELPER -BaselineIdentities @{} -RuntimePath $runtimePath `
+    -ObservedLineage @{ 500 = $T2 }
+$blindReason = @($blind.Candidates | Where-Object { [int]$_.processId -eq 500 } |
+    ForEach-Object { [string]$_.reason })
+Write-Check 'a retained descendant with an unreadable command line is still attributable' `
+    ($blindReason -contains 'retained-self') `
+    ('state=' + $blind.State + ' reasons=' + ($blindReason -join ','))
+
+# The same row WITHOUT a record is not attributable, and is reported as
+# incomplete rather than silently dropped.
+$blindUnknown = Get-DescendantObservation -Snapshot (New-Snapshot $noCommandLine) `
+    -HelperProcessId $HELPER -BaselineIdentities @{} -RuntimePath $runtimePath
+Write-Check 'an unrecorded process with an unreadable command line is incomplete, not absent' `
+    ([string]$blindUnknown.State -eq 'Incomplete') ('state=' + $blindUnknown.State)
+
 # --- absence is not overwritten by an unrelated baseline -----------------
 # A table of processes that are all pre-existing and unrelated, over a baseline
 # that records them with their own creation times: absence, and only here.
@@ -329,26 +360,37 @@ Write-Check 'the runtime/module fallback yields no lineage reason' `
     ('reasons=' + ($fallbackReasons -join ',') + ' state=' + $fallbackResult.State)
 
 # ==========================================================================
-# Live integration: a real two-generation chain that exits on its own
+# Live integration: a real two-generation chain, synchronized by handshake
 # ==========================================================================
 Write-Host ''
 Write-Host 'Live two-generation topology' -ForegroundColor Yellow
 
-# The intermediate starts the grandchild, writes both pids to evidence, and
-# RETURNS IMMEDIATELY. It does not wait for the grandchild, so its own process
-# ends while the grandchild is still running. Nothing is killed at any point.
+# The previous version told the intermediate to start its grandchild, publish the
+# pids and exit immediately, and then required the intermediate to be ALIVE while
+# the test enumerated the table, captured identities and recorded lineage. Those
+# requirements contradict each other: whether the intermediate happened to still
+# be running was a race, and "it survived its launcher" was intermittently
+# evaluating a topology that had already dissolved. Longer sleeps do not fix a
+# race; they only make it rarer.
 #
-# The grandchild's sleep must be comfortably longer than the verification path
-# that follows -- the pid wait, a snapshot, two identity captures and a lineage
-# pass. At 6 s the grandchild could exit before "it survived its intermediate"
-# was ever evaluated, which would make that check intermittent rather than
-# failing. It is bounded either way; the only cost of a generous value is a
-# slightly longer run.
+# A handshake replaces it. Both sides wait on a file in the unique evidence
+# directory, with a finite deadline on each:
 #
-# Arguments are passed as a single -Command string with every path single-quoted,
-# so a temp path containing spaces survives intact.
+#   1. intermediate starts the grandchild and publishes both pids;
+#   2. intermediate waits for a RELEASE marker, up to its own deadline;
+#   3. test verifies both instances, captures their ORIGINAL identities and
+#      records the actual lineage -- while the intermediate is provably alive;
+#   4. test publishes the release marker;
+#   5. intermediate exits on its own;
+#   6. test confirms the ORIGINAL grandchild instance still matches its captured
+#      identity, and is attributed specifically through retained-self;
+#   7. grandchild exits on its own within its own bound.
+#
+# Every wait is finite, so a failure at any step ends in a reported check rather
+# than a hang. No path anywhere kills a process.
 $grandchildPidFile = Join-Path $evidenceDir 'grandchild.pid'
 $intermediatePidFile = Join-Path $evidenceDir 'intermediate.pid'
+$releaseFile = Join-Path $evidenceDir 'release.marker'
 
 function Format-Quoted {
     param([string]$Value)
@@ -357,172 +399,240 @@ function Format-Quoted {
 
 $gcPidLiteral = Format-Quoted $grandchildPidFile
 $imPidLiteral = Format-Quoted $intermediatePidFile
+$releaseLiteral = Format-Quoted $releaseFile
 
+# Both bounds are finite so neither process can outlive the test: the grandchild
+# sleeps for its own bound, and the intermediate's release wait has a deadline so
+# a test that dies before releasing still leaves nothing running.
 $intermediateScript = @"
 `$ErrorActionPreference = 'Stop'
-`$self = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 25' -PassThru -WindowStyle Hidden
+`$self = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 40' -PassThru -WindowStyle Hidden
 Set-Content -LiteralPath $gcPidLiteral -Value ([string]`$self.Id)
 Set-Content -LiteralPath $imPidLiteral -Value ([string]`$PID)
-# Return immediately: the grandchild is NOT waited for, so this process ends
-# while the grandchild is still alive.
+# Hold the topology open until the test has captured what it needs.
+`$deadline = (Get-Date).AddSeconds(30)
+while ((Get-Date) -lt `$deadline) {
+    if (Test-Path -LiteralPath $releaseLiteral) { break }
+    Start-Sleep -Milliseconds 100
+}
 exit 0
 "@
 
 $intermediate = $null
-$grandchildPid = 0
 $intermediatePid = 0
+$grandchildPid = 0
+$gcIdentity = $null
+$imIdentity = $null
 $topologyOk = $false
+$liveLineage = @{}
+$releasePublished = $false
 
 try {
+    # --- B: ONE genuine pre-launch baseline, taken before anything starts ----
+    # The earlier version rebuilt a baseline from the post-execution snapshot it
+    # was evaluating. That is rebaselining: it can only show that nothing changed
+    # since the last look. This baseline is taken once, here, and reused for every
+    # later observation in the live case.
+    $preLaunchBaseline = @{}
+    $preLaunchSnapshot = Get-ObservationSnapshot
+    if (-not $preLaunchSnapshot.Available) {
+        Write-Check 'a pre-launch baseline could be taken' $false ([string]$preLaunchSnapshot.Detail)
+    }
+    else {
+        foreach ($row in $preLaunchSnapshot.Rows) {
+            $createdTicks = $null
+            if ($null -ne $row.CreationDate) {
+                try { $createdTicks = ([datetime]$row.CreationDate).ToUniversalTime().Ticks } catch { $createdTicks = $null }
+            }
+            $preLaunchBaseline[[int]$row.ProcessId] = [pscustomobject]@{
+                processId      = [int]$row.ProcessId
+                creationTicks  = $createdTicks
+                executablePath = [string]$row.ExecutablePath
+            }
+        }
+        Write-Check 'a pre-launch baseline was taken before anything started' `
+            ($preLaunchBaseline.Count -gt 0) ('baseline=' + $preLaunchBaseline.Count + ' processes')
+    }
+
+    # --- 1: start the intermediate ------------------------------------------
     $intermediate = Start-Process -FilePath 'powershell.exe' `
         -ArgumentList '-NoProfile', '-Command', $intermediateScript `
         -PassThru -WindowStyle Hidden
-    if ($null -eq $intermediate) { throw 'the intermediate did not start' }
+    Write-Check 'the intermediate process was launched' ($null -ne $intermediate)
 
-    # Bounded wait for the grandchild pid to be reported.
-    $deadline = (Get-Date).AddSeconds(20)
-    while ((Get-Date) -lt $deadline) {
-        if ((Test-Path -LiteralPath $grandchildPidFile -PathType Leaf) -and
-            (Test-Path -LiteralPath $intermediatePidFile -PathType Leaf)) {
-            $rawGc = (Get-Content -LiteralPath $grandchildPidFile -Raw).Trim()
-            $rawIm = (Get-Content -LiteralPath $intermediatePidFile -Raw).Trim()
-            if ($rawGc -match '^\d+$' -and $rawIm -match '^\d+$') {
-                $grandchildPid = [int]$rawGc
-                $intermediatePid = [int]$rawIm
-                break
-            }
-        }
-        Start-Sleep -Milliseconds 100
+    if ($null -eq $intermediate) {
+        Write-Check 'the live topology could not be formed' $false 'no intermediate process'
     }
+    else {
+        $launchedPid = [int]$intermediate.Id
 
-    Write-Check 'the intermediate reported both pids' `
-        ($grandchildPid -gt 0 -and $intermediatePid -gt 0) `
-        ('grandchild=' + $grandchildPid + ' intermediate=' + $intermediatePid)
+        # --- 1/2: wait for both pids to be published ------------------------
+        $deadline = (Get-Date).AddSeconds(20)
+        $filesReadable = $false
+        while ((Get-Date) -lt $deadline) {
+            if ((Test-Path -LiteralPath $grandchildPidFile -PathType Leaf) -and
+                (Test-Path -LiteralPath $intermediatePidFile -PathType Leaf)) {
+                $rawGc = (Get-Content -LiteralPath $grandchildPidFile -Raw).Trim()
+                $rawIm = (Get-Content -LiteralPath $intermediatePidFile -Raw).Trim()
+                if ($rawGc -match '^\d+$' -and $rawIm -match '^\d+$') {
+                    $grandchildPid = [int]$rawGc
+                    $intermediatePid = [int]$rawIm
+                    $filesReadable = $true
+                    break
+                }
+            }
+            Start-Sleep -Milliseconds 100
+        }
 
-    if ($grandchildPid -gt 0) {
-        # Accept the topology only after verifying it from the process table.
-        $topology = Get-ObservationSnapshot
-        if (-not $topology.Available) {
-            Write-Check 'the process table is observable for the topology check' $false ([string]$topology.Detail)
+        Write-Check 'the intermediate published both pids' $filesReadable `
+            ('grandchild=' + $grandchildPid + ' intermediate=' + $intermediatePid)
+
+        if (-not $filesReadable) {
+            Write-Check 'the live topology could not be formed' $false `
+                'the pid files were never published; nothing was killed and the evidence is retained'
         }
         else {
-            $gcRow = $null
-            foreach ($row in $topology.Rows) {
-                if ([int]$row.ProcessId -eq $grandchildPid) { $gcRow = $row; break }
-            }
-            $parentMatches = ($null -ne $gcRow -and [int]$gcRow.ParentProcessId -eq $intermediatePid)
-            Write-Check 'the grandchild reports the intermediate as its parent' $parentMatches `
-                ('grandchild.parent=' + $(if ($null -ne $gcRow) { $gcRow.ParentProcessId } else { 'absent' }) +
-                 ' intermediate=' + $intermediatePid)
+            Write-Check 'the reported intermediate pid is the launched process object' `
+                ($intermediatePid -eq $launchedPid) `
+                ('reported=' + $intermediatePid + ' launched=' + $launchedPid)
 
-            # Preserve both original observed identities BEFORE either can exit.
-            # These are the records any later claim is compared against.
-            $gcIdentity = Get-ProcessIdentity -ProcessId $grandchildPid
-            $imIdentity = Get-ProcessIdentity -ProcessId $intermediatePid
-            Write-Check 'the grandchild identity was captured while it was live' ($null -ne $gcIdentity)
-            Write-Check 'the intermediate identity was captured while it was live' ($null -ne $imIdentity)
-
-            if ($null -ne $gcIdentity -and $null -ne $imIdentity) {
-                $gcIdentity | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $evidenceDir 'grandchild.identity.json')
-                $imIdentity | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $evidenceDir 'intermediate.identity.json')
-            }
-
-            # Record the lineage while BOTH are present, exactly as the wrapper
-            # does during execution.
-            $liveLineage = Get-ObservedLineage -Snapshot $topology -HelperProcessId $helperPid
-            Write-Check 'lineage records the intermediate while it is running' `
-                ($liveLineage.ContainsKey($intermediatePid)) ('recorded=' + ($liveLineage.Keys -join ','))
-            Write-Check 'lineage records the grandchild while it is running' `
-                ($liveLineage.ContainsKey($grandchildPid)) ('recorded=' + ($liveLineage.Keys -join ','))
-
-            # The intermediate is allowed to end on its own. It was written to
-            # return immediately, so this is a short bounded wait, not a kill.
-            $imExited = $intermediate.WaitForExit(15000)
-            Write-Check 'the intermediate exited on its own, without being signalled' `
-                ([bool]$imExited) 'it did not exit within the bounded window; it was NOT killed'
-
-            if (-not $imExited) {
-                # Do not kill it, and do not pretend the case was exercised.
-                Write-Check 'the surviving-grandchild case could not be evaluated' $false `
-                    'the intermediate outlived its bound, so the topology was never formed'
+            # --- 3: verify both instances while the intermediate is held -----
+            $heldSnapshot = Get-ObservationSnapshot
+            $heldUsable = $false
+            if (-not $heldSnapshot.Available) {
+                Write-Check 'the process table is observable while the topology is held' $false `
+                    ([string]$heldSnapshot.Detail)
             }
             else {
-                # The grandchild must still be alive, or there is nothing to test.
-                $gcAfter = Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue
-                Write-Check 'the grandchild survived its intermediate' ($null -ne $gcAfter) `
-                    'the grandchild exited with its parent, so the case did not occur'
+                $gcRow = $null
+                $imRow = $null
+                foreach ($row in $heldSnapshot.Rows) {
+                    if ([int]$row.ProcessId -eq $grandchildPid) { $gcRow = $row }
+                    if ([int]$row.ProcessId -eq $intermediatePid) { $imRow = $row }
+                }
+                Write-Check 'the intermediate is alive while the topology is held' ($null -ne $imRow)
+                Write-Check 'the grandchild is alive while the topology is held' ($null -ne $gcRow)
+                Write-Check 'the grandchild reports the intermediate as its parent' `
+                    ($null -ne $gcRow -and $null -ne $imRow -and
+                     [int]$gcRow.ParentProcessId -eq [int]$imRow.ProcessId) `
+                    ('grandchild.parent=' + $(if ($null -ne $gcRow) { $gcRow.ParentProcessId } else { 'absent' }))
 
-                if ($null -ne $gcAfter) {
+                # ORIGINAL identities, captured while both are provably alive.
+                $gcIdentity = Get-ProcessIdentity -ProcessId $grandchildPid
+                $imIdentity = Get-ProcessIdentity -ProcessId $intermediatePid
+                $heldUsable = ($null -ne $gcIdentity -and $null -ne $imIdentity)
+                Write-Check 'both original identities were captured while alive' $heldUsable
+
+                if ($heldUsable) {
+                    $gcIdentity | ConvertTo-Json -Depth 4 |
+                        Set-Content -LiteralPath (Join-Path $evidenceDir 'grandchild.identity.json')
+                    $imIdentity | ConvertTo-Json -Depth 4 |
+                        Set-Content -LiteralPath (Join-Path $evidenceDir 'intermediate.identity.json')
+
+                    $liveLineage = Get-ObservedLineage -Snapshot $heldSnapshot -HelperProcessId $helperPid
+                    Write-Check 'lineage records both processes while held' `
+                        ($liveLineage.ContainsKey($intermediatePid) -and
+                         $liveLineage.ContainsKey($grandchildPid)) `
+                        ('recorded=' + ($liveLineage.Keys -join ','))
+                }
+                else {
+                    Write-Check 'the held topology was captured before release' $false `
+                        'identity capture failed; release is still published so the intermediate exits on its own'
+                }
+            }
+
+            # --- 4: release. Published on EVERY path below, including failure,
+            #        so the intermediate always gets its chance to exit naturally.
+            Set-Content -LiteralPath $releaseFile -Value 'release'
+            $releasePublished = $true
+            Write-Check 'the release marker was published' $releasePublished
+
+            # --- 5: the intermediate exits naturally -------------------------
+            $imExited = $intermediate.WaitForExit(30000)
+            Write-Check 'the intermediate exited on its own after release' ([bool]$imExited) `
+                'it did not exit within its bound; it was NOT killed'
+
+            if ($imExited -and $heldUsable) {
+                # --- 6: the ORIGINAL grandchild instance must survive --------
+                # A matching pid is not proof -- the pid could have been
+                # recycled. The captured record decides.
+                $gcStillOriginal = $false
+                try {
+                    $gcStillOriginal = Test-ProcessIdentity -Identity $gcIdentity -ProcessId $grandchildPid
+                }
+                catch {
+                    $gcStillOriginal = $false
+                }
+                Write-Check 'the original grandchild instance survived its launcher' $gcStillOriginal `
+                    'the captured identity did not match, so no claim is made'
+
+                if ($gcStillOriginal) {
                     $after = Get-ObservationSnapshot
                     $survived = Get-DescendantObservation -Snapshot $after `
-                        -HelperProcessId $helperPid -BaselineIdentities @{} `
+                        -HelperProcessId $helperPid -BaselineIdentities $preLaunchBaseline `
                         -RuntimePath $runtimePath -ObservedLineage $liveLineage
                     $survivedReason = @($survived.Candidates |
                         Where-Object { [int]$_.processId -eq $grandchildPid } |
                         ForEach-Object { [string]$_.reason })
-                    Write-Check 'the surviving grandchild is attributed by ITS OWN retained record' `
+                    Write-Check 'the surviving grandchild is attributed specifically by retained-self' `
                         ($survivedReason -contains 'retained-self') `
                         ('state=' + $survived.State + ' reasons=' + ($survivedReason -join ','))
                     $topologyOk = $true
-
-                    # Let the grandchild exit naturally within a bounded window.
-                    $gcDeadline = (Get-Date).AddSeconds(30)
-                    while ((Get-Date) -lt $gcDeadline) {
-                        if ($null -eq (Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue)) { break }
-                        Start-Sleep -Milliseconds 200
-                    }
                 }
 
-                # Whether or not it survived, it must be gone now, naturally.
-                $gcGone = ($null -eq (Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue))
-                Write-Check 'the grandchild exited on its own within its bounded window' $gcGone `
+                # --- 7: the grandchild exits naturally in its own bound ------
+                $gcDeadline = (Get-Date).AddSeconds(60)
+                while ((Get-Date) -lt $gcDeadline) {
+                    $stillThere = $true
+                    try { $stillThere = Test-ProcessIdentity -Identity $gcIdentity -ProcessId $grandchildPid }
+                    catch { $stillThere = $false }
+                    if (-not $stillThere) { break }
+                    Start-Sleep -Milliseconds 200
+                }
+                $gcGone = $true
+                try {
+                    $gcGone = -not (Test-ProcessIdentity -Identity $gcIdentity -ProcessId $grandchildPid)
+                }
+                catch {
+                    $gcGone = $true
+                }
+                Write-Check 'the grandchild exited on its own within its bound' $gcGone `
                     'it did not exit; it was NOT killed and the evidence is retained'
 
-                # ------------------------------------------------------------------
-                # Confirmed absence, over a real pre-launch-style baseline
-                # ------------------------------------------------------------------
-                if ($gcGone) {
+                # --- confirmed absence, from the SAME pre-launch baseline ----
+                if ($gcGone -and $topologyOk) {
                     Write-Host ''
                     Write-Host 'Confirmed absence' -ForegroundColor Yellow
 
-                    # Take a REAL baseline of the live table now that the fixtures
-                    # are gone. Absence is then asserted against a table where every
-                    # unrelated process is recorded, so the result cannot be driven
-                    # by pre-existing processes being mistaken for new ones.
-                    $baselineNow = @{}
-                    $quiet = $null
-                    $quietDeadline = (Get-Date).AddSeconds(10)
-                    while ((Get-Date) -lt $quietDeadline) {
-                        $quiet = Get-ObservationSnapshot
-                        if (-not $quiet.Available) { Start-Sleep -Milliseconds 250; continue }
-                        $baselineNow = @{}
-                        foreach ($row in $quiet.Rows) {
-                            $createdTicks = $null
-                            if ($null -ne $row.CreationDate) {
-                                try { $createdTicks = ([datetime]$row.CreationDate).ToUniversalTime().Ticks } catch { $createdTicks = $null }
-                            }
-                            $baselineNow[[int]$row.ProcessId] = [pscustomobject]@{
-                                processId      = [int]$row.ProcessId
-                                creationTicks  = $createdTicks
-                                executablePath = [string]$row.ExecutablePath
-                            }
-                        }
-                        $nowResult = Get-DescendantObservation -Snapshot $quiet `
-                            -HelperProcessId $helperPid -BaselineIdentities $baselineNow `
+                    # Initialized BEFORE the loop. An enumeration that never
+                    # succeeds must produce an explicit failed check, not an
+                    # undefined-variable exception.
+                    $nowResult = [pscustomobject]@{
+                        State  = 'Unavailable'
+                        Detail = 'no observation completed within the window'
+                    }
+                    $nowDeadline = (Get-Date).AddSeconds(10)
+                    while ((Get-Date) -lt $nowDeadline) {
+                        $nowSnapshot = Get-ObservationSnapshot
+                        if (-not $nowSnapshot.Available) { Start-Sleep -Milliseconds 250; continue }
+                        $nowResult = Get-DescendantObservation -Snapshot $nowSnapshot `
+                            -HelperProcessId $helperPid -BaselineIdentities $preLaunchBaseline `
                             -RuntimePath $runtimePath -ObservedLineage $liveLineage
                         if ([string]$nowResult.State -eq 'ConfirmedAbsent') { break }
                         Start-Sleep -Milliseconds 250
                     }
-                    if (-not $topologyOk) {
-                        # Without the surviving-descendant case the retained
-                        # lineage was never exercised, so a clean absence here
-                        # would be a weaker claim than it looks.
-                        Write-Check 'the surviving-descendant case was exercised before absence' $false `
-                            'absence is reported, but the retained-lineage path was not exercised'
-                    }
-                    Write-Check 'confirmed absence is reported once the owned descendants have exited' `
+
+                    # Scoped claim: the OWNED processes are gone from the
+                    # pre-launch baseline view. Whether every unrelated process on
+                    # the host is observable is a separate question, and is not
+                    # asserted here -- this is not a containment claim.
+                    Write-Check 'the owned topology is absent from the pre-launch baseline view' `
                         ([string]$nowResult.State -eq 'ConfirmedAbsent') `
                         ('state=' + $nowResult.State + ' detail=' + $nowResult.Detail)
+                    if ([string]$nowResult.State -eq 'Unavailable') {
+                        Write-Check 'the absence window was measurable' $false `
+                            'every enumeration in the window was unavailable'
+                    }
                 }
             }
         }
@@ -533,26 +643,56 @@ finally {
     # and a process that does not exit is REPORTED, not terminated.
     $unresolved = @()
 
+    # If the handshake never got as far as releasing, publish it now. The
+    # intermediate also has its own deadline, so this is not required for it to
+    # end -- it only makes the ending deterministic instead of waiting one out.
+    if (-not $releasePublished -and (Test-Path -LiteralPath $evidenceDir -PathType Container)) {
+        try { Set-Content -LiteralPath $releaseFile -Value 'release-final' } catch { }
+    }
+
     # A bounded window in which each owned process is allowed to finish on its
     # own. Nothing is signalled; this only decides when to stop waiting and report.
+    # The result is CAPTURED, not discarded.
+    $imWaitExited = $true
     if ($null -ne $intermediate -and -not $intermediate.HasExited) {
-        [void]$intermediate.WaitForExit(15000)
+        $imWaitExited = [bool]$intermediate.WaitForExit(20000)
     }
     if ($grandchildPid -gt 0) {
-        $gcWait = (Get-Date).AddSeconds(45)
+        $gcWait = (Get-Date).AddSeconds(60)
         while ((Get-Date) -lt $gcWait) {
-            if ($null -eq (Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue)) { break }
+            # The captured identity decides, not the pid: a recycled pid is not
+            # the process this test started.
+            $stillOurs = $false
+            if ($null -ne $gcIdentity) {
+                try { $stillOurs = Test-ProcessIdentity -Identity $gcIdentity -ProcessId $grandchildPid }
+                catch { $stillOurs = $false }
+            }
+            else {
+                $stillOurs = ($null -ne (Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue))
+            }
+            if (-not $stillOurs) { break }
             Start-Sleep -Milliseconds 200
         }
     }
 
     if ($grandchildPid -gt 0) {
-        if ($null -ne (Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue)) {
-            $unresolved += ('grandchild ' + $grandchildPid)
+        $gcRemains = $false
+        if ($null -ne $gcIdentity) {
+            try { $gcRemains = Test-ProcessIdentity -Identity $gcIdentity -ProcessId $grandchildPid }
+            catch { $gcRemains = $false }
         }
+        else {
+            $gcRemains = ($null -ne (Get-Process -Id $grandchildPid -ErrorAction SilentlyContinue))
+        }
+        if ($gcRemains) { $unresolved += ('grandchild ' + $grandchildPid) }
     }
     if ($null -ne $intermediate -and -not $intermediate.HasExited) {
         $unresolved += ('intermediate ' + $intermediate.Id)
+    }
+    elseif ($null -ne $intermediate -and -not $imWaitExited) {
+        # It was still running when the window opened and gone by the time it
+        # closed. That is an exit we did not observe, which is not the same claim.
+        Write-Host ('  (the intermediate exited after its wait window closed)') -ForegroundColor DarkGray
     }
     if ($unresolved.Count -gt 0) {
         Write-Check ('no owned process remains running (' + ($unresolved -join ', ') + ')') $false `

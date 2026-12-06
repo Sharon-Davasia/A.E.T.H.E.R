@@ -1246,12 +1246,58 @@ reused pid (not absence); unavailable enumeration; and a runtime/module match th
 must yield presence *without* a lineage reason.
 
 **A live integration case.** A real two-generation chain, used only to confirm the
-predicate behaves on a real table. The intermediate starts the grandchild, writes
-both pids to a uniquely created temporary evidence directory, and returns
-immediately — so it ends on its own while the grandchild is still running. The
-grandchild sleeps briefly and exits by itself. The relationship is verified from
-the process table before it is accepted, and both original identities are captured
-while both are alive.
+predicate behaves on a real table. It is held open by a **handshake**, not by a
+sleep. An earlier revision told the intermediate to start its grandchild, publish
+the pids and exit at once, and then required the intermediate to be *alive* while
+the test enumerated the table, captured identities and recorded lineage. Those
+requirements contradict each other: whether the intermediate was still running was
+a race, and "it survived its launcher" was intermittently evaluating a topology
+that had already dissolved. Longer sleeps do not fix a race.
+
+Both sides now wait on a marker file in the unique evidence directory, with a
+finite deadline on each:
+
+1. the intermediate starts the grandchild and publishes both pids;
+2. it waits for a *release* marker, up to its own deadline;
+3. the test verifies both instances, captures their original identities and
+   records the lineage — while the intermediate is provably alive;
+4. the test publishes the release marker;
+5. the intermediate exits on its own;
+6. the test confirms the original grandchild *instance* still matches its captured
+   identity and is attributed specifically through `retained-self`;
+7. the grandchild exits on its own within its own bound.
+
+A matching pid is not proof of the surviving grandchild: the pid could have been
+recycled, so `Test-ProcessIdentity` against the captured record decides. The
+intermediate's reported pid is also checked against the process object returned at
+launch. Every wait is finite, so a failure at any step ends in a reported check
+rather than a hang, and the release marker is published even when capture fails so
+the intermediate always gets its chance to exit naturally.
+
+**The baseline is taken once, before anything starts.** The earlier version rebuilt
+a baseline from the post-execution snapshot it was evaluating, which is
+rebaselining: it can only show that nothing changed since the last look. One
+genuine pre-launch baseline is taken before the intermediate is launched and reused
+for every later observation in the live case. The absence check is explicitly
+scoped — the owned topology is gone *from the pre-launch baseline view*, which is
+not a statement about whether every unrelated process on the host is observable,
+and is not a containment claim.
+
+**Identity is evaluated before optional classification.** The predicate used to
+skip rows with an unreadable `CommandLine` before checking retained identity, so a
+process matching a recorded pid and creation time was discarded on the strength of
+metadata that has nothing to do with its identity. Retained and live identity are
+now decided first; the runtime/module fallback, which genuinely needs the command
+line, is gated after them, and a row that reaches it without one is reported
+`Incomplete` rather than dropped.
+
+**Successful sampling is not descendant coverage.** A helper that never produced a
+launcher yields success on every sample while capturing no lineage at all. When no
+lineage was captured the wrapper says so — `LIMITATION: no backend lineage was
+captured during execution` — and records it in evidence. A clean verdict then means
+"nothing was attributable to this helper from a snapshot", which is a narrower
+claim than "no descendant existed", and the difference is stated rather than
+silently upgraded.
 
 **No process is killed, anywhere.** There is no `Kill`, no `Stop-Process` and no
 `CloseMainWindow` in the file. A regression that force-terminates its own fixtures

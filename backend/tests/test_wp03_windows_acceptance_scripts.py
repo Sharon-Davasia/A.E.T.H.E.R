@@ -4318,7 +4318,7 @@ def test_the_fixtures_cover_the_cases_that_have_different_answers() -> None:
         "a fully-baselined unrelated table reports confirmed absence",
         "a reused baseline pid prevents confirmed absence",
         "an unavailable enumeration is refused, not read as absence",
-        "confirmed absence is reported once the owned descendants have exited",
+        "the owned topology is absent from the pre-launch baseline view",
     ):
         assert case in text, f"missing fixture: {case}"
 
@@ -4366,14 +4366,23 @@ def test_the_live_topology_is_verified_and_naturally_exiting() -> None:
     code = read_code(OBSERVATION_TEST)
 
     # The intermediate starts the grandchild and returns without waiting for it.
-    assert "# Return immediately: the grandchild is NOT waited for" in text
-    assert "exit 0" in text
-    # The relationship is verified from the process table before it is accepted.
+    # The topology is held open by a handshake, not by a sleep.
+    assert "release.marker" in text
+    assert "the release marker was published" in text
+    assert "the intermediate exited on its own after release" in text
+    # The intermediate waits for the release marker, with its own deadline.
+    assert "if (Test-Path -LiteralPath $releaseLiteral) { break }" in text
+    # Its pid must match the process object returned at launch.
+    assert "the reported intermediate pid is the launched process object" in text
+    assert "[int]$intermediate.Id" in code
+    # The relationship is verified from the process table while it is held.
     assert "the grandchild reports the intermediate as its parent" in text
-    assert "[int]$gcRow.ParentProcessId -eq $intermediatePid" in text
-    # Both original identities are preserved before either can exit.
+    assert "[int]$gcRow.ParentProcessId -eq [int]$imRow.ProcessId" in text
+    # Both original identities are preserved before release.
     assert "$gcIdentity = Get-ProcessIdentity -ProcessId $grandchildPid" in code
     assert "$imIdentity = Get-ProcessIdentity -ProcessId $intermediatePid" in code
+    # Post-release survival is decided by the captured record, not by the pid.
+    assert "Test-ProcessIdentity -Identity $gcIdentity -ProcessId $grandchildPid" in code
     # A path with spaces survives: every interpolated path is single-quoted.
     assert "function Format-Quoted" in text
     assert "$gcPidLiteral = Format-Quoted $grandchildPidFile" in text
@@ -4394,12 +4403,12 @@ def test_native_cleanup_requires_natural_exit_and_never_kills() -> None:
 
     # Wait results are captured, never discarded.
     assert "[void]$process.WaitForExit" not in code
-    assert "$imExited = $intermediate.WaitForExit(15000)" in code
+    assert "$imExited = $intermediate.WaitForExit(30000)" in code
     assert "it was NOT killed" in text
 
     # An exit that was not observed fails the regression.
-    assert "the intermediate exited on its own, without being signalled" in text
-    assert "the grandchild exited on its own within its bounded window" in text
+    assert "the intermediate exited on its own after release" in text
+    assert "the grandchild exited on its own within its bound" in text
     assert "no owned process remains running" in text
 
     # A surviving process is reported, and evidence is not destroyed.
@@ -4647,3 +4656,126 @@ def test_the_wrapper_makes_no_containment_claim() -> None:
                 assert "not" in line.lower() or "no " in line.lower(), (
                     f"a containment claim appears unqualified: {line.strip()}"
                 )
+
+
+# ---------------------------------------------------------------------------
+# Identity before optional classification
+# ---------------------------------------------------------------------------
+
+def test_retained_identity_is_evaluated_before_the_command_line_gate() -> None:
+    """An observed descendant stays attributable without a readable command line.
+
+    The predicate skipped rows whose CommandLine was unreadable *before* checking
+    retained identity, so a process matching a recorded pid and creation time was
+    discarded on the strength of metadata that has nothing to do with its identity.
+    """
+
+    body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
+
+    retained_at = body.index("Lineage, retained")
+    # The SKIP gate -- the branch that abandons a row -- must come after the
+    # retained check. `-not IsNullOrWhiteSpace(...)` is a positive guard for the
+    # optional match and is not the same thing, so match the skip form only.
+    gates = [i for i, line in enumerate(body.splitlines())
+             if "if ([string]::IsNullOrWhiteSpace($commandLine))" in line]
+    assert gates, "the fallback still needs a command-line guard"
+    retained_line = body[:retained_at].count("\n")
+    for g in gates:
+        assert g > retained_line, (
+            "a command-line skip gate precedes the retained-identity check"
+        )
+    # And the guard says what it is for.
+    assert "cannot be classified" in body
+
+
+def test_the_observation_limitation_is_stated_when_no_lineage_was_captured() -> None:
+    """Successful sampling is not comprehensive descendant coverage."""
+
+    text = read(WRAPPER)
+    assert "$lineageCaptured = ($observedLineage.Count -gt 0)" in text
+    # Reported explicitly rather than inferred from a clean verdict.
+    assert "LIMITATION: no backend lineage was captured during execution" in text
+    assert "lineageCaptured          = $lineageCaptured" in text
+    assert text.count("observationLimitation") == 2
+    # It is a stated limitation, not a silent upgrade.
+    assert "not that no descendant existed" in text
+
+
+def test_the_limitation_fixture_covers_an_unreadable_command_line() -> None:
+    text = read(OBSERVATION_TEST)
+    assert "a retained descendant with an unreadable command line is still attributable" in text
+    assert "CommandLine     = $null" in text
+    assert "an unrecorded process with an unreadable command line is incomplete" in text
+
+
+# ---------------------------------------------------------------------------
+# The live handshake
+# ---------------------------------------------------------------------------
+
+def test_the_live_topology_is_synchronized_not_slept() -> None:
+    """Increasing a sleep is not a synchronization fix."""
+
+    text = read(OBSERVATION_TEST)
+    # A release marker, with a deadline on the intermediate's side.
+    assert "$releaseFile = Join-Path $evidenceDir 'release.marker'" in text
+    assert "if (Test-Path -LiteralPath $releaseLiteral) { break }" in text
+    assert "$deadline = (Get-Date).AddSeconds(30)" in text
+    # The release is published on every path, including failure, so the
+    # intermediate always gets its chance to exit naturally.
+    assert "Set-Content -LiteralPath $releaseFile -Value 'release'" in text
+    assert "release is still published so the intermediate exits on its own" in text
+    # And the handshake order is the documented one.
+    # The ORDER is the point, so it is asserted on the executable sequence, not on
+    # prose -- the header comment lists the same steps and would satisfy a text
+    # search regardless of what the code does.
+    code = read_code(OBSERVATION_TEST)
+    order = ["Set-Content -LiteralPath $releaseFile",
+             "$imExited = $intermediate.WaitForExit",
+             "Test-ProcessIdentity -Identity $gcIdentity -ProcessId $grandchildPid",
+             "retained-self"]
+    positions = []
+    cursor = 0
+    for step in order:
+        at = code.index(step, cursor)
+        positions.append(at)
+        cursor = at
+    assert positions == sorted(positions), "the handshake steps must run in order"
+    # Release happens before the intermediate is waited for, and identity is
+    # captured before release -- the two halves of the handshake.
+    capture_at = code.index("$gcIdentity = Get-ProcessIdentity -ProcessId $grandchildPid")
+    release_at = code.index("Set-Content -LiteralPath $releaseFile")
+    assert capture_at < release_at, "identities must be captured before release"
+
+
+def test_the_live_baseline_is_pre_launch_not_rebuilt() -> None:
+    """Rebaselining from the snapshot under evaluation proves nothing."""
+
+    text = read(OBSERVATION_TEST)
+    assert "$preLaunchBaseline = @{}" in text
+    # Taken before the intermediate is started.
+    baseline_at = text.index("$preLaunchBaseline = @{}")
+    launch_at = text.index("$intermediate = Start-Process")
+    assert baseline_at < launch_at, "the baseline must be taken before launch"
+    # The old rebaselining variable is gone.
+    assert "baselineNow" not in text
+    # And the same baseline is reused for the later observation.
+    assert text.count("$preLaunchBaseline") >= 3
+
+
+def test_every_result_variable_is_initialized_before_its_loop() -> None:
+    """An unavailable enumeration for the whole window must not throw."""
+
+    text = read(OBSERVATION_TEST)
+    init = text.index("$nowResult = [pscustomobject]@{")
+    loop = text.index("$nowDeadline = (Get-Date).AddSeconds(10)")
+    assert init < loop, "nowResult must be initialized before the loop"
+    assert "no observation completed within the window" in text
+    # An unmeasurable window is an explicit failed check.
+    assert "the absence window was measurable" in text
+    assert "every enumeration in the window was unavailable" in text
+
+
+def test_the_live_claim_is_scoped_not_a_containment_claim() -> None:
+    text = read(OBSERVATION_TEST)
+    assert "this is not a containment claim" in text
+    assert "the owned topology is absent from the pre-launch baseline view" in text
