@@ -2,6 +2,8 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 import { ApprovalReviewSurface } from './ApprovalReviewSurface';
+import { VoiceSettingsSurface } from './VoiceSettingsSurface';
+import type { MicStateView, VoiceRuntimeHealthView, VoiceSettings } from '../shared/voice';
 import { LiveWorkflowSurface, stepMessage, type WorkflowView } from './LiveWorkflowSurface';
 import { Phase3Surface } from './Phase3Surface';
 import type { Phase3AppSearch, Phase3Lifecycle, Phase3Outcome, Phase3Prepared, Phase3ProjectContext, Phase3ProjectContextArm, Phase3ProjectContextView, Phase3ProjectRegistration, Phase3Snapshot, Phase3State, Phase3Window } from '../shared/phase3';
@@ -66,6 +68,23 @@ declare global {
       phase3CancelTask: (taskId: string) => Promise<Phase3Outcome>;
       phase3ResumeTask: (taskId: string) => Promise<Phase3Outcome>;
       phase3RegisterProject: () => Promise<Phase3ProjectRegistration>;
+      voiceGetState: () => Promise<{ settings: VoiceSettings; mic: MicStateView }>;
+      voiceGetHealth: () => Promise<{ components: VoiceRuntimeHealthView[] }>;
+      voiceApplySettings: (update: Partial<VoiceSettings>) => Promise<VoiceSettings>;
+      voiceEnableMicrophone: () => Promise<MicStateView>;
+      voiceDisableMicrophone: () => Promise<MicStateView>;
+      voiceRevokeConsent: () => Promise<MicStateView>;
+      voiceConfigurePushToTalk: (accelerator: string) => Promise<{ configured: boolean }>;
+      voiceDisablePushToTalk: () => Promise<unknown>;
+      voiceNotify: (request: Record<string, unknown>) => Promise<unknown>;
+      voiceGetNotificationState: () => Promise<{ dnd: boolean; quiet: boolean; queued: number }>;
+      voiceGetTaskPulse: () => Promise<unknown>;
+      voiceSummonShow: () => Promise<unknown>;
+      voiceSummonHide: () => Promise<unknown>;
+      voiceSummonSubmit: (text: string) => Promise<unknown>;
+      voiceCancel: () => Promise<unknown>;
+      voiceAmbientOptions: () => Promise<unknown>;
+      voiceOnEvent: (listener: (payload: unknown) => void) => () => void;
       getWorkflowState: () => Promise<{
         project: RegisteredProject | null;
         file: { resourceId: string } | null;
@@ -106,6 +125,58 @@ function App(): React.JSX.Element {
   const [phase3ProjectContext, setPhase3ProjectContext] = React.useState<Phase3ProjectContextView | null>(null);
   const [phase3ContextArmed, setPhase3ContextArmed] = React.useState(false);
   const [phase3ContextInFlight, setPhase3ContextInFlight] = React.useState(false);
+  const [voiceSettings, setVoiceSettings] = React.useState<VoiceSettings | null>(null);
+  const [voiceMic, setVoiceMic] = React.useState<MicStateView | null>(null);
+  const [voiceHealth, setVoiceHealth] = React.useState<VoiceRuntimeHealthView[]>([]);
+  const [voiceBusy, setVoiceBusy] = React.useState(false);
+
+  React.useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const [state, health] = await Promise.all([
+          window.aetherDesktop.voiceGetState() as Promise<{ settings: VoiceSettings; mic: MicStateView }>,
+          window.aetherDesktop.voiceGetHealth() as Promise<{ components: VoiceRuntimeHealthView[] }>,
+        ]);
+        if (!active) return;
+        setVoiceSettings(state.settings);
+        setVoiceMic(state.mic);
+        setVoiceHealth(health.components ?? []);
+      } catch {
+        // Voice state unavailable (e.g. metadata-only launch); typed UI stands.
+      }
+    })();
+    return () => { active = false; };
+  }, []);
+
+  async function voiceApply(update: Partial<VoiceSettings>): Promise<void> {
+    setVoiceBusy(true);
+    try {
+      const settings = await window.aetherDesktop.voiceApplySettings(update);
+      setVoiceSettings(settings);
+      const state = await window.aetherDesktop.voiceGetState() as { settings: VoiceSettings; mic: MicStateView };
+      setVoiceMic(state.mic);
+    } catch {
+      // Settings refused or unavailable; typed interface remains usable.
+    } finally {
+      setVoiceBusy(false);
+    }
+  }
+  async function voiceMicAction(action: 'enable' | 'disable' | 'revoke'): Promise<void> {
+    setVoiceBusy(true);
+    try {
+      const mic = action === 'enable'
+        ? await window.aetherDesktop.voiceEnableMicrophone()
+        : action === 'disable'
+          ? await window.aetherDesktop.voiceDisableMicrophone()
+          : await window.aetherDesktop.voiceRevokeConsent();
+      setVoiceMic(mic);
+    } catch {
+      setVoiceMic((current) => current ?? null);
+    } finally {
+      setVoiceBusy(false);
+    }
+  }
   const phase3ContextViewRef = React.useRef<Phase3ProjectContextView | null>(null);
   // Privacy generation the pending arm/completion attempt is bound
   // to (captured when the attempt begins), and the monitor binding.
@@ -671,6 +742,17 @@ function App(): React.JSX.Element {
         const taskId = phase3TaskId();
         if (taskId) void phase3Run(() => window.aetherDesktop.phase3GetReceipt(taskId), setPhase3Receipt);
       }}
+    />
+    <VoiceSettingsSurface
+      key={voiceSettings ? 'voice-settings-loaded' : 'voice-settings-loading'}
+      settings={voiceSettings}
+      mic={voiceMic}
+      health={voiceHealth}
+      busy={voiceBusy}
+      onApply={(update) => void voiceApply(update)}
+      onEnableMicrophone={() => void voiceMicAction('enable')}
+      onDisableMicrophone={() => void voiceMicAction('disable')}
+      onRevokeConsent={() => void voiceMicAction('revoke')}
     />
     <p className="notice">Review outcomes above are non-authorizing audit evidence. A live action additionally requires the trusted approval window (complete exact preview with explicit review acknowledgement) and production grant issuance. Issuance is enabled only for the controlled acceptance fixture — validated fixture storage and its designated project directory. In ordinary application launches, issuance and execution remain disabled: an approved gesture is refused and nothing executes.</p>
   </main>;

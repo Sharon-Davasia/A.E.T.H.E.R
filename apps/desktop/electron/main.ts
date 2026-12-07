@@ -16,6 +16,10 @@ import { parseReviewOutcomeRequest } from '../shared/review';
 import { clearIfMatching, schedulePairingClipboardClear } from './pairing-clipboard';
 import { isCodingContextSession } from './coding-context';
 import { metadataAcknowledgement, metadataRegistration, Native04Campaign, observeBackendShutdown } from './native04';
+import { createVoiceDesktop, type VoiceDesktop } from './voice-desktop';
+import { ambientMayUse, type AmbientShell } from './ambient-window';
+import type { ShortcutRegistrar } from './push-to-talk';
+import { globalShortcut } from 'electron';
 
 const APP_ROOT = app.getAppPath();
 const RENDERER_FILE = resolve(join(APP_ROOT, 'dist', 'index.html'));
@@ -34,6 +38,14 @@ let pairingCancellation = 0;
 let issuedNative04Pairing = false;
 const pairingClipboardTimers = new Map<string, NodeJS.Timeout>();
 const activeCodingProposals = new Map<number, AbortController>();
+let voiceDesktop: VoiceDesktop | undefined;
+let ambientBrowserWindow: BrowserWindow | undefined;
+
+const voiceShortcutRegistrar: ShortcutRegistrar = {
+  register: (accelerator, callback) => globalShortcut.register(accelerator, callback),
+  unregister: (accelerator) => globalShortcut.unregister(accelerator),
+  isRegistered: (accelerator) => globalShortcut.isRegistered(accelerator),
+};
 
 async function revokePairingCode(code: string): Promise<boolean> {
   const timer = pairingClipboardTimers.get(code);
@@ -56,6 +68,7 @@ let navigationEpoch = 0;
 
 const APPROVAL_FILE = resolve(join(APP_ROOT, 'dist', 'approval.html'));
 const APPROVAL_PRELOAD_FILE = resolve(join(APP_ROOT, 'dist-electron', 'electron', 'approval-preload.js'));
+const AMBIENT_PRELOAD_FILE = resolve(join(APP_ROOT, 'dist-electron', 'electron', 'ambient-preload.js'));
 
 /**
  * Trusted confirmation for one live approval: the dedicated,
@@ -939,6 +952,69 @@ function registerIpc(): void {
     validateInvokeFor(event, 'desktop:workflow-state');
     return workflow.state();
   });
+
+  // Phase 5: voice + ambient surface.  Sender identity is validated per
+  // window role: ambient channels require the ambient window's exact
+  // WebContents/frame/URL identity, everything else the trusted dashboard
+  // window (focus-bound for effectful commands, per security.ts).  The
+  // ambient surface holds NO approval authority.
+  voiceDesktop = createVoiceDesktop({
+    validateInvoke: (event, channel) => {
+      if (ambientMayUse(channel)) {
+        const ambientWindow = ambientBrowserWindow;
+        if (!ambientWindow
+          || !isTrustedSender(ambientWindow, event.sender, event.senderFrame ?? undefined, RENDERER_FILE)) {
+          throw new Error('Untrusted ambient IPC sender');
+        }
+        return;
+      }
+      validateInvokeFor(event, channel);
+    },
+    metadataOnly,
+    broadcast: (payload) => {
+      for (const target of [ambientBrowserWindow, mainWindow]) {
+        if (target && !target.isDestroyed()) target.webContents.send('desktop:voice-events', payload);
+      }
+    },
+    registrar: voiceShortcutRegistrar,
+    createAmbientShell: (options) => {
+      const window = new BrowserWindow({
+        width: 480,
+        height: 560,
+        show: options.show,
+        frame: options.frame,
+        skipTaskbar: options.skipTaskbar,
+        alwaysOnTop: options.alwaysOnTop,
+        focusable: options.focusable,
+        webPreferences: {
+          preload: AMBIENT_PRELOAD_FILE,
+          sandbox: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+          webSecurity: true,
+          allowRunningInsecureContent: false,
+          webviewTag: false,
+          spellcheck: false,
+        },
+      });
+      ambientBrowserWindow = window;
+      const trustedUrl = pathToFileURL(RENDERER_FILE).href;
+      window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      window.webContents.on('will-navigate', (event, target) => {
+        if (target !== trustedUrl) event.preventDefault();
+      });
+      window.webContents.on('will-attach-webview', (event) => event.preventDefault());
+      window.on('closed', () => { ambientBrowserWindow = undefined; });
+      const shell: AmbientShell = {
+        show: () => window.show(),
+        hide: () => window.hide(),
+        destroy: () => window.destroy(),
+        setIgnoreMouseEvents: (ignore) => window.setIgnoreMouseEvents(ignore),
+        isDestroyed: () => window.isDestroyed(),
+      };
+      return shell;
+    },
+  });
 }
 
 function createWindow(): void {
@@ -987,6 +1063,7 @@ async function shutdown(): Promise<void> {
     await clearIfMatching(clipboard, code);
   }
   pairingClipboardTimers.clear();
+  voiceDesktop?.shutdown();
   if (native04 && observedBackend) {
     const outcome = await observeBackendShutdown(observedBackend, () => backend.stop(), 30_000);
     try {
@@ -1017,8 +1094,23 @@ try {
 } catch { app.exit(1); }
 
 app.whenReady().then(() => {
-  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
-  session.defaultSession.setPermissionCheckHandler(() => false);
+  // Deny-by-default is preserved.  The single exception is microphone
+  // capture ('media'/'audio') inside the specifically trusted capture
+  // context while explicit consent is live (Phase 5, Work Package B1).
+  // A microphone setting never grants unrelated permissions.
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    const mediaType = (details as { mediaType?: string }).mediaType;
+    const decision = voiceDesktop?.mediaPolicy.decide({
+      webContentsId: webContents.id,
+      permission,
+      origin: details.requestingUrl ? new URL(details.requestingUrl).origin : '',
+      mediaType: mediaType === 'audio' || mediaType === 'video' ? mediaType : 'unknown',
+    }) ?? 'deny';
+    callback(decision === 'allow');
+  });
+  session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
+    return (voiceDesktop?.mediaPolicy.check(permission) ?? 'deny') === 'allow';
+  });
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     callback({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': [CSP] } });
   });

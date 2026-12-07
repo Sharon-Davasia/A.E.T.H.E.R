@@ -78,6 +78,34 @@ const desktopApi = Object.freeze({
   phase3GetReceipt: (taskId: string): Promise<unknown> => ipcRenderer.invoke('desktop:phase3-receipt', taskId),
   phase3CancelTask: (taskId: string): Promise<Phase3Outcome> => ipcRenderer.invoke('desktop:phase3-cancel-task', taskId),
   phase3ResumeTask: (taskId: string): Promise<Phase3Outcome> => ipcRenderer.invoke('desktop:phase3-resume-task', taskId),
+  // Phase 5 voice and ambient surface (Work Package F).  The microphone is
+  // off by default; consent is explicit and revocable.  Read-only state
+  // queries are safe pre-focus; commands require the focused dashboard.
+  voiceGetState: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-state'),
+  voiceGetHealth: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-health'),
+  voiceApplySettings: (update: Record<string, unknown>): Promise<unknown> =>
+    ipcRenderer.invoke('desktop:voice-settings', update),
+  voiceEnableMicrophone: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-mic-enable'),
+  voiceDisableMicrophone: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-mic-disable'),
+  voiceRevokeConsent: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-mic-revoke'),
+  voiceConfigurePushToTalk: (accelerator: string): Promise<unknown> =>
+    ipcRenderer.invoke('desktop:voice-ptt-configure', accelerator),
+  voiceDisablePushToTalk: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-ptt-disable'),
+  voiceNotify: (request: Record<string, unknown>): Promise<unknown> =>
+    ipcRenderer.invoke('desktop:voice-notification', request),
+  voiceGetNotificationState: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-notification-state'),
+  voiceGetTaskPulse: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-task-pulse'),
+  voiceSummonShow: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-summon-show'),
+  voiceSummonHide: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-summon-hide'),
+  voiceSummonSubmit: (text: string): Promise<unknown> => ipcRenderer.invoke('desktop:voice-summon-submit', text),
+  voiceCancel: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-cancel'),
+  voiceAmbientOptions: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-ambient-options'),
+  voiceOnEvent: (listener: (payload: unknown) => void): (() => void) => {
+    const channel = 'desktop:voice-events';
+    const wrapped = (_event: Electron.IpcRendererEvent, payload: unknown): void => listener(payload);
+    ipcRenderer.on(channel, wrapped);
+    return () => ipcRenderer.removeListener(channel, wrapped);
+  },
   // No path argument: the directory is chosen and confirmed in the
   // main process; the renderer can only request the trusted flow.
   phase3RegisterProject: (): Promise<Phase3ProjectRegistration> => ipcRenderer.invoke('desktop:phase3-register-project'),
