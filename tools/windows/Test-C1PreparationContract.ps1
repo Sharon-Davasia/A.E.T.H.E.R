@@ -111,10 +111,18 @@ try {
     $settingsPath = Join-Path (Join-Path $userData 'User') 'settings.json'
     Set-Content -LiteralPath $settingsPath -Value '{"update.mode":"none"}' -Encoding UTF8
 
+    $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+    $actualCommit = (& git -C $repoRoot rev-parse HEAD 2>$null).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($actualCommit)) {
+        throw 'Could not resolve executing repository HEAD.'
+    }
+    $syntheticWs = Join-Path (Join-Path $shortCamp 'project') 'synthetic-workspace'
+    New-Item -ItemType Directory -Path $syntheticWs -Force | Out-Null
+
     $prepRecord = [ordered]@{
         schema = 'wp03-vscode-prep/1'
         root = $shortCamp
-        preparedRecord = [ordered]@{ candidateCommit = '652556ac24864efecaab1c5b4c192581d0af4ff1' }
+        preparedRecord = [ordered]@{ candidateCommit = $actualCommit }
         vscode = [ordered]@{
             executable = $fakeCode
             sha256 = (Get-FileHash -LiteralPath $fakeCode -Algorithm SHA256).Hash
@@ -125,7 +133,7 @@ try {
             staged = $fakeVsix
             sha256 = (Get-FileHash -LiteralPath $fakeVsix -Algorithm SHA256).Hash
         }
-        workspace = [ordered]@{ path = (Join-Path $shortCamp 'project') }
+        workspace = [ordered]@{ path = $syntheticWs }
         cliEntryPoint = [ordered]@{
             CodeCmd = $fakeCmd
             CodeCmdSha256 = (Get-FileHash -LiteralPath $fakeCmd -Algorithm SHA256).Hash
@@ -140,16 +148,24 @@ try {
     $prepRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $prepPath -Encoding UTF8
     $prepHash = (Get-FileHash -LiteralPath $prepPath -Algorithm SHA256).Hash
 
-    $out = & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit '652556ac24864efecaab1c5b4c192581d0af4ff1' -PreflightOnly -OrdinaryStateTargets $targets
+    $out = & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit $actualCommit -PreflightOnly -OrdinaryStateTargets $targets
     Assert-True ($out -match 'Preflight passed') 'Start-VSCodeCampaign.ps1 -PreflightOnly accepts valid synthetic record'
 
-    $threw = $false
-    try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 ('0' * 64) -ExpectedCandidateCommit '652556ac24864efecaab1c5b4c192581d0af4ff1' -PreflightOnly -OrdinaryStateTargets $targets } catch { $threw = $true }
-    Assert-True $threw 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects digest mismatch'
+    $errMsg = ''
+    try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 ('0' * 64) -ExpectedCandidateCommit $actualCommit -PreflightOnly -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
+    Assert-True ($errMsg -match 'Preparation record SHA-256 mismatch') 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects digest mismatch'
 
-    $threw = $false
-    try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit '0000000' -PreflightOnly -OrdinaryStateTargets $targets } catch { $threw = $true }
-    Assert-True $threw 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects candidate mismatch'
+    $errMsg = ''
+    try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit '0000000' -PreflightOnly -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
+    Assert-True ($errMsg -match 'does not match ExpectedCandidateCommit') 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects candidate mismatch'
+
+    $errMsg = ''
+    try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit $actualCommit -InstallExtension -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
+    Assert-True ($errMsg -match 'OrdinaryStateTargets is permitted only with -PreflightOnly') 'Start-VSCodeCampaign.ps1 rejects OrdinaryStateTargets in effectful mode'
+
+    $errMsg = ''
+    try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit $actualCommit -PreflightOnly -InstallExtension } catch { $errMsg = $_.Exception.Message }
+    Assert-True ($errMsg -match 'Specify exactly one of') 'Start-VSCodeCampaign.ps1 rejects combined modes'
 
     if ($script:Failures -gt 0) {
         throw "C1 behavioral regression failed with $($script:Failures) failure(s)."
