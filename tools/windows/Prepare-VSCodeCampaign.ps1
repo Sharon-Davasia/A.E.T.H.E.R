@@ -826,30 +826,29 @@ $record = [ordered]@{
     )
 }
 
-$recordPath = Write-PreparationRecord -Record $record
-Write-Step "preparation record: $recordPath"
-
-Write-Banner 'RESULT: PREPARED / NOT AUTHORIZED / NOT RUN'
-Write-Observed 'No process was started. No extension was installed into any profile.'
-Write-Observed 'A launch requires separate authorisation and re-verification of both hashes.'
-exit $exitPrepared
 
 function Resolve-VSCodeCliEntryPoint {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$VSCodeExePath
     )
+    if ((Get-Item -LiteralPath $VSCodeExePath -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Reparse point refused: $VSCodeExePath" }
     $installRoot = Split-Path -Parent $VSCodeExePath
     $codeCmd = Join-Path $installRoot 'bin\code.cmd'
     if (-not (Test-Path -LiteralPath $codeCmd -PathType Leaf)) {
         throw "VS Code CLI wrapper not found: $codeCmd"
     }
-    $cliMatches = Get-ChildItem -Path $installRoot -Filter 'cli.js' -Recurse -ErrorAction Stop |
-        Where-Object { $_.FullName -match 'resources\\app\\out\\cli\.js$' }
-    if (-not $cliMatches -or @($cliMatches).Count -ne 1) {
-        throw "VS Code CLI entry point (resources\app\out\cli.js) could not be uniquely resolved under $installRoot"
+    if ((Get-Item -LiteralPath $codeCmd -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Reparse point refused: $codeCmd" }
+    $cmdText = Get-Content -LiteralPath $codeCmd -Raw -ErrorAction Stop
+    $m = [regex]::Match($cmdText, '"%~dp0\.\.\\([^"]+\\resources\\app\\out\\cli\.js)"')
+    if (-not $m.Success) {
+        throw "Could not parse exact cli.js entry point from reviewed code.cmd: $codeCmd"
     }
-    $cliJs = @($cliMatches)[0].FullName
+    $cliJs = [System.IO.Path]::GetFullPath((Join-Path $installRoot $m.Groups[1].Value))
+    if (-not (Test-Path -LiteralPath $cliJs -PathType Leaf)) {
+        throw "Parsed VS Code CLI entry point does not exist: $cliJs"
+    }
+    if ((Get-Item -LiteralPath $cliJs -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Reparse point refused: $cliJs" }
     return [pscustomobject]@{
         VSCodeExe = $VSCodeExePath
         CodeCmd = $codeCmd
@@ -863,15 +862,15 @@ function Resolve-VSCodeCliEntryPoint {
 function Test-VSCodeIsolationSupport {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)][string]$CodeCmdPath
+        [Parameter(Mandatory)][string]$CliJsPath
     )
-    $helpOutput = & $CodeCmdPath '--help' 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) {
-        throw "VS Code CLI --help failed with exit code $LASTEXITCODE"
-    }
-    foreach ($flag in @('--user-data-dir', '--extensions-dir', '--shared-data-dir')) {
-        if ($helpOutput -notmatch [regex]::Escape($flag)) {
-            throw "Installed VS Code distribution does not advertise required isolation flag: $flag"
+    # VS Code 1.146.0 defines shared-data-dir without a public help description,
+    # so buildHelpMessage omits it from `code.cmd --help`. Verify option support
+    # directly in the reviewed cli.js entry point instead.
+    $cliText = Get-Content -LiteralPath $CliJsPath -Raw -ErrorAction Stop
+    foreach ($opt in @('user-data-dir', 'extensions-dir', 'shared-data-dir')) {
+        if ($cliText -notmatch [regex]::Escape($opt)) {
+            throw "Reviewed VS Code CLI entry point does not support required isolation option: --$opt"
         }
     }
     return $true
@@ -888,42 +887,99 @@ function Get-OrdinaryVSCodeStateFingerprint {
     $result = [ordered]@{}
     foreach ($t in $targets) {
         if (-not (Test-Path -LiteralPath $t.Path)) {
-            $result[$t.Name] = [ordered]@{ status = 'absent' }
+            $result[$t.Name] = [ordered]@{ status = 'absent'; members = @() }
             continue
         }
         try {
-            $files = @(Get-ChildItem -LiteralPath $t.Path -Recurse -File -ErrorAction Stop | Sort-Object FullName)
+            if ((Get-Item -LiteralPath $t.Path -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Reparse point refused: $t.Path" }
+            $rootFull = [System.IO.Path]::GetFullPath($t.Path).TrimEnd('\') + '\'
+            $files = @(Get-ChildItem -LiteralPath $t.Path -Recurse -Force -File -ErrorAction Stop | Sort-Object FullName)
+            $members = @()
+            foreach ($f in $files) {
+                if ((Get-Item -LiteralPath $f.FullName -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Reparse point refused: $f.FullName" }
+                $rel = $f.FullName.Substring($rootFull.Length)
+                $members += [ordered]@{
+                    relativePath = $rel
+                    length = [int64]$f.Length
+                    sha256 = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
+                }
+            }
             $result[$t.Name] = [ordered]@{
                 status = 'present'
-                fileCount = $files.Count
-                lastWriteUtc = if ($files.Count -gt 0) {
-                    ($files | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc.ToString('o')
-                } else { $null }
+                members = $members
             }
         } catch {
-            $result[$t.Name] = [ordered]@{ status = 'unverifiable' }
+            $result[$t.Name] = [ordered]@{ status = 'unverifiable'; members = @() }
         }
     }
     return $result
 }
 
+function Compare-OrdinaryVSCodeStateFingerprint {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Baseline,
+        [Parameter(Mandatory)]$Current
+    )
+    $outcomes = [ordered]@{}
+    foreach ($key in $Baseline.Keys) {
+        $b = $Baseline[$key]
+        $c = $Current[$key]
+        if ($b.status -eq 'unverifiable' -or $c.status -eq 'unverifiable') {
+            $outcomes[$key] = 'unverifiable'
+        } elseif ($b.status -eq 'absent' -and $c.status -eq 'absent') {
+            $outcomes[$key] = 'absent'
+        } elseif (($b | ConvertTo-Json -Depth 6 -Compress) -eq ($c | ConvertTo-Json -Depth 6 -Compress)) {
+            $outcomes[$key] = 'unchanged'
+        } else {
+            $outcomes[$key] = 'modified'
+        }
+    }
+    return $outcomes
+}
+
 function Write-CampaignVSCodeSettings {
     [CmdletBinding()]
     param(
+        [Parameter(Mandatory)][string]$CampaignRoot,
         [Parameter(Mandatory)][string]$UserDataDir
     )
+    if ((Get-Item -LiteralPath $CampaignRoot -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Reparse point refused: $CampaignRoot" }
+    Assert-InsideRoot -Root $CampaignRoot -Candidate $UserDataDir
+    if ((Get-Item -LiteralPath $UserDataDir -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Reparse point refused: $UserDataDir" }
     $userDir = Join-Path $UserDataDir 'User'
     if (-not (Test-Path -LiteralPath $userDir)) {
         New-Item -ItemType Directory -Path $userDir -Force | Out-Null
     }
+    if ((Get-Item -LiteralPath $userDir -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Reparse point refused: $userDir" }
     $settingsPath = Join-Path $userDir 'settings.json'
+    if (Test-Path -LiteralPath $settingsPath) {
+        throw "Refusing to overwrite existing campaign settings.json: $settingsPath"
+    }
     $settings = [ordered]@{
         'update.mode' = 'none'
         'extensions.autoUpdate' = $false
         'extensions.autoCheckUpdates' = $false
         'telemetry.telemetryLevel' = 'off'
-        'settingsSync.keybindingsPerPlatform' = $false
+        'settingsSync.enable' = $false
+        'workbench.enableExperiments' = $false
+        'security.workspace.trust.enabled' = $true
     }
     $settings | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $settingsPath -Encoding UTF8
     return $settingsPath
 }
+
+$cliInfo = Resolve-VSCodeCliEntryPoint -VSCodeExePath $VSCodeExe
+$null = Test-VSCodeIsolationSupport -CliJsPath $cliInfo.CliJs
+$ordinaryStateBaseline = Get-OrdinaryVSCodeStateFingerprint
+$campaignSettingsPath = Write-CampaignVSCodeSettings -CampaignRoot $campaignRoot -UserDataDir $userDataDir
+Write-Step "verified VS Code CLI entry point: $($cliInfo.CliJs)"
+Write-Step "wrote campaign VS Code settings: $campaignSettingsPath"
+
+$recordPath = Write-PreparationRecord -Record $record
+Write-Step "preparation record: $recordPath"
+
+Write-Banner 'RESULT: PREPARED / NOT AUTHORIZED / NOT RUN'
+Write-Observed 'No process was started. No extension was installed into any profile.'
+Write-Observed 'A launch requires separate authorisation and re-verification of both hashes.'
+exit $exitPrepared

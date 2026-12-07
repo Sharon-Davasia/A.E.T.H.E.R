@@ -1227,13 +1227,41 @@ Native-03 ran on Windows 11 (PowerShell 5.1, CPython 3.12.10, Microsoft VS Code 
 - **Accepted observations:** clean pinned candidate and verified artifacts; isolated AETHER desktop startup; authenticated local backend readiness and synthetic ping; metadata-only refusal handling without loss of the authenticated backend channel; ordinary AETHER database preservation; exact two-file synthetic workspace preservation; trusted pairing initiation; loopback WebSocket transport sustained for 16 seconds across nine successful samples (`authenticated: false`, transport log SHA-256 `D9198BCE95657FAF34ED201B0A798459605B48E2D4A8B6801D28FAEAAF3A8DFB`, campaign journal SHA-256 `50AA2675416241FB50A67C443267E85845AC81E575797C8B3E9F78D94A9366BB`); listener owned by campaign backend process; zero foreign or non-loopback listeners.
 - **Failed VS Code integration:** direct `Code.exe --install-extension` launched an unintended graphical VS Code instance (root PID 27540, timed out, 0 installed companions); incomplete two-flag isolation touched `%USERPROFILE%\.vscode-shared\sharedStorage\state.vscdb`; automatic update activity spawned `CodeSetup-stable-fd90a6deb021003d28f232fd2199a70348aa3d28.exe` (later cancelled/disabled via `update.mode: none` under controlled recovery); Chromium cache/logging path errors; independent guarded shutdown exited all 7 processes with code 0 (`17064`, `22196`, `11236`).
 
-### Native-04 infrastructure corrections
+### Native-04 infrastructure corrections (post-`a574325` rejection)
 
-- **Defect A (CLI installation):** `Prepare-VSCodeCampaign.ps1` now verifies `Code.exe`, `bin\code.cmd`, and `resources\app\out\cli.js` (`Resolve-VSCodeCliEntryPoint`).
-- **Defect B (3-directory isolation & fingerprinting):** `Test-VSCodeIsolationSupport` verifies `--user-data-dir`, `--extensions-dir`, and `--shared-data-dir` before execution; `Get-OrdinaryVSCodeStateFingerprint` captures pre/post state without logging personal DB contents.
-- **Defect C (Update prevention):** `Write-CampaignVSCodeSettings` sets `"update.mode": "none"`, `"extensions.autoUpdate": false`, `"extensions.autoCheckUpdates": false`, `"telemetry.telemetryLevel": "off"` before any CLI or GUI invocation.
-- **Defect F (Graceful-only shutdown):** `Stop-IsolatedSession.ps1` adds `-GracefulOnly` (disabling external forced termination), and `backend-client.ts` exposes `BackendTerminationMethod`.
-- **Native-04 status:** **BLOCKED** pending independent review and explicit owner authorization.
+Candidate `a574325` was **rejected** by independent review because `-GracefulOnly`
+was declared without guarding `$target.Kill()`, the `Prepare-VSCodeCampaign.ps1`
+helpers were defined after `exit $exitPrepared`, `Test-VSCodeIsolationSupport`
+relied on `code.cmd --help`, `Get-OrdinaryVSCodeStateFingerprint` only recorded
+`fileCount`/`lastWriteUtc`, `Write-CampaignVSCodeSettings` lacked containment
+and `settingsSync.enable=false`, and `lastTermination` was never assigned.
+
+Those discrepancies are now corrected in executable paths:
+
+- **Graceful-only enforcement (`Stop-IsolatedSession.ps1`):** `if ($GracefulOnly)`
+  guards the forced-termination loop before `$target.Kill()`, reporting failure
+  and preserving surviving processes with `$forcedTermination = $false`.
+- **Reachable VS Code helpers (`Prepare-VSCodeCampaign.ps1`):** `Resolve-VSCodeCliEntryPoint`,
+  `Test-VSCodeIsolationSupport`, `Get-OrdinaryVSCodeStateFingerprint`,
+  `Compare-OrdinaryVSCodeStateFingerprint`, and `Write-CampaignVSCodeSettings`
+  are defined before `exit $exitPrepared` and invoked during preparation.
+- **Version-specific capability detection:** `Resolve-VSCodeCliEntryPoint` parses
+  the exact `cli.js` path from `bin\code.cmd`; `Test-VSCodeIsolationSupport`
+  verifies `user-data-dir`, `extensions-dir`, and `shared-data-dir` in `cli.js`.
+- **Ordinary-state integrity:** `Get-OrdinaryVSCodeStateFingerprint` records
+  per-member relative path, byte length, and SHA-256 with reparse-point refusal
+  and `absent`/`unchanged`/`modified`/`unverifiable` comparison outcomes.
+- **Update & sync prevention:** `Write-CampaignVSCodeSettings` enforces
+  canonical campaign containment (`Assert-InsideRoot`), refuses overwrite, and
+  sets `update.mode: none`, `extensions.autoUpdate: false`,
+  `extensions.autoCheckUpdates: false`, `telemetry.telemetryLevel: off`, and
+  `settingsSync.enable: false`.
+- **Termination telemetry (`backend-client.ts`):** `stopSession` records
+  `internal_fallback_kill` before `session.child.kill()`, and `start()` resets
+  `lastTermination` per generation.
+- **Native-04 status:** **BLOCKED** pending independent review, controlled
+  Electron rebuild, and explicit owner authorization. Arena Linux results are
+  not Windows acceptance.
 
 ---
 

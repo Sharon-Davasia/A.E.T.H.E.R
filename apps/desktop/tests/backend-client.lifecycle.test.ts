@@ -737,3 +737,35 @@ test("live.error-expecting method: ordinary domain-specific live.error retains p
   assert.equal(client.status().state, "ready");
   await client.stop();
 });
+
+test("termination telemetry: records internal_fallback_kill when child ignores graceful close", async () => {
+  const children: FakeChild[] = [];
+  const client = new BackendClient({
+    launchSpec: () => ({
+      executable: "python",
+      args: [],
+      cwd: ".",
+      env: {},
+      expectedPythonVersion: "3.12.10",
+    }),
+    spawnFactory: () => {
+      const child = new FakeChild("normal");
+      child.kill = () => {
+        child.killed = true;
+        child.emit("exit", null, "SIGTERM");
+        return true;
+      };
+      // Override stdin.end so FakeChild does not exit gracefully on its own
+      child.stdin.end = (() => child.stdin) as unknown as typeof child.stdin.end;
+      children.push(child);
+      return child as unknown as ChildProcessWithoutNullStreams;
+    },
+    handshakeTimeoutMs: 5000,
+    requestTimeoutMs: 5000,
+    shutdownGraceMs: 25,
+  });
+  await client.start();
+  assert.equal(client.lastTerminationMethod(), undefined);
+  await client.stop();
+  assert.equal(client.lastTerminationMethod(), "internal_fallback_kill");
+});

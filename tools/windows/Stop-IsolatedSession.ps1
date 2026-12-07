@@ -408,42 +408,46 @@ if ($survivors.Count -gt 0) {
     # Bounded, explicit cleanup: terminate only processes whose identity was
     # verified immediately before the request. Never by image name, which would
     # kill unrelated Electron or VS Code instances.
-    Write-Step 'terminating the verified campaign tree'
-    $terminated = New-Object System.Collections.Generic.List[int]
-    foreach ($processId in $survivors) {
-        $identity = $recordedIdentities | Where-Object { $_.processId -eq $processId } | Select-Object -First 1
-        if ($null -eq $identity) { continue }
-        # Resolve the object ONCE, verify that object, and signal that object.
-        # Checking a pid and then signalling by pid leaves a window in which the
-        # number can be reused; holding the object narrows it but does not close
-        # it (see the limitations note at the end of this script).
-        $target = Get-Process -Id $processId -ErrorAction SilentlyContinue
-        if ($null -eq $target) { continue }
-        # The authority gate is checked here too. A survivor list could, in
-        # principle, be populated on a path that did not consult the schema; the
-        # Kill below must not depend on that having been done correctly above.
-        if (-not (Test-MaySignalProcesses)) {
-            Write-Observed "pid $processId was not signalled: the session record is not usable authority"
-            continue
+    if ($GracefulOnly) {
+        Write-Fail "graceful-only mode: $($survivors.Count) process(es) survived graceful timeout; external forced termination is disabled"
+    } else {
+        Write-Step 'terminating the verified campaign tree'
+        $terminated = New-Object System.Collections.Generic.List[int]
+        foreach ($processId in $survivors) {
+            $identity = $recordedIdentities | Where-Object { $_.processId -eq $processId } | Select-Object -First 1
+            if ($null -eq $identity) { continue }
+            # Resolve the object ONCE, verify that object, and signal that object.
+            # Checking a pid and then signalling by pid leaves a window in which the
+            # number can be reused; holding the object narrows it but does not close
+            # it (see the limitations note at the end of this script).
+            $target = Get-Process -Id $processId -ErrorAction SilentlyContinue
+            if ($null -eq $target) { continue }
+            # The authority gate is checked here too. A survivor list could, in
+            # principle, be populated on a path that did not consult the schema; the
+            # Kill below must not depend on that having been done correctly above.
+            if (-not (Test-MaySignalProcesses)) {
+                Write-Observed "pid $processId was not signalled: the session record is not usable authority"
+                continue
+            }
+            if (-not (Test-ProcessIdentity -Identity $identity -ProcessId $processId -Process $target)) {
+                Write-Observed "pid $processId changed identity before termination; refused"
+                $unverified.Add($processId)
+                continue
+            }
+            $target.Kill()
+            $terminated.Add($processId)
+            $forcedTermination = $true
         }
-        if (-not (Test-ProcessIdentity -Identity $identity -ProcessId $processId -Process $target)) {
-            Write-Observed "pid $processId changed identity before termination; refused"
-            $unverified.Add($processId)
-            continue
+        $gone = Wait-Until -TimeoutSeconds 30 -Condition {
+            $remaining = 0
+            foreach ($processId in $terminated) {
+                if ($null -ne (Get-Process -Id $processId -ErrorAction SilentlyContinue)) { $remaining++ }
+            }
+            return ($remaining -eq 0)
         }
-        $target.Kill()
-        $terminated.Add($processId)
-        $forcedTermination = $true
+        if ($gone -and $terminated.Count -gt 0) { Write-Observed 'verified forced termination completed' }
+        elseif (-not $gone) { Write-Fail 'some verified processes could not be terminated' }
     }
-    $gone = Wait-Until -TimeoutSeconds 30 -Condition {
-        $remaining = 0
-        foreach ($processId in $terminated) {
-            if ($null -ne (Get-Process -Id $processId -ErrorAction SilentlyContinue)) { $remaining++ }
-        }
-        return ($remaining -eq 0)
-    }
-    if ($gone -and $terminated.Count -gt 0) { Write-Observed 'verified forced termination completed' }
-    elseif (-not $gone) { Write-Fail 'some verified processes could not be terminated' }
 }
 if ($unverified.Count -gt 0) {
     Write-Fail "processes could not be proven campaign-owned; left untouched: $((@($unverified) -join ', '))"

@@ -248,6 +248,7 @@ export class BackendClient {
     if (this.active?.phase === 'ready') return Promise.resolve(this.status());
     if (this.startPromise) return this.startPromise;
     const generation = this.generation;
+    this.lastTermination = undefined;
     this.state = 'starting';
     this.message = 'Starting isolated backend child';
     const operation = this.startFresh(generation);
@@ -1130,7 +1131,10 @@ export class BackendClient {
       const timer = setTimeout(() => resolve(false), this.shutdownGraceMs);
       session.exited.promise.then(() => { clearTimeout(timer); resolve(true); });
     });
-    if (!exitedDuringGrace && !session.exited.settled) session.child.kill();
+    if (!exitedDuringGrace && !session.exited.settled) {
+      this.lastTermination = 'internal_fallback_kill';
+      session.child.kill();
+    }
     await session.exited.promise;
     session.phase = 'closed';
   }
