@@ -25,3 +25,16 @@ Do not obtain or install a similarly named file from another publisher. A model-
 6. The backend creates a random model-server API key in memory, passes it through the child process environment (not command-line arguments), and uses it only for protected inference/tokenization routes. The model server binds to numeric loopback on the configured model port. Its built-in `/health` endpoint is unauthenticated in llama.cpp and reports only readiness; access is restricted to loopback. No API key is printed or logged by AETHER.
 
 No specific file size, checksum, license conclusion, runtime version or successful installation is claimed in this pending state.
+
+## Phase 5 voice/runtime assets (same rules apply)
+
+Phase 5 adds voice runtime assets (whisper.cpp STT model, Kokoro-82M TTS model and voices, Piper
+fallback voices, Silero VAD model, optional openWakeWord weights). They are **not committed and not
+auto-downloaded**. Each asset is governed by a typed `RuntimeManifest` (version, SHA-256, provenance,
+platform, licence, compatibility, explicit unavailable state) that `verify_asset` checks before any
+subprocess starts; missing or mismatched assets fail closed into an explicit `UNAVAILABLE` health
+state with a documented typed fallback (no fabricated confidence or status). Provision the exact
+files named in the manifests under `AETHER_MODEL_ROOT` on D: only after reviewing the Phase 5
+licence table in `PHASE5_VOICE_AMBIENT_ACCEPTANCE.md` §7 (note: openWakeWord trained weights are
+non-commercial/share-alike and must not be distributed; Piper is copyleft and is only an unshipped
+local fallback).
