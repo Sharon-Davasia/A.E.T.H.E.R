@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, fsyncSync, lstatSync, openSync, readSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { networkInterfaces } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { BackendExitObservation, ObservedBackendSession } from './backend-client';
@@ -59,7 +60,11 @@ export class Native04Campaign {
   private readonly evidence: string;
   private readonly fileHashes = new Map<string, string>();
 
-  constructor(readonly root: string, readonly launchContractSha256: string) {
+  constructor(
+    readonly root: string,
+    readonly launchContractSha256: string,
+    private readonly hasExternalAddress = () => Object.values(networkInterfaces()).some((rows) => rows?.some((row) => !row.internal)),
+  ) {
     if (!isAbsolute(root) || root !== resolve(root) || !basename(root).startsWith('AETHER-Phase2-MetadataOnly-') ||
         !SHA256.test(launchContractSha256)) throw new Error('Invalid Native-04 launch binding');
     this.evidence = join(root, 'evidence');
@@ -92,7 +97,12 @@ export class Native04Campaign {
     }
     const campaign = new Native04Campaign(dirname(dirname(env.AETHER_APP_DB)), digest);
     if (env.AETHER_APP_DB !== join(campaign.root, 'storage', 'tasks.sqlite3')) throw new Error('Invalid Native-04 database');
+    campaign.assertOffline();
     return campaign;
+  }
+
+  assertOffline(): void {
+    if (this.hasExternalAddress()) throw new Error('Native-04 network boundary changed');
   }
 
   assertWorkspace(): void {
@@ -119,6 +129,7 @@ export class Native04Campaign {
 
   pairingGate(backend: ObservedBackendSession, now = Date.now()) {
     try {
+      this.assertOffline();
       if (!backend.isReady()) return undefined;
       assertRealDirectory(this.evidence);
       if (lstatSync(join(this.evidence, 'native04-stop-attempt.json'), { throwIfNoEntry: false })) return undefined;
@@ -129,9 +140,16 @@ export class Native04Campaign {
       const guiBytes = readBoundedFile(join(this.evidence, 'vscode-gui.json'));
       const gui = parseRecord(guiBytes);
       const guiReceiptSha256 = hash(guiBytes);
+      const desktop = readBoundedFile(join(this.evidence, 'desktop-verified.json'));
+      const verified = parseRecord(desktop);
+      const guiBinding = gui.binding as Record<string, unknown> | undefined;
       const gateAt = typeof gate.at === 'string' ? Date.parse(gate.at) : NaN;
       const expiresAtMs = gateAt + 10 * 60_000;
       if (gate.schema !== 'wp03-vscode-pairing-authorized/1' || gate.guiReceiptSha256 !== guiReceiptSha256 ||
+          verified.schema !== 'wp03-desktop-verified/2' || verified.launchContractSha256 !== this.launchContractSha256 ||
+          typeof verified.environmentSha256 !== 'string' || !SHA256.test(verified.environmentSha256) ||
+          gate.environmentSha256 !== verified.environmentSha256 || guiBinding?.environmentSha256 !== gate.environmentSha256 ||
+          gate.desktopVerificationSha256 !== hash(desktop) || guiBinding.desktopVerificationSha256 !== gate.desktopVerificationSha256 ||
           !Object.entries(binding).every(([key, value]) => gate[key] === value) ||
           gate.workspace !== this.workspace || gate.processId !== gui.processId ||
           typeof gui.at !== 'string' || !(Date.parse(gui.at) <= gateAt && gateAt <= now && now < expiresAtMs)) return undefined;

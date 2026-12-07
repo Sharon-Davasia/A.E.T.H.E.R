@@ -195,7 +195,7 @@ async function registerSyntheticWorkspace() {
   }
   const consent = await dialog.showMessageBox(parent, {
     type: 'question', title: 'Register synthetic workspace', message: 'Allow metadata observation of this campaign workspace?',
-    detail: `${campaign.workspace}\n\nSource text, diagnostics, Git, edits, models and project execution are disabled.`,
+    detail: `${campaign.workspace}\n\nMatch the reviewed pairing authorization SHA-256 before registering:\n${gate.authorizationSha256}\n\nSource text, diagnostics, Git, edits, models and project execution are disabled.`,
     buttons: ['Cancel', 'Register metadata-only workspace'], defaultId: 0, cancelId: 0, noLink: true,
   });
   if (consent.response !== 1 || shuttingDown || parent.isDestroyed() ||
@@ -982,6 +982,7 @@ try {
     app.setPath('userData', native04.desktopProfile);
     app.setPath('sessionData', native04.desktopProfile);
     app.disableHardwareAcceleration();
+    app.commandLine.appendSwitch('disable-background-networking');
   }
 } catch { app.exit(1); }
 
@@ -993,11 +994,21 @@ app.whenReady().then(() => {
   });
   registerIpc();
   createWindow();
+  if (native04) {
+    const campaign = native04;
+    const offlineMonitor = setInterval(() => {
+      try { campaign.assertOffline(); }
+      catch { if (!shuttingDown) app.quit(); }
+    }, 1000);
+    offlineMonitor.unref();
+    app.once('before-quit', () => clearInterval(offlineMonitor));
+  }
   void (async () => {
     await backend.start();
     if (!native04 || shuttingDown) return;
     const observed = backend.observeReadySession();
     await backend.ping();
+    native04.assertOffline();
     if (!observed?.isReady() || shuttingDown) return;
     native04.writeEvidence('desktop-startup', {
       schema: 'wp03-desktop-startup/1', ...native04.sessionBinding(observed),

@@ -52,6 +52,10 @@ param(
     [string]$ExpectedGuiReceiptSha256,
     [string]$ExpectedGuiProcessSha256,
     [string]$ExpectedMetadataReceiptSha256,
+    [string]$EnvironmentReviewPath,
+    [string]$ExpectedEnvironmentReviewSha256,
+    [string]$ExpectedDesktopProcessSha256,
+    [string]$ExpectedInstallJournalSha256,
     [switch]$IncompleteAttempt
 )
 
@@ -118,7 +122,8 @@ $sessionPath = Join-Path $layout.Evidence 'session.json'
 if ((Get-Wp03PathKind (Join-Path $layout.Evidence 'desktop-attempt.json')) -ne 'absent' -or
     $ExpectedDesktopVerificationSha256 -or $ExpectedLaunchContractSha256 -or $ExpectedCandidateCommit -or
     $ExpectedPreparationRecordSha256 -or $ExpectedInstallReceiptSha256 -or $ExpectedGuiReceiptSha256 -or
-    $ExpectedMetadataReceiptSha256 -or $ExpectedGuiProcessSha256 -or $IncompleteAttempt) {
+    $ExpectedMetadataReceiptSha256 -or $ExpectedGuiProcessSha256 -or $EnvironmentReviewPath -or $ExpectedEnvironmentReviewSha256 -or
+    $ExpectedDesktopProcessSha256 -or $ExpectedInstallJournalSha256 -or $IncompleteAttempt) {
     if (-not $GracefulOnly) { throw 'Native-04 requires explicit -GracefulOnly; forced termination is disabled.' }
     . "$PSScriptRoot\Wp03Native04.ps1"
     . "$PSScriptRoot\Wp03Native04Shutdown.ps1"
@@ -126,7 +131,8 @@ if ((Get-Wp03PathKind (Join-Path $layout.Evidence 'desktop-attempt.json')) -ne '
         -Candidate $ExpectedCandidateCommit -PreparationSha $ExpectedPreparationRecordSha256 -LaunchSha $ExpectedLaunchContractSha256 `
         -DesktopSha $ExpectedDesktopVerificationSha256 -InstallSha $ExpectedInstallReceiptSha256 -GuiSha $ExpectedGuiReceiptSha256 `
         -GuiProcessSha $ExpectedGuiProcessSha256 -MetadataSha $ExpectedMetadataReceiptSha256 `
-        -TimeoutSeconds $GracefulTimeoutSeconds -IncompleteAttempt:$IncompleteAttempt
+        -TimeoutSeconds $GracefulTimeoutSeconds -IncompleteAttempt:$IncompleteAttempt -ReviewPath $EnvironmentReviewPath `
+        -EnvironmentSha $ExpectedEnvironmentReviewSha256 -DesktopProcessSha $ExpectedDesktopProcessSha256 -InstallJournalSha $ExpectedInstallJournalSha256
     exit $native04Code
 }
 

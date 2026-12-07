@@ -27,7 +27,8 @@ param(
     [switch]$AuthorizeInstall,
     [switch]$LaunchGui,
     [switch]$AuthorizeGuiLaunch,
-    [string]$ExpectedDisposableWindowsUserSid,
+    [string]$EnvironmentReviewPath,
+    [string]$ExpectedEnvironmentReviewSha256,
     [switch]$AuthorizePairing,
     [string]$ExpectedPairingAuthorizationSha256,
     [switch]$VerifyMetadata,
@@ -47,8 +48,8 @@ if ($modeCount -ne 1) { throw 'Specify exactly one of -PreflightOnly, -InstallEx
 $hasTestTargets = $PSBoundParameters.ContainsKey('OrdinaryStateTargets')
 if (-not $PreflightOnly -and $hasTestTargets) { throw 'OrdinaryStateTargets is permitted only with -PreflightOnly.' }
 if ($LaunchGui -and -not $AuthorizeGuiLaunch) { throw 'GUI launch requires explicit -AuthorizeGuiLaunch.' }
-if (($AuthorizeInstall -and -not $InstallExtension) -or
-    (($AuthorizeGuiLaunch -or $PSBoundParameters.ContainsKey('ExpectedDisposableWindowsUserSid')) -and -not $LaunchGui)) {
+if (($AuthorizeInstall -and -not $InstallExtension) -or ($AuthorizeGuiLaunch -and -not $LaunchGui) -or
+    ($PreflightOnly -and ($EnvironmentReviewPath -or $ExpectedEnvironmentReviewSha256))) {
     throw 'Authorization applies only to its matching operational mode.'
 }
 if (-not (Test-Wp03HexDigest $ExpectedPreparationRecordSha256) -or -not (Test-Wp03HexDigest $ExpectedCandidateCommit -Length 40)) {
@@ -241,6 +242,9 @@ if ($PreflightOnly) {
 
 $mutex = Enter-Native04Operation $layout.Root
 try {
+    $windowsUserSid = Assert-Native04Environment $EnvironmentReviewPath $ExpectedEnvironmentReviewSha256 $layout.Root $ExpectedCandidateCommit
+    $null = Test-CampaignPathBudget -CampaignRoot $layout.Root
+    if ((Get-Wp03PathKind $paths.Retired) -ne 'absent') { throw 'This Native-04 campaign is retired.' }
     $evidence = Get-Native04EvidencePaths $layout
     if ((Get-Wp03PathKind $evidence['native04-stop-attempt']) -ne 'absent' -or (Get-Wp03PathKind $evidence['backend-exit']) -ne 'absent') {
         throw 'This Native-04 session is closing or has exited.'
@@ -248,9 +252,9 @@ try {
     if (-not $record.vscode.hashWasVerified) { throw 'Preparation must have used the independently reviewed Code.exe SHA-256.' }
     $code = Get-Native04CodeIdentity $cli $ExpectedCliProcessSha256 $ExpectedGuiSourcesSha256
     $desktop = Read-Native04Startup $layout $evidence $ExpectedCandidateCommit $ExpectedPreparationRecordSha256 `
-        $ExpectedLaunchContractSha256 $ExpectedDesktopVerificationSha256
+        $ExpectedLaunchContractSha256 $ExpectedDesktopVerificationSha256 $ExpectedEnvironmentReviewSha256
     $binding = Get-Native04Binding $record $ExpectedCandidateCommit $ExpectedPreparationRecordSha256 `
-        $ExpectedDesktopVerificationSha256 $desktop.Startup $layout $paths $code
+        $ExpectedDesktopVerificationSha256 $desktop.Startup $layout $paths $code $ExpectedEnvironmentReviewSha256 $windowsUserSid
     $null = Assert-Native04Preserved $layout $paths $record $binding $repo $desktop.Verification
     $inventoryRecord = Read-Wp03GeneratedInventory -Path $inventory -ExpectedSha256 $identity.inventoryFileSha256
 
@@ -262,7 +266,7 @@ try {
     $null = Read-Native04InstallReceipt $layout $paths $evidence $binding $inventoryRecord $ExpectedInstallReceiptSha256
     if ($LaunchGui) {
         Start-Native04Gui $layout $paths $evidence $record $binding $cli $repo $ExpectedInstallReceiptSha256 $inventoryRecord `
-            $desktop.Verification $ExpectedDisposableWindowsUserSid
+            $desktop.Verification
         Write-Output "WP03-GUI-RECEIPT-SHA256=$(Get-Sha256 $evidence['vscode-gui'])"
         return
     }
@@ -276,6 +280,7 @@ try {
             schema = 'wp03-vscode-pairing-authorized/1'; launchContractSha256 = $ExpectedLaunchContractSha256
             desktopPid = $gui.desktopPid; backendPid = $gui.backendPid; backendRuntimePid = $gui.backendRuntimePid
             backendInstance = $gui.backendInstance; workspace = $paths.Workspace; processId = $gui.processId
+            desktopVerificationSha256 = $ExpectedDesktopVerificationSha256; environmentSha256 = $ExpectedEnvironmentReviewSha256
             guiReceiptSha256 = $ExpectedGuiReceiptSha256; at = [DateTime]::UtcNow.ToString('o')
         })
         Write-Output "WP03-PAIRING-AUTHORIZATION-SHA256=$(Get-Sha256 $evidence['vscode-pairing-authorized'])"
@@ -287,6 +292,7 @@ try {
     Assert-Native04SessionBinding $gate $desktop.Startup $ExpectedLaunchContractSha256
     $gateAt = ConvertFrom-Native04Utc $gate.at
     if ($gate.schema -cne 'wp03-vscode-pairing-authorized/1' -or $gate.guiReceiptSha256 -ne $ExpectedGuiReceiptSha256 -or
+        $gate.desktopVerificationSha256 -ne $ExpectedDesktopVerificationSha256 -or $gate.environmentSha256 -ne $ExpectedEnvironmentReviewSha256 -or
         $gate.workspace -cne $paths.Workspace -or $gate.processId -ne $gui.processId -or $gateAt -lt (ConvertFrom-Native04Utc $gui.at) -or
         [DateTimeOffset]::UtcNow -ge $gateAt.AddMinutes(10)) { throw 'Invalid or stale pairing authorization.' }
     $ackSha = Get-Sha256 $evidence['metadata-ack']
@@ -315,7 +321,7 @@ try {
     if ($null -eq $peer -or $peer.executablePath -ne $cli.VSCodeExe -or $peer.executableSha256 -ne $binding.executableSha256 -or
         -not (Test-ProcessIdentity $peer $peerPid)) { throw 'Could not verify the VS Code extension host identity.' }
     $null = Read-Native04Startup $layout $evidence $ExpectedCandidateCommit $ExpectedPreparationRecordSha256 `
-        $ExpectedLaunchContractSha256 $ExpectedDesktopVerificationSha256
+        $ExpectedLaunchContractSha256 $ExpectedDesktopVerificationSha256 $ExpectedEnvironmentReviewSha256
     $null = Read-Native04GuiReceipt $layout $paths $evidence $binding $cli $ExpectedGuiReceiptSha256 $ExpectedInstallReceiptSha256
     $null = Assert-Native04Preserved $layout $paths $record $binding $repo $desktop.Verification
     Assert-Native04Digest $evidence['vscode-pairing-authorized'] $ExpectedPairingAuthorizationSha256

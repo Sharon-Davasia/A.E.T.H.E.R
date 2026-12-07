@@ -219,7 +219,11 @@ function campaignStorage(): { root: string; db: string; cleanup: () => void } {
   const root = mkdtempSync(join(tmpdir(), `${METADATA_ONLY_MARKER}boundary-`));
   const storage = join(root, 'storage');
   mkdirSync(storage, { recursive: true, mode: 0o700 });
-  return { root, db: join(storage, 'tasks.sqlite3'), cleanup: () => rmSync(root, { recursive: true, force: true }) };
+  return { root, db: join(storage, 'tasks.sqlite3'), cleanup: () => cleanupScratch(root) };
+}
+
+function cleanupScratch(root: string): void {
+  if (process.env.AETHER_TEST_RETAIN_ROOTS !== '1') rmSync(root, { recursive: true, force: true });
 }
 
 test('the real backend reaches authenticated readiness on the resolver spec', async () => {
@@ -283,19 +287,7 @@ test('a metadata-only launch permits observation and refuses mutation', async ()
     // able to point the observation surface at its synthetic workspace and
     // report whether recovery is pending. The kinds below create, plan or
     // spend authority.
-    for (const [label, call] of [
-      ['task.create', () => client.liveCreateTask('synthetic goal')],
-    ] as const) {
-      // The backend's refusal payload is the reason alone: it is emitted
-      // before any kind-specific response shape is chosen, so asserting a
-      // `status` field would be asserting something the protocol does not say.
-      const outcome = (await call()) as { status?: string; reason?: string };
-      assert.equal(
-        outcome.reason,
-        'metadata_only_launch_refused',
-        `${label} was not refused: ${JSON.stringify(outcome)}`,
-      );
-    }
+    await assert.rejects(client.liveCreateTask('synthetic goal'), { code: 'metadata_only_launch_refused' });
   } finally {
     await client.stop();
     campaign.cleanup();
@@ -472,7 +464,7 @@ test('the complete metadata-only observation workflow', async () => {
     assert.equal(client.status().state, 'ready', 'disconnect must not take the backend down');
   } finally {
     await client.stop();
-    rmSync(campaign.root, { recursive: true, force: true });
+    cleanupScratch(campaign.root);
   }
 });
 
@@ -504,47 +496,29 @@ test('metadata-only refuses disclosure, unrelated registration and proposals', a
 
     // Source disclosure: refused BEFORE evidence acquisition, so the error is
     // the metadata-only refusal rather than a grant that simply never happens.
-    const source = (await client.codingAuthorizeContext({ ...scope, includeSource: true, includeDiagnostics: false })) as Record<string, unknown>;
-    assert.equal(source.reason, 'metadata_only_launch_refused', `source disclosure not refused: ${JSON.stringify(source)}`);
+    const refusal = { code: 'metadata_only_launch_refused' };
+    await assert.rejects(client.codingAuthorizeContext({ ...scope, includeSource: true, includeDiagnostics: false }), refusal);
 
     // Diagnostics disclosure: independently refused.
-    const diagnostics = (await client.codingAuthorizeContext({ ...scope, includeSource: false, includeDiagnostics: true })) as Record<string, unknown>;
-    assert.equal(diagnostics.reason, 'metadata_only_launch_refused', `diagnostics disclosure not refused: ${JSON.stringify(diagnostics)}`);
+    await assert.rejects(client.codingAuthorizeContext({ ...scope, includeSource: false, includeDiagnostics: true }), refusal);
 
     // Both flags together.
-    const both = (await client.codingAuthorizeContext({ ...scope, includeSource: true, includeDiagnostics: true })) as Record<string, unknown>;
-    assert.equal(both.reason, 'metadata_only_launch_refused');
+    await assert.rejects(client.codingAuthorizeContext({ ...scope, includeSource: true, includeDiagnostics: true }), refusal);
 
     // An unrelated host directory, even a real one.
-    const unrelated = (await client.liveRegisterProject(outsider, 'host')) as Record<string, unknown>;
-    assert.equal(unrelated.reason, 'metadata_only_launch_refused', `unrelated root registered: ${JSON.stringify(unrelated)}`);
+    await assert.rejects(client.liveRegisterProject(outsider, 'host'), refusal);
 
     // A sibling of the synthetic workspace inside the campaign, same refusal.
     mkdirSync(join(campaign.root, 'project', 'other'), { recursive: true });
-    const sibling = (await client.liveRegisterProject(join(campaign.root, 'project', 'other'), 'sibling')) as Record<string, unknown>;
-    assert.equal(sibling.reason, 'metadata_only_launch_refused', `sibling root registered: ${JSON.stringify(sibling)}`);
+    await assert.rejects(client.liveRegisterProject(join(campaign.root, 'project', 'other'), 'sibling'), refusal);
 
     // Proposal generation: no model may be started. `codingStartProposal` is
     // the primitive so the assertion is about the backend's refusal rather
     // than about a response-shape mismatch in the convenience wrapper.
-    const startProposal = (client as unknown as {
-      codingStartProposal(scope: Record<string, unknown>): Promise<unknown>;
-    }).codingStartProposal({ goal: 'synthetic goal', ...scope });
-    let proposalRefused = false;
-    let proposalDetail = '';
-    try {
-      const outcome = (await startProposal) as Record<string, unknown>;
-      proposalDetail = JSON.stringify(outcome);
-      proposalRefused =
-        outcome.reason === 'metadata_only_launch_refused' || outcome.status === 'unavailable';
-    } catch (error) {
-      proposalDetail = (error as Error).message;
-      proposalRefused = /metadata_only_launch_refused/.test(proposalDetail);
-    }
-    assert.ok(proposalRefused, `proposal was not refused: ${proposalDetail}`);
+    await assert.rejects(client.codingStartProposal({ goal: 'synthetic goal', ...scope }), refusal);
   } finally {
     await client.stop();
-    rmSync(campaign.root, { recursive: true, force: true });
-    rmSync(outsider, { recursive: true, force: true });
+    cleanupScratch(campaign.root);
+    cleanupScratch(outsider);
   }
 });

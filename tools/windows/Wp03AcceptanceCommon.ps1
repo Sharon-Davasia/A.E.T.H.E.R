@@ -1626,12 +1626,13 @@ function Wait-Until {
         [int]$TimeoutSeconds = 30,
         [int]$PollMilliseconds = 250
     )
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    while ((Get-Date) -lt $deadline) {
-        if (& $Condition) { return $true }
-        Start-Sleep -Milliseconds $PollMilliseconds
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($watch.ElapsedMilliseconds -lt $TimeoutSeconds * 1000) {
+        if (& $Condition) { return ($watch.ElapsedMilliseconds -lt $TimeoutSeconds * 1000) }
+        $remaining = $TimeoutSeconds * 1000 - $watch.ElapsedMilliseconds
+        if ($remaining -gt 0) { Start-Sleep -Milliseconds ([Math]::Min($remaining, $PollMilliseconds)) }
     }
-    return [bool](& $Condition)
+    return $false
 }
 
 <#
@@ -2138,6 +2139,19 @@ function Get-VSCodeCampaignPaths {
     }
 }
 
+function Get-Native04EvidencePaths {
+    param($Layout)
+
+    $paths = [ordered]@{}
+    foreach ($name in @('desktop-attempt', 'desktop-process', 'desktop-failure', 'desktop-outputs', 'desktop-startup', 'desktop-verified', 'backend-exit',
+            'vscode-install-attempt', 'vscode-install-process', 'vscode-install-result', 'vscode-list-attempt', 'vscode-list-process', 'vscode-list-result',
+            'vscode-install', 'vscode-gui-attempt', 'vscode-gui-process', 'vscode-gui-failure', 'vscode-gui', 'vscode-pairing-authorized',
+            'metadata-ack', 'vscode-metadata', 'native04-stop-attempt', 'native04-stop')) {
+        $paths[$name] = Join-Path $Layout.Evidence "$name.json"
+    }
+    return $paths
+}
+
 function Test-CampaignPathBudget {
     [CmdletBinding()]
     param(
@@ -2160,9 +2174,12 @@ function Test-CampaignPathBudget {
     }
     $budgetLayout = Get-CampaignLayout -CampaignRoot $CampaignRoot
     $paths = Get-VSCodeCampaignPaths -Layout $budgetLayout
-    $generated = @($budgetLayout.PSObject.Properties.Value) + @($paths.PSObject.Properties.Value) + @(
-        (Join-Path $paths.Workspace 'metadata.txt'), (Join-Path $paths.Workspace 'notes.md')
-    )
+    $cliEnvironment = Join-Path $budgetLayout.VSCodeData 'native04-environment'
+    $generated = @($budgetLayout.PSObject.Properties.Value) + @($paths.PSObject.Properties.Value) +
+        @((Get-Native04EvidencePaths $budgetLayout).Values) + @(
+            (Join-Path $paths.Workspace 'metadata.txt'), (Join-Path $paths.Workspace 'notes.md'),
+            (Join-Path $budgetLayout.Evidence 'artifact-identity.json'), $cliEnvironment
+        ) + @('APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'HOME', 'TEMP', 'TMP' | ForEach-Object { Join-Path $cliEnvironment $_ })
     # Count planned descendants even if absent, so staging within budget cannot
     # exceed the entry limit simply by writing its own files and directories.
     $unseenGenerated = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -2602,7 +2619,8 @@ function Get-VSCodeWorkspaceState {
         [int]$MaxEntries = 256,
         [int]$MaxDepth = 8,
         [long]$MaxBytes = 16MB,
-        [int]$MaxSeconds = 15
+        [int]$MaxSeconds = 15,
+        [switch]$ExtensionInventory
     )
     if ($MaxEntries -le 0 -or $MaxDepth -lt 0 -or $MaxBytes -le 0 -or $MaxSeconds -le 0) {
         throw 'Invalid synthetic workspace traversal budget parameter.'
@@ -2628,7 +2646,8 @@ function Get-VSCodeWorkspaceState {
                     if ($stopwatch.Elapsed.TotalSeconds -ge $MaxSeconds) { throw "Synthetic workspace duration budget exceeded ($MaxSeconds s)." }
                     $item = $children.Current
                     if (++$entryCount -gt $MaxEntries) { throw "Synthetic workspace entry-count budget exceeded ($MaxEntries)." }
-                    if ($item.Attributes -band ([System.IO.FileAttributes]::ReparsePoint -bor [System.IO.FileAttributes]::Hidden)) {
+                    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or
+                        (-not $ExtensionInventory -and ($item.Attributes -band [System.IO.FileAttributes]::Hidden))) {
                         throw "The synthetic workspace contains a hidden item or reparse point: $($item.FullName)"
                     }
                     $relative = $item.FullName.Substring($Path.Length + 1)
@@ -2642,7 +2661,7 @@ function Get-VSCodeWorkspaceState {
                         $pending.Push(@{ Path = $item.FullName; Depth = $depth })
                         continue
                     }
-                    if ([Array]::IndexOf(@('.txt', '.md'), $item.Extension.ToLowerInvariant()) -lt 0) {
+                    if (-not $ExtensionInventory -and [Array]::IndexOf(@('.txt', '.md'), $item.Extension.ToLowerInvariant()) -lt 0) {
                         throw "The synthetic workspace contains a file that is not permitted: $($item.FullName)"
                     }
                     $stream = [System.IO.File]::Open($item.FullName, 'Open', 'Read', 'Read')

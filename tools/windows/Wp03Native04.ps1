@@ -132,6 +132,12 @@ function Assert-Native04CodeIdle {
     if ($found.Count) { throw 'An existing VS Code or installer process prevents a single isolated instance; no process was signalled.' }
 }
 
+function Assert-Native04DesktopIdle {
+    if (@(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'electron.exe'" -OperationTimeoutSec 5).Count) {
+        throw 'An existing Electron process prevents a new Native-04 desktop; no process was signalled.'
+    }
+}
+
 function Assert-Native04Offline {
     param($Interfaces = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces())
 
@@ -140,21 +146,103 @@ function Assert-Native04Offline {
     }
 }
 
-function Assert-Native04GuiUser {
-    param([string]$ExpectedSid)
-
-    # The pinned non-portable release updates the Shell Jump List under its
-    # regular AppUserModelID even if the folders and recent entries are isolated.
+function Get-Native04WindowsFacts {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try {
-        if ($ExpectedSid -cnotmatch '\AS-1-\d+(?:-\d+)+\z' -or $identity.User.Value -cne $ExpectedSid) {
-            throw 'GUI launch requires the independently reviewed SID of the disposable Windows user.'
+        $sid = $identity.User.Value
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        # /groups includes deny-only administrators in a UAC-filtered token.
+        $groups = @(& (Join-Path ([Environment]::SystemDirectory) 'whoami.exe') /groups /fo csv /nh)
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the Native-04 Windows token.' }
+        $profile = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" -Name ProfileImagePath).ProfileImagePath
+        $machine = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid).MachineGuid
+        if ($machine -notmatch '\A[0-9a-f-]{36}\z') { throw 'Cannot identify the reviewed Windows installation.' }
+        return [pscustomobject]@{
+            sid = $sid; profile = [Environment]::ExpandEnvironmentVariables($profile)
+            machineSha256 = Get-StringSha256 -Text $machine.ToLowerInvariant()
+            standardToken = (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -and
+                ($groups -match '"S-1-16-8192"').Count -eq 1 -and
+                ($groups -match '"S-1-5-32-544"').Count -eq 0)
         }
     } finally { $identity.Dispose() }
 }
 
+function Assert-Native04EnvironmentFacts {
+    param($Review, $Facts, [string]$Root, [string]$Candidate)
+
+    Assert-Wp03ObjectFields $Review 'Native-04 environment review' @('schema', 'root', 'candidateCommit', 'windowsUserSid',
+        'profile', 'machineSha256', 'isolation', 'disposableProfileReviewed', 'boundaryReviewed', 'reviewReference', 'reviewedAtUtc')
+    if ($Review.schema -cne 'wp03-native04-environment/1' -or $Review.root -cne $Root -or $Review.candidateCommit -cne $Candidate -or
+        $Review.isolation -cnotin @('guest-with-no-network-adapter', 'dedicated-disconnected-windows-host') -or
+        $Review.disposableProfileReviewed -isnot [bool] -or -not $Review.disposableProfileReviewed -or
+        $Review.boundaryReviewed -isnot [bool] -or -not $Review.boundaryReviewed -or
+        $Review.reviewReference -isnot [string] -or [string]::IsNullOrWhiteSpace($Review.reviewReference) -or
+        $Review.reviewReference.Length -gt 256 -or (ConvertFrom-Native04Utc $Review.reviewedAtUtc) -gt [DateTimeOffset]::UtcNow -or
+        $Review.windowsUserSid -cnotmatch '\AS-1-5-21-\d+-\d+-\d+-\d+\z' -or $Review.windowsUserSid -cne $Facts.sid -or
+        -not (Test-Wp03HexDigest $Review.machineSha256) -or $Review.machineSha256 -ne $Facts.machineSha256 -or
+        $Review.profile -isnot [string] -or $Review.profile -ne $Facts.profile -or -not $Facts.standardToken) {
+        throw 'Native-04 requires the independently reviewed disposable Windows environment and a non-administrator medium-integrity token.'
+    }
+}
+
+function Assert-Native04Environment {
+    param([string]$ReviewPath, [string]$ReviewSha256, [string]$Root, [string]$Candidate)
+
+    if (-not (Test-Wp03HexDigest $ReviewSha256)) { throw 'Native-04 requires an independently reviewed Windows environment record SHA-256.' }
+    $review = Read-Wp03JsonEvidence -Path $ReviewPath -Label 'Native-04 environment review' -ExpectedSha256 $ReviewSha256
+    $facts = Get-Native04WindowsFacts
+    Assert-Native04EnvironmentFacts $review $facts $Root $Candidate
+    if ((Get-Wp03PathKind $facts.profile) -ne 'directory' -or $env:USERPROFILE -ne $facts.profile -or
+        $env:APPDATA -ne [Environment]::GetFolderPath('ApplicationData') -or
+        $env:LOCALAPPDATA -ne [Environment]::GetFolderPath('LocalApplicationData')) {
+        throw 'The effective Windows profile and known folders do not match this shell.'
+    }
+    foreach ($folder in @($env:APPDATA, $env:LOCALAPPDATA)) {
+        if (-not (Test-Wp03PathWithin -Parent $facts.profile -Child $folder) -or (Get-Wp03PathKind $folder) -ne 'directory') {
+            throw 'Native-04 refuses a redirected or noncanonical user profile.'
+        }
+    }
+    Assert-Native04Offline
+    return $facts.sid
+}
+
+function Open-Native04Executable {
+    param([string]$Path, [string]$Sha256)
+
+    if (-not (Test-Wp03HexDigest $Sha256) -or (Get-Wp03PathKind $Path) -ne 'file') { throw 'Missing reviewed executable identity.' }
+    $file = [IO.File]::Open($Path, 'Open', 'Read', 'Read')
+    try {
+        if ($file.Length -gt 512MB -or (Get-FileHash -InputStream $file -Algorithm SHA256).Hash -ne $Sha256) {
+            throw "Executable differs from the reviewed image: $Path"
+        }
+        return $file
+    } catch { $file.Dispose(); throw }
+}
+
+function Get-Native04CreatedProcessIdentity {
+    param($Process, [string]$Executable, [string]$Sha256)
+
+    # Process.Start holds the creation handle; reading StartTime on that object
+    # does not perform a new PID lookup. The pinned image is held through Start.
+    $null = $Process.Handle
+    return [pscustomobject]@{
+        processId = $Process.Id; parentProcessId = $PID
+        startTimeTicks = $Process.StartTime.ToUniversalTime().Ticks
+        executablePath = $Executable; executableSha256 = $Sha256
+    }
+}
+
+function Get-Native04ObservedExit {
+    param($Process)
+
+    if ($null -ne $Process -and $Process.WaitForExit(0)) {
+        return [ordered]@{ code = $Process.ExitCode; at = $Process.ExitTime.ToUniversalTime().ToString('o') }
+    }
+    return $null
+}
+
 function Start-Native04CodeProcess {
-    param($Layout, $Cli, [string[]]$Arguments, [switch]$CommandLine)
+    param($Layout, $Cli, [string[]]$Arguments, [switch]$CommandLine, [switch]$Operational)
 
     $info = [System.Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $Cli.VSCodeExe
@@ -180,41 +268,96 @@ function Start-Native04CodeProcess {
     }
     # Exact reviewed code.cmd semantics, without evaluating a batch command.
     if ($CommandLine) { $info.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] = '1' }
-    return [System.Diagnostics.Process]::Start($info)
+    $image = Open-Native04Executable $Cli.VSCodeExe $Cli.VSCodeExeSha256
+    try {
+        if ($Operational) { Assert-Native04Offline }
+        return [System.Diagnostics.Process]::Start($info)
+    } finally { $image.Dispose() }
 }
 
 function Invoke-Native04CodeCli {
-    param($Layout, $Cli, [string[]]$Arguments, [int]$TimeoutSeconds)
+    param($Layout, $Cli, [string[]]$Arguments, [int]$TimeoutSeconds, $Evidence,
+        [ValidateSet('install', 'list')][string]$Phase, [string]$AttemptSha256)
 
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
-    $process = Start-Native04CodeProcess $Layout $Cli $Arguments -CommandLine
+    $process = $null
+    $identity = $null
+    $processSha = $null
+    $status = 'creation-unverified'
+    $pipes = @()
+    $characters = 0
     try {
+        $process = Start-Native04CodeProcess $Layout $Cli $Arguments -CommandLine -Operational:($null -ne $Evidence)
+        $identity = Get-Native04CreatedProcessIdentity $process $Cli.VSCodeExe $Cli.VSCodeExeSha256
+        if ($null -ne $Evidence) {
+            $processPath = $Evidence["vscode-$Phase-process"]
+            Write-Native04Record $processPath ([ordered]@{
+                schema = 'wp03-vscode-cli-process/1'; phase = $Phase; attemptSha256 = $AttemptSha256
+                process = $identity; arguments = $Arguments
+            })
+            $processSha = Get-Sha256 $processPath
+            Write-Host "WP03-$($Phase.ToUpperInvariant())-PROCESS-SHA256=$processSha"
+        }
+        $status = 'io-unverified'
         $process.StandardInput.Close()
         $pipes = foreach ($reader in @($process.StandardOutput, $process.StandardError)) {
             $buffer = [char[]]::new(4096)
             @{ Reader = $reader; Buffer = $buffer; Text = [Text.StringBuilder]::new(); Task = $reader.ReadAsync($buffer, 0, $buffer.Length) }
         }
         while ($null -ne $pipes[0].Task -or $null -ne $pipes[1].Task) {
+            if ($null -ne $Evidence) { Assert-Native04Offline }
             if ($watch.ElapsedMilliseconds -ge $TimeoutSeconds * 1000) {
+                $status = 'output-timeout'
                 throw "VS Code CLI PID $($process.Id) exceeded the output deadline; root is single-use."
             }
             foreach ($pipe in $pipes) {
                 if ($null -eq $pipe.Task -or -not $pipe.Task.IsCompleted) { continue }
                 $count = $pipe.Task.GetAwaiter().GetResult()
                 if ($count -eq 0) { $pipe.Task = $null; continue }
-                if ($pipe.Text.Length + $count -gt 65536) { throw "VS Code CLI PID $($process.Id) exceeded the output budget." }
+                if ($characters + $count -gt 65536) {
+                    $status = 'output-budget'
+                    throw "VS Code CLI PID $($process.Id) exceeded the output budget."
+                }
+                $characters += $count
                 [void]$pipe.Text.Append($pipe.Buffer, 0, $count)
                 $pipe.Task = $pipe.Reader.ReadAsync($pipe.Buffer, 0, $pipe.Buffer.Length)
             }
             Start-Sleep -Milliseconds 10
         }
-        $remaining = [Math]::Max(0, $TimeoutSeconds * 1000 - [int]$watch.ElapsedMilliseconds)
-        if (-not $process.WaitForExit($remaining)) {
-            throw "VS Code CLI PID $($process.Id) exceeded the exit deadline; root is single-use."
+        do {
+            if ($null -ne $Evidence) { Assert-Native04Offline }
+            $remaining = $TimeoutSeconds * 1000 - [int]$watch.ElapsedMilliseconds
+            if ($remaining -le 0) {
+                $status = 'exit-timeout'
+                throw "VS Code CLI PID $($process.Id) exceeded the exit deadline; root is single-use."
+            }
+        } until ($process.WaitForExit([Math]::Min($remaining, 50)))
+        if ($process.ExitCode -ne 0) {
+            $status = 'nonzero-exit'
+            throw "VS Code CLI PID $($process.Id) exited $($process.ExitCode)."
         }
-        if ($process.ExitCode -ne 0) { throw "VS Code CLI PID $($process.Id) exited $($process.ExitCode)." }
-        return [pscustomobject]@{ processId = $process.Id; exitCode = $process.ExitCode; elapsedMs = $watch.ElapsedMilliseconds; stdout = $pipes[0].Text.ToString() }
-    } finally { $process.Dispose() }
+        $status = 'exited-zero'
+        return [pscustomobject]@{ processId = $process.Id; processSha256 = $processSha; stdout = $pipes[0].Text.ToString() }
+    } finally {
+        try {
+            if ($null -ne $Evidence) {
+                $ended = Get-Native04ObservedExit $process
+                Write-Native04Record $Evidence["vscode-$Phase-result"] ([ordered]@{
+                    schema = 'wp03-vscode-cli-result/1'; phase = $Phase; attemptSha256 = $AttemptSha256; processSha256 = $processSha
+                    processId = if ($null -ne $process) { $process.Id } else { $null }
+                    status = $status; observedExit = $ended; elapsedMs = $watch.ElapsedMilliseconds; outputCharacters = $characters
+                })
+            }
+        } finally {
+            if ($null -ne $process) {
+                # Release our pipe ends even on a timeout. Only the held process
+                # handle can attest exit; disposing these streams does not.
+                $process.StandardOutput.BaseStream.Dispose()
+                $process.StandardError.BaseStream.Dispose()
+                $process.Dispose()
+            }
+        }
+    }
 }
 
 function Assert-Native04ListedExtension {
@@ -324,26 +467,19 @@ function Assert-Native04InstalledInventory {
     return [ordered]@{ path = $installed; payloadFiles = $expectedCount; extensionsIndexSha256 = $json.Sha256; manifestSha256 = $manifestSha }
 }
 
-function Get-Native04EvidencePaths {
-    param($Layout)
-
-    $paths = [ordered]@{}
-    foreach ($name in @('desktop-attempt', 'desktop-outputs', 'desktop-startup', 'desktop-verified', 'backend-exit',
-            'vscode-install-attempt', 'vscode-install', 'vscode-gui-attempt', 'vscode-gui-process', 'vscode-gui', 'vscode-pairing-authorized',
-            'metadata-ack', 'vscode-metadata', 'native04-stop-attempt', 'native04-stop')) {
-        $paths[$name] = Join-Path $Layout.Evidence "$name.json"
-    }
-    return $paths
-}
-
 function Enter-Native04Operation {
     param([string]$Root)
 
-    $digest = Get-StringSha256 -Text $Root.ToUpperInvariant()
-    $mutex = [System.Threading.Mutex]::new($false, "Local\AETHER-WP03-$digest")
+    # The application installation, Windows identity and loopback port are
+    # machine-wide resources. A root-local or terminal-local lock is insufficient.
+    $mutex = [System.Threading.Mutex]::new($false, 'Global\AETHER-WP03-Native04')
     try {
-        if (-not $mutex.WaitOne(0)) { throw 'Another Native-04 operation is in progress for this root.' }
+        if (-not $mutex.WaitOne(0)) { throw "Another Native-04 operation is in progress; refusing $Root." }
         return $mutex
+    } catch [System.Threading.AbandonedMutexException] {
+        $mutex.ReleaseMutex()
+        $mutex.Dispose()
+        throw 'A Native-04 operator exited during a stage. Review the retained attempt out of band before recovery.'
     } catch { $mutex.Dispose(); throw }
 }
 
@@ -375,29 +511,36 @@ function Assert-Native04SessionBinding {
 
 function Read-Native04Startup {
     param($Layout, $Evidence, [string]$CandidateCommit, [string]$PreparationSha256, [string]$LaunchSha256,
-        [string]$VerificationSha256, [switch]$AllowAbsent)
+        [string]$VerificationSha256, [string]$EnvironmentSha256, [switch]$AllowAbsent)
 
     if (-not (Test-Wp03HexDigest $VerificationSha256)) { throw 'An independently reviewed -ExpectedDesktopVerificationSha256 is required.' }
     $paths = Get-VSCodeCampaignPaths $Layout
     $verified = Read-Wp03JsonEvidence -Path $Evidence['desktop-verified'] -Label 'Verified desktop startup' -ExpectedSha256 $VerificationSha256
-    Assert-Wp03ObjectFields $verified 'Verified desktop startup' @('schema', 'candidateCommit', 'preparationSha256',
-        'launchContractSha256', 'sessionSha256', 'startupSha256', 'desktopOutputsSha256', 'desktopAttemptSha256', 'artifactIdentitySha256',
+    Assert-Wp03ObjectFields $verified 'Verified desktop startup' @('schema', 'candidateCommit', 'preparationSha256', 'environmentSha256',
+        'launchContractSha256', 'sessionSha256', 'startupSha256', 'desktopOutputsSha256', 'desktopAttemptSha256', 'desktopProcessSha256', 'artifactIdentitySha256',
         'backendIdentity', 'backendRuntimeIdentity')
-    if ($verified.schema -cne 'wp03-desktop-verified/1' -or $verified.candidateCommit -ne $CandidateCommit -or
+    if ($verified.schema -cne 'wp03-desktop-verified/2' -or $verified.candidateCommit -ne $CandidateCommit -or
+        $verified.environmentSha256 -ne $EnvironmentSha256 -or
         $verified.preparationSha256 -ne $PreparationSha256 -or $verified.launchContractSha256 -ne $LaunchSha256) {
         throw 'Verified desktop startup belongs to a different candidate, preparation or launch.'
     }
-    foreach ($name in @('sessionSha256', 'startupSha256', 'desktopAttemptSha256', 'artifactIdentitySha256', 'desktopOutputsSha256')) {
+    foreach ($name in @('sessionSha256', 'startupSha256', 'desktopAttemptSha256', 'desktopProcessSha256', 'artifactIdentitySha256', 'desktopOutputsSha256')) {
         if (-not (Test-Wp03HexDigest $verified.$name)) { throw "Invalid verified startup digest: $name" }
     }
     $session = Read-Wp03JsonEvidence -Path $paths.Session -Label 'Desktop session' -ExpectedSha256 $verified.sessionSha256
     $startup = Read-Wp03JsonEvidence -Path $Evidence['desktop-startup'] -Label 'Authenticated desktop startup' -ExpectedSha256 $verified.startupSha256
     $attempt = Read-Wp03JsonEvidence -Path $Evidence['desktop-attempt'] -Label 'Desktop attempt' -ExpectedSha256 $verified.desktopAttemptSha256
+    $created = Read-Wp03JsonEvidence -Path $Evidence['desktop-process'] -Label 'Desktop creation' -ExpectedSha256 $verified.desktopProcessSha256
+    if ((Get-Wp03PathKind $Evidence['desktop-failure']) -ne 'absent') { throw 'Desktop verification conflicts with retained startup failure.' }
     Assert-Native04Digest (Join-Path $Layout.Evidence 'artifact-identity.json') $verified.artifactIdentitySha256
     Assert-Wp03ObjectFields $startup 'Authenticated desktop startup' @('schema', 'launchContractSha256', 'desktopPid',
         'backendPid', 'backendRuntimePid', 'backendInstance', 'authenticated', 'syntheticPing', 'profile', 'at')
     Assert-Native04SessionBinding $startup $startup $LaunchSha256
-    if ($attempt.schema -cne 'wp03-desktop-attempt/1' -or $attempt.candidateCommit -ne $CandidateCommit -or
+    if ($attempt.schema -cne 'wp03-desktop-attempt/2' -or $attempt.candidateCommit -ne $CandidateCommit -or
+        $attempt.environmentSha256 -ne $EnvironmentSha256 -or $created.schema -cne 'wp03-desktop-process/1' -or
+        $created.launchContractSha256 -ne $LaunchSha256 -or $created.attemptSha256 -ne $verified.desktopAttemptSha256 -or
+        $created.process.processId -ne $session.electronIdentity.processId -or $created.process.startTimeTicks -ne $session.electronIdentity.startTimeTicks -or
+        $created.process.executablePath -ne $session.electronIdentity.executablePath -or $created.process.executableSha256 -ne $attempt.electronSha256 -or
         $attempt.preparationSha256 -ne $PreparationSha256 -or $attempt.desktopOutputsSha256 -ne $verified.desktopOutputsSha256 -or
         $attempt.electronSha256 -ne $session.electronIdentity.executableSha256 -or
         $attempt.pythonLauncherSha256 -ne $verified.backendIdentity.executableSha256 -or
@@ -425,11 +568,12 @@ function Read-Native04Startup {
 
 function Get-Native04Binding {
     param($Record, [string]$CandidateCommit, [string]$PreparationSha256, [string]$VerificationSha256,
-        $Startup, $Layout, $Paths, $CodeIdentity)
+        $Startup, $Layout, $Paths, $CodeIdentity, [string]$EnvironmentSha256, [string]$WindowsUserSid)
 
     return [ordered]@{
         root = $Layout.Root; workspace = $Paths.Workspace; candidateCommit = $CandidateCommit
         preparationSha256 = $PreparationSha256; artifactsSha256 = $Record.preparedRecord.sha256
+        environmentSha256 = $EnvironmentSha256; windowsUserSid = $WindowsUserSid
         desktopVerificationSha256 = $VerificationSha256; launchContractSha256 = $Startup.launchContractSha256
         desktopPid = $Startup.desktopPid; backendPid = $Startup.backendPid; backendRuntimePid = $Startup.backendRuntimePid
         backendInstance = $Startup.backendInstance
@@ -455,7 +599,7 @@ function Assert-Native04Binding {
 }
 
 function Assert-Native04Preserved {
-    param($Layout, $Paths, $Record, $Binding, [string]$Repo, $Verification)
+    param($Layout, $Paths, $Record, $Binding, [string]$Repo, $Verification, [switch]$AllowMissingDatabase)
 
     Assert-Native04Digest $Paths.Preparation $Binding.preparationSha256
     Assert-Native04Digest $Paths.Settings $Binding.settingsSha256
@@ -468,7 +612,8 @@ function Assert-Native04Preserved {
     Assert-VSCodeWorkspacePreserved -Baseline $Record.workspace -Current $workspace -LaunchContractVerified
     $contract = Read-Wp03JsonEvidence -Path $Paths.LaunchContract -Label 'Launch contract' -ExpectedSha256 $Binding.launchContractSha256
     $ordinaryDb = Join-Path $env:APPDATA 'aether\tasks.sqlite3'
-    if ($contract.storageBaseline.path -ne $ordinaryDb -or (Get-Wp03PathKind $Layout.Database) -ne 'file' -or
+    $databaseKind = Get-Wp03PathKind $Layout.Database
+    if ($contract.storageBaseline.path -ne $ordinaryDb -or ($databaseKind -ne 'file' -and -not ($AllowMissingDatabase -and $databaseKind -eq 'absent')) -or
         -not (Compare-StorageFingerprint -Expected $contract.storageBaseline -Actual (Get-StorageFingerprint $ordinaryDb)).Ok) {
         throw 'Native-04 application storage containment or preservation is unverified.'
     }
@@ -478,6 +623,10 @@ function Assert-Native04Preserved {
 function Invoke-Native04Install {
     param($Layout, $Paths, $Evidence, $Record, $Binding, $Cli, $Inventory, [string]$Repo, [int]$TimeoutSeconds, $Verification)
 
+    foreach ($name in @('vscode-install-attempt', 'vscode-install-process', 'vscode-install-result', 'vscode-list-attempt',
+            'vscode-list-process', 'vscode-list-result', 'vscode-install')) {
+        if ((Get-Wp03PathKind $Evidence[$name]) -ne 'absent') { throw 'VS Code installation is single-use; preserve the earlier attempt.' }
+    }
     if (@([System.IO.Directory]::EnumerateFileSystemEntries($Layout.VSCodeExt)).Count -ne 1 -or
         @([System.IO.Directory]::EnumerateFileSystemEntries($Layout.VSCodeData)).Count -ne 1 -or
         @([System.IO.Directory]::EnumerateFileSystemEntries($Paths.User)).Count -ne 1 -or
@@ -490,15 +639,21 @@ function Invoke-Native04Install {
     $installArgs = @(Get-Native04CodeArguments $Layout $Paths $Cli Install)
     $listArgs = @(Get-Native04CodeArguments $Layout $Paths $Cli List)
     Write-Native04Record $Evidence['vscode-install-attempt'] ([ordered]@{
-        schema = 'wp03-vscode-install-attempt/1'; binding = $Binding; installArguments = $installArgs
+        schema = 'wp03-vscode-install-attempt/2'; binding = $Binding; installArguments = $installArgs
         listArguments = $listArgs; authorizedAtUtc = [DateTime]::UtcNow.ToString('o')
     })
     $attemptSha = Get-Sha256 $Evidence['vscode-install-attempt']
     try {
-        $installed = Invoke-Native04CodeCli $Layout $Cli $installArgs $TimeoutSeconds
+        $installed = Invoke-Native04CodeCli $Layout $Cli $installArgs $TimeoutSeconds $Evidence install $attemptSha
         Assert-Native04CodeIdle
         Assert-Native04Offline
-        $listed = Invoke-Native04CodeCli $Layout $Cli $listArgs $TimeoutSeconds
+        $installResultSha = Get-Sha256 $Evidence['vscode-install-result']
+        Write-Native04Record $Evidence['vscode-list-attempt'] ([ordered]@{
+            schema = 'wp03-vscode-list-attempt/1'; installAttemptSha256 = $attemptSha; installResultSha256 = $installResultSha
+            at = [DateTime]::UtcNow.ToString('o')
+        })
+        $listAttemptSha = Get-Sha256 $Evidence['vscode-list-attempt']
+        $listed = Invoke-Native04CodeCli $Layout $Cli $listArgs $TimeoutSeconds $Evidence list $listAttemptSha
         Assert-Native04CodeIdle
         Assert-Native04Offline
         $label = Assert-Native04ListedExtension $listed.stdout
@@ -507,16 +662,78 @@ function Invoke-Native04Install {
         $null = Test-CampaignPathBudget -CampaignRoot $Layout.Root
     } finally { $ordinary = Assert-Native04Preserved $Layout $Paths $Record $Binding $Repo $Verification }
     $null = Read-Native04Startup $Layout $Evidence $Binding.candidateCommit $Binding.preparationSha256 `
-        $Binding.launchContractSha256 $Binding.desktopVerificationSha256
+        $Binding.launchContractSha256 $Binding.desktopVerificationSha256 $Binding.environmentSha256
     Assert-Native04Digest $Evidence['vscode-install-attempt'] $attemptSha
+    Assert-Native04Offline
     $receipt = [ordered]@{
-        schema = 'wp03-vscode-install/1'; status = 'installed'; binding = $Binding
+        schema = 'wp03-vscode-install/2'; status = 'installed'; binding = $Binding
         attemptSha256 = $attemptSha; extension = $label; payload = $payload
-        installPid = $installed.processId; installExitCode = $installed.exitCode; installElapsedMs = $installed.elapsedMs
-        listPid = $listed.processId; listExitCode = $listed.exitCode; listElapsedMs = $listed.elapsedMs
+        installProcessSha256 = $installed.processSha256; installResultSha256 = $installResultSha
+        listAttemptSha256 = $listAttemptSha; listProcessSha256 = $listed.processSha256; listResultSha256 = Get-Sha256 $Evidence['vscode-list-result']
         ordinaryState = $ordinary; at = [DateTime]::UtcNow.ToString('o')
     }
+    $null = Read-Native04InstallHistory $Evidence $Binding $receipt.attemptSha256 $receipt.installProcessSha256 `
+        $receipt.installResultSha256 $receipt.listAttemptSha256 $receipt.listProcessSha256 $receipt.listResultSha256 -RequireSuccess
     Write-Native04Record $Evidence['vscode-install'] $receipt
+}
+
+function Read-Native04CliEvidence {
+    param($Evidence, $Binding, [string]$Phase, [string]$AttemptSha, $Arguments, [DateTimeOffset]$StartedAt,
+        [string]$ProcessSha, [string]$ResultSha)
+
+    if (-not (Test-Wp03HexDigest $ProcessSha)) { throw "No reviewed VS Code $Phase process identity; cleanup is unverified." }
+    $created = Read-Wp03JsonEvidence -Path $Evidence["vscode-$Phase-process"] -Label 'VS Code CLI creation' -ExpectedSha256 $ProcessSha
+    if ($created.schema -cne 'wp03-vscode-cli-process/1' -or $created.phase -cne $Phase -or $created.attemptSha256 -ne $AttemptSha -or
+        $created.arguments -isnot [array] -or (ConvertTo-Native04Arguments $created.arguments) -cne (ConvertTo-Native04Arguments $Arguments)) {
+        throw 'VS Code CLI creation is not bound to the reviewed attempt and arguments.'
+    }
+    $identity = $created.process
+    if (-not (Test-Native04Pid $identity.processId) -or -not (Test-Native04Pid $identity.parentProcessId) -or
+        $identity.startTimeTicks -isnot [long] -or $identity.startTimeTicks -lt $StartedAt.UtcDateTime.Ticks -or
+        $identity.startTimeTicks -gt [DateTime]::UtcNow.Ticks -or $identity.executablePath -ne $Binding.executable -or
+        $identity.executableSha256 -ne $Binding.executableSha256) { throw 'VS Code CLI process identity differs from the reviewed launch.' }
+
+    $result = $null
+    if ($ResultSha) {
+        $result = Read-Wp03JsonEvidence -Path $Evidence["vscode-$Phase-result"] -Label 'VS Code CLI result' -ExpectedSha256 $ResultSha
+        if ($result.schema -cne 'wp03-vscode-cli-result/1' -or $result.phase -cne $Phase -or $result.attemptSha256 -ne $AttemptSha -or
+            $result.processSha256 -ne $ProcessSha -or $result.processId -ne $identity.processId -or
+            $result.status -cnotin @('io-unverified', 'output-timeout', 'output-budget', 'exit-timeout', 'nonzero-exit', 'exited-zero')) {
+            throw 'VS Code CLI result does not bind the reviewed process.'
+        }
+        if ($null -ne $result.observedExit -and ($result.observedExit.code -isnot [int] -or
+            (ConvertFrom-Native04Utc $result.observedExit.at).UtcDateTime.Ticks -lt $identity.startTimeTicks)) {
+            throw 'VS Code CLI result has invalid exit evidence.'
+        }
+    }
+    return [pscustomobject]@{ Phase = $Phase; Identity = $identity; Arguments = $created.arguments; Result = $result }
+}
+
+function Read-Native04InstallHistory {
+    param($Evidence, $Binding, [string]$AttemptSha, [string]$InstallProcessSha, [string]$InstallResultSha,
+        [string]$ListAttemptSha, [string]$ListProcessSha, [string]$ListResultSha, [switch]$RequireSuccess)
+
+    if (-not (Test-Wp03HexDigest $AttemptSha)) { throw 'A reviewed install attempt digest is required.' }
+    $attempt = Read-Wp03JsonEvidence -Path $Evidence['vscode-install-attempt'] -Label 'Install attempt' -ExpectedSha256 $AttemptSha
+    Assert-Native04Binding $attempt.binding $Binding
+    if ($attempt.schema -cne 'wp03-vscode-install-attempt/2' -or $attempt.installArguments -isnot [array] -or
+        $attempt.listArguments -isnot [array]) { throw 'Invalid Native-04 install attempt.' }
+    $authorized = ConvertFrom-Native04Utc $attempt.authorizedAtUtc
+    if ($authorized -gt [DateTimeOffset]::UtcNow) { throw 'Invalid Native-04 install attempt time.' }
+    $install = Read-Native04CliEvidence $Evidence $Binding install $AttemptSha $attempt.installArguments $authorized $InstallProcessSha $InstallResultSha
+    $records = @($install)
+    if ($ListAttemptSha) {
+        $listAttempt = Read-Wp03JsonEvidence -Path $Evidence['vscode-list-attempt'] -Label 'List attempt' -ExpectedSha256 $ListAttemptSha
+        $listAt = ConvertFrom-Native04Utc $listAttempt.at
+        if ($listAttempt.schema -cne 'wp03-vscode-list-attempt/1' -or $listAttempt.installAttemptSha256 -ne $AttemptSha -or
+            $listAttempt.installResultSha256 -ne $InstallResultSha -or $null -eq $install.Result -or $install.Result.status -cne 'exited-zero' -or
+            $null -eq $install.Result.observedExit -or $install.Result.observedExit.code -ne 0 -or
+            $listAt -lt (ConvertFrom-Native04Utc $install.Result.observedExit.at)) { throw 'VS Code listing does not follow the verified install child exit.' }
+        $records += Read-Native04CliEvidence $Evidence $Binding list $ListAttemptSha $attempt.listArguments $listAt $ListProcessSha $ListResultSha
+    } elseif ($ListProcessSha -or $ListResultSha -or $RequireSuccess) { throw 'Missing reviewed VS Code list attempt.' }
+    if ($RequireSuccess -and @($records | Where-Object { $null -eq $_.Result -or $_.Result.status -cne 'exited-zero' -or
+            $null -eq $_.Result.observedExit -or $_.Result.observedExit.code -ne 0 }).Count) { throw 'Install receipt requires two observed successful CLI exits.' }
+    return $records
 }
 
 function Read-Native04InstallReceipt {
@@ -525,16 +742,12 @@ function Read-Native04InstallReceipt {
     if (-not (Test-Wp03HexDigest $ExpectedSha256)) { throw 'An independently reviewed -ExpectedInstallReceiptSha256 is required.' }
     $receipt = Read-Wp03JsonEvidence -Path $Evidence['vscode-install'] -Label 'Install receipt' -ExpectedSha256 $ExpectedSha256
     Assert-Native04Binding $receipt.binding $Binding
-    Assert-Native04Digest $Evidence['vscode-install-attempt'] $receipt.attemptSha256
-    $attempt = Read-Wp03JsonEvidence -Path $Evidence['vscode-install-attempt'] -Label 'Install attempt' -ExpectedSha256 $receipt.attemptSha256
-    Assert-Native04Binding $attempt.binding $Binding
+    $history = @(Read-Native04InstallHistory $Evidence $Binding $receipt.attemptSha256 $receipt.installProcessSha256 `
+        $receipt.installResultSha256 $receipt.listAttemptSha256 $receipt.listProcessSha256 $receipt.listResultSha256 -RequireSuccess)
     $payload = Assert-Native04InstalledInventory $Layout $Paths $Inventory
-    if ($attempt.schema -cne 'wp03-vscode-install-attempt/1' -or $receipt.schema -cne 'wp03-vscode-install/1' -or $receipt.status -cne 'installed' -or
-        (ConvertFrom-Native04Utc $receipt.at) -lt (ConvertFrom-Native04Utc $attempt.authorizedAtUtc) -or
+    if ($receipt.schema -cne 'wp03-vscode-install/2' -or $receipt.status -cne 'installed' -or
+        (ConvertFrom-Native04Utc $receipt.at) -lt (ConvertFrom-Native04Utc $history[1].Result.observedExit.at) -or
         $receipt.extension -cne "$($script:Native04ExtensionId)@$($script:Native04ExtensionVersion)" -or
-        -not (Test-Native04Pid $receipt.installPid) -or -not (Test-Native04Pid $receipt.listPid) -or
-        $receipt.installExitCode -isnot [int] -or $receipt.installExitCode -ne 0 -or
-        $receipt.listExitCode -isnot [int] -or $receipt.listExitCode -ne 0 -or
         $receipt.payload.path -ne $payload.path -or $receipt.payload.payloadFiles -ne $payload.payloadFiles -or
         $receipt.payload.extensionsIndexSha256 -ne $payload.extensionsIndexSha256 -or $receipt.payload.manifestSha256 -ne $payload.manifestSha256) {
         throw 'Install receipt does not certify the current isolated install and inventory.'
@@ -542,71 +755,87 @@ function Read-Native04InstallReceipt {
     return $receipt
 }
 
-function Assert-Native04CodeProcess {
-    param($Identity, [int]$ProcessId, [string]$Executable, [string]$Sha256, [string[]]$Arguments)
+function Assert-Native04ProcessCommand {
+    param($Identity, [int]$ProcessId, [string]$Executable, [string]$Sha256, [string[]]$Arguments, $Process)
 
     if ($null -eq $Identity -or $Identity.executablePath -ne $Executable -or $Identity.executableSha256 -ne $Sha256 -or
-        -not (Test-ProcessIdentity $Identity $ProcessId)) { throw 'Isolated VS Code process identity does not match.' }
-    $row = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $ProcessId" -OperationTimeoutSec 5
-    $expected = ConvertTo-Native04Arguments (@($Executable) + $Arguments)
-    if ($null -eq $row -or $row.CommandLine -cne $expected) { throw 'VS Code process does not have the exact isolated GUI command line.' }
+        -not (Test-ProcessIdentity $Identity $ProcessId -Process $Process)) { throw 'Isolated process identity does not match.' }
+    $row = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $ProcessId" -OperationTimeoutSec 5 -ErrorAction Stop
+    $suffix = ' ' + (ConvertTo-Native04Arguments $Arguments)
+    if ($null -eq $row -or $row.ParentProcessId -ne $Identity.parentProcessId -or
+        $row.CommandLine -cnotin @(('"' + $Executable + '"' + $suffix), ($Executable + $suffix))) {
+        throw 'Process does not have the exact isolated launch command line and parent.'
+    }
 }
 
 function Start-Native04Gui {
     param($Layout, $Paths, $Evidence, $Record, $Binding, $Cli, [string]$Repo, [string]$ExpectedInstallReceiptSha256,
-        $Inventory, $Verification, [string]$ExpectedDisposableWindowsUserSid)
+        $Inventory, $Verification)
 
-    Assert-Native04GuiUser $ExpectedDisposableWindowsUserSid
+    foreach ($name in @('vscode-gui-attempt', 'vscode-gui-process', 'vscode-gui-failure', 'vscode-gui')) {
+        if ((Get-Wp03PathKind $Evidence[$name]) -ne 'absent') { throw 'VS Code GUI launch is single-use; preserve the earlier attempt.' }
+    }
     Assert-Native04CodeIdle
     Assert-Native04NoListener
     Assert-Native04Offline
     $arguments = @(Get-Native04CodeArguments $Layout $Paths $Cli Gui)
     Write-Native04Record $Evidence['vscode-gui-attempt'] ([ordered]@{
         schema = 'wp03-vscode-gui-attempt/1'; binding = $Binding; installReceiptSha256 = $ExpectedInstallReceiptSha256
-        arguments = $arguments; windowsUserSid = $ExpectedDisposableWindowsUserSid; authorizedAtUtc = [DateTime]::UtcNow.ToString('o')
+        arguments = $arguments; windowsUserSid = $Binding.windowsUserSid; authorizedAtUtc = [DateTime]::UtcNow.ToString('o')
     })
     $attemptSha = Get-Sha256 $Evidence['vscode-gui-attempt']
     $process = $null
+    $processSha = $null
+    $verified = $false
     try {
-        $process = Start-Native04CodeProcess $Layout $Cli $arguments
-        $identity = Get-ProcessIdentity $process.Id
+        $process = Start-Native04CodeProcess $Layout $Cli $arguments -Operational
+        $identity = Get-Native04CreatedProcessIdentity $process $Cli.VSCodeExe $Binding.executableSha256
         $processRecord = [ordered]@{
             schema = 'wp03-vscode-gui-process/1'; binding = $Binding; process = $identity; processId = $process.Id
             attemptSha256 = $attemptSha; arguments = $arguments
         }
         Write-Native04Record $Evidence['vscode-gui-process'] $processRecord
         $processSha = Get-Sha256 $Evidence['vscode-gui-process']
-        Assert-Native04CodeProcess $identity $process.Id $Cli.VSCodeExe $Binding.executableSha256 $arguments
+        Write-Host "WP03-GUI-PROCESS-SHA256=$processSha"
+        Assert-Native04ProcessCommand $identity $process.Id $Cli.VSCodeExe $Binding.executableSha256 $arguments -Process $process
         if (-not (Wait-Until -TimeoutSeconds 30 -Condition {
+            Assert-Native04Offline
             $process.Refresh()
             if ($process.HasExited) { throw "VS Code exited during isolated GUI startup ($($process.ExitCode))." }
             return ($process.MainWindowHandle -ne [IntPtr]::Zero)
         })) { throw 'Isolated VS Code did not show its own window within the startup deadline.' }
-        Assert-Native04CodeProcess $identity $process.Id $Cli.VSCodeExe $Binding.executableSha256 $arguments
         $allowed = @($process.Id) + @(Get-ProcessTree $process.Id -RequireObservation)
         $unexpected = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'Code.exe' OR Name LIKE 'CodeSetup%.exe'" -OperationTimeoutSec 5 |
             Where-Object { $_.Name -ne 'Code.exe' -or $allowed -notcontains [int]$_.ProcessId -or $_.ExecutablePath -ne $Cli.VSCodeExe })
         if ($unexpected.Count) { throw 'Unexpected VS Code or updater process during isolated GUI startup.' }
         Assert-Native04NoListener
-        Assert-Native04Offline
         $null = Test-CampaignPathBudget -CampaignRoot $Layout.Root
-    } finally {
-        if ($null -ne $process) { $process.Dispose() }
         $ordinary = Assert-Native04Preserved $Layout $Paths $Record $Binding $Repo $Verification
+        $null = Read-Native04Startup $Layout $Evidence $Binding.candidateCommit $Binding.preparationSha256 `
+            $Binding.launchContractSha256 $Binding.desktopVerificationSha256 $Binding.environmentSha256
+        $null = Read-Native04InstallReceipt $Layout $Paths $Evidence $Binding $Inventory $ExpectedInstallReceiptSha256
+        Assert-Native04Digest $Evidence['vscode-gui-attempt'] $attemptSha
+        Assert-Native04Digest $Evidence['vscode-gui-process'] $processSha
+        Assert-Native04ProcessCommand $identity $process.Id $Cli.VSCodeExe $Binding.executableSha256 $arguments -Process $process
+        Assert-Native04Offline
+        Write-Native04Record $Evidence['vscode-gui'] ([ordered]@{
+            schema = 'wp03-vscode-gui/1'; status = 'ready'; binding = $Binding; processId = $identity.processId
+            processSha256 = $processSha; installReceiptSha256 = $ExpectedInstallReceiptSha256
+            launchContractSha256 = $Binding.launchContractSha256; desktopPid = $Binding.desktopPid; backendPid = $Binding.backendPid
+            backendRuntimePid = $Binding.backendRuntimePid; backendInstance = $Binding.backendInstance
+            workspace = $Paths.Workspace; windowsUserSid = $Binding.windowsUserSid; ordinaryState = $ordinary; at = [DateTime]::UtcNow.ToString('o')
+        })
+        $verified = $true
+    } finally {
+        try {
+            if (-not $verified) {
+                Write-Native04Record $Evidence['vscode-gui-failure'] ([ordered]@{
+                    schema = 'wp03-vscode-gui-failure/1'; attemptSha256 = $attemptSha; processSha256 = $processSha
+                    observedExit = Get-Native04ObservedExit $process; at = [DateTime]::UtcNow.ToString('o')
+                })
+            }
+        } finally { if ($null -ne $process) { $process.Dispose() } }
     }
-    $null = Read-Native04Startup $Layout $Evidence $Binding.candidateCommit $Binding.preparationSha256 `
-        $Binding.launchContractSha256 $Binding.desktopVerificationSha256
-    $null = Read-Native04InstallReceipt $Layout $Paths $Evidence $Binding $Inventory $ExpectedInstallReceiptSha256
-    Assert-Native04Digest $Evidence['vscode-gui-attempt'] $attemptSha
-    Assert-Native04Digest $Evidence['vscode-gui-process'] $processSha
-    Assert-Native04CodeProcess $identity $identity.processId $Cli.VSCodeExe $Binding.executableSha256 $arguments
-    Write-Native04Record $Evidence['vscode-gui'] ([ordered]@{
-        schema = 'wp03-vscode-gui/1'; status = 'ready'; binding = $Binding; processId = $identity.processId
-        processSha256 = $processSha; installReceiptSha256 = $ExpectedInstallReceiptSha256
-        launchContractSha256 = $Binding.launchContractSha256; desktopPid = $Binding.desktopPid; backendPid = $Binding.backendPid
-        backendRuntimePid = $Binding.backendRuntimePid; backendInstance = $Binding.backendInstance
-        workspace = $Paths.Workspace; windowsUserSid = $ExpectedDisposableWindowsUserSid; ordinaryState = $ordinary; at = [DateTime]::UtcNow.ToString('o')
-    })
 }
 
 function Read-Native04GuiReceipt {
@@ -614,6 +843,7 @@ function Read-Native04GuiReceipt {
 
     if (-not (Test-Wp03HexDigest $ExpectedSha256)) { throw 'An independently reviewed -ExpectedGuiReceiptSha256 is required.' }
     $gui = Read-Wp03JsonEvidence -Path $Evidence['vscode-gui'] -Label 'Isolated GUI receipt' -ExpectedSha256 $ExpectedSha256
+    if ((Get-Wp03PathKind $Evidence['vscode-gui-failure']) -ne 'absent') { throw 'GUI verification conflicts with retained startup failure.' }
     Assert-Native04Binding $gui.binding $Binding
     if ($gui.schema -cne 'wp03-vscode-gui/1' -or $gui.status -cne 'ready' -or $gui.workspace -cne $Paths.Workspace -or
         $gui.installReceiptSha256 -ne $InstallSha256 -or -not (Test-Native04Pid $gui.processId)) { throw 'Invalid isolated VS Code GUI receipt.' }
@@ -635,12 +865,15 @@ function Read-Native04GuiProcess {
     $attempt = Read-Wp03JsonEvidence -Path $Evidence['vscode-gui-attempt'] -Label 'GUI launch attempt' -ExpectedSha256 $identity.attemptSha256
     Assert-Native04Binding $attempt.binding $Binding
     if ($attempt.schema -cne 'wp03-vscode-gui-attempt/1' -or $attempt.installReceiptSha256 -ne $InstallSha256 -or
+        $attempt.windowsUserSid -cne $Binding.windowsUserSid -or
         $identity.schema -cne 'wp03-vscode-gui-process/1' -or -not (Test-Native04Pid $identity.processId) -or
+        -not (Test-Native04Pid $identity.process.parentProcessId) -or $identity.process.startTimeTicks -isnot [long] -or
+        $identity.process.startTimeTicks -lt (ConvertFrom-Native04Utc $attempt.authorizedAtUtc).UtcDateTime.Ticks -or
+        $identity.process.startTimeTicks -gt [DateTime]::UtcNow.Ticks -or
         $identity.process.processId -ne $identity.processId -or $identity.process.executablePath -ne $Cli.VSCodeExe -or
         $identity.process.executableSha256 -ne $Binding.executableSha256) {
         throw 'Isolated VS Code launch attempt does not identify the reviewed process and install receipt.'
     }
-    Assert-Native04GuiUser $attempt.windowsUserSid
     $arguments = @(Get-Native04CodeArguments $Layout $Paths $Cli Gui)
     $expected = ConvertTo-Native04Arguments $arguments
     foreach ($record in @($attempt, $identity)) {
@@ -648,8 +881,8 @@ function Read-Native04GuiProcess {
             throw 'Isolated VS Code launch evidence does not bind the exact reviewed GUI arguments.'
         }
     }
-    if (-not $AllowAbsent -or $null -ne (Get-Process -Id $identity.processId -ErrorAction SilentlyContinue)) {
-        Assert-Native04CodeProcess $identity.process $identity.processId $Cli.VSCodeExe $Binding.executableSha256 $arguments
+    if (-not $AllowAbsent) {
+        Assert-Native04ProcessCommand $identity.process $identity.processId $Cli.VSCodeExe $Binding.executableSha256 $arguments
     }
     return [pscustomobject]@{ Attempt = $attempt; ProcessRecord = $identity }
 }

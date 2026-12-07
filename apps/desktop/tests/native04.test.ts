@@ -22,7 +22,7 @@ function observed(overrides: Partial<ObservedBackendSession> = {}): ObservedBack
   };
 }
 
-function workspaceFixture(root: string) {
+function workspaceFixture(root: string, hasExternalAddress = () => false) {
   const workspace = join(root, 'project', 'synthetic-workspace');
   const evidence = join(root, 'evidence');
   mkdirSync(workspace, { recursive: true });
@@ -37,14 +37,15 @@ function workspaceFixture(root: string) {
     fixtureDb: join(root, 'storage', 'tasks.sqlite3'), workspaceHashes: { [editor]: editorSha, [notes]: digest(readFileSync(notes)) },
   });
   writeFileSync(join(evidence, 'launch-contract.json'), contract);
-  const campaign = new Native04Campaign(root, digest(contract));
+  const campaign = new Native04Campaign(root, digest(contract), hasExternalAddress);
   return { campaign, evidence, workspace, editor, editorSha };
 }
 
 test('pairing requires current GUI and install receipts, authorization, workspace and backend instance', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'AETHER-Phase2-MetadataOnly-unit-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const { campaign, evidence, workspace, editor } = workspaceFixture(root);
+  if (process.env.AETHER_TEST_RETAIN_ROOTS !== '1') t.after(() => rmSync(root, { recursive: true, force: true }));
+  let online = false;
+  const { campaign, evidence, workspace, editor } = workspaceFixture(root, () => online);
   const backend = observed();
   const now = Date.now();
   const at = new Date(now).toISOString();
@@ -56,13 +57,23 @@ test('pairing requires current GUI and install receipts, authorization, workspac
   const processSha256 = put('vscode-gui-process', { processId: process.pid });
   const installReceiptSha256 = put('vscode-install', { status: 'installed' });
   const props = { ...campaign.sessionBinding(backend), workspace, processId: process.pid, at };
-  const guiReceiptSha256 = put('vscode-gui', { schema: 'wp03-vscode-gui/1', status: 'ready', ...props, processSha256, installReceiptSha256 });
+  const environmentSha256 = 'c'.repeat(64);
+  const desktop = { schema: 'wp03-desktop-verified/2', launchContractSha256: campaign.launchContractSha256, environmentSha256 };
+  const desktopVerificationSha256 = put('desktop-verified', desktop);
+  const binding = { desktopVerificationSha256, environmentSha256 };
+  const guiReceiptSha256 = put('vscode-gui', { schema: 'wp03-vscode-gui/1', status: 'ready', ...props, processSha256, installReceiptSha256, binding });
   assert.equal(campaign.pairingGate(backend, now), undefined);
-  const authorizationSha256 = put('vscode-pairing-authorized', { schema: 'wp03-vscode-pairing-authorized/1', ...props, guiReceiptSha256 });
+  const authorizationSha256 = put('vscode-pairing-authorized', { schema: 'wp03-vscode-pairing-authorized/1', ...props, ...binding, guiReceiptSha256 });
   assert.deepEqual(campaign.pairingGate(backend, now), { guiReceiptSha256, authorizationSha256, expiresAtMs: now + 600_000 });
   assert.equal(campaign.pairingGate(backend, now + 600_000), undefined);
   assert.equal(campaign.pairingGate(observed({ backendRuntimePid: 9 }), now), undefined);
   assert.equal(campaign.pairingGate(observed({ isReady: () => false }), now), undefined);
+  online = true;
+  assert.equal(campaign.pairingGate(backend, now), undefined);
+  online = false;
+  put('desktop-verified', { ...desktop, environmentSha256: 'd'.repeat(64) });
+  assert.equal(campaign.pairingGate(backend, now), undefined);
+  put('desktop-verified', desktop);
   writeFileSync(editor, 'changed fixture');
   assert.equal(campaign.pairingGate(backend, now), undefined);
   writeFileSync(editor, 'metadata fixture');
@@ -75,7 +86,7 @@ test('pairing requires current GUI and install receipts, authorization, workspac
 
 test('metadata evidence binds exact editor, expiry and the authenticated non-disclosing acknowledgement', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'AETHER-Phase2-MetadataOnly-unit-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  if (process.env.AETHER_TEST_RETAIN_ROOTS !== '1') t.after(() => rmSync(root, { recursive: true, force: true }));
   const { campaign, evidence, workspace, editor, editorSha } = workspaceFixture(root);
   const expiresAt = new Date(Date.now() + 60_000).toISOString();
   const target: CodingContextSession = {

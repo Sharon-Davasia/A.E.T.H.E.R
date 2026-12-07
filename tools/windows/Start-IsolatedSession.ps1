@@ -30,7 +30,9 @@ param(
     [string]$ExpectedDesktopOutputsSha256,
     [string]$ExpectedElectronSha256,
     [string]$ExpectedPythonSha256,
-    [string]$ExpectedPythonLauncherSha256
+    [string]$ExpectedPythonLauncherSha256,
+    [string]$EnvironmentReviewPath,
+    [string]$ExpectedEnvironmentReviewSha256
 )
 
 . "$PSScriptRoot\Wp03AcceptanceCommon.ps1"
@@ -65,6 +67,17 @@ $null = Test-CampaignPathBudget -CampaignRoot $CampaignRoot
 $layout = Get-CampaignLayout -CampaignRoot $CampaignRoot
 $paths = Get-VSCodeCampaignPaths $layout
 $nativeEvidence = Get-Native04EvidencePaths $layout
+$mutex = Enter-Native04Operation $layout.Root
+$process = $null
+$attemptSha = $null
+$launchSha = $null
+$desktopProcessSha = $null
+$desktopVerified = $false
+$startupPhase = 'prelaunch'
+$pythonImage = $null
+$runtimeImage = $null
+try {
+$windowsUserSid = Assert-Native04Environment $EnvironmentReviewPath $ExpectedEnvironmentReviewSha256 $layout.Root $CandidateCommit
 foreach ($pin in @($ExpectedPreparationRecordSha256, $ExpectedArtifactsSha256, $ExpectedDesktopOutputsSha256,
         $ExpectedElectronSha256, $ExpectedPythonSha256, $ExpectedPythonLauncherSha256)) {
     if (-not (Test-Wp03HexDigest $pin)) { Stop-Campaign -Message 'Native-04 desktop startup requires reviewed preparation, artifact, output and executable SHA-256 pins.' -Code 20 }
@@ -76,7 +89,8 @@ foreach ($pin in @($ExpectedPreparationRecordSha256, $ExpectedArtifactsSha256, $
 # destroy the first attempt's evidence. See section 0b for the rationale.
 $sessionRecordPath = Join-Path $layout.Evidence 'session.json'
 $contractRecordPath = Join-Path $layout.Evidence 'launch-contract.json'
-foreach ($existing in @($sessionRecordPath, $contractRecordPath, $paths.Retired, (Join-Path $layout.Evidence 'backend-readiness.json')) +
+foreach ($existing in @($sessionRecordPath, $contractRecordPath, $paths.Retired, (Join-Path $layout.Evidence 'backend-readiness.json'),
+        (Join-Path $layout.Evidence 'artifact-identity.json')) +
         @($nativeEvidence.Values | Where-Object { $_ -ne $nativeEvidence['desktop-outputs'] })) {
     if ((Get-Wp03PathKind $existing) -ne 'absent') {
         Stop-Campaign -Message ("this campaign root has already been launched: " +
@@ -133,12 +147,17 @@ Assert-Native04Artifacts $repo $identity
 Assert-Native04DesktopOutputs $repo $CandidateCommit $nativeEvidence['desktop-outputs'] $ExpectedDesktopOutputsSha256
 Assert-Native04Offline
 Assert-Native04NoListener
+Assert-Native04CodeIdle
+Assert-Native04DesktopIdle
 $electronExe = Join-Path $repo 'apps\desktop\node_modules\electron\dist\electron.exe'
 $pythonRuntime = (Get-Command python -CommandType Application).Source | Select-Object -First 1
 $pythonExe = Join-Path $repo 'backend\.venv\Scripts\python.exe'
 Assert-Native04Digest $electronExe $ExpectedElectronSha256
 Assert-Native04Digest $pythonRuntime $ExpectedPythonSha256
 Assert-Native04Digest $pythonExe $ExpectedPythonLauncherSha256
+$pythonImage = Open-Native04Executable $pythonExe $ExpectedPythonLauncherSha256
+$runtimeImage = Open-Native04Executable $pythonRuntime $ExpectedPythonSha256
+Assert-Native04Offline
 $runtimeReport = & $pythonExe -I -B -c "import importlib.util,json,platform,sys; print(json.dumps([sys._base_executable,sys.prefix,platform.python_version(),platform.machine(),importlib.util.find_spec('aether').origin,importlib.util.find_spec('websockets').origin]))"
 if ($LASTEXITCODE -ne 0) { Stop-Campaign -Message 'The locked checkout-local Python environment could not be inspected.' -Code 20 }
 $runtime = ConvertFrom-Json -InputObject $runtimeReport
@@ -148,7 +167,8 @@ if ($runtime.Count -ne 6 -or $runtime[0] -ne $pythonRuntime -or $runtime[1] -ne 
     Stop-Campaign -Message 'Python environment does not resolve the pinned runtime and exact candidate source.' -Code 20
 }
 Write-Native04Record $nativeEvidence['desktop-attempt'] ([ordered]@{
-    schema = 'wp03-desktop-attempt/1'; candidateCommit = $CandidateCommit
+    schema = 'wp03-desktop-attempt/2'; candidateCommit = $CandidateCommit
+    environmentSha256 = $ExpectedEnvironmentReviewSha256; windowsUserSid = $windowsUserSid
     preparationSha256 = $ExpectedPreparationRecordSha256; artifactsSha256 = $ExpectedArtifactsSha256
     desktopOutputsSha256 = $ExpectedDesktopOutputsSha256; electronSha256 = $ExpectedElectronSha256
     pythonSha256 = $ExpectedPythonSha256; pythonLauncherSha256 = $ExpectedPythonLauncherSha256; at = [DateTime]::UtcNow.ToString('o')
@@ -354,7 +374,7 @@ Write-Observed "python     $pythonExe"
 # time. Preparation can be hours old: a file edited between prepare and launch
 # would make every hash in the identity record describe something that is no
 # longer what runs.
-$repoStatus = & git -C $repo status --porcelain 2>&1
+$repoStatus = & git --no-optional-locks -c core.fsmonitor=false -C $repo status --porcelain 2>&1
 if ($LASTEXITCODE -ne 0) {
     Stop-Campaign -Message 'git status failed; the checkout state is unknown' -Code 26
 }
@@ -446,6 +466,7 @@ $contract = [ordered]@{
 $contractPath = Join-Path $layout.Evidence 'launch-contract.json'
 Write-Native04Record $contractPath $contract
 $launchSha = Get-Sha256 $contractPath
+Write-Output "WP03-LAUNCH-CONTRACT-SHA256=$launchSha"
 Write-Pass "launch contract written to $contractPath"
 
 foreach ($name in $launchEnvironment.Keys) {
@@ -593,31 +614,35 @@ Write-Pass "artifact identity written to $artifactPath"
 # --------------------------------------------------------------------------
 Write-Banner '5. Launch'
 
-$savedEnvironment = @{}
-$childEnvironment = $launchEnvironment.Clone()
-$childEnvironment['AETHER_WP03_LAUNCH_SHA256'] = $launchSha
-foreach ($name in $childEnvironment.Keys) {
-    $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-    [Environment]::SetEnvironmentVariable($name, $childEnvironment[$name], 'Process')
-}
-
+$electronImage = $null
 try {
-    $electronArguments = @(
-        'apps\desktop',
-        "--user-data-dir=$($layout.Electron)"
-    )
-    Assert-Native04Offline
+    $startupPhase = 'creation'
+    $electronArguments = $contract.electronArgs
+    $startInfo = [Diagnostics.ProcessStartInfo]::new($electronExe, (ConvertTo-Native04Arguments $electronArguments))
+    $startInfo.WorkingDirectory = $repo
+    $startInfo.UseShellExecute = $false
+    foreach ($name in $launchEnvironment.Keys) { $startInfo.EnvironmentVariables[$name] = $launchEnvironment[$name] }
+    $startInfo.EnvironmentVariables['AETHER_WP03_LAUNCH_SHA256'] = $launchSha
+    $electronImage = Open-Native04Executable $electronExe $ExpectedElectronSha256
+    Assert-Native04DesktopIdle
+    Assert-Native04CodeIdle
     Assert-Native04NoListener
-    $process = Start-Process -FilePath $electronExe -ArgumentList (ConvertTo-Native04Arguments $electronArguments) `
-        -WorkingDirectory $repo -PassThru
+    Assert-Native04Offline
+    $process = [Diagnostics.Process]::Start($startInfo)
+    $created = Get-Native04CreatedProcessIdentity $process $electronExe $ExpectedElectronSha256
+    Write-Native04Record $nativeEvidence['desktop-process'] ([ordered]@{
+        schema = 'wp03-desktop-process/1'; attemptSha256 = $attemptSha; launchContractSha256 = $launchSha
+        process = $created; arguments = $electronArguments
+    })
+    $desktopProcessSha = Get-Sha256 $nativeEvidence['desktop-process']
+    Write-Output "WP03-DESKTOP-PROCESS-SHA256=$desktopProcessSha"
+    $startupPhase = 'process-storage'
 }
 catch {
-    Stop-Campaign -Message "could not start Electron: $($_.Exception.Message)" -Code 22
+    Stop-Campaign -Message "could not start or record Electron ownership: $($_.Exception.Message)" -Code 22
 }
 finally {
-    foreach ($name in $savedEnvironment.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name], 'Process')
-    }
+    if ($null -ne $electronImage) { $electronImage.Dispose() }
 }
 
 Write-Observed "electron pid  $($process.Id)"
@@ -625,13 +650,8 @@ Write-Observed "electron pid  $($process.Id)"
 # Ownership evidence is recorded IMMEDIATELY, before any later startup check can
 # fail. A failure after launch used to leave a running process with no session
 # record, so nothing could ever identify or clean it up.
-$electronIdentity = Get-ProcessIdentity -ProcessId $process.Id
-if ($null -eq $electronIdentity) {
-    Stop-Campaign -Message 'the launched Electron process has no durable identity; refusing to continue' -Code 23
-}
-if ($electronIdentity.executablePath -ne $electronExe -or $electronIdentity.executableSha256 -ne $ExpectedElectronSha256) {
-    Stop-Campaign -Message 'the launched Electron executable could not be hashed; ownership cannot be proven' -Code 23
-}
+$electronIdentity = $created
+Assert-Native04ProcessCommand $electronIdentity $process.Id $electronExe $ExpectedElectronSha256 $electronArguments -Process $process
 
 # Descendants created after this snapshot are handled at shutdown by
 # re-enumeration plus identity revalidation, never by trusting this list.
@@ -667,7 +687,7 @@ Write-Pass "session ownership recorded for $($initialTree.Count) process(es)"
 # --------------------------------------------------------------------------
 Write-Banner '6. Isolation verification'
 
-if (-not (Wait-Until -Condition { -not $process.HasExited } -TimeoutSeconds 20)) {
+if ($process.HasExited) {
     Stop-Campaign -Message ('Electron exited immediately; the metadata-only launch requires an ' +
         'absolute isolated AETHER_APP_DB inside the campaign fixture root, and refuses to start ' +
         'if any fixture-activation variable (AETHER_ACCEPTANCE_MODE/AETHER_FIXTURE_DB) is present') -Code 22
@@ -685,6 +705,8 @@ Write-Observed "process tree  $($tree -join ', ')"
 # passing launch. "Not observed yet" and "did not happen" are different claims.
 $dbDeadline = 90
 $dbAppeared = Wait-Until -TimeoutSeconds $dbDeadline -Condition {
+    Assert-Native04Offline
+    if ($process.HasExited) { throw 'Electron exited while starting the backend.' }
     (Test-Path -LiteralPath $fixtureDb -PathType Leaf)
 }
 if (-not $dbAppeared) {
@@ -756,8 +778,8 @@ Write-Pass 'the isolated database is canonically inside the campaign root'
 # below is what actually stands between this stage and the pairing checkpoint.
 $startup = Test-Sustained -DurationSeconds 5 -PollMilliseconds 1000 -Label 'startup prerequisites (process alive, storage present)' -Condition {
     param($state)
-    $live = Get-Process -Id $process.Id -ErrorAction SilentlyContinue
-    if ($null -eq $live -or $live.HasExited) {
+    Assert-Native04Offline
+    if ($process.HasExited) {
         $state.Detail = 'the Electron process exited during the startup window'
         return $false
     }
@@ -1115,7 +1137,12 @@ Write-Host ''
 #>
 
 # Evidence comes from the launched main process only after a verified hello and ping.
-if (-not (Wait-Until -TimeoutSeconds 30 -Condition { (Get-Wp03PathKind $nativeEvidence['desktop-startup']) -eq 'file' })) {
+$startupPhase = 'authenticated-startup'
+if (-not (Wait-Until -TimeoutSeconds 30 -Condition {
+    Assert-Native04Offline
+    if ($process.HasExited) { throw 'Electron exited before authenticated startup.' }
+    (Get-Wp03PathKind $nativeEvidence['desktop-startup']) -eq 'file'
+})) {
     Stop-Campaign -Message 'No session-bound authenticated desktop startup evidence was produced.' -Code 24
 }
 $startupPath = $nativeEvidence['desktop-startup']
@@ -1126,7 +1153,7 @@ $startupAt = ConvertFrom-Native04Utc $authenticated.at
 if ($authenticated.schema -cne 'wp03-desktop-startup/1' -or $authenticated.authenticated -isnot [bool] -or
     -not $authenticated.authenticated -or $authenticated.syntheticPing -isnot [bool] -or -not $authenticated.syntheticPing -or
     $authenticated.profile -ne $layout.Electron -or $authenticated.desktopPid -ne $process.Id -or $startupAt -lt $process.StartTime.ToUniversalTime() -or
-    $startupAt -gt [DateTimeOffset]::UtcNow -or -not (Test-ProcessIdentity $electronIdentity $process.Id)) {
+    $startupAt -gt [DateTimeOffset]::UtcNow -or -not (Test-ProcessIdentity $electronIdentity $process.Id -Process $process)) {
     Stop-Campaign -Message 'Authenticated desktop startup does not match this Electron process.' -Code 24
 }
 $backendIdentity = Get-ProcessIdentity $authenticated.backendPid
@@ -1135,6 +1162,8 @@ if ($null -eq $backendIdentity -or $backendIdentity.parentProcessId -ne $process
     $backendIdentity.executablePath -ne $pythonExe -or $backendIdentity.executableSha256 -ne $ExpectedPythonLauncherSha256 -or
     $null -eq $runtimeIdentity -or $runtimeIdentity.parentProcessId -ne $authenticated.backendPid -or
     $runtimeIdentity.executablePath -ne $pythonRuntime -or $runtimeIdentity.executableSha256 -ne $ExpectedPythonSha256 -or
+    $backendIdentity.startTimeTicks -lt $created.startTimeTicks -or $runtimeIdentity.startTimeTicks -lt $backendIdentity.startTimeTicks -or
+    $runtimeIdentity.startTimeTicks -gt $startupAt.UtcDateTime.Ticks -or
     -not (Test-ProcessIdentity $backendIdentity $authenticated.backendPid) -or
     -not (Test-ProcessIdentity $runtimeIdentity $authenticated.backendRuntimePid)) {
     Stop-Campaign -Message 'Authenticated backend is not the pinned child of this Electron process.' -Code 24
@@ -1149,19 +1178,41 @@ Assert-Native04Artifacts $repo $identity
 Assert-Native04DesktopOutputs $repo $CandidateCommit $nativeEvidence['desktop-outputs'] $ExpectedDesktopOutputsSha256
 $null = Assert-OrdinaryVSCodeStatePreserved -Baseline $preparation.ordinaryStateBaseline
 Assert-Native04Digest $nativeEvidence['desktop-attempt'] $attemptSha
+Assert-Native04Digest $nativeEvidence['desktop-process'] $desktopProcessSha
 Assert-Native04Digest $artifactPath $artifactIdentitySha
 Assert-Native04Digest $sessionPath $sessionSha
 Assert-Native04Digest $startupPath $startupSha
+Assert-Native04Digest $EnvironmentReviewPath $ExpectedEnvironmentReviewSha256
+Assert-Native04Offline
 Write-Native04Record $nativeEvidence['desktop-verified'] ([ordered]@{
-    schema = 'wp03-desktop-verified/1'; candidateCommit = $CandidateCommit
+    schema = 'wp03-desktop-verified/2'; candidateCommit = $CandidateCommit
+    environmentSha256 = $ExpectedEnvironmentReviewSha256; desktopProcessSha256 = $desktopProcessSha
     preparationSha256 = $ExpectedPreparationRecordSha256; launchContractSha256 = $launchSha
     sessionSha256 = $sessionSha; startupSha256 = $startupSha; desktopAttemptSha256 = $attemptSha
     desktopOutputsSha256 = $ExpectedDesktopOutputsSha256; artifactIdentitySha256 = $artifactIdentitySha
     backendIdentity = $backendIdentity; backendRuntimeIdentity = $runtimeIdentity
 })
+$desktopVerified = $true
 Write-Pass 'Verified isolated process/storage startup and authenticated synthetic ping.'
-Write-Output "WP03-LAUNCH-CONTRACT-SHA256=$launchSha"
 Write-Output "WP03-DESKTOP-VERIFICATION-SHA256=$(Get-Sha256 $nativeEvidence['desktop-verified'])"
 Write-Host 'Stop for review. VS Code installation, GUI launch, and pairing each require their own owner checkpoint.' -ForegroundColor Yellow
 
 exit 0
+} finally {
+    try {
+        if ($attemptSha -and -not $desktopVerified) {
+            Write-Native04Record $nativeEvidence['desktop-failure'] ([ordered]@{
+                schema = 'wp03-desktop-failure/1'; attemptSha256 = $attemptSha; launchContractSha256 = $launchSha
+                processSha256 = $desktopProcessSha; phase = $startupPhase; observedExit = Get-Native04ObservedExit $process
+                at = [DateTime]::UtcNow.ToString('o')
+            })
+            Write-Host "WP03-DESKTOP-FAILURE-SHA256=$(Get-Sha256 $nativeEvidence['desktop-failure'])"
+        }
+    } finally {
+        if ($null -ne $process) { $process.Dispose() }
+        if ($null -ne $runtimeImage) { $runtimeImage.Dispose() }
+        if ($null -ne $pythonImage) { $pythonImage.Dispose() }
+        $mutex.ReleaseMutex()
+        $mutex.Dispose()
+    }
+}

@@ -22,6 +22,12 @@ $root = Join-Path $Parent ('native04-contract-' + [Guid]::NewGuid().ToString('N'
 $repo = Get-RepoRoot -ScriptRoot $PSScriptRoot
 $results = [System.Collections.Generic.List[object]]::new()
 
+# Import the verdict function without running any shutdown entry point.
+$parseTokens = $null; $parseErrors = $null
+$stopAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Stop-IsolatedSession.ps1'), [ref]$parseTokens, [ref]$parseErrors)
+$verdictFunction = $stopAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-ShutdownVerdict' }, $false)
+. ([scriptblock]::Create($verdictFunction.Extent.Text))
+
 function Test-Case {
     param([string]$Name, [scriptblock]$Check, [string]$Refusal)
     $failure = $null
@@ -44,7 +50,7 @@ $layout = [pscustomobject]@{
 foreach ($dir in @($layout.VSCodeData, $layout.VSCodeExt, $layout.VSCodeSharedData, $layout.Evidence)) {
     [void][IO.Directory]::CreateDirectory($dir)
 }
-$cli = @{ VSCodeExe = $PythonExe; CliJs = Join-Path $root 'cli fixture.js' }
+$cli = @{ VSCodeExe = $PythonExe; VSCodeExeSha256 = Get-Sha256 $PythonExe; CliJs = Join-Path $root 'cli fixture.js' }
 $paths = @{ Workspace = Join-Path $root 'synthetic-workspace'; StagedVsix = Join-Path $layout.VSCodeExt 'staged fixture.vsix' }
 $probe = Join-Path $root 'read args.py'
 [IO.File]::WriteAllText($probe, @'
@@ -72,6 +78,32 @@ Test-Case 'CLI output is bounded' {
 Test-Case 'CLI has a deadline even when the child holds output open' {
     $null = Invoke-Native04CodeCli $layout $cli @('-I', '-B', '-S', '-c', 'import time; time.sleep(1.8)') 1
 } 'output deadline'
+foreach ($case in @(
+    @{ name = 'output-timeout'; code = 'import time; time.sleep(3)'; refusal = 'output deadline'; seconds = 1 },
+    @{ name = 'output-budget'; code = 'import time; print("x" * 70000, flush=True); time.sleep(3)'; refusal = 'output budget'; seconds = 5 }
+)) {
+    Test-Case "CLI $($case.name) preserves a creation handle identity and does not assert an unobserved exit" {
+        function Assert-Native04Offline { }  # The only child here is the pinned console probe.
+        $createdPath = Join-Path $root "$($case.name)-process.json"
+        $resultPath = Join-Path $root "$($case.name)-result.json"
+        $journal = @{ 'vscode-install-process' = $createdPath; 'vscode-install-result' = $resultPath }
+        try {
+            $null = Invoke-Native04CodeCli $layout $cli @('-I', '-B', '-S', '-c', $case.code) $case.seconds $journal install ('a' * 64)
+            throw 'The console probe unexpectedly passed.'
+        } catch { if ($_.Exception.Message -notlike "*$($case.refusal)*") { throw } }
+        $created = Read-JsonFile $createdPath
+        $outcome = Read-JsonFile $resultPath
+        if ($outcome.status -cne $case.name -or $outcome.processSha256 -ne (Get-Sha256 $createdPath) -or
+            $outcome.processId -ne $created.process.processId -or $null -ne $outcome.observedExit -or
+            $created.process.parentProcessId -ne $PID -or $created.process.executableSha256 -ne $cli.VSCodeExeSha256) {
+            throw 'Incomplete CLI receipt failed to distinguish handle disposal from exit.'
+        }
+        $child = Open-Native04TrackedProcess $created.process
+        if ($null -eq $child) { throw 'The test child exited before the observation.' }
+        try { if (-not $child.WaitForExit(5000) -or $child.ExitCode -ne 0) { throw 'Console probe failed to exit naturally.' } }
+        finally { $child.Dispose() }
+    }
+}
 foreach ($mode in @('Install', 'List', 'Gui')) {
     Test-Case "$mode uses all three isolated directories and disables updates and telemetry" {
         $actual = @(Get-Native04CodeArguments $layout $paths $cli $mode)
@@ -105,7 +137,56 @@ Test-Case 'offline check permits loopback and disabled interfaces' {
 Test-Case 'offline check refuses an up non-loopback interface' {
     Assert-Native04Offline @(@{ NetworkInterfaceType = 'Tunnel'; OperationalStatus = 'Up' })
 } 'non-loopback network interface is up'
-Test-Case 'GUI rejects an unreviewed Windows SID' { Assert-Native04GuiUser 'S-1-0-0' } 'disposable Windows user'
+$sid = 'S-1-5-21-10-20-30-1001'
+$environmentReview = [ordered]@{
+    schema = 'wp03-native04-environment/1'; root = $root; candidateCommit = 'a' * 40
+    windowsUserSid = $sid; profile = Join-Path $root 'reviewed fixture profile'; machineSha256 = 'b' * 64
+    isolation = 'guest-with-no-network-adapter'; disposableProfileReviewed = $true; boundaryReviewed = $true
+    reviewReference = 'synthetic-review-only'; reviewedAtUtc = [DateTime]::UtcNow.ToString('o')
+}
+$windowsFacts = @{ sid = $sid; profile = $environmentReview.profile; machineSha256 = $environmentReview.machineSha256; standardToken = $true }
+Test-Case 'environment review binds independent profile approval, machine, SID and standard token' {
+    Assert-Native04EnvironmentFacts $environmentReview $windowsFacts $root ('a' * 40)
+}
+foreach ($reviewField in @('disposableProfileReviewed', 'boundaryReviewed', 'windowsUserSid', 'machineSha256', 'profile')) {
+    Test-Case "environment refuses substituted $reviewField even with the other facts unchanged" {
+        $review = [ordered]@{}
+        foreach ($key in $environmentReview.Keys) { $review[$key] = $environmentReview[$key] }
+        $review[$reviewField] = 'different'
+        Assert-Native04EnvironmentFacts $review $windowsFacts $root ('a' * 40)
+    } 'independently reviewed disposable Windows environment'
+}
+Test-Case 'reviewed SID does not allow an elevated or administrator account token' {
+    $facts = $windowsFacts.Clone()
+    $facts.standardToken = $false
+    Assert-Native04EnvironmentFacts $environmentReview $facts $root ('a' * 40)
+} 'non-administrator medium-integrity token'
+Test-Case 'an operation on a different root still contends for the machine-wide lock' {
+    $held = Enter-Native04Operation $root
+    $probeShell = [PowerShell]::Create()
+    $runspace = [RunspaceFactory]::CreateRunspace()
+    try {
+        $runspace.ThreadOptions = 'ReuseThread'
+        $runspace.Open()
+        $probeShell.Runspace = $runspace
+        $helper = Join-Path $PSScriptRoot 'Wp03Native04.ps1'
+        $null = $probeShell.AddScript(@'
+            param($helper, $otherRoot, $ownerThread)
+            . $helper
+            if ([Threading.Thread]::CurrentThread.ManagedThreadId -eq $ownerThread) { throw 'The probe shares the owner thread.' }
+            try {
+                $mutex = Enter-Native04Operation $otherRoot
+                $mutex.ReleaseMutex()
+                $mutex.Dispose()
+                'Acquired'
+            } catch { $_.Exception.Message }
+'@).AddArgument($helper).AddArgument("$root-other").AddArgument([Threading.Thread]::CurrentThread.ManagedThreadId)
+        $messages = @($probeShell.Invoke())
+        if ($messages.Count -ne 1 -or [string]$messages[0] -notlike '*Another Native-04 operation is in progress*') {
+            throw "The second runspace did not refuse the other root: $($messages -join '; ') $($probeShell.Streams.Error)"
+        }
+    } finally { $probeShell.Dispose(); $runspace.Dispose(); $held.ReleaseMutex(); $held.Dispose() }
+}
 $label = 'aether-private.aether-private-companion@0.1.0'
 Test-Case 'list output requires the exact ID and version' { $null = Assert-Native04ListedExtension "$label`r`n" }
 foreach ($wrong in @('', $label.ToUpperInvariant(), "$label`n$label", "$label`n`n", 'aether-private.aether-private-companion@0.2.0')) {
@@ -145,12 +226,38 @@ $manifestJson = ConvertTo-Json -InputObject $manifest -Depth 20
 
 $evidence = Get-Native04EvidencePaths $layout
 $now = [DateTimeOffset]::UtcNow
-$binding = [ordered]@{ root = $root; candidateCommit = 'a' * 40; backendRuntimePid = 42 }
-$attempt = [ordered]@{ schema = 'wp03-vscode-install-attempt/1'; binding = $binding; authorizedAtUtc = $now.UtcDateTime.ToString('o') }
+$binding = [ordered]@{ root = $root; candidateCommit = 'a' * 40; backendRuntimePid = 42
+    executable = $PythonExe; executableSha256 = $cli.VSCodeExeSha256; windowsUserSid = $sid }
+$attempt = [ordered]@{ schema = 'wp03-vscode-install-attempt/2'; binding = $binding; authorizedAtUtc = $now.AddSeconds(-5).UtcDateTime.ToString('o')
+    installArguments = @(Get-Native04CodeArguments $layout $paths $cli Install); listArguments = @(Get-Native04CodeArguments $layout $paths $cli List) }
 Write-Native04Record $evidence['vscode-install-attempt'] $attempt
-$receipt = [ordered]@{ schema = 'wp03-vscode-install/1'; status = 'installed'; binding = $binding; extension = $label
-    attemptSha256 = Get-Sha256 $evidence['vscode-install-attempt']; installPid = 7; listPid = 8; installExitCode = 0; listExitCode = 0
+$receipt = [ordered]@{ schema = 'wp03-vscode-install/2'; status = 'installed'; binding = $binding; extension = $label
+    attemptSha256 = Get-Sha256 $evidence['vscode-install-attempt']
     payload = $null; at = [DateTime]::UtcNow.ToString('o') }
+foreach ($phase in @('install', 'list')) {
+    if ($phase -ceq 'list') {
+        Write-Native04Record $evidence['vscode-list-attempt'] ([ordered]@{
+            schema = 'wp03-vscode-list-attempt/1'; installAttemptSha256 = $receipt.attemptSha256
+            installResultSha256 = $receipt.installResultSha256; at = $now.AddSeconds(-2).UtcDateTime.ToString('o')
+        })
+        $receipt.listAttemptSha256 = Get-Sha256 $evidence['vscode-list-attempt']
+    }
+    $attemptPin = if ($phase -ceq 'list') { $receipt.listAttemptSha256 } else { $receipt.attemptSha256 }
+    $createdAt = if ($phase -ceq 'list') { $now.AddSeconds(-1) } else { $now.AddSeconds(-4) }
+    $syntheticPid = if ($phase -ceq 'list') { [int]::MaxValue - 1 } else { [int]::MaxValue - 2 }
+    $created = @{ processId = $syntheticPid; parentProcessId = $PID; startTimeTicks = $createdAt.UtcDateTime.Ticks
+        executablePath = $PythonExe; executableSha256 = $binding.executableSha256 }
+    Write-Native04Record $evidence["vscode-$phase-process"] ([ordered]@{
+        schema = 'wp03-vscode-cli-process/1'; phase = $phase; attemptSha256 = $attemptPin
+        process = $created; arguments = $attempt["${phase}Arguments"]
+    })
+    $receipt["${phase}ProcessSha256"] = Get-Sha256 $evidence["vscode-$phase-process"]
+    Write-Native04Record $evidence["vscode-$phase-result"] ([ordered]@{
+        schema = 'wp03-vscode-cli-result/1'; phase = $phase; attemptSha256 = $attemptPin; processId = $syntheticPid
+        processSha256 = $receipt["${phase}ProcessSha256"]; status = 'exited-zero'; observedExit = @{ code = 0; at = $createdAt.AddMilliseconds(10).UtcDateTime.ToString('o') }
+    })
+    $receipt["${phase}ResultSha256"] = Get-Sha256 $evidence["vscode-$phase-result"]
+}
 Test-Case 'installed index and the 28 payload files match the reviewed transformation' {
     $payload = Assert-Native04InstalledInventory $layout $paths $inventory
     if ($payload.payloadFiles -ne 28 -or $payload.manifestSha256 -ne (Get-Sha256 $manifestPath)) { throw 'Unexpected receipt payload.' }
@@ -160,6 +267,56 @@ Write-Native04Record $evidence['vscode-install'] $receipt
 $receiptSha = Get-Sha256 $evidence['vscode-install']
 Test-Case 'bound receipt revalidates install attempt and installed bytes' {
     $null = Read-Native04InstallReceipt $layout $paths $evidence $binding $inventory $receiptSha
+}
+Test-Case 'failed-install recovery refuses a substituted process journal before looking up a PID' {
+    function Open-Native04TrackedProcess { throw 'Unexpected process access.' }
+    $null = Wait-Native04FailedInstall $layout $paths $evidence $binding $cli ('0' * 64) 1
+} 'independently reviewed Native-04 CLI journal'
+Test-Case 'failed-install recovery is no-launch and separates absence from retained exit facts' {
+    function Assert-Native04Offline { }
+    function Assert-Native04NoListener { }
+    function Assert-Native04CodeIdle { }
+    $pin = Get-StringSha256 -Text (ConvertTo-Json -InputObject (Get-Native04InstallJournal $evidence) -Compress)
+    $report = Wait-Native04FailedInstall $layout $paths $evidence $binding $cli $pin 1
+    if ($report.install.status -cne 'absent-at-recovery' -or $report.list.exit.code -ne 0) { throw 'The recorded CLI phases were not checked.' }
+}
+Test-Case 'a list process identity from another phase cannot complete an install' {
+    $null = Read-Native04InstallHistory $evidence $binding $receipt.attemptSha256 $receipt.installProcessSha256 `
+        $receipt.installResultSha256 $receipt.listAttemptSha256 $receipt.installProcessSha256 $receipt.listResultSha256 -RequireSuccess
+} 'SHA-256 mismatch'
+Test-Case 'recovery stops waiting for a live CLI and does not signal it' {
+    function Assert-Native04Offline { }
+    function Assert-Native04ProcessCommand { }
+    function Get-ProcessTree { param([int]$RootId, [switch]$RequireObservation) }
+    function Open-Native04TrackedProcess {
+        $probe = [pscustomobject]@{}
+        $probe | Add-Member ScriptMethod WaitForExit { Start-Sleep -Milliseconds $args[0]; return $false }
+        $probe | Add-Member ScriptMethod Dispose { }
+        return $probe
+    }
+    # Use an attempt with no result because a recorded exit conflicts with a live child.
+    $pendingEvidence = @{
+        'vscode-install-attempt' = $evidence['vscode-install-attempt']; 'vscode-install-process' = $evidence['vscode-install-process']
+    }
+    foreach ($stage in @('install-result', 'list-attempt', 'list-process', 'list-result')) {
+        $pendingEvidence["vscode-$stage"] = Join-Path $root "pending-$stage.json"
+    }
+    $pendingPin = Get-StringSha256 -Text (ConvertTo-Json -InputObject (Get-Native04InstallJournal $pendingEvidence) -Compress)
+    $null = Wait-Native04FailedInstall $layout $paths $pendingEvidence $binding $cli $pendingPin 1
+} 'still live after the recovery deadline; no process was signalled'
+Test-Case 'recovery refuses a reviewed journal with no install process before opening any PID' {
+    function Open-Native04TrackedProcess { throw 'Unexpected process access.' }
+    $missing = @{ 'vscode-install-attempt' = $evidence['vscode-install-attempt'] }
+    foreach ($stage in @('install-process', 'install-result', 'list-attempt', 'list-process', 'list-result')) {
+        $missing["vscode-$stage"] = Join-Path $root "missing-$stage.json"
+    }
+    $pin = Get-StringSha256 -Text (ConvertTo-Json -InputObject (Get-Native04InstallJournal $missing) -Compress)
+    $null = Wait-Native04FailedInstall $layout $paths $missing $binding $cli $pin 1
+} 'No reviewed VS Code install process identity'
+Test-Case 'partial extension inventory retains the staged VSIX and extracted files' {
+    $partial = Get-VSCodeWorkspaceState $layout.VSCodeExt -ExtensionInventory
+    if ($partial.files.name -notcontains (Split-Path -Leaf $paths.StagedVsix) -or
+        $partial.files.name -notcontains "$extensionName\package.json") { throw 'Partial inventory omitted reviewed input or generated files.' }
 }
 Test-Case 'another receipt pin is refused' {
     $null = Read-Native04InstallReceipt $layout $paths $evidence $binding $inventory ('0' * 64)
@@ -194,16 +351,13 @@ Test-Case 'extra payload file defeats the install receipt' {
 } 'Unexpected installed extension member'
 
 # Built records exercise the incomplete cleanup read path without opening a window.
-$binding.executableSha256 = Get-Sha256 $PythonExe
 $guiArguments = @(Get-Native04CodeArguments $layout $paths $cli Gui)
-$user = [Security.Principal.WindowsIdentity]::GetCurrent()
-try { $sid = $user.User.Value } finally { $user.Dispose() }
 $guiAttempt = [ordered]@{ schema = 'wp03-vscode-gui-attempt/1'; binding = $binding; arguments = $guiArguments
     installReceiptSha256 = $receiptSha; windowsUserSid = $sid; authorizedAtUtc = $now.UtcDateTime.ToString('o') }
 Write-Native04Record $evidence['vscode-gui-attempt'] $guiAttempt
 $unassignedPid = [int]::MaxValue
 $guiProcess = [ordered]@{ schema = 'wp03-vscode-gui-process/1'; binding = $binding; processId = $unassignedPid; arguments = $guiArguments
-    process = @{ processId = $unassignedPid; executablePath = $PythonExe; executableSha256 = $binding.executableSha256 }
+    process = @{ processId = $unassignedPid; parentProcessId = $PID; startTimeTicks = $now.UtcDateTime.Ticks; executablePath = $PythonExe; executableSha256 = $binding.executableSha256 }
     attemptSha256 = Get-Sha256 $evidence['vscode-gui-attempt'] }
 Write-Native04Record $evidence['vscode-gui-process'] $guiProcess
 $guiProcessSha = Get-Sha256 $evidence['vscode-gui-process']
@@ -218,6 +372,36 @@ Test-Case 'incomplete GUI cleanup refuses argv for a different workspace' {
     $otherPaths = @{ Workspace = Join-Path $root 'unapproved-workspace' }
     $null = Read-Native04GuiProcess $layout $otherPaths $evidence $binding $cli $guiProcessSha $receiptSha -AllowAbsent
 } 'does not bind the exact reviewed GUI arguments'
+
+# These files are identity fixtures only; the synthetic Electron file is never executed.
+$earlyRoot = [IO.Directory]::CreateDirectory((Join-Path $root 'early')).FullName
+$earlyRepo = Join-Path $earlyRoot 'checkout'
+$earlyExecutable = Join-Path $earlyRepo 'apps\desktop\node_modules\electron\dist\electron.exe'
+[void][IO.Directory]::CreateDirectory((Split-Path -Parent $earlyExecutable))
+[IO.File]::WriteAllText($earlyExecutable, 'identity only')
+$earlyLayout = @{ Root = $earlyRoot; Electron = Join-Path $earlyRoot 'electron'; Evidence = $earlyRoot }
+$earlyPaths = @{ LaunchContract = Join-Path $earlyRoot 'launch-contract.json' }
+$early = Get-Native04EvidencePaths $earlyLayout
+$earlyArgs = @('apps\desktop', "--user-data-dir=$($earlyLayout.Electron)")
+Write-Native04Record $earlyPaths.LaunchContract @{ electron = $earlyExecutable; electronArgs = $earlyArgs }
+$earlyLaunchSha = Get-Sha256 $earlyPaths.LaunchContract
+$earlyAttempt = @{ schema = 'wp03-desktop-attempt/2'; candidateCommit = 'a' * 40; preparationSha256 = 'c' * 64
+    windowsUserSid = $sid; environmentSha256 = 'd' * 64; electronSha256 = Get-Sha256 $earlyExecutable
+    at = $now.AddSeconds(-2).UtcDateTime.ToString('o') }
+Write-Native04Record $early['desktop-attempt'] $earlyAttempt
+Write-Native04Record $early['desktop-process'] @{
+    schema = 'wp03-desktop-process/1'; launchContractSha256 = $earlyLaunchSha; attemptSha256 = Get-Sha256 $early['desktop-attempt']
+    arguments = $earlyArgs; process = @{ processId = $unassignedPid; parentProcessId = $PID; startTimeTicks = $now.UtcDateTime.Ticks
+        executablePath = $earlyExecutable; executableSha256 = $earlyAttempt.electronSha256 }
+}
+$earlyPin = Get-Sha256 $early['desktop-process']
+Test-Case 'startup failure is recoverable from a creation record with no authenticated receipt' {
+    $desktop = Read-Native04IncompleteDesktop $earlyLayout $earlyPaths $early $earlyRepo ('a' * 40) ('c' * 64) $earlyLaunchSha ('d' * 64) $sid $earlyPin
+    if ($null -ne $desktop.Startup -or $desktop.Session.electronIdentity.processId -ne $unassignedPid) { throw 'Startup failure gained readiness authority.' }
+}
+Test-Case 'incomplete startup cannot be used with a substituted environment pin' {
+    $null = Read-Native04IncompleteDesktop $earlyLayout $earlyPaths $early $earlyRepo ('a' * 40) ('c' * 64) $earlyLaunchSha ('e' * 64) $sid $earlyPin
+} 'does not bind the reviewed launch and environment'
 
 $port = $script:ChannelPort
 $tcp = @(
@@ -297,6 +481,65 @@ Test-Case 'a held abnormal exit is unexpected even without a backend exit record
     $failedCodes.vscode = 1
     if ((Get-Native04ShutdownMethod $null $startup $launch $now.AddSeconds(-9) $false $false $true $failedCodes $times) -cne 'unexpected-exit') {
         throw 'A held nonzero exit was missed.'
+    }
+}
+
+foreach ($hasIdentity in @($true, $false)) {
+    Test-Case "incomplete startup shutdown retains a non-pass receipt (creation identity present: $hasIdentity)" {
+        $stopRoot = [IO.Directory]::CreateDirectory((Join-Path $root "$($script:MetadataOnlyMarker)stop-$hasIdentity")).FullName
+        foreach ($folder in @('project', 'storage', 'evidence')) { [void][IO.Directory]::CreateDirectory((Join-Path $stopRoot $folder)) }
+        $stopLayout = Get-CampaignLayout $stopRoot
+        $stopPaths = Get-VSCodeCampaignPaths $stopLayout
+        $stopEvidence = Get-Native04EvidencePaths $stopLayout
+        Write-Native04Record $stopPaths.Preparation @{ schema = 'wp03-vscode-prep/2'; nonOperationalTestFixture = $false; root = $stopRoot
+            settingsSha256 = 'a' * 64; vsix = @{ sha256 = 'a' * 64 }; preparedRecord = @{ candidateCommit = 'a' * 40; sha256 = 'a' * 64 } }
+        $prepPin = Get-Sha256 $stopPaths.Preparation
+        $stopArgs = @('apps\desktop', "--user-data-dir=$($stopLayout.Electron)")
+        Write-Native04Record $stopPaths.LaunchContract @{ electron = $earlyExecutable; electronArgs = $stopArgs }
+        $launchPin = Get-Sha256 $stopPaths.LaunchContract
+        $reviewPath = Join-Path $stopRoot 'review.json'
+        Write-Native04Record $reviewPath @{ synthetic = $true }
+        $reviewPin = Get-Sha256 $reviewPath
+        $identityPin = ''
+        if ($hasIdentity) {
+            $attempt = $earlyAttempt.Clone()
+            $attempt.environmentSha256 = $reviewPin
+            $attempt.preparationSha256 = $prepPin
+            Write-Native04Record $stopEvidence['desktop-attempt'] $attempt
+            Write-Native04Record $stopEvidence['desktop-process'] @{
+                schema = 'wp03-desktop-process/1'; launchContractSha256 = $launchPin; attemptSha256 = Get-Sha256 $stopEvidence['desktop-attempt']
+                arguments = $stopArgs; process = @{ processId = $unassignedPid; parentProcessId = $PID; startTimeTicks = $now.UtcDateTime.Ticks
+                    executablePath = $earlyExecutable; executableSha256 = $earlyAttempt.electronSha256 }
+            }
+            $identityPin = Get-Sha256 $stopEvidence['desktop-process']
+        }
+        $signals = [System.Collections.Generic.List[int]]::new()
+        function Assert-Native04Environment { return $sid }
+        function Assert-Native04Offline { }
+        function Assert-Native04Preserved { param($Layout, $Paths, $Record, $Binding, $Repo, $Verification, [switch]$AllowMissingDatabase) }
+        function Assert-Native04CodeIdle { }
+        function Assert-Native04DesktopIdle { }
+        function Assert-Native04ProcessCommand { }
+        function Test-ProcessIdentity { return $true }
+        function Get-Process { param($Id, $ErrorAction) }
+        function Get-ProcessTree { param($RootId, [switch]$RequireObservation) }
+        function Get-Native04TcpConnections { }
+        function Invoke-Checked { param($FilePath, $Arguments) if ($Arguments -contains 'rev-parse') { return ('a' * 40) }; return '' }
+        function Open-Native04TrackedProcess {
+            if (-not $hasIdentity) { throw 'Attempted to open an unreviewed process.' }
+            $mock = [pscustomobject]@{ Id = $unassignedPid; HasExited = $false; ExitCode = 0; ExitTime = [DateTime]::MinValue; Signals = $signals }
+            $mock | Add-Member ScriptMethod CloseMainWindow { $this.Signals.Add($this.Id); $this.ExitTime = [DateTime]::UtcNow; $this.HasExited = $true; return $true }
+            $mock | Add-Member ScriptMethod WaitForExit { param([int]$Milliseconds) return $this.HasExited }
+            $mock | Add-Member ScriptMethod Dispose { }
+            return $mock
+        }
+        $stopCode = Invoke-Native04Stop -Layout $stopLayout -Repo $earlyRepo -Candidate ('a' * 40) -PreparationSha $prepPin `
+            -LaunchSha $launchPin -TimeoutSeconds 5 -ReviewPath $reviewPath -EnvironmentSha $reviewPin -DesktopProcessSha $identityPin -IncompleteAttempt
+        $report = Read-JsonFile $stopEvidence['native04-stop']
+        Assert-Native04Digest $stopEvidence['native04-stop-attempt'] $report.attemptSha256
+        if ($stopCode -eq 0 -or $report.termination -cne 'startup-incomplete' -or $report.scriptUsedForcedTermination -or
+            $report.observedAbsent -ne $hasIdentity -or $signals.Count -ne [int]$hasIdentity) { throw 'Incomplete shutdown facts disagree with the held handle or the verdict.' }
+        if ($hasIdentity -and $report.processExitCodes.electron -ne 0) { throw 'The exit observed on the held handle was not retained.' }
     }
 }
 

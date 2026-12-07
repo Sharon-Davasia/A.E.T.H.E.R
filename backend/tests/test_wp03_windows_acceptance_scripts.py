@@ -144,7 +144,7 @@ def _helper_sources(script: Path) -> set[Path]:
     # These two dot-sourced libraries also inherit functions from the caller.
     if script in (NATIVE04, NATIVE04_SHUTDOWN):
         libraries.add(COMMON)
-    if script == NATIVE04_SHUTDOWN:
+    if script == NATIVE04_SHUTDOWN or script.name == "Test-Native04Contract.ps1":
         libraries.add(NATIVE04)
     return libraries
 
@@ -406,9 +406,9 @@ def test_launch_requires_explicit_owner_acknowledgement() -> None:
 
 def test_launch_verifies_artifact_identity_before_starting() -> None:
     text = read(LAUNCH)
-    # The digest comparison must appear *before* Start-Process.
+    # The digest comparison must appear before direct Electron creation.
     verify_at = text.find("artifact changed since preparation")
-    start_at = text.find("Start-Process")
+    start_at = text.find("$process = [Diagnostics.Process]::Start($startInfo)")
     assert verify_at != -1, "launch stage does not re-verify artifact digests"
     assert start_at != -1, "launch stage does not start the application"
     assert verify_at < start_at, "artifacts are verified after the launch has begun"
@@ -908,8 +908,9 @@ def test_ownership_evidence_is_recorded_immediately_after_launch() -> None:
         "ownership evidence must be persisted before any startup verification "
         "that could abort the script"
     )
-    assert "Get-ProcessIdentity -ProcessId $process.Id" in launch
-    assert "refusing to continue" in launch
+    creation_index = launch.index("Write-Native04Record $nativeEvidence['desktop-process']")
+    assert creation_index < session_index
+    assert "Get-Native04CreatedProcessIdentity $process" in launch
 
 
 # ---------------------------------------------------------------------------
@@ -1016,13 +1017,13 @@ def test_containment_is_canonical_not_string_prefix() -> None:
 
 def test_clean_checkout_is_revalidated_immediately_before_launch() -> None:
     launch = read(LAUNCH)
-    assert "git -C $repo status --porcelain" in launch
+    status_command = "git --no-optional-locks -c core.fsmonitor=false -C $repo status --porcelain"
     assert "no longer the reviewed candidate" in launch
     assert "checkout HEAD" in launch
 
     # It must happen before the process is started.
-    status_index = launch.index("git -C $repo status --porcelain")
-    start_index = launch.index("$process = Start-Process")
+    status_index = launch.index(status_command)
+    start_index = launch.index("$process = [Diagnostics.Process]::Start($startInfo)")
     assert status_index < start_index, "checkout revalidation must precede launch"
 
 
@@ -1330,7 +1331,7 @@ def test_the_launch_stage_has_no_resume_path() -> None:
     # Exactly one launch, one session record. A second Start-Process or a second
     # session.json write would mean two live sessions can exist.
     code = read_code(LAUNCH)
-    assert code.count("Start-Process -FilePath $electronExe") == 1, (
+    assert code.count("$process = [Diagnostics.Process]::Start($startInfo)") == 1, (
         "the launch stage must start exactly one Electron process"
     )
     assert code.count("'session.json'") == 2, (
@@ -1846,7 +1847,7 @@ def test_a_launched_campaign_root_cannot_be_relaunched() -> None:
     assert guard < text.index("Get-StorageFingerprint -Path $ordinaryAppDb"), (
         "the single-use guard must precede baseline capture"
     )
-    assert guard < text.index("Start-Process -FilePath $electronExe"), (
+    assert guard < text.index("$process = [Diagnostics.Process]::Start($startInfo)"), (
         "the single-use guard must precede the launch"
     )
     assert guard < text.index("Write-Native04Record $contractPath $contract"), (
