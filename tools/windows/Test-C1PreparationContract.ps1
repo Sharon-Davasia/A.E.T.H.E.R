@@ -152,8 +152,8 @@ try {
     Assert-Refusal 'planned descendants count against the path budget' 'Generated campaign path exceeds budget' {
         Test-CampaignPathBudget -CampaignRoot $shortCamp -MaxGeneratedPathLength ($shortCamp.Length + 40)
     }
-    # Exclude the root and include the two planned workspace files.
-    $plannedEntries = @($layout.PSObject.Properties).Count - 1 + @($paths.PSObject.Properties).Count + 2
+    # Exclude the root and include the planned Native-04 entries.
+    $plannedEntries = @($layout.PSObject.Properties).Count - 1 + @($paths.PSObject.Properties).Count + 12
     Assert-Check (Test-CampaignPathBudget -CampaignRoot $shortCamp -MaxEntries $plannedEntries) 'existing layout and planned descendants count once'
     $extraDirectory = Join-Path $layout.Project 'empty-directory'
     [void][System.IO.Directory]::CreateDirectory($extraDirectory)
