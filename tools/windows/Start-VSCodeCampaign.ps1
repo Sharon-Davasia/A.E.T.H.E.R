@@ -70,11 +70,34 @@ if ($LASTEXITCODE -ne 0 -or @($dirty).Count -gt 0) {
 }
 
 $campaignRoot = [string]$record.root
-if ((Split-Path -Leaf $PreparationRecordPath) -ne 'preparation.json' -or -not (Test-CanonicalContainment -Parent $campaignRoot -Child $PreparationRecordPath)) {
+$expectedPrepPath = [System.IO.Path]::GetFullPath((Join-Path $campaignRoot 'preparation.json'))
+$actualPrepPath = [System.IO.Path]::GetFullPath($PreparationRecordPath)
+if ($actualPrepPath -ne $expectedPrepPath) {
     throw "Preparation record is not at canonical location (<CampaignRoot>\preparation.json): $PreparationRecordPath"
 }
 if (-not $PreflightOnly -and ($record.PSObject.Properties.Name -contains 'nonOperationalTestFixture') -and [bool]$record.nonOperationalTestFixture) {
     throw 'Non-operational test fixture cannot be used for operational installation or GUI launch.'
+}
+
+foreach ($nested in @(
+    @('preparedRecord', 'candidateCommit'),
+    @('vscode', 'executable'),
+    @('vscode', 'sha256'),
+    @('vscode', 'userDataDir'),
+    @('vscode', 'extensionsDir'),
+    @('vscode', 'sharedDataDir'),
+    @('vsix', 'staged'),
+    @('vsix', 'sha256'),
+    @('workspace', 'path'),
+    @('cliEntryPoint', 'CodeCmd'),
+    @('cliEntryPoint', 'CodeCmdSha256'),
+    @('cliEntryPoint', 'CliJs'),
+    @('cliEntryPoint', 'CliJsSha256')
+)) {
+    $parentObj = $record.($nested[0])
+    if (-not ($parentObj.PSObject.Properties.Name -contains $nested[1]) -or [string]::IsNullOrWhiteSpace([string]$parentObj.($nested[1]))) {
+        throw "Preparation record missing required nested field: $($nested[0]).$($nested[1])"
+    }
 }
 if (Test-Path -LiteralPath (Join-Path $campaignRoot 'campaign-retired.json')) {
     throw "Refusing reuse of retired campaign: $campaignRoot"
@@ -95,8 +118,9 @@ if ($extensionsDir -ne $layout.VSCodeExt) {
 if ([string]$record.vscode.sharedDataDir -ne $layout.VSCodeSharedData) {
     throw "Profile mismatch: prepared sharedDataDir ($($record.vscode.sharedDataDir)) != layout.VSCodeSharedData ($($layout.VSCodeSharedData))"
 }
-if ([string]$record.workspace.path -ne $layout.SyntheticWorkspace) {
-    throw "Workspace path mismatch: $($record.workspace.path) != $($layout.SyntheticWorkspace)"
+$expectedWorkspace = Join-Path $layout.Project $script:CampaignWorkspaceName
+if ([string]$record.workspace.path -ne $expectedWorkspace) {
+    throw "Workspace path mismatch: $($record.workspace.path) != $expectedWorkspace"
 }
 
 $expectedSettingsPath = Join-Path (Join-Path $userDataDir 'User') 'settings.json'
@@ -209,13 +233,17 @@ if ($LaunchGui) {
     if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) {
         throw "Refusing GUI launch without verified installation receipt: $receiptPath"
     }
-    $launchContractPath = Join-Path $campaignRoot 'launch-contract.json'
+    $launchContractPath = Join-Path $layout.Evidence 'launch-contract.json'
     if (-not (Test-Path -LiteralPath $launchContractPath -PathType Leaf)) {
         throw "Refusing GUI launch without launch-contract.json: $launchContractPath"
     }
     $launchContract = Get-Content -LiteralPath $launchContractPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if (-not ($launchContract.PSObject.Properties.Name -contains 'workspaceHashes') -or $null -eq $launchContract.workspaceHashes) {
         throw 'launch-contract.json missing workspaceHashes.'
+    }
+    $wsCheck = Compare-WorkspaceInventory -Baseline $launchContract.workspaceHashes -WorkspacePath $expectedWorkspace
+    if (-not $wsCheck.Matched) {
+        throw "Synthetic workspace inventory drift detected: $($wsCheck.Error)"
     }
     $guiArgs = @(
         '--user-data-dir', $userDataDir,

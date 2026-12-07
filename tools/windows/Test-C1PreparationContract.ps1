@@ -166,11 +166,10 @@ try {
     try { & $startScript -PreparationRecordPath $badCandPath -ExpectedPreparationRecordSha256 $badCandHash -ExpectedCandidateCommit $actualCommit -PreflightOnly -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
     Assert-True ($errMsg -match 'Candidate commit mismatch') 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects record-candidate mismatch'
 
-    # Restore valid preparation.json and test actual-checkout mismatch (record B, expected B, actual A)
-    $prepRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $prepPath -Encoding UTF8
+    # Actual-checkout mismatch (record B, expected B, actual A)
     $errMsg = ''
-    try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit '0000000' -PreflightOnly -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
-    Assert-True ($errMsg -match 'Candidate commit mismatch|does not match ExpectedCandidateCommit') 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects checkout mismatch'
+    try { & $startScript -PreparationRecordPath $badCandPath -ExpectedPreparationRecordSha256 $badCandHash -ExpectedCandidateCommit '0000000' -PreflightOnly -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
+    Assert-True ($errMsg -match 'does not match ExpectedCandidateCommit') 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects checkout mismatch'
 
     $errMsg = ''
     try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit $actualCommit -InstallExtension -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
