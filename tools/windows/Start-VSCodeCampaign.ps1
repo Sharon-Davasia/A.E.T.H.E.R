@@ -20,7 +20,7 @@ $ErrorActionPreference = 'Stop'
 
 . "$PSScriptRoot\Wp03AcceptanceCommon.ps1"
 
-$modeCount = (@($PreflightOnly, $InstallExtension, $LaunchGui) | Where-Object { $_ }).Count
+$modeCount = @($PreflightOnly, $InstallExtension, $LaunchGui | Where-Object { $_ }).Count
 if ($modeCount -ne 1) {
     throw 'Specify exactly one of -PreflightOnly, -InstallExtension, or -LaunchGui.'
 }
@@ -54,6 +54,16 @@ if ([string]$record.schema -ne 'wp03-vscode-prep/1') {
 }
 if ([string]$record.preparedRecord.candidateCommit -ne $ExpectedCandidateCommit) {
     throw "Candidate commit mismatch: expected $ExpectedCandidateCommit, got $($record.preparedRecord.candidateCommit)"
+}
+
+$repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+$actualHead = (& git -C $repoRoot rev-parse HEAD 2>$null).Trim()
+if ($LASTEXITCODE -ne 0 -or $actualHead -ne $ExpectedCandidateCommit) {
+    throw "Executing repository HEAD ($actualHead) does not match ExpectedCandidateCommit ($ExpectedCandidateCommit)."
+}
+$dirty = (& git -C $repoRoot status --porcelain 2>$null)
+if ($LASTEXITCODE -ne 0 -or @($dirty).Count -gt 0) {
+    throw 'Executing repository checkout is not clean; refusing to proceed.'
 }
 
 $campaignRoot = [string]$record.root
@@ -99,8 +109,12 @@ if ($actualCliHash -ne [string]$record.cliEntryPoint.CliJsSha256) {
     throw 'cli.js SHA-256 mismatch; refusing to proceed.'
 }
 
+$campFull = [System.IO.Path]::GetFullPath($campaignRoot).TrimEnd('\')
 foreach ($dir in @($userDataDir, $extensionsDir, $sharedDataDir)) {
     if (Test-Path -LiteralPath $dir) {
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+            throw "Expected directory but found non-directory: $dir"
+        }
         if (-not (Test-CanonicalContainment -Parent $campaignRoot -Child $dir)) {
             throw "Directory escapes campaign root: $dir"
         }
@@ -109,7 +123,8 @@ foreach ($dir in @($userDataDir, $extensionsDir, $sharedDataDir)) {
         }
     } else {
         $parentDir = Split-Path -Parent $dir
-        if (-not (Test-CanonicalContainment -Parent $campaignRoot -Child $parentDir)) {
+        $parentFull = [System.IO.Path]::GetFullPath($parentDir).TrimEnd('\')
+        if ($parentFull -ne $campFull -and -not (Test-CanonicalContainment -Parent $campaignRoot -Child $parentDir)) {
             throw "Parent directory escapes campaign root: $parentDir"
         }
         if (Test-ReparsePointOnPath -Path $parentDir) {
