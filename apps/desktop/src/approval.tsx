@@ -1,7 +1,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
-import { eofLabel, type ApprovalViewModel } from '../shared/approval-modal';
+import { eofLabel, type ApprovalWindowView } from '../shared/approval-modal';
 import { createApprovalInteraction, type ApprovalInteraction } from './approval-controller';
 
 /**
@@ -19,19 +19,19 @@ import { createApprovalInteraction, type ApprovalInteraction } from './approval-
 declare global {
   interface Window {
     aetherApproval: {
-      getSummary: () => Promise<ApprovalViewModel>;
-      reportRendered: (stats: ApprovalViewModel['contentStats']) => Promise<boolean>;
+      getSummary: () => Promise<ApprovalWindowView>;
+      reportRendered: (stats: RenderedStats, renderedReview?: string) => Promise<boolean>;
       decide: (decision: {
         approvalToken: string;
         decision: 'approve' | 'cancel';
         reviewAcknowledged: boolean;
-        renderedStats: ApprovalViewModel['contentStats'];
+        renderedStats: RenderedStats;
       }) => Promise<boolean>;
     };
   }
 }
 
-type RenderedStats = ApprovalViewModel['contentStats'];
+type RenderedStats = ApprovalWindowView['contentStats'];
 
 /**
  * Measure what was actually rendered into this document — rendered
@@ -40,9 +40,9 @@ type RenderedStats = ApprovalViewModel['contentStats'];
  * This is a rendered-content measurement, not proof of human
  * visibility; the explicit acknowledgement remains the human step.
  */
-function measureRenderedContent(): RenderedStats {
+function measureRenderedContent(renderedReview: string | undefined): RenderedStats {
   const lines = document.querySelectorAll('[data-diff-line]');
-  let diffTextCharCount = 0;
+  let diffTextCharCount = renderedReview?.length ?? 0;
   lines.forEach((row) => {
     diffTextCharCount += row.querySelector('[data-diff-text]')?.textContent?.length ?? 0;
   });
@@ -54,7 +54,7 @@ function measureRenderedContent(): RenderedStats {
 }
 
 function ApprovalApp(): React.JSX.Element {
-  const [view, setView] = React.useState<ApprovalViewModel | null>(null);
+  const [view, setView] = React.useState<ApprovalWindowView | null>(null);
   const [failed, setFailed] = React.useState(false);
   const [acknowledged, setAcknowledged] = React.useState(false);
   const [decided, setDecided] = React.useState(false);
@@ -94,9 +94,10 @@ function ApprovalApp(): React.JSX.Element {
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
         if (!active) return;
-        const stats = measureRenderedContent();
+        const renderedReview = document.querySelector('[data-repository-review]')?.textContent ?? undefined;
+        const stats = measureRenderedContent(renderedReview);
         setMeasured(stats);
-        void window.aetherApproval.reportRendered(stats)
+        void window.aetherApproval.reportRendered(stats, renderedReview)
           .then((confirmed) => { if (active) setRenderConfirmed(confirmed); })
           .catch(() => undefined);
       });
@@ -139,6 +140,33 @@ function ApprovalApp(): React.JSX.Element {
       <main className="approval-shell" role="dialog" aria-modal="true" aria-labelledby="approval-title">
         <h1 id="approval-title">Approve exact action</h1>
         <p role="status">Loading the complete exact preview…</p>
+      </main>
+    );
+  }
+
+  if ('reviewText' in view) {
+    const title = { git: 'Review Git context', sources: 'Review selected source', editor: 'Review editor disclosure' }[view.purpose];
+    return (
+      <main className="approval-shell" role="dialog" aria-modal="true" aria-labelledby="approval-title">
+        <header className="approval-header">
+          <h1 id="approval-title">{title}</h1>
+          <p>Approve this bounded disclosure for local coding assistance?</p>
+          {view.reviewSha256 && <p>Review SHA-256: <code className="approval-hash">{view.reviewSha256}</code></p>}
+        </header>
+        <section className="approval-scroll" aria-label="Complete disclosure scope" tabIndex={0}>
+          <ul>{view.paths.map((path) => <li key={path} data-affected-path><code className="approval-hash">{path}</code></li>)}</ul>
+          <pre className="approval-repository-text" data-repository-review>{view.reviewText}</pre>
+        </section>
+        <footer className="approval-footer">
+          <label className="approval-ack">
+            <input type="checkbox" checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} />
+            I reviewed the complete scope above and consent to this local disclosure.
+          </label>
+          <div className="approval-actions">
+            <button type="button" ref={cancelRef} onClick={cancel} disabled={decided}>Cancel</button>
+            <button type="button" onClick={approve} disabled={decided || !acknowledged || !renderConfirmed}>Authorize disclosure</button>
+          </div>
+        </footer>
       </main>
     );
   }

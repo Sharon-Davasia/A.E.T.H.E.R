@@ -100,7 +100,9 @@ class _FakeAssistant:
 
     async def propose(self, *, goal: str, session_id: str, evidence_raw: Any,
                       include_source: bool, additional_sources: Any,
-                      repository_evidence: Any, context_is_current: Any) -> tuple[UUID, Any, str, str]:
+                      repository_evidence: Any, context_is_current: Any,
+                      on_inference_start: Any) -> tuple[UUID, Any, str, str]:
+        on_inference_start()
         if self.gate is not None:
             while self.gate.is_set():
                 await asyncio.sleep(0.01)

@@ -400,6 +400,15 @@ function registerIpc(): void {
       includeSource: consent.response === 2 || consent.response === 3,
       includeDiagnostics: consent.response === 1 || consent.response === 3,
     };
+    if ((scope.includeSource || scope.includeDiagnostics) && !await approvalConfirmer.confirmCodingDisclosure({
+      purpose: 'editor',
+      paths: [target.activeEditorUri],
+      reviewText: [
+        scopeDetail,
+        `Active source and selection: ${scope.includeSource ? 'include' : 'exclude'}`,
+        `Active-file diagnostics: ${scope.includeDiagnostics ? 'include' : 'exclude'}`,
+      ].join('\n'),
+    })) return { status: 'cancelled' };
     const authorized = await backend.codingAuthorizeContext(scope);
     if (!authorized || typeof authorized !== 'object' || (authorized as { status?: unknown }).status !== 'authorized') {
       return { status: 'unavailable', reason: 'trusted_context_grant_failed' };
@@ -412,7 +421,18 @@ function registerIpc(): void {
       return { status: 'unavailable', reason: 'goal_invalid' };
     }
     if (!mainWindow || mainWindow.isDestroyed()) return { status: 'unavailable', reason: 'trusted_window_unavailable' };
+    const proposalController = new AbortController();
+    const senderId = event.sender.id;
+    activeCodingProposals.get(senderId)?.abort();
+    activeCodingProposals.set(senderId, proposalController);
+    const epoch = navigationEpoch;
+    const project = workflow.state().project;
+    const signal = proposalController.signal;
+    const current = (): boolean => !signal.aborted && epoch === navigationEpoch && !shuttingDown
+      && workflow.state().project === project;
+    try {
     const listed = await backend.codingContextSessions();
+    if (!current()) return { status: 'cancelled' };
     if (!listed || typeof listed !== 'object' || (listed as { status?: unknown }).status !== 'ready' ||
         !Array.isArray((listed as { sessions?: unknown }).sessions)) {
       return { status: 'unavailable', reason: 'no_authorized_workspace_context' };
@@ -442,10 +462,45 @@ function registerIpc(): void {
         'Source stays local. No cloud/RSI fallback. This confirms proposal generation only, not the edit.'].join('\n'),
       buttons: ['Cancel', 'Prepare proposal'], defaultId: 0, cancelId: 0, noLink: true,
     });
-    if (confirmed.response !== 1) return { status: 'cancelled' };
+    if (confirmed.response !== 1 || !current()) return { status: 'cancelled' };
     const sourceRefs: string[] = [];
-    const registeredProject = workflow.state().project;
-    if (registeredProject && workflowProjectPath && !workflow.isProposalOnly()) {
+    const repositoryRefs: string[] = [];
+    const registeredProject = project;
+    if (registeredProject && workflowProjectPath) {
+      const repositoryPath = workflowProjectPath;
+      const choice = await dialog.showMessageBox(mainWindow, {
+        type: 'question', title: 'Optional Git context',
+        message: 'Inspect Git status and tracked-file differences in this registered project?',
+        detail: `${repositoryPath}\n\nRepository evidence is sent to the local model only after a separate complete review.`,
+        buttons: ['Continue without Git', 'Inspect Git', 'Cancel'], defaultId: 0, cancelId: 2, noLink: true,
+      });
+      if (choice.response === 2 || !current()) return { status: 'cancelled' };
+      if (choice.response === 1) {
+        const inspection = await backend.codingInspectRepository(target.sessionId, registeredProject.rootId) as {
+          status?: unknown; reason?: unknown; inspectionRef?: unknown; reviewText?: unknown; reviewSha256?: unknown;
+        } | null;
+        if (!current()) return { status: 'cancelled' };
+        if (inspection?.status !== 'ready' || typeof inspection.inspectionRef !== 'string'
+            || !/^[a-f0-9]{32}$/.test(inspection.inspectionRef) || typeof inspection.reviewText !== 'string'
+            || typeof inspection.reviewSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(inspection.reviewSha256)) {
+          return { status: 'unavailable', reason: typeof inspection?.reason === 'string'
+            ? inspection.reason : 'repository_inspection_refused' };
+        }
+        if (!await approvalConfirmer.confirmCodingDisclosure({
+          purpose: 'git', paths: [repositoryPath], reviewText: inspection.reviewText, reviewSha256: inspection.reviewSha256,
+        }, signal)
+            || !current()) return { status: 'cancelled' };
+        const inclusion = await backend.codingAuthorizeRepository(target.sessionId, inspection.inspectionRef, inspection.reviewSha256) as {
+          status?: unknown; reason?: unknown; repositoryRef?: unknown;
+        } | null;
+        if (inclusion?.status !== 'authorized' || typeof inclusion.repositoryRef !== 'string'
+            || !/^[a-f0-9]{32}$/.test(inclusion.repositoryRef)) {
+          return { status: 'unavailable', reason: typeof inclusion?.reason === 'string'
+            ? inclusion.reason : 'repository_consent_refused' };
+        }
+        repositoryRefs.push(inclusion.repositoryRef);
+      }
+      if (!current()) return { status: 'cancelled' };
       const sourceChoice = await dialog.showMessageBox(mainWindow, {
         type: 'question',
         title: 'Additional local source files',
@@ -456,27 +511,28 @@ function registerIpc(): void {
         cancelId: 2,
         noLink: true,
       });
-      if (sourceChoice.response === 2) return { status: 'cancelled' };
+      if (sourceChoice.response === 2 || !current()) return { status: 'cancelled' };
       if (sourceChoice.response === 1) {
         const selectedFiles = await dialog.showOpenDialog(mainWindow, {
           title: 'Select additional source files',
-          defaultPath: workflowProjectPath,
+          defaultPath: repositoryPath,
           properties: ['openFile', 'multiSelections'],
         });
-        if (selectedFiles.canceled) return { status: 'cancelled' };
-        if (selectedFiles.filePaths.length < 1 || selectedFiles.filePaths.length > 16) {
+        if (selectedFiles.canceled || !current()) return { status: 'cancelled' };
+        if (selectedFiles.filePaths.length < 1 || selectedFiles.filePaths.length > 15) {
           return { status: 'unavailable', reason: 'source_selection_limit' };
         }
         const resolvedSources: { path: string; resourceId: string }[] = [];
         const seenResourceIds = new Set<string>([target.resourceId]);
         for (const selectedPath of selectedFiles.filePaths) {
           const absolute = resolve(selectedPath);
-          const relativePath = relative(resolve(workflowProjectPath), absolute);
+          const relativePath = relative(resolve(repositoryPath), absolute);
           if (!relativePath || isAbsolute(relativePath) || relativePath === '..'
             || relativePath.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`)) {
             return { status: 'unavailable', reason: 'source_outside_registered_project' };
           }
           const resolvedRaw = await backend.liveResolveResource(registeredProject.rootId, relativePath);
+          if (!current()) return { status: 'cancelled' };
           if (!resolvedRaw || typeof resolvedRaw !== 'object') {
             return { status: 'unavailable', reason: 'source_resolution_failed' };
           }
@@ -489,25 +545,19 @@ function registerIpc(): void {
           seenResourceIds.add(resolvedSource.resourceId);
           resolvedSources.push({ path: absolute, resourceId: resolvedSource.resourceId });
         }
-        const sourceConsent = await dialog.showMessageBox(mainWindow, {
-          type: 'warning',
-          title: 'Consent to include selected source',
-          message: 'Include the selected file contents in this local coding proposal?',
-          detail: [
-            ...resolvedSources.map((source) => `${source.path} · ${source.resourceId}`),
-            '',
-            'The backend will safely re-resolve each registered resource. Contents are sent only to the configured local model; no cloud or RSI fallback is used. This consent does not authorize file changes.',
-          ].join('\\n'),
-          buttons: ['Cancel', 'Include selected files'],
-          defaultId: 0,
-          cancelId: 0,
-          noLink: true,
+        const sourceConsent = await approvalConfirmer.confirmCodingDisclosure({
+          purpose: 'sources',
+          paths: resolvedSources.map((source) => `${source.path} · ${source.resourceId}`),
+          reviewText: 'Include these registered file contents in this local proposal. This disclosure grants no file changes.',
+        }, signal);
+        if (!sourceConsent || !current()) return { status: 'cancelled' };
+        const authorizedRaw = await backend.codingAuthorizeSources({
+          sessionId: target.sessionId,
+          observationId: target.observationId,
+          observationRevision: target.observationRevision,
+          observationDigest: target.observationDigest,
+          resourceIds: resolvedSources.map((source) => source.resourceId),
         });
-        if (sourceConsent.response !== 1) return { status: 'cancelled' };
-        const authorizedRaw = await backend.codingAuthorizeSources(
-          target.sessionId,
-          resolvedSources.map((source) => source.resourceId),
-        );
         if (!authorizedRaw || typeof authorizedRaw !== 'object'
           || (authorizedRaw as { status?: unknown }).status !== 'authorized'
           || !Array.isArray((authorizedRaw as { sources?: unknown }).sources)) {
@@ -530,47 +580,26 @@ function registerIpc(): void {
         }
       }
     }
-    // Repository evidence is not included, and this is a design decision
-    // rather than a UI omission.
-    //
-    // The previous flow inspected a registered repository, showed the bounded
-    // status/diff text in a native message box, and on approval attached a
-    // repository reference to the proposal. That surface could not be a real
-    // review:
-    //   - status_text/diff_text come from bounded collectors, so the user may
-    //     be approving a portion whose edges they cannot see;
-    //   - nothing bound the approval to a digest of what was displayed, so the
-    //     bytes authorised were not provably the bytes reviewed;
-    //   - aether/coding/review.py (build_review_record/bind_context) exists and
-    //     is tested, but is imported by no production path - citing it as an
-    //     implemented control would be false.
-    // A truncated excerpt plus a digest is NOT equivalent to full review.
-    // The capability stays explicitly unavailable until that integration
-    // exists, and the backend independently refuses unverified Git identity.
-    if (registeredProject && workflowProjectPath && !workflow.isProposalOnly()) {
-      return {
-        status: 'unavailable',
-        reason: 'repository_review_surface_unavailable',
-        detail: 'complete-content review with digest binding is not integrated',
-      };
-    }
-    const proposalController = new AbortController();
-    const senderId = event.sender.id;
-    activeCodingProposals.get(senderId)?.abort();
-    activeCodingProposals.set(senderId, proposalController);
-    try {
+    if (!current()) return { status: 'cancelled' };
       const rawProposal = await backend.codingPropose({
         goal: rawGoal.trim(), sessionId: target.sessionId, observationId: target.observationId,
         observationRevision: target.observationRevision, observationDigest: target.observationDigest,
         ...(sourceRefs.length ? { sourceRefs } : {}),
+        ...(repositoryRefs.length ? { repositoryRefs } : {}),
       }, { signal: proposalController.signal });
       if (!rawProposal || typeof rawProposal !== 'object') return { status: 'unavailable', reason: 'coding_proposal_invalid' };
-      const proposal = rawProposal as { status?: unknown; reason?: unknown; taskId?: unknown; explanation?: unknown; modelId?: unknown };
+      const proposal = rawProposal as { status?: unknown; reason?: unknown; operationId?: unknown; taskId?: unknown; explanation?: unknown; modelId?: unknown };
       if (proposal.status === 'cancelled') return { status: 'cancelled', reason: 'proposal_cancelled' };
       if (proposal.status !== 'ready' || typeof proposal.taskId !== 'string' || !UUID.test(proposal.taskId)) {
         return { status: 'unavailable', reason: typeof proposal.reason === 'string' ? proposal.reason : 'coding_proposal_failed' };
       }
       const planned = parsePlannedPreview(await backend.liveGetPlannedPreview(proposal.taskId));
+      if (!current()) {
+        if (typeof proposal.operationId === 'string') {
+          await backend.codingCancelProposalOperation(target.sessionId, proposal.operationId);
+        }
+        return { status: 'cancelled' };
+      }
       if (planned.status !== 'ready') return { status: 'unavailable', reason: planned.reason };
       if (process.env.AETHER_ACCEPTANCE_MODE === 'fixture') {
         workflow.adoptCodingFixturePlan(proposal.taskId, planned.value, true);
@@ -581,6 +610,7 @@ function registerIpc(): void {
         explanation: typeof proposal.explanation === 'string' ? proposal.explanation : 'Local proposal prepared.',
         modelId: typeof proposal.modelId === 'string' ? proposal.modelId : 'unidentified-local-model' };
     } catch {
+      if (!current()) return { status: 'cancelled' };
       workflow.clearPlan();
       return { status: 'unavailable', reason: 'coding_proposal_failed' };
     } finally {

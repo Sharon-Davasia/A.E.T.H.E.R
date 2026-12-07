@@ -3,7 +3,8 @@ import { randomBytes } from 'node:crypto';
 import { RpcClient } from './rpcClient';
 import { collectContext, readClosedResourceReadback } from './context';
 import { makeWorkspaceContextWire } from './evidenceContract';
-import { parseServerContextRequest } from './contextRequest';
+import { matchesExpectedEditor, parseServerContextRequest } from './contextRequest';
+import { MAX_FRAME } from './protocol';
 
 let client: RpcClient;
 let status: vscode.StatusBarItem;
@@ -11,6 +12,7 @@ let output: vscode.OutputChannel;
 const reviewContent = new Map<string, string>();
 let reviewSequence = 0;
 let metadataRefreshTimer: NodeJS.Timeout | undefined;
+let metadataEpoch = 0;
 
 class ReviewContentProvider implements vscode.TextDocumentContentProvider {
   provideTextDocumentContent(uri: vscode.Uri): string {
@@ -29,14 +31,26 @@ export function activate(context: vscode.ExtensionContext): void {
         let request;
         try { request = parseServerContextRequest(params); }
         catch { throw new Error('Server context collection requires a scoped trusted-consent capability.'); }
+        const sessionId = client.sessionId;
+        const epoch = metadataEpoch;
+        const editor = vscode.window.activeTextEditor;
+        if (request.expectedEditor && (editor?.document.uri.toString() !== request.expectedEditor.uri ||
+            editor.document.version !== request.expectedEditor.version)) throw new Error('The scoped editor is no longer active.');
         const collected = await collectContext(request.includeSource, request.includeDiagnostics);
         if (collected.status !== 'ready') return collected;
-        const sessionId = client.sessionId;
-        if (!sessionId) throw new Error('The companion session expired before context submission.');
-        return {
+        if (!sessionId || sessionId !== client.sessionId || epoch !== metadataEpoch ||
+            (request.expiresAt !== undefined && request.expiresAt <= Date.now()) ||
+            (request.expectedEditor && !matchesExpectedEditor(request.expectedEditor, collected.evidence))) {
+          throw new Error('The editor observation changed before context submission.');
+        }
+        const response = {
           consentToken: request.consentToken,
           evidence: makeWorkspaceContextWire(collected.evidence, sessionId, request.includeSource, request.includeDiagnostics),
         };
+        if (Buffer.byteLength(JSON.stringify(response), 'utf8') > MAX_FRAME - 1024) {
+          throw new Error('The requested context exceeds the companion disclosure budget.');
+        }
+        return response;
       }
       if (method === 'coding.editor.readback') {
         const expected = params as Record<string, unknown>;
@@ -93,11 +107,21 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('aether.disconnect', disconnect),
     vscode.commands.registerCommand('aether.inspectContext', inspectContext),
     vscode.workspace.onDidChangeWorkspaceFolders(() => { void disconnect(); }),
-    vscode.window.onDidChangeActiveTextEditor(scheduleMetadataInvalidation),
-    vscode.window.onDidChangeTextEditorSelection(scheduleMetadataInvalidation),
-    vscode.workspace.onDidChangeTextDocument(scheduleMetadataInvalidation),
-    vscode.workspace.onDidSaveTextDocument(scheduleMetadataInvalidation),
-    vscode.workspace.onDidCloseTextDocument(scheduleMetadataInvalidation),
+    vscode.window.onDidChangeActiveTextEditor(() => scheduleMetadataInvalidation(false)),
+    vscode.window.onDidChangeTextEditorSelection(() => scheduleMetadataInvalidation(true)),
+    vscode.workspace.onDidChangeTextDocument((event) => {
+      if (event.contentChanges.length && vscode.workspace.getWorkspaceFolder(event.document.uri)) {
+        scheduleMetadataInvalidation(true);
+      }
+    }),
+    vscode.workspace.onDidSaveTextDocument((document) => {
+      if (vscode.workspace.getWorkspaceFolder(document.uri)) scheduleMetadataInvalidation(true);
+    }),
+    vscode.workspace.onDidCloseTextDocument(() => scheduleMetadataInvalidation(false)),
+    vscode.languages.onDidChangeDiagnostics((event) => {
+      const active = vscode.window.activeTextEditor?.document.uri.toString();
+      if (active && event.uris.some(uri => uri.toString() === active)) scheduleMetadataInvalidation(true);
+    }),
   );
 }
 
@@ -139,35 +163,46 @@ async function disconnect(): Promise<void> {
   if (output) output.appendLine('Disconnected; the session credential was cleared from memory.');
 }
 
-function scheduleMetadataInvalidation(): void {
+function scheduleMetadataInvalidation(invalidateNow: boolean): void {
+  metadataEpoch += 1;
   if (metadataRefreshTimer) clearTimeout(metadataRefreshTimer);
-  metadataRefreshTimer = setTimeout(() => { void publishMetadataObservation(); }, 250);
+  if (invalidateNow && client.connected) {
+    void client.request('coding.editor.unavailable', { status: 'unavailable', reason: 'observation_changed' }, 5_000)
+      .catch(() => { void disconnect(); });
+  }
+  metadataRefreshTimer = setTimeout(() => {
+    metadataRefreshTimer = undefined;
+    void publishMetadataObservation();
+  }, 250);
   metadataRefreshTimer.unref?.();
 }
 
-async function publishMetadataObservation(): Promise<void> {
-  if (!client?.connected) return;
+async function publishMetadataObservation(): Promise<boolean> {
+  const sessionId = client?.sessionId;
+  if (!sessionId) return false;
+  const epoch = ++metadataEpoch;
   try {
     const collected = await collectContext(false, false);
+    if (sessionId !== client.sessionId || epoch !== metadataEpoch) return false;
     if (collected.status === 'unavailable') {
       await client.request('coding.editor.unavailable', collected, 5_000);
-      return;
+      return false;
     }
-    const sessionId = client.sessionId;
-    if (!sessionId) return;
     const evidence = makeWorkspaceContextWire(collected.evidence, sessionId, false, false);
     // This notification contains editor/workspace metadata and hashes only.
     // It is an invalidation signal, never an implicit source collection.
     await client.request('coding.editor.notify', { event: 'workspace_context', evidence }, 5_000);
+    return true;
   } catch {
     // A failed metadata refresh must not retain old authority indefinitely.
-    if (client?.connected) {
+    if (sessionId === client.sessionId && epoch === metadataEpoch) {
       try {
         await client.request('coding.editor.unavailable', {
           status: 'unavailable', reason: 'unsupported_document',
         }, 5_000);
       } catch { /* disconnect cleanup evicts server-side context */ }
     }
+    return false;
   }
 }
 
@@ -175,33 +210,25 @@ async function inspectContext(): Promise<void> {
   if (!client.connected) { void vscode.window.showWarningMessage('Connect the AETHER companion first.'); return; }
   if (!vscode.workspace.isTrusted) { void vscode.window.showErrorMessage('The current workspace is not trusted.'); return; }
   const choice = await vscode.window.showQuickPick([
-    { label: 'Metadata only', description: 'No source text or diagnostics' },
-    { label: 'Diagnostics only', description: 'Bounded diagnostics; no source text' },
-    { label: 'Source and diagnostics', description: 'Up to 48 KiB source and bounded diagnostics' },
-  ], { title: 'Choose what AETHER may inspect', placeHolder: 'Nothing is collected until you choose an option' });
+    { label: 'Refresh editor metadata', description: 'No source text or diagnostics' },
+    { label: 'Revoke coding context', description: 'Discard consent and invalidate pending proposals' },
+  ], { title: 'AETHER workspace context' });
   if (!choice) return;
-  const includeDiagnostics = choice.label !== 'Metadata only';
-  const includeSource = choice.label === 'Source and diagnostics';
-  if (includeSource) {
-    const consent = await vscode.window.showWarningMessage(
-      'Send bounded active-document text and the current selection to the local AETHER process? Protected paths are refused. Nothing is sent to a cloud service.',
-      { modal: true }, 'Send active document',
-    );
-    if (consent !== 'Send active document') return;
-  }
   try {
-    const collected = await collectContext(includeSource, includeDiagnostics);
-    if (collected.status === 'unavailable') {
-      await client.request('coding.editor.unavailable', collected, 5_000);
-      void vscode.window.showInformationMessage(`AETHER context unavailable: ${collected.reason.replaceAll('_', ' ')}.`);
+    if (choice.label === 'Revoke coding context') {
+      metadataEpoch += 1;
+      if (metadataRefreshTimer) clearTimeout(metadataRefreshTimer);
+      metadataRefreshTimer = undefined;
+      clearReviewContent();
+      await client.request('coding.editor.unavailable', { status: 'unavailable', reason: 'consent_revoked' }, 5_000);
+      void vscode.window.showInformationMessage('AETHER coding context revoked. Refresh metadata before granting new consent.');
       return;
     }
-    const sessionId = client.sessionId;
-    if (!sessionId) throw new Error('The companion session expired before context submission.');
-    const evidence = makeWorkspaceContextWire(collected.evidence, sessionId, includeSource, includeDiagnostics);
-    await client.request('coding.editor.notify', { event: 'workspace_context', evidence }, 20_000);
-    output.appendLine(`Context observation sent; source=${includeSource ? 'explicitly included' : 'omitted'}.`);
-    void vscode.window.showInformationMessage('AETHER received the requested context observation. Source text was not included unless explicitly selected.');
+    if (await publishMetadataObservation()) {
+      void vscode.window.showInformationMessage('Editor metadata refreshed. In AETHER, choose whether to authorize source text or diagnostics.');
+    } else {
+      void vscode.window.showInformationMessage('No current editor metadata was sent to AETHER.');
+    }
   } catch (e) {
     void vscode.window.showErrorMessage(e instanceof Error ? e.message : 'Context inspection failed.');
   }

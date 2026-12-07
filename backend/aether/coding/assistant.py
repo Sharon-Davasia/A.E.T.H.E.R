@@ -50,7 +50,7 @@ from aether.core.planning.exact_diff import DiffError, render_exact_diff
 from aether.core.planning.preview_authority import StoredNarrativeSource
 from aether.core.resources.bounded_read import BoundedReadError, read_bounded_bytes
 from aether.core.resources.registry import ResourceRegistry, ResourceRegistryError
-from aether.model_gateway.base import ModelGateway, ModelUnavailable
+from aether.model_gateway.base import MAX_LOCAL_OUTPUT_TOKENS, ModelGateway
 
 MAX_TASK_CHARS = 2_000
 MAX_MODEL_OUTPUT_BYTES = 64 * 1024
@@ -147,6 +147,7 @@ class CodingAssistantService:
         context_is_current: Callable[[], bool] | None = None,
         additional_sources: tuple[ConsentedSourceContext, ...] = (),
         repository_evidence: tuple[dict[str, object], ...] = (),
+        on_inference_start: Callable[[], None] | None = None,
     ) -> tuple[UUID, ExactPreview, str, str]:
         """Ask the local gateway for bounded exact post-images and persist review.
 
@@ -303,7 +304,9 @@ class CodingAssistantService:
             )
         model_health = await self._gateway.health()
         if not model_health.ready:
-            raise ModelUnavailable("verified local model is not ready")
+            raise CodingAssistantError(
+                model_health.detail_code or "local_model_unavailable", "verified local model is not ready"
+            )
         model_id = model_health.model_id or "local-model-unidentified"
         response_contract = CodingModelDecision.model_json_schema()
         messages = [
@@ -339,7 +342,8 @@ class CodingAssistantService:
                             for item in sources
                         ],
                         "diagnostics_untrusted": [
-                            d.model_dump(mode="json") for d in evidence.diagnostics[:32]
+                            d.model_dump(mode="json") for d in evidence.diagnostics
+                            if evidence.include_diagnostics
                         ],
                         **(
                             {"repository_evidence_untrusted": repository_evidence}
@@ -358,9 +362,13 @@ class CodingAssistantService:
             raise CodingAssistantError(
                 "context_budget_exceeded", "the local coding context exceeds its fixed byte budget"
             )
+        if context_is_current is not None and not context_is_current():
+            raise CodingAssistantError("coding_context_stale", "editor consent changed before inference")
+        if on_inference_start is not None:
+            on_inference_start()
         try:
             raw = await self._gateway.generate_structured(
-                messages, schema=response_contract, max_tokens=2_048
+                messages, schema=response_contract, max_tokens=MAX_LOCAL_OUTPUT_TOKENS
             )
         except Exception as exc:
             code = getattr(exc, "code", "local_model_unavailable")

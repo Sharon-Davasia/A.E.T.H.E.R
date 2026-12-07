@@ -132,6 +132,7 @@ export class RpcClient {
         const code = e instanceof RpcProtocolError ? e.code : 'request_refused';
         error = { code, message: e instanceof Error ? e.message.slice(0, 256) : 'Request refused.' };
       }
+      if (this.session !== session || !this.connected) return;
       this.socket?.send(makeResponse(session.id, session.key, 'c2s', this.c2sSeq++, request.id, toJson(result), error));
     } catch {
       this.invalidate('The AETHER protocol became invalid; pair again.');

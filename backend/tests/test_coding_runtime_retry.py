@@ -13,17 +13,17 @@ from aether.model_runtime.config import RuntimeSettings
 
 
 @pytest.mark.asyncio
-async def test_failed_local_model_startup_retries_after_bounded_backoff(monkeypatch) -> None:
+async def test_failed_local_model_startup_retries_after_bounded_backoff(monkeypatch, tmp_path) -> None:
     settings = RuntimeSettings(
-        model_root=Path("/fixture/model"),
-        manifest_path=Path("/fixture/manifest.json"),
-        llama_server_path=Path("/fixture/llama-server"),
+        model_root=tmp_path / "model",
+        manifest_path=tmp_path / "manifest.json",
+        llama_server_path=tmp_path / "llama-server",
     )
     monkeypatch.setattr(RuntimeSettings, "from_env", classmethod(lambda cls: settings))
     monkeypatch.setattr(
         coding_runtime,
         "load_manifest",
-        lambda _: SimpleNamespace(text_generation=True, model_id="fixture-local"),
+        lambda _, **kwargs: SimpleNamespace(text_generation=True, model_id="fixture-local"),
     )
 
     attempts = 0
@@ -54,7 +54,7 @@ async def test_failed_local_model_startup_retries_after_bounded_backoff(monkeypa
 
     monkeypatch.setattr(coding_runtime, "LlamaCppSupervisor", Supervisor)
     monkeypatch.setattr(coding_runtime, "LlamaCppGateway", Gateway)
-    runtime = CodingModelRuntime()
+    runtime = CodingModelRuntime(manifest_sha256="a" * 64)
 
     failed = await runtime.gateway()
     assert isinstance(failed, UnavailableGateway)

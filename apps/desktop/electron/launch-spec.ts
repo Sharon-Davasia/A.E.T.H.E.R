@@ -248,6 +248,20 @@ export function resolveBackendLaunchSpec(context: LaunchSpecContext): BackendLau
     if (typeof gitExecutable === 'string' && isAbsolute(gitExecutable)) {
       spec.env.AETHER_GIT_EXECUTABLE = resolve(gitExecutable);
     }
+  } else {
+    // Owner-provisioned inputs only. The child independently verifies both
+    // manifests and the files they bind before starting either executable.
+    for (const name of [
+      'AETHER_CODING_GIT_MANIFEST', 'AETHER_MODEL_ROOT',
+      'AETHER_MODEL_MANIFEST', 'AETHER_LLAMA_SERVER',
+    ]) {
+      const value = env[name];
+      if (typeof value === 'string' && isAbsolute(value)) spec.env[name] = resolve(value);
+    }
+    for (const name of ['AETHER_CODING_GIT_MANIFEST_SHA256', 'AETHER_CODING_MODEL_MANIFEST_SHA256']) {
+      const value = env[name];
+      if (typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)) spec.env[name] = value;
+    }
   }
 
   const pythonVersion = env.AETHER_DEV_PYTHON_VERSION;

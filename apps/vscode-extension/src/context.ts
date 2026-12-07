@@ -7,12 +7,13 @@ import type { WorkspaceContextWire } from './evidenceContract';
 
 const MAX_SOURCE_BYTES = 48 * 1024;
 const MAX_SELECTION_BYTES = 8 * 1024;
-const MAX_DIAGNOSTICS = 64;
+const MAX_DIAGNOSTICS = 32;
+const MAX_DIAGNOSTIC_BYTES = 8 * 1024;
 const MAX_DISK_BYTES = 4 * 1024 * 1024;
 
 type Severity = 'error' | 'warning' | 'information' | 'hint';
 export type ContextEvidenceObservation = Omit<WorkspaceContextWire, 'session_id' | 'user_invoked' | 'source_consent' | 'include_diagnostics'>;
-export type ContextUnavailable = { status: 'unavailable'; reason: 'no_active_editor' | 'unsupported_document' | 'unsafe_path' };
+export type ContextUnavailable = { status: 'unavailable'; reason: 'no_active_editor' | 'unsupported_document' | 'unsafe_path' | 'observation_changed' };
 export type ContextCollection = { status: 'ready'; evidence: ContextEvidenceObservation } | ContextUnavailable;
 export type ClosedResourceReadback = {
   workspaceFolders: string[];
@@ -94,10 +95,17 @@ export async function collectContext(includeSource: boolean, includeDiagnostics 
   const source = includeSource ? bounded(snapshot.text, MAX_SOURCE_BYTES) : undefined;
   const selectedRaw = editor.selection.isEmpty ? undefined : doc.getText(editor.selection);
   const selectionText = includeSource && selectedRaw !== undefined ? bounded(selectedRaw, MAX_SELECTION_BYTES) : undefined;
-  const diagnostics = includeDiagnostics ? vscode.languages.getDiagnostics(doc.uri).slice(0, MAX_DIAGNOSTICS).map(d => ({
+  const candidates = includeDiagnostics ? vscode.languages.getDiagnostics(doc.uri).slice(0, MAX_DIAGNOSTICS).map(d => ({
     severity: severity(d.severity), message: d.message.slice(0, 2_000), source: (d.source ?? '').slice(0, 64),
     line: d.range.start.line, code: typeof d.code === 'string' || typeof d.code === 'number' ? String(d.code).slice(0, 64) : undefined,
   })) : [];
+  const diagnostics: WorkspaceContextWire['diagnostics'] = [];
+  let diagnosticBytes = 2; // Array brackets.
+  for (const entry of candidates) {
+    diagnosticBytes += Buffer.byteLength(JSON.stringify({ ...entry, code: entry.code ?? null }), 'utf8') + 1;
+    if (diagnosticBytes > MAX_DIAGNOSTIC_BYTES) break;
+    diagnostics.push(entry);
+  }
 
   // Revalidate all state after asynchronous path resolution and bounded disk
   // reading. A changed editor, selection, root set, or disk identity invalidates
@@ -115,7 +123,7 @@ export async function collectContext(includeSource: boolean, includeDiagnostics 
     throw new Error('The disk file or canonical path changed during inspection; no evidence was sent.');
   }
   if (vscode.window.activeTextEditor !== editor || doc.isClosed || doc.version !== snapshot.version ||
-      doc.isDirty !== snapshot.dirty || doc.getText() !== snapshot.text ||
+      doc.isDirty !== snapshot.dirty || doc.getText() !== snapshot.text || !sameSelection(editor.selection, snapshot.selection) ||
       (vscode.workspace.workspaceFolders ?? []).map(f => f.uri.toString()).join('\n') !== folderUris.join('\n')) {
     throw new Error('The editor or workspace changed during disk verification; no evidence was sent.');
   }

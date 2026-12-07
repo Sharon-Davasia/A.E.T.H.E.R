@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
+MAX_LOCAL_OUTPUT_TOKENS = 512
+
 
 class ModelGatewayError(RuntimeError):
     code = "model_error"

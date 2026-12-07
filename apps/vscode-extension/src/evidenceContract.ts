@@ -43,7 +43,8 @@ export function makeWorkspaceContextWire(
       Object.hasOwn(record, 'workspace_id') ||
       !/^[0-9a-f]{32}$/.test(sessionId) ||
       (sourceConsent && typeof record.source_text !== 'string') ||
-      (!sourceConsent && (Object.hasOwn(record, 'source_text') || Object.hasOwn(record, 'selected_text')))) {
+      (!sourceConsent && (Object.hasOwn(record, 'source_text') || Object.hasOwn(record, 'selected_text'))) ||
+      (!includeDiagnostics && wire.diagnostics.length > 0)) {
     throw new TypeError('workspace_context_schema_invalid');
   }
   return wire;

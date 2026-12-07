@@ -10,19 +10,23 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 
 from aether.model_gateway.base import ModelGateway, UnavailableGateway
 from aether.model_gateway.llama_cpp import LlamaCppGateway
 from aether.model_runtime.config import RuntimeSettings
-from aether.model_runtime.manifest import load_manifest
+from aether.model_runtime.manifest import ManifestError, load_manifest
 from aether.model_runtime.supervisor import LlamaCppSupervisor
 
 
 class CodingModelRuntime:
     """Start the configured, integrity-checked local model at first use."""
 
-    def __init__(self, injected: ModelGateway | None = None) -> None:
+    def __init__(
+        self, injected: ModelGateway | None = None, *, manifest_sha256: str | None = None
+    ) -> None:
         self._gateway = injected
+        self._manifest_sha256 = manifest_sha256
         self._supervisor: LlamaCppSupervisor | None = None
         self._attempted = injected is not None
         self._retry_at = 0.0
@@ -45,7 +49,13 @@ class CodingModelRuntime:
                     settings.model_root and settings.manifest_path and settings.llama_server_path
                 ):
                     return self._failed("not_installed", "model_manifest_pending")
-                manifest = load_manifest(settings.manifest_path)
+                if not self._manifest_sha256 or not re.fullmatch(r"[a-f0-9]{64}", self._manifest_sha256):
+                    return self._failed("not_installed", "coding_model_manifest_pin_missing")
+                if not all(path.is_absolute() for path in (
+                    settings.model_root, settings.manifest_path, settings.llama_server_path
+                )):
+                    return self._failed("failed", "coding_model_paths_not_absolute")
+                manifest = load_manifest(settings.manifest_path, expected_sha256=self._manifest_sha256)
                 if not manifest.text_generation:
                     return self._failed("failed", "model_text_generation_unsupported")
                 supervisor = LlamaCppSupervisor(
@@ -85,6 +95,8 @@ class CodingModelRuntime:
                 self._attempted = False
                 self._retry_at = 0.0
                 raise
+            except ManifestError:
+                return self._failed("failed", "coding_model_manifest_unverified")
             except Exception:
                 return self._failed("failed", "coding_model_runtime_start_failed")
             finally:

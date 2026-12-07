@@ -75,6 +75,7 @@ class RepositoryInspectionEvidence(BaseModel):
 
     root_id: str = Field(min_length=1, max_length=128)
     executable_sha256: str = Field(pattern=_HEX_SHA256)
+    runtime_manifest_sha256: str = Field(pattern=_HEX_SHA256)
     status_return_code: int
     status_text: str = Field(max_length=32_768)
     status_stderr: str = Field(max_length=2_048)
@@ -405,7 +406,9 @@ class WorkspaceUnavailable(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: Literal["unavailable"]
-    reason: Literal["no_active_editor", "unsupported_document", "unsafe_path"]
+    reason: Literal[
+        "no_active_editor", "unsupported_document", "unsafe_path", "consent_revoked", "observation_changed"
+    ]
 
 
 class TestRunOutcome(BaseModel):

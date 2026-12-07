@@ -83,13 +83,25 @@ from aether.channel.live_bridge import LiveBridge
 from aether.channel.protocol import canonical
 from aether.channel.review_bridge import ReviewBridge
 from aether.coding.assistant import CodingAssistantError, CodingAssistantService
-from aether.coding.bridge import CodingBridge
+from aether.coding.bridge import CodingBridge, ContextObservation
 from aether.coding.contracts import RepositoryInspectionEvidence
+from aether.coding.git_runtime import ApprovedGitRuntime
+from aether.coding.review import bind_context
 from aether.coding.transport import CodingTransport
 from aether.coding.workspace import EvidenceError, RepositoryInspector
 from aether.core.composition import ActivationScope, CompositionUnavailable, TrustedComposition
 from aether.core.persistence.sqlite_store import SQLiteTaskStore
 from aether.model_gateway.base import ModelGateway
+
+
+@dataclass(frozen=True, slots=True)
+class _RepositoryReview:
+    session_id: str
+    root_id: UUID
+    observation: ContextObservation
+    evidence: dict[str, object]
+    digest: str
+    expires_at: float
 
 
 @dataclass(slots=True)
@@ -461,12 +473,18 @@ class _CodingTransportHost:
         composition: TrustedComposition,
         *,
         model_gateway: ModelGateway | None = None,
+        model_manifest_sha256: str | None = None,
+        git_manifest: str | None = None,
+        git_manifest_sha256: str | None = None,
     ) -> None:
         from aether.channel.coding_runtime import CodingModelRuntime
 
         self._bridge = bridge
         self._composition = composition
-        self._model_runtime = CodingModelRuntime(model_gateway)
+        self._model_runtime = CodingModelRuntime(model_gateway, manifest_sha256=model_manifest_sha256)
+        self._fixture_model = model_gateway is not None
+        self._git_manifest = git_manifest
+        self._git_manifest_sha256 = git_manifest_sha256
         self._thread = threading.Thread(
             target=self._thread_main, name="aether-vscode-transport", daemon=True
         )
@@ -474,12 +492,8 @@ class _CodingTransportHost:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._transport: CodingTransport | None = None
         self._startup_error: str | None = None
-        self._repository_inspections: dict[
-            str, tuple[str, str, dict[str, object], float, str, int, str]
-        ] = {}
-        self._authorized_repository_evidence: dict[
-            str, tuple[str, str, dict[str, object], float, str, int, str]
-        ] = {}
+        self._repository_inspections: dict[str, _RepositoryReview] = {}
+        self._authorized_repository_evidence: dict[str, _RepositoryReview] = {}
         self._proposal_operations: dict[str, _ProposalOperation] = {}
         # Provider-work reservations, keyed by operation id. Independent of
         # `_proposal_operations` because eviction removes the *record*, and a
@@ -524,10 +538,10 @@ class _CodingTransportHost:
     def _evict_repository_evidence(self) -> None:
         now = time.monotonic()
         self._repository_inspections = {
-            key: row for key, row in self._repository_inspections.items() if now < row[3]
+            key: row for key, row in self._repository_inspections.items() if now < row.expires_at
         }
         self._authorized_repository_evidence = {
-            key: row for key, row in self._authorized_repository_evidence.items() if now < row[3]
+            key: row for key, row in self._authorized_repository_evidence.items() if now < row.expires_at
         }
         while len(self._repository_inspections) + len(self._authorized_repository_evidence) > 8:
             if self._repository_inspections:
@@ -538,7 +552,7 @@ class _CodingTransportHost:
                 )
         while (
             sum(
-                len(canonical(row[2]))
+                len(canonical(row.evidence))
                 for row in (
                     *self._repository_inspections.values(),
                     *self._authorized_repository_evidence.values(),
@@ -636,8 +650,6 @@ class _CodingTransportHost:
         if loop is None or not loop.is_running():
             return {"status": "unavailable", "reason": "coding_transport_unavailable"}
 
-        consent_token_ref: list[str] = []
-
         async def authorize_and_collect() -> dict[str, object]:
             if self._transport is None:
                 return {"status": "unavailable", "reason": "coding_transport_unavailable"}
@@ -653,7 +665,6 @@ class _CodingTransportHost:
                 include_diagnostics=include_diagnostics,
             )
             consent_token = str(grant["consentToken"])
-            consent_token_ref.append(consent_token)
             try:
                 request = self._bridge.server_context_request(
                     session,
@@ -705,17 +716,13 @@ class _CodingTransportHost:
             return future.result(timeout=30)
         except TimeoutError:
             future.cancel()
-            if consent_token_ref:
-                self._bridge.revoke_context(session_id, consent_token_ref[0])
             return {"status": "unavailable", "reason": "context_collection_timeout"}
         except Exception:
             future.cancel()
-            if consent_token_ref:
-                self._bridge.revoke_context(session_id, consent_token_ref[0])
             return {"status": "unavailable", "reason": "context_collection_refused"}
 
     def authorize_source_resources(
-        self, session_id: str, resource_ids: tuple[str, ...]
+        self, session_id: str, observation: ContextObservation, resource_ids: tuple[str, ...]
     ) -> dict[str, object]:
         loop = self._loop
         if loop is None or not loop.is_running():
@@ -725,6 +732,12 @@ class _CodingTransportHost:
             if self._transport is None:
                 return {"status": "unavailable", "reason": "coding_transport_unavailable"}
             session = self._transport.session(session_id)
+            self._bridge.context_for_proposal(
+                session,
+                observation_id=observation.observation_id,
+                observation_revision=observation.revision,
+                observation_digest=observation.digest,
+            )
             sources = self._bridge.issue_source_contexts(session, resource_ids)
             return {
                 "status": "authorized",
@@ -760,32 +773,27 @@ class _CodingTransportHost:
             session = self._transport.session(session_id)
             self._bridge.validate_repository_scope(session, parsed_root)
             observation = self._bridge.current_observation(session)
-            if os.environ.get("AETHER_ACCEPTANCE_MODE") == "fixture" and os.environ.get(
-                "AETHER_CODING_ACCEPTANCE_MODEL"
-            ) in {"fixed-answer-fixture-v1", "delayed-answer-fixture-v1"}:
-                # Test-only identity. Production must have an independently
-                # approved Git/runtime manifest; hashing the discovered binary
-                # here would be trust-on-first-use and is deliberately refused.
-                git_executable = _trusted_git_executable(dict(os.environ))
-                if git_executable is None:
-                    raise EvidenceError(
-                        "git_executable_unverified", "fixture Git executable is unavailable"
-                    )
-                executable_digest = hashlib.sha256(Path(git_executable).read_bytes()).hexdigest()
-            else:
+            manifest, pin = self._git_manifest, self._git_manifest_sha256
+            if not manifest or not pin:
                 raise EvidenceError(
                     "git_approved_identity_missing",
                     "no independently approved Git installation/runtime identity is configured",
                 )
-            inspector = RepositoryInspector(
-                registry=self._composition.registry,
-                root_id=parsed_root,
-                executable=git_executable,
-                executable_sha256=executable_digest,
-                timeout_seconds=10.0,
-                max_output_bytes=12_288,
-                max_entries=100,
-            )
+            if os.name != "nt":
+                raise EvidenceError("git_platform_unsupported", "coding Git inspection requires Windows")
+            root_path = self._composition.registry.root_by_id(parsed_root).canonical_root
+
+            def collect() -> tuple[Any, Any]:
+                runtime = ApprovedGitRuntime.load(Path(manifest), pin, repository=root_path)
+                inspector = RepositoryInspector(
+                    registry=self._composition.registry,
+                    root_id=parsed_root,
+                    approved_runtime=runtime,
+                    timeout_seconds=3.0,
+                    max_output_bytes=12_288,
+                    max_entries=100,
+                )
+                return inspector.inspect()
             # The semaphore guards a thread and a Git subprocess, not a
             # coroutine. `async with` releases on the way out of the block,
             # including when the await is cancelled - at which point the thread
@@ -793,9 +801,7 @@ class _CodingTransportHost:
             # await does not terminate its worker, so the slot is held until
             # the work itself reports completion.
             await self._git_inspection_slots.acquire()
-            inspection = asyncio.ensure_future(
-                asyncio.to_thread(lambda: (inspector.status(), inspector.diff()))
-            )
+            inspection = asyncio.ensure_future(asyncio.to_thread(collect))
             # Keep a reference: a pending future that nobody holds can be
             # collected, and its done-callback would then never run.
             self._git_inspections_in_flight.add(inspection)
@@ -803,19 +809,27 @@ class _CodingTransportHost:
             def _release_slot(task: asyncio.Future[tuple[Any, Any]]) -> None:
                 self._git_inspections_in_flight.discard(task)
                 self._git_inspection_slots.release()
+                if not task.cancelled():
+                    task.exception()  # The requesting coroutine may have timed out.
 
             inspection.add_done_callback(_release_slot)
             # shield(): cancellation propagates to this caller, not to the
             # thread. The slot is released by the callback above once the
             # inspection has actually finished.
             status, diff = await asyncio.shield(inspection)
+            self._bridge.validate_repository_scope(session, parsed_root)
+            if self._bridge.current_observation(session) != observation:
+                raise EvidenceError("repository_observation_stale", "the editor changed during inspection")
             if status.executable_sha256 != diff.executable_sha256:
                 raise EvidenceError(
                     "git_executable_changed", "the Git executable changed during inspection"
                 )
+            if status.return_code or diff.return_code or status.truncated or diff.truncated:
+                raise EvidenceError("repository_inspection_incomplete", "both complete Git results are required")
             evidence = RepositoryInspectionEvidence(
                 root_id=str(parsed_root),
                 executable_sha256=status.executable_sha256,
+                runtime_manifest_sha256=pin,
                 status_return_code=status.return_code,
                 status_text=status.stdout,
                 status_stderr=status.stderr,
@@ -825,9 +839,12 @@ class _CodingTransportHost:
                 diff_stderr=diff.stderr,
                 diff_duration_ms=diff.duration_ms,
             ).model_dump(mode="json")
+            review_bytes = canonical(evidence)
+            if len(review_bytes) > 24_576:
+                raise EvidenceError("repository_review_too_large", "complete evidence exceeds the review budget")
             self._evict_repository_evidence()
             pending_size = sum(
-                len(canonical(row[2]))
+                len(canonical(row.evidence))
                 for row in (
                     *self._repository_inspections.values(),
                     *self._authorized_repository_evidence.values(),
@@ -835,22 +852,18 @@ class _CodingTransportHost:
             )
             if (
                 len(self._repository_inspections) + len(self._authorized_repository_evidence) >= 8
-                or pending_size + len(canonical(evidence)) > 128 * 1024
+                or pending_size + len(review_bytes) > 128 * 1024
             ):
                 raise EvidenceError(
                     "repository_evidence_capacity", "pending repository evidence is at capacity"
                 )
             inspection_ref = secrets.token_hex(16)
-            self._repository_inspections[inspection_ref] = (
-                session_id,
-                str(parsed_root),
-                evidence,
-                time.monotonic() + 180.0,
-                observation.observation_id,
-                observation.revision,
-                observation.digest,
+            digest = hashlib.sha256(review_bytes).hexdigest()
+            self._repository_inspections[inspection_ref] = _RepositoryReview(
+                session_id, parsed_root, observation, evidence, digest, time.monotonic() + 120.0
             )
-            return {"status": "ready", "inspectionRef": inspection_ref, "evidence": evidence}
+            return {"status": "ready", "inspectionRef": inspection_ref,
+                    "reviewSha256": digest, "reviewText": review_bytes.decode("utf-8")}
 
         future = asyncio.run_coroutine_threadsafe(inspect(), loop)
         try:
@@ -863,35 +876,34 @@ class _CodingTransportHost:
             return {"status": "unavailable", "reason": str(reason)[:64]}
 
     def authorize_repository_inclusion(
-        self, session_id: str, inspection_ref: str
+        self, session_id: str, inspection_ref: str, reviewed_digest: str
     ) -> dict[str, object]:
         """Consume reviewed evidence after a separate trusted-UI consent."""
-        self._evict_repository_evidence()
-        row = self._repository_inspections.pop(inspection_ref, None)
-        if row is None:
-            return {"status": "unavailable", "reason": "repository_inspection_expired"}
-        (
-            bound_session,
-            root_id,
-            evidence,
-            expires,
-            observation_id,
-            observation_revision,
-            observation_digest,
-        ) = row
-        if bound_session != session_id or time.monotonic() >= expires:
-            return {"status": "unavailable", "reason": "repository_inspection_expired"}
-        repository_ref = secrets.token_hex(16)
-        self._authorized_repository_evidence[repository_ref] = (
-            session_id,
-            root_id,
-            evidence,
-            time.monotonic() + 120.0,
-            observation_id,
-            observation_revision,
-            observation_digest,
-        )
-        return {"status": "authorized", "repositoryRef": repository_ref}
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return {"status": "unavailable", "reason": "coding_transport_unavailable"}
+
+        async def authorize() -> dict[str, object]:
+            self._evict_repository_evidence()
+            row = self._repository_inspections.get(inspection_ref)
+            if self._transport is None or row is None or row.session_id != session_id:
+                raise EvidenceError("repository_inspection_expired", "no current inspection exists")
+            del self._repository_inspections[inspection_ref]
+            session = self._transport.session(session_id)
+            self._bridge.validate_repository_scope(session, row.root_id)
+            if self._bridge.current_observation(session) != row.observation:
+                raise EvidenceError("repository_observation_stale", "the editor changed after inspection")
+            bind_context(reviewed_digest=reviewed_digest, context_payload=canonical(row.evidence))
+            repository_ref = secrets.token_hex(16)
+            self._authorized_repository_evidence[repository_ref] = row
+            return {"status": "authorized", "repositoryRef": repository_ref}
+
+        future = asyncio.run_coroutine_threadsafe(authorize(), loop)
+        try:
+            return future.result(timeout=5)
+        except Exception as exc:
+            future.cancel()
+            return {"status": "unavailable", "reason": getattr(exc, "reason_code", "repository_review_refused")}
 
     def _consume_repository_evidence(
         self,
@@ -908,20 +920,21 @@ class _CodingTransportHost:
             )
         result: list[dict[str, object]] = []
         for ref in refs:
-            row = self._authorized_repository_evidence.pop(ref, None)
+            row = self._authorized_repository_evidence.get(ref)
             if (
                 row is None
-                or row[0] != session_id
-                or time.monotonic() >= row[3]
-                or row[4] != observation_id
-                or row[5] != observation_revision
-                or row[6] != observation_digest
+                or row.session_id != session_id
+                or row.observation != ContextObservation(observation_id, observation_revision, observation_digest)
+                or self._transport is None
             ):
                 raise CodingAssistantError(
                     "repository_evidence_expired",
                     "reviewed repository evidence expired or the editor context changed",
                 )
-            result.append(row[2])
+            del self._authorized_repository_evidence[ref]
+            self._bridge.validate_repository_scope(self._transport.session(session_id), row.root_id)
+            bind_context(reviewed_digest=row.digest, context_payload=canonical(row.evidence))
+            result.append(row.evidence)
         return tuple(result)
 
     def _observation_is_current(self, operation: _ProposalOperation) -> bool:
@@ -986,12 +999,12 @@ class _CodingTransportHost:
     def _cancel_session_proposals(self, session_id: str) -> None:
         """Invalidate all in-flight proposal authority when its paired session ends."""
         self._repository_inspections = {
-            key: row for key, row in self._repository_inspections.items() if row[0] != session_id
+            key: row for key, row in self._repository_inspections.items() if row.session_id != session_id
         }
         self._authorized_repository_evidence = {
             key: row
             for key, row in self._authorized_repository_evidence.items()
-            if row[0] != session_id
+            if row.session_id != session_id
         }
         for operation in tuple(self._proposal_operations.values()):
             if operation.owner_session_id != session_id:
@@ -1026,12 +1039,12 @@ class _CodingTransportHost:
         self._repository_inspections = {
             key: row
             for key, row in self._repository_inspections.items()
-            if not (row[0] == session_id and row[4] == stale_observation_id)
+            if not (row.session_id == session_id and row.observation.observation_id == stale_observation_id)
         }
         self._authorized_repository_evidence = {
             key: row
             for key, row in self._authorized_repository_evidence.items()
-            if not (row[0] == session_id and row[4] == stale_observation_id)
+            if not (row.session_id == session_id and row.observation.observation_id == stale_observation_id)
         }
         for operation in tuple(self._proposal_operations.values()):
             if (
@@ -1220,7 +1233,7 @@ class _CodingTransportHost:
         assistant: CodingAssistantService | None = None
         gateway: ModelGateway | None = None
         try:
-            if os.environ.get("AETHER_CODING_ACCEPTANCE_MODEL") == "delayed-answer-fixture-v1":
+            if self._fixture_model and os.environ.get("AETHER_CODING_ACCEPTANCE_MODEL") == "delayed-answer-fixture-v1":
                 gate = os.environ.get("AETHER_CODING_FIXTURE_START_GATE")
                 while gate and Path(gate).is_file():
                     await asyncio.sleep(0.01)
@@ -1261,7 +1274,10 @@ class _CodingTransportHost:
                 operation.observation_revision,
                 operation.observation_digest,
             )
-            operation.model_started = True
+
+            def mark_inference_started() -> None:
+                operation.model_started = True
+
             task_id, _preview, explanation, model_id = await assistant.propose(
                 goal=operation.goal,
                 session_id=operation.owner_session_id,
@@ -1270,6 +1286,7 @@ class _CodingTransportHost:
                 additional_sources=additional_sources,
                 repository_evidence=repository_evidence,
                 context_is_current=context_is_current,
+                on_inference_start=mark_inference_started,
             )
             operation.task_id = str(task_id)
             persisted_task = self._composition.store.get_task(task_id)
@@ -1287,7 +1304,7 @@ class _CodingTransportHost:
             operation.status = "persisted"
             # Test-only deterministic fault gate, available exclusively to the
             # canonical fixture launcher; production never reads this variable.
-            if os.environ.get("AETHER_CODING_ACCEPTANCE_MODEL") == "delayed-answer-fixture-v1":
+            if self._fixture_model and os.environ.get("AETHER_CODING_ACCEPTANCE_MODEL") == "delayed-answer-fixture-v1":
                 publish_gate = os.environ.get("AETHER_CODING_FIXTURE_PUBLISH_GATE")
                 while publish_gate and Path(publish_gate).is_file():
                     await asyncio.sleep(0.01)
@@ -1870,7 +1887,10 @@ def main(env_override: dict[str, str] | None = None) -> int:
 
                     fixture_gateway = FixedAnswerFixtureGateway()
             coding_host = _CodingTransportHost(
-                CodingBridge(composition.registry), composition, model_gateway=fixture_gateway
+                CodingBridge(composition.registry), composition, model_gateway=fixture_gateway,
+                model_manifest_sha256=env.get("AETHER_CODING_MODEL_MANIFEST_SHA256"),
+                git_manifest=env.get("AETHER_CODING_GIT_MANIFEST"),
+                git_manifest_sha256=env.get("AETHER_CODING_GIT_MANIFEST_SHA256"),
             )
         except CompositionUnavailable:
             # Fail closed for the trusted-execution tier only; the audit-only
@@ -2116,10 +2136,19 @@ def main(env_override: dict[str, str] | None = None) -> int:
             elif kind == "coding.sources.authorize":
                 session_id = payload.get("sessionId")
                 resource_ids = payload.get("resourceIds")
+                observation_id = payload.get("observationId")
+                revision = payload.get("observationRevision")
+                digest = payload.get("observationDigest")
                 if (
-                    set(payload) != {"sessionId", "resourceIds"}
+                    set(payload) != {
+                        "sessionId", "observationId", "observationRevision", "observationDigest", "resourceIds"
+                    }
                     or not isinstance(session_id, str)
                     or not re.fullmatch(r"[a-f0-9]{32}", session_id)
+                    or not isinstance(observation_id, str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", observation_id)
+                    or type(revision) is not int or revision < 1
+                    or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
                     or not isinstance(resource_ids, list)
                     or not 1 <= len(resource_ids) <= 16
                     or any(
@@ -2132,7 +2161,9 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     raise ValueError("source authorization request is invalid")
                 response_kind = "coding.sources.authorized"
                 response_payload = (
-                    coding_host.authorize_source_resources(session_id, tuple(resource_ids))
+                    coding_host.authorize_source_resources(
+                        session_id, ContextObservation(observation_id, revision, digest), tuple(resource_ids)
+                    )
                     if coding_host
                     else {"status": "unavailable", "reason": "composition_unavailable"}
                 )
@@ -2156,17 +2187,20 @@ def main(env_override: dict[str, str] | None = None) -> int:
             elif kind == "coding.repository.authorize":
                 session_id = payload.get("sessionId")
                 inspection_ref = payload.get("inspectionRef")
+                reviewed_digest = payload.get("reviewSha256")
                 if (
-                    set(payload) != {"sessionId", "inspectionRef"}
+                    set(payload) != {"sessionId", "inspectionRef", "reviewSha256"}
                     or not isinstance(session_id, str)
                     or not re.fullmatch(r"[a-f0-9]{32}", session_id)
                     or not isinstance(inspection_ref, str)
                     or not re.fullmatch(r"[a-f0-9]{32}", inspection_ref)
+                    or not isinstance(reviewed_digest, str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", reviewed_digest)
                 ):
                     raise ValueError("repository inclusion request is invalid")
                 response_kind = "coding.repository.authorized"
                 response_payload = (
-                    coding_host.authorize_repository_inclusion(session_id, inspection_ref)
+                    coding_host.authorize_repository_inclusion(session_id, inspection_ref, reviewed_digest)
                     if coding_host
                     else {"status": "unavailable", "reason": "composition_unavailable"}
                 )

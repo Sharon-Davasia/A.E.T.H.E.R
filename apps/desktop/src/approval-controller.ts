@@ -1,4 +1,4 @@
-import type { ApprovalViewModel } from '../shared/approval-modal';
+import type { ApprovalViewModel, ApprovalDecisionScope } from '../shared/approval-modal';
 
 type RenderedStats = ApprovalViewModel['contentStats'];
 
@@ -10,7 +10,7 @@ export interface ApprovalDecisionMessage {
 }
 
 export interface ApprovalInteractionState {
-  readonly view: ApprovalViewModel | null;
+  readonly view: ApprovalDecisionScope | null;
   readonly acknowledged: boolean;
   readonly measured: RenderedStats | null;
   readonly renderConfirmed: boolean;

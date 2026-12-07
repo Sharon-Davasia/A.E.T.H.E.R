@@ -17,8 +17,11 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,6 +32,7 @@ from uuid import UUID
 from pydantic import ValidationError
 
 from aether.coding.contracts import WorkspaceContextEvidence, WorkspaceContextInbound
+from aether.coding.git_runtime import ApprovedGitRuntime
 from aether.core.resources.path_safety import (
     PathSafetyError,
     is_protected_path,
@@ -265,6 +269,25 @@ class GitResult:
     duration_ms: int
 
 
+def _snapshot_git_member(parts: tuple[str, ...]) -> bool:
+    if len(parts) == 1:
+        return parts[0] in {"HEAD", "index", "packed-refs", "refs", "objects"}
+    if parts[0] == "refs":
+        return parts[1] in {"heads", "tags", "remotes"} and all(
+            re.fullmatch(r"[\w.-]+", part) and not part.startswith(".") and not part.endswith(".lock")
+            for part in parts[2:]
+        )
+    if parts[0] != "objects":
+        return False
+    if parts[1] == "pack":
+        return len(parts) == 2 or (len(parts) == 3 and re.fullmatch(
+            r"pack-[a-f0-9]{40}\.(?:idx|pack)", parts[2]
+        ) is not None)
+    return re.fullmatch(r"[a-f0-9]{2}", parts[1]) is not None and (
+        len(parts) == 2 or (len(parts) == 3 and re.fullmatch(r"[a-f0-9]{38}", parts[2]) is not None)
+    )
+
+
 class RepositoryInspector:
     """Fixed-argument Git inspection bound to one registered workspace root.
 
@@ -281,6 +304,7 @@ class RepositoryInspector:
         root_id: UUID,
         executable: str | None = None,
         executable_sha256: str | None = None,
+        approved_runtime: ApprovedGitRuntime | None = None,
         timeout_seconds: float = 10.0,
         max_output_bytes: int = _MAX_GIT_OUTPUT,
         max_entries: int = _MAX_GIT_ENTRIES,
@@ -291,7 +315,10 @@ class RepositoryInspector:
             raise ValueError("Git inspection output limits are outside policy")
         self._registry = registry
         self._root_id = root_id
-        self._executable = self._resolve_executable(executable)
+        self._approved_runtime = approved_runtime
+        if approved_runtime is not None and (executable is not None or executable_sha256 is not None):
+            raise ValueError("approved Git runtime cannot be overridden")
+        self._executable = None if approved_runtime else self._resolve_executable(executable)
         self._expected_sha256 = executable_sha256
         self._timeout = timeout_seconds
         self._max_output = max_output_bytes
@@ -330,8 +357,6 @@ class RepositoryInspector:
             raise EvidenceError(
                 exc.reason_code, "the Git root is not currently authorized"
             ) from exc
-        # Verify the executable before any repository-dependent subprocess.
-        self._verify_identity()
         repo = authorized.canonical_path
         if not repo.is_dir():
             raise EvidenceError(
@@ -350,6 +375,8 @@ class RepositoryInspector:
             raise EvidenceError(
                 "repository_layout_unsupported", "the registered root is not a plain Git worktree"
             )
+        if self._approved_runtime is not None:
+            return repo  # Approved Git runs only on the private copies made by inspect().
         self._preflight_repository(repo, git_metadata)
         identity, _stderr, _digest, code, _duration = self._run_raw(
             repo, ["rev-parse", "--show-toplevel", "--absolute-git-dir"]
@@ -372,7 +399,9 @@ class RepositoryInspector:
             )
         return repo
 
-    def _preflight_repository(self, repo: Path, git_metadata: Path) -> None:
+    def _preflight_repository(
+        self, repo: Path, git_metadata: Path, *, worktree_copy: Path | None = None
+    ) -> None:
         """Accept only plain repos whose local metadata cannot select helpers."""
         config = git_metadata / "config"
         try:
@@ -382,15 +411,17 @@ class RepositoryInspector:
                     "repository_configuration_unsupported",
                     "Git config is not a bounded regular file",
                 )
-            lines = config.read_text(encoding="utf-8", errors="strict").splitlines()
+            with config.open("rb") as stream:
+                data = stream.read(65_537)
+            if len(data) > 65_536:
+                raise EvidenceError("repository_configuration_unsupported", "Git config exceeds its bound")
+            lines = data.decode("utf-8").splitlines()
         except (OSError, UnicodeError, PathSafetyError) as exc:
             raise EvidenceError(
                 "repository_configuration_unsupported", "Git config cannot be read safely"
             ) from exc
         allowed = {
-            "core.repositoryformatversion",
             "core.filemode",
-            "core.bare",
             "core.logallrefupdates",
             "user.name",
             "user.email",
@@ -408,6 +439,8 @@ class RepositoryInspector:
         # acting on semantics that do not hold. Nothing here lets a repository
         # select a helper, and every other key stays fail-closed.
         filesystem_probed_safe_values = {
+            "core.repositoryformatversion": "0",
+            "core.bare": "false",
             "core.symlinks": "false",
             "core.ignorecase": "true",
         }
@@ -437,7 +470,7 @@ class RepositoryInspector:
                 )
             key = f"{section}.{match.group(1).casefold()}"
             value = match.group(2) or "true"
-            bounded = len(value) <= 1_024 and "\\n" not in value and "\\r" not in value
+            bounded = len(value) <= 1_024 and "\\" not in value and "\x00" not in value
             if key in allowed and bounded:
                 continue
             # The only keys accepted outside ``allowed`` are the filesystem-probed
@@ -454,6 +487,7 @@ class RepositoryInspector:
             git_metadata / "config.worktree",
             git_metadata / "commondir",
             git_metadata / "objects" / "info" / "alternates",
+            git_metadata / "objects" / "info" / "http-alternates",
             git_metadata / "info" / "attributes",
             repo / ".gitmodules",
         ]
@@ -463,72 +497,65 @@ class RepositoryInspector:
                 "worktrees, alternates, submodules and info attributes are unsupported",
             )
         pack_dir = git_metadata / "objects" / "pack"
+        deadline = time.monotonic() + self._timeout
+
         try:
-            if pack_dir.exists() and any(pack_dir.glob("*.promisor")):
-                raise EvidenceError(
-                    "repository_layout_unsupported", "partial-clone promisor packs are unsupported"
-                )
             visited = 0
-            for current, directories, files in os.walk(repo, followlinks=False):
-                current_path = Path(current)
-                if current_path == git_metadata:
-                    directories[:] = []
-                    continue
-                for name in (*directories, *files):
-                    candidate = current_path / name
-                    # Git metadata names are matched case-insensitively. On a
-                    # case-insensitive filesystem -- which is exactly the case a
-                    # repository signals with ``core.ignorecase = true`` --
-                    # ".GITMODULES" and ".gitmodules" are the same file, and
-                    # comparing case-sensitively would let a differently-cased
-                    # submodule declaration or nested repository slip past the
-                    # refusals below. Every branch here still refuses; only the
-                    # comparison is casefolded, so this can widen detection but
-                    # never acceptance.
-                    folded = name.casefold()
-                    if folded == ".git":
-                        if current_path == repo and candidate == git_metadata:
+            remaining = 128 * 1024 * 1024
+            pending = [repo]
+            while pending:
+                current = pending.pop()
+                reject_reparse_components(current)
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        visited += 1
+                        if visited > 20_000 or time.monotonic() >= deadline:
+                            raise EvidenceError(
+                                "repository_entry_limit", "repository preflight exceeded its count or time bound"
+                            )
+                        candidate = Path(entry.path)
+                        is_directory = self._check_repository_entry(repo, git_metadata, candidate, pack_dir)
+                        if not is_directory and candidate == git_metadata:
                             continue
-                        raise EvidenceError(
-                            "repository_layout_unsupported",
-                            "nested repositories and submodule worktrees are unsupported",
-                        )
-                    if folded == ".gitmodules":
-                        raise EvidenceError(
-                            "repository_layout_unsupported",
-                            "submodule declarations are unsupported",
-                        )
-                    visited += 1
-                    if visited > 20_000:
-                        raise EvidenceError(
-                            "repository_entry_limit",
-                            "repository metadata preflight exceeded its bound",
-                        )
-                    if folded == ".gitattributes":
-                        raise EvidenceError(
-                            "repository_attributes_unsupported",
-                            "repository attributes may invoke filters or text conversion",
-                        )
-                    if candidate.is_symlink():
-                        raise EvidenceError(
-                            "repository_symlink_unsupported",
-                            "symbolic links in the selected checkout are unsupported",
-                        )
-                    try:
-                        reject_reparse_components(candidate)
-                    except PathSafetyError as exc:
-                        raise EvidenceError(
-                            "repository_reparse_unsupported",
-                            "reparse points in the selected checkout are unsupported",
-                        ) from exc
-                if current_path == repo:
-                    directories[:] = [name for name in directories if name.casefold() != ".git"]
-        except OSError as exc:
+                        relative = candidate.relative_to(repo)
+                        if len(relative.parts) > 24:
+                            raise EvidenceError("repository_depth_limit", "repository path depth is unsupported")
+                        if is_directory:
+                            pending.append(candidate)
+                        if worktree_copy is None or is_protected_relative(relative.as_posix()):
+                            continue
+                        target = worktree_copy / relative
+                        if is_directory:
+                            target.mkdir()
+                        else:
+                            remaining -= self._copy_snapshot_file(candidate, target, candidate.lstat(), remaining, deadline)
+        except (OSError, PathSafetyError) as exc:
             raise EvidenceError(
                 "repository_preflight_failed", "repository structure could not be verified"
             ) from exc
 
+    @staticmethod
+    def _check_repository_entry(repo: Path, metadata: Path, candidate: Path, pack_dir: Path) -> bool:
+        folded = candidate.name.casefold()
+        if folded == ".git" and candidate.parent == repo and candidate == metadata:
+            return False  # Git metadata has its own allowlisted copy and bounds.
+        if folded in {".git", ".gitmodules"} or (candidate.parent == pack_dir and folded.endswith(".promisor")):
+            raise EvidenceError("repository_layout_unsupported", "nested repositories and submodules are unsupported")
+        if folded == ".gitattributes":
+            raise EvidenceError("repository_attributes_unsupported", "repository attributes are unsupported")
+        if candidate.is_symlink():
+            raise EvidenceError("repository_symlink_unsupported", "symbolic links are unsupported")
+        try:
+            reject_reparse_components(candidate)
+        except PathSafetyError as exc:
+            raise EvidenceError(
+                "repository_reparse_unsupported", "reparse points in the selected checkout are unsupported"
+            ) from exc
+        return candidate.is_dir()
+
     def _verify_identity(self) -> str:
+        if self._executable is None:
+            raise EvidenceError("git_snapshot_required", "approved Git must execute from a private snapshot")
         path = Path(self._executable)
         if (
             not path.is_absolute()
@@ -544,7 +571,11 @@ class RepositoryInspector:
         return digest
 
     def status(self) -> GitResult:
-        repo = self._repository()
+        if self._approved_runtime is not None:
+            return self.inspect()[0]
+        return self._status(self._repository())
+
+    def _status(self, repo: Path, staged: tuple[Path, str] | None = None) -> GitResult:
         raw, _stderr, digest, code, duration = self._run_raw(
             repo,
             [
@@ -555,6 +586,7 @@ class RepositoryInspector:
                 "--no-renames",
                 "--ignore-submodules=all",
             ],
+            staged=staged,
         )
         entries = raw.split(b"\0")
         safe_lines: list[str] = []
@@ -566,7 +598,11 @@ class RepositoryInspector:
                 raise EvidenceError(
                     "git_status_malformed", "Git returned malformed status evidence"
                 )
-            status, filename = entry[:2].decode("ascii", errors="replace"), os.fsdecode(entry[3:])
+            try:
+                status = entry[:2].decode("ascii")
+                filename = entry[3:].decode("utf-8")
+            except UnicodeError as exc:
+                raise EvidenceError("git_path_encoding_unsupported", "Git path is not supported UTF-8") from exc
             source = ""
             if "R" in status or "C" in status:
                 if index >= len(entries):
@@ -577,14 +613,20 @@ class RepositoryInspector:
                 index += 1
             if is_protected_relative(filename) or (source and is_protected_relative(source)):
                 continue
-            safe_lines.append(f"{status} {filename}")
+            # Porcelain -z can contain literal controls. Review displays those
+            # paths quoted so a filename cannot impersonate a separate entry.
+            safe_lines.append(f"{status} {filename}" if filename.isprintable() else f"{status} {filename!r}")
             if len(safe_lines) > self._max_entries:
                 raise EvidenceError("git_entry_limit", "the repository has too many status entries")
         diagnostic = "" if code == 0 else "git_status_failed"
         return GitResult(digest, code, "\n".join(safe_lines), diagnostic, False, duration)
 
     def diff(self) -> GitResult:
-        repo = self._repository()
+        if self._approved_runtime is not None:
+            return self.inspect()[1]
+        return self._diff(self._repository())
+
+    def _diff(self, repo: Path, staged: tuple[Path, str] | None = None) -> GitResult:
         names, _name_error, digest, code, duration = self._run_raw(
             repo,
             [
@@ -597,7 +639,9 @@ class RepositoryInspector:
                 "--no-color",
                 "--no-renames",
                 "--ignore-submodules=all",
+                "--",
             ],
+            staged=staged,
         )
         if code != 0:
             return GitResult(digest, code, "", "git_diff_name_list_failed", False, duration)
@@ -630,26 +674,133 @@ class RepositoryInspector:
             "--",
         ]
         args.extend(f":(literal){name}" for name in paths)
-        diff, _stderr, digest, code, duration = self._run_raw(repo, args)
+        diff, _stderr, digest, code, duration = self._run_raw(repo, args, staged=staged)
+        try:
+            text = diff.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise EvidenceError("git_diff_encoding_unsupported", "Git diff is not supported UTF-8") from exc
         return GitResult(
             digest,
             code,
-            diff.decode("utf-8", "replace"),
+            text,
             "" if code == 0 else "git_diff_failed",
             False,
             duration,
         )
 
+    def inspect(self) -> tuple[GitResult, GitResult]:
+        """Use one private snapshot for both read-only commands."""
+        if self._approved_runtime is None:
+            return self.status(), self.diff()
+        repository = self._repository()
+        parent = Path(tempfile.gettempdir()).resolve(strict=True)
+        if parent.is_relative_to(repository):
+            raise EvidenceError("git_scratch_outside_scope_required", "Git scratch must be outside the checkout")
+        with tempfile.TemporaryDirectory(prefix="aether-git-inspection-", dir=parent) as scratch:
+            staging = Path(scratch)
+            worktree = staging / "worktree"
+            worktree.mkdir()
+            git_metadata = repository / ".git"
+            self._preflight_repository(repository, git_metadata, worktree_copy=worktree)
+            self._stage_git_metadata(git_metadata, staging / "git")
+            digest = self._approved_runtime.stage(staging / "runtime", deadline=time.monotonic() + self._timeout)
+            staged = (staging, digest)
+            return self._status(worktree, staged), self._diff(worktree, staged)
+
+    def _stage_git_metadata(self, source: Path, destination: Path) -> None:
+        """Carry only data Git needs; Git never opens the checkout's live config."""
+        destination.mkdir()
+        (destination / "config").write_bytes(
+            b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tfsmonitor = false\n"
+            b"\tfilemode = false\n\tsymlinks = false\n\tignoreCase = true\n"
+        )
+        (destination / "refs").mkdir()
+        (destination / "objects").mkdir()
+        deadline = time.monotonic() + self._timeout
+        remaining = 128 * 1024 * 1024
+        visited = 0
+        pending = [source]
+        while pending:
+            directory = pending.pop()
+            reject_reparse_components(directory)
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    visited += 1
+                    if visited > 20_000 or time.monotonic() >= deadline:
+                        raise EvidenceError("git_metadata_budget", "Git metadata exceeded the snapshot budget")
+                    path = Path(entry.path)
+                    if path.parent == source / "objects" / "pack" and path.suffix.casefold() == ".promisor":
+                        raise EvidenceError("repository_layout_unsupported", "promisor packs are unsupported")
+                    relative = path.relative_to(source)
+                    parts = relative.parts
+                    if not _snapshot_git_member(parts):
+                        continue
+                    if len(parts) > 24:
+                        raise EvidenceError("git_metadata_budget", "Git reference depth exceeded the snapshot budget")
+                    reject_reparse_components(path)
+                    target = destination / relative
+                    info = path.lstat()
+                    if stat.S_ISDIR(info.st_mode):
+                        target.mkdir(exist_ok=True)
+                        pending.append(path)
+                        continue
+                    remaining -= self._copy_snapshot_file(path, target, info, remaining, deadline)
+        if not (destination / "HEAD").is_file():
+            raise EvidenceError("git_metadata_head_missing", "Git metadata snapshot has no HEAD")
+
+    @staticmethod
+    def _copy_snapshot_file(
+        path: Path, target: Path, info: os.stat_result, remaining: int, deadline: float
+    ) -> int:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > remaining:
+            raise EvidenceError("git_metadata_budget", "Git metadata identity or size is unsupported")
+
+        def matches(other: os.stat_result) -> bool:
+            return (os.path.samestat(info, other) and other.st_size == info.st_size
+                    and other.st_mtime_ns == info.st_mtime_ns and other.st_nlink == 1)
+
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags), "rb") as reader, target.open("xb") as writer:
+            reject_reparse_components(path)
+            if not matches(path.lstat()):
+                raise EvidenceError("git_snapshot_changed", "the repository changed before snapshot")
+            if not matches(os.fstat(reader.fileno())):
+                raise EvidenceError("git_snapshot_changed", "the repository changed before snapshot")
+            unread = info.st_size
+            while unread:
+                if time.monotonic() >= deadline:
+                    raise EvidenceError("git_metadata_budget", "Git metadata snapshot timed out")
+                block = reader.read(min(unread, 1024 * 1024))
+                if not block:
+                    raise EvidenceError("git_snapshot_changed", "the repository changed during snapshot")
+                writer.write(block)
+                unread -= len(block)
+            reject_reparse_components(path)
+            if reader.read(1) or not matches(path.lstat()) or not matches(os.fstat(reader.fileno())):
+                raise EvidenceError("git_snapshot_changed", "the repository changed during snapshot")
+        return info.st_size
+
     def _run_raw(
-        self, repository: Path, subcommand: list[str]
+        self, repository: Path, subcommand: list[str], *, staged: tuple[Path, str] | None = None
     ) -> tuple[bytes, bytes, str, int, int]:
-        digest = self._verify_identity()
+        if staged is None:
+            digest = self._verify_identity()
+            executable = self._executable
+            cwd = repository
+            scope: list[str] = []
+        else:
+            staging, digest = staged
+            cwd = staging / "runtime"
+            executable = str(cwd / "git.exe")
+            scope = [f"--git-dir={staging / 'git'}", f"--work-tree={repository}"]
+        assert executable is not None
         env = {
-            "PATH": os.environ.get("PATH", ""),
+            "PATH": str(cwd) if staged else os.environ.get("PATH", ""),
             "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
             "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_SYSTEM": os.devnull,
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_ATTR_NOSYSTEM": "1",
             "GIT_NO_LAZY_FETCH": "1",
@@ -658,14 +809,19 @@ class RepositoryInspector:
             "GIT_PAGER": "cat",
             "PAGER": "cat",
             "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ALLOW_PROTOCOL": "",
+            "GIT_PROTOCOL_FROM_USER": "0",
             "GIT_CONFIG_COUNT": "0",
         }
+        if staged:
+            env.update({"GIT_EXEC_PATH": str(cwd), "HOME": str(staging), "XDG_CONFIG_HOME": str(staging)})
         command = [
-            self._executable,
+            executable,
+            *scope,
             "--no-pager",
             "--no-optional-locks",
             "-c",
-            "core.fsmonitor=",
+            "core.fsmonitor=false",
             "-c",
             "core.pager=cat",
             "-c",
@@ -680,13 +836,16 @@ class RepositoryInspector:
             "core.editor=",
             "-c",
             "core.hooksPath=/dev/null" if sys.platform != "win32" else "core.hooksPath=NUL",
+            "-c",
+            "protocol.allow=never",
             *subcommand,
         ]
         started = datetime.now(UTC)
         try:
             process = subprocess.Popen(
                 command,
-                cwd=str(repository),
+                cwd=str(cwd),
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
@@ -775,20 +934,11 @@ def _terminate_tree(process: subprocess.Popen[bytes]) -> None:
     if sys.platform == "win32":
         if process.poll() is not None:
             return
-        system_root = os.environ.get("SYSTEMROOT")
-        taskkill = Path(system_root) / "System32" / "taskkill.exe" if system_root else None
-        if taskkill is not None and taskkill.is_file():
-            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                subprocess.run(
-                    [str(taskkill), "/F", "/T", "/PID", str(process.pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                    timeout=5,
-                )
-        if process.poll() is None:
-            with contextlib.suppress(OSError):
-                process.kill()
+        try:
+            process.kill()  # Popen uses the held child handle on Windows.
+            process.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise EvidenceError("git_process_termination_unverified", "the owned Git process did not exit") from exc
         return
     try:
         os.killpg(process.pid, signal.SIGTERM)

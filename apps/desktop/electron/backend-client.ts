@@ -635,9 +635,15 @@ export class BackendClient {
     });
   }
 
-  async codingAuthorizeSources(sessionId: string, resourceIds: readonly string[]): Promise<unknown> {
+  async codingAuthorizeSources(scope: {
+    sessionId: string;
+    observationId: string;
+    observationRevision: number;
+    observationDigest: string;
+    resourceIds: readonly string[];
+  }): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.sources.authorize', { sessionId, resourceIds }, ['coding.sources.authorized', 'live.error']);
+    return this.request(session, 'coding.sources.authorize', scope, ['coding.sources.authorized', 'live.error']);
   }
 
   async codingInspectRepository(sessionId: string, rootId: string): Promise<unknown> {
@@ -648,9 +654,9 @@ export class BackendClient {
     });
   }
 
-  async codingAuthorizeRepository(sessionId: string, inspectionRef: string): Promise<unknown> {
+  async codingAuthorizeRepository(sessionId: string, inspectionRef: string, reviewSha256: string): Promise<unknown> {
     const session = this.reviewSession();
-    return this.request(session, 'coding.repository.authorize', { sessionId, inspectionRef }, ['coding.repository.authorized', 'live.error']);
+    return this.request(session, 'coding.repository.authorize', { sessionId, inspectionRef, reviewSha256 }, ['coding.repository.authorized', 'live.error']);
   }
 
   async codingStartProposal(scope: {
@@ -696,15 +702,17 @@ export class BackendClient {
     },
     options: { signal?: AbortSignal } = {},
   ): Promise<unknown> {
+    if (options.signal?.aborted) return { status: 'cancelled', reason: 'proposal_cancelled' };
     const started = await this.codingStartProposal(scope);
     if (!started || typeof started !== 'object'
       || (started as { status?: unknown }).status !== 'accepted'
       || typeof (started as { operationId?: unknown }).operationId !== 'string') return started;
     const operationId = (started as { operationId: string }).operationId;
+    const deadline = Date.now() + 240_000;
     for (;;) {
-      if (options.signal?.aborted) {
+      if (options.signal?.aborted || Date.now() >= deadline) {
         const cancelled = await this.codingCancelProposalOperation(scope.sessionId, operationId) as Record<string, unknown>;
-        return cancelled.status === 'cancelled'
+        return cancelled.status === 'cancelled' || cancelled.status === 'cancelled_after_delivery'
           ? { status: 'cancelled', reason: 'proposal_cancelled', operationId }
           : { status: 'unavailable', reason: 'proposal_cancellation_unconfirmed', operationId,
             gatewayCancellationConfirmed: cancelled.gatewayCancellationConfirmed };
@@ -712,9 +720,13 @@ export class BackendClient {
       const status = await this.codingProposalOperationStatus(scope.sessionId, operationId);
       if (!status || typeof status !== 'object') return { status: 'unavailable', reason: 'proposal_operation_status_invalid' };
       const state = (status as { status?: unknown }).status;
-      if (state === 'completed') return this.codingProposalOperationResult(scope.sessionId, operationId);
+      if (state === 'completed') {
+        const result = await this.codingProposalOperationResult(scope.sessionId, operationId);
+        if (options.signal?.aborted) continue;
+        return result && typeof result === 'object' ? { ...result, operationId } : result;
+      }
       if (state === 'cancelled') return { status: 'cancelled', reason: 'proposal_cancelled', operationId };
-      if (state === 'failed' || state === 'cancellation_unconfirmed') {
+      if (state === 'failed' || state === 'cancellation_unconfirmed' || state === 'unavailable') {
         return { status: 'unavailable', reason: typeof (status as { reason?: unknown }).reason === 'string'
           ? (status as { reason: string }).reason : state, operationId,
           gatewayCancellationConfirmed: (status as { gatewayCancellationConfirmed?: unknown }).gatewayCancellationConfirmed };

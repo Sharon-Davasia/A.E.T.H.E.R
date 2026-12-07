@@ -442,6 +442,12 @@ button:disabled {
 .approval-diff-text {
   white-space: pre;
 }
+
+.approval-repository-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+}
 .crlf-badge {
   flex: none;
   border: 1px solid var(--color-warning);
