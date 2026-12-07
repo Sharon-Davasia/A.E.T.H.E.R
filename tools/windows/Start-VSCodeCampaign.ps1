@@ -20,11 +20,12 @@ $ErrorActionPreference = 'Stop'
 
 . "$PSScriptRoot\Wp03AcceptanceCommon.ps1"
 
-if (-not $PreflightOnly -and -not $InstallExtension -and -not $LaunchGui) {
-    throw 'Specify -PreflightOnly, -InstallExtension, or -LaunchGui.'
+$modeCount = (@($PreflightOnly, $InstallExtension, $LaunchGui) | Where-Object { $_ }).Count
+if ($modeCount -ne 1) {
+    throw 'Specify exactly one of -PreflightOnly, -InstallExtension, or -LaunchGui.'
 }
-if ($InstallExtension -and $LaunchGui) {
-    throw 'Refusing combined -InstallExtension and -LaunchGui; run as separate authorized stages.'
+if (($InstallExtension -or $LaunchGui) -and $PSBoundParameters.ContainsKey('OrdinaryStateTargets')) {
+    throw 'OrdinaryStateTargets is permitted only with -PreflightOnly.'
 }
 if ($LaunchGui -and -not $AuthorizeGuiLaunch) {
     throw 'GUI launch requires explicit -AuthorizeGuiLaunch.'
@@ -98,6 +99,25 @@ if ($actualCliHash -ne [string]$record.cliEntryPoint.CliJsSha256) {
     throw 'cli.js SHA-256 mismatch; refusing to proceed.'
 }
 
+foreach ($dir in @($userDataDir, $extensionsDir, $sharedDataDir)) {
+    if (Test-Path -LiteralPath $dir) {
+        if (-not (Test-CanonicalContainment -Parent $campaignRoot -Child $dir)) {
+            throw "Directory escapes campaign root: $dir"
+        }
+        if (Test-ReparsePointOnPath -Path $dir) {
+            throw "Reparse point refused: $dir"
+        }
+    } else {
+        $parentDir = Split-Path -Parent $dir
+        if (-not (Test-CanonicalContainment -Parent $campaignRoot -Child $parentDir)) {
+            throw "Parent directory escapes campaign root: $parentDir"
+        }
+        if (Test-ReparsePointOnPath -Path $parentDir) {
+            throw "Reparse point refused on parent: $parentDir"
+        }
+    }
+}
+
 if ($PreflightOnly) {
     Write-Output "Preflight passed for $campaignRoot"
     return
@@ -106,12 +126,6 @@ if ($PreflightOnly) {
 foreach ($dir in @($userDataDir, $extensionsDir, $sharedDataDir)) {
     if (-not (Test-Path -LiteralPath $dir)) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    }
-    if (-not (Test-CanonicalContainment -Parent $campaignRoot -Child $dir)) {
-        throw "Directory escapes campaign root: $dir"
-    }
-    if (Test-ReparsePointOnPath -Path $dir) {
-        throw "Reparse point refused: $dir"
     }
 }
 

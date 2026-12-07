@@ -2022,8 +2022,8 @@ function Test-CampaignPathBudget {
     if (Test-ReparsePointOnPath -Path $CampaignRoot) {
         throw "Reparse point refused in campaign root: $CampaignRoot"
     }
-    $layout = Get-CampaignLayout -CampaignRoot $CampaignRoot
-    foreach ($prop in $layout.PSObject.Properties) {
+    $budgetLayout = Get-CampaignLayout -CampaignRoot $CampaignRoot
+    foreach ($prop in $budgetLayout.PSObject.Properties) {
         $val = [string]$prop.Value
         if ($val.Length -gt $MaxGeneratedPathLength) {
             throw "Generated campaign path exceeds budget ($($val.Length) > $MaxGeneratedPathLength): $val"
@@ -2037,10 +2037,14 @@ function Get-OrdinaryVSCodeStateFingerprint {
     param(
         [hashtable[]]$Targets,
         [int]$MaxFiles = 2000,
+        [int]$MaxDirectories = 500,
         [int]$MaxDepth = 8,
         [int64]$MaxBytes = 536870912,
         [int]$MaxSeconds = 15
     )
+    if ($MaxFiles -le 0 -or $MaxDirectories -le 0 -or $MaxDepth -lt 0 -or $MaxBytes -le 0 -or $MaxSeconds -le 0) {
+        throw 'Invalid ordinary-state traversal budget parameter.'
+    }
     if (-not $Targets -or $Targets.Count -eq 0) {
         $Targets = @(
             @{ Name = 'appdata_code'; Path = (Join-Path $env:APPDATA 'Code') },
@@ -2064,12 +2068,17 @@ function Get-OrdinaryVSCodeStateFingerprint {
             $stack = New-Object System.Collections.Generic.Stack[object]
             $stack.Push(@{ Dir = $t.Path; Depth = 0 })
             $members = @()
+            [int]$dirCount = 0
             [int64]$totalBytes = 0
             while ($stack.Count -gt 0) {
                 if ($stopwatch.Elapsed.TotalSeconds -gt $MaxSeconds) {
                     throw "Ordinary-state traversal exceeded duration budget ($MaxSeconds s)"
                 }
                 $curr = $stack.Pop()
+                $dirCount += 1
+                if ($dirCount -gt $MaxDirectories) {
+                    throw "Ordinary-state traversal exceeded directory-count budget ($MaxDirectories)"
+                }
                 if ($curr.Depth -gt $MaxDepth) {
                     throw "Ordinary-state traversal exceeded depth budget ($MaxDepth)"
                 }
@@ -2095,6 +2104,9 @@ function Get-OrdinaryVSCodeStateFingerprint {
                             relativePath = $rel
                             length = [int64]$item.Length
                             sha256 = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+                        }
+                        if ($stopwatch.Elapsed.TotalSeconds -gt $MaxSeconds) {
+                            throw "Ordinary-state traversal exceeded duration budget ($MaxSeconds s)"
                         }
                     }
                 }
