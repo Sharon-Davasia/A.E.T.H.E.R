@@ -945,7 +945,11 @@ function Write-CampaignVSCodeSettings {
         [Parameter(Mandatory)][string]$UserDataDir
     )
     if ((Get-Item -LiteralPath $CampaignRoot -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Reparse point refused: $CampaignRoot" }
-    Assert-InsideRoot -Root $CampaignRoot -Candidate $UserDataDir
+    $rootFull = [System.IO.Path]::GetFullPath($CampaignRoot).TrimEnd('\') + '\'
+    $candFull = [System.IO.Path]::GetFullPath($UserDataDir)
+    if (-not $candFull.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Path escapes campaign root: $UserDataDir"
+    }
     if ((Get-Item -LiteralPath $UserDataDir -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Reparse point refused: $UserDataDir" }
     $userDir = Join-Path $UserDataDir 'User'
     if (-not (Test-Path -LiteralPath $userDir)) {
@@ -972,10 +976,15 @@ function Write-CampaignVSCodeSettings {
 $cliInfo = Resolve-VSCodeCliEntryPoint -VSCodeExePath $VSCodeExe
 $null = Test-VSCodeIsolationSupport -CliJsPath $cliInfo.CliJs
 $ordinaryStateBaseline = Get-OrdinaryVSCodeStateFingerprint
-$campaignSettingsPath = Write-CampaignVSCodeSettings -CampaignRoot $campaignRoot -UserDataDir $userDataDir
+$campaignSettingsPath = Write-CampaignVSCodeSettings -CampaignRoot $campaignRoot -UserDataDir $layout.VSCodeData
+$campaignSettingsSha256 = (Get-FileHash -LiteralPath $campaignSettingsPath -Algorithm SHA256).Hash
 Write-Step "verified VS Code CLI entry point: $($cliInfo.CliJs)"
 Write-Step "wrote campaign VS Code settings: $campaignSettingsPath"
 
+$record['cliEntryPoint'] = $cliInfo
+$record['ordinaryStateBaseline'] = $ordinaryStateBaseline
+$record['settingsPath'] = $campaignSettingsPath
+$record['settingsSha256'] = $campaignSettingsSha256
 $recordPath = Write-PreparationRecord -Record $record
 Write-Step "preparation record: $recordPath"
 

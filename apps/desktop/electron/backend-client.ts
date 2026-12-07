@@ -926,6 +926,7 @@ export class BackendClient {
     const pendingRetirements = [...this.retiring];
     if (session) this.beginStop(session);
     else if (!this.startPromise) {
+      if (this.lastTermination === undefined) this.lastTermination = 'already_absent';
       this.state = 'stopped';
       this.message = 'Backend stopped';
     }
@@ -975,6 +976,9 @@ export class BackendClient {
       if (this.isCurrent(session, child)) this.failSession(session, backendError('backend process error'));
     });
     child.on('exit', (code, signal) => {
+      if (this.lastTermination === undefined) {
+        this.lastTermination = (code === 0 && !signal) ? 'normal_exit' : 'unknown_termination';
+      }
       if (this.isCurrent(session, child)) {
         this.failSession(session, backendError(`backend exited (${code ?? 'no code'}, ${signal ?? 'no signal'})`));
       }

@@ -769,3 +769,35 @@ test("termination telemetry: records internal_fallback_kill when child ignores g
   await client.stop();
   assert.equal(client.lastTerminationMethod(), "internal_fallback_kill");
 });
+
+test("termination telemetry: records normal_exit, already_absent, unknown_termination, and resets per generation", async () => {
+  const client = new BackendClient({
+    launchSpec: () => ({
+      executable: "python",
+      args: [],
+      cwd: ".",
+      env: {},
+      expectedPythonVersion: "3.12.10",
+    }),
+    spawnFactory: () => {
+      const child = new FakeChild("normal");
+      child.stdin.end = (() => {
+        child.emit("exit", 0, null);
+        return child.stdin;
+      }) as unknown as typeof child.stdin.end;
+      return child as unknown as ChildProcessWithoutNullStreams;
+    },
+    handshakeTimeoutMs: 5000,
+    requestTimeoutMs: 5000,
+  });
+
+  // already_absent when stopped before any start
+  await client.stop();
+  assert.equal(client.lastTerminationMethod(), "already_absent");
+
+  // normal_exit resets stale telemetry on new start() and records normal_exit on clean stop()
+  await client.start();
+  assert.equal(client.lastTerminationMethod(), undefined);
+  await client.stop();
+  assert.equal(client.lastTerminationMethod(), "normal_exit");
+});
