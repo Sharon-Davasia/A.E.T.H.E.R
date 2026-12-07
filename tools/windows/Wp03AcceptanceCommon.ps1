@@ -68,6 +68,19 @@ $script:CampaignWorkspaceName = 'synthetic-workspace'
 $script:ApprovedCanonicalSha256 = '0edd3d7dc9f6ef0d2bf33b2f23e20225bcf0a6e1ef07b95ecd4f6a2223d0ff1d'
 $script:ApprovedInventorySha256 = '6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6'
 $script:ApprovedEntryCount = 30
+$script:CanonicalVSixName = 'aether-private-companion-0.1.0.canonical.vsix'
+$script:GeneratedVSixInventory = 'apps\vscode-extension\aether-private-companion-0.1.0.inventory.json'
+$script:Wp03ArtifactPaths = [ordered]@{
+    'desktop/renderer/index.html'     = 'apps\desktop\dist\index.html'
+    'desktop/main/main.js'            = 'apps\desktop\dist-electron\electron\main.js'
+    'desktop/main/backend-client.js'  = 'apps\desktop\dist-electron\electron\backend-client.js'
+    'extension/dist/src/extension.js' = 'apps\vscode-extension\dist\src\extension.js'
+    'extension/vsix/raw'              = 'apps\vscode-extension\aether-private-companion-0.1.0.vsix'
+    'extension/vsix/canonical'        = "apps\vscode-extension\$script:CanonicalVSixName"
+    'extension/vsix/inventory'        = $script:GeneratedVSixInventory
+}
+$script:Wp03LockfilePaths = @('apps\desktop\package-lock.json', 'apps\vscode-extension\package-lock.json', 'backend\uv.lock')
+$script:Wp03SubstitutedDrives = $null
 $script:CampaignWorkspaceRelative = 'project\synthetic-workspace'
 # backend/aether/coding/transport.py -> DEFAULT_PORT
 $script:ChannelPort = 47652
@@ -1674,6 +1687,10 @@ function Wait-Until {
     Entry paths that must be present. Completeness is not implied by a digest
     matching when the digest was computed over the same short list.
 
+.PARAMETER ExpectedInventoryFileSha256
+    When bound, require the exact generated inventory schema and check its
+    file hash separately from the pinned archive-content inventory digest.
+
 .OUTPUTS
     [pscustomobject] with Ok (a real [bool]), Failure (a non-empty string on
     failure, $null on success), CanonicalSha, InventorySha, EntryCount and
@@ -1687,7 +1704,8 @@ function Test-ArtifactIdentity {
         [Parameter(Mandatory = $true)][string]$ExpectedInventorySha256,
         [Parameter(Mandatory = $true)][int]$ExpectedEntryCount,
         [Parameter(Mandatory = $true)][string]$RepositoryRoot,
-        [string[]]$RequiredPaths = @()
+        [string[]]$RequiredPaths = @(),
+        [string]$ExpectedInventoryFileSha256
     )
 
     $checks = New-Object System.Collections.ArrayList
@@ -1750,8 +1768,12 @@ function Test-ArtifactIdentity {
     [void](& $addCheck 'the inventory exists' $true $InventoryPath)
 
     try {
-        $inventoryRecord = [System.IO.File]::ReadAllText(
-            (Resolve-Path -LiteralPath $InventoryPath).Path) | ConvertFrom-Json
+        if ($PSBoundParameters.ContainsKey('ExpectedInventoryFileSha256')) {
+            $inventoryRecord = Read-Wp03GeneratedInventory -Path $InventoryPath -ExpectedSha256 $ExpectedInventoryFileSha256
+        } else {
+            $inventoryRecord = [System.IO.File]::ReadAllText(
+                (Resolve-Path -LiteralPath $InventoryPath).Path) | ConvertFrom-Json
+        }
     }
     catch {
         $jsonError = $_.Exception.Message
@@ -2006,6 +2028,114 @@ function Get-InventoryDigest {
     return $digest
 }
 
+function Test-Wp03RelativePath {
+    param($Path)
+    if ($Path -isnot [string] -or $Path.Length -eq 0 -or $Path -match '[\x00-\x1f<>:"/|?*]') {
+        return $false
+    }
+    foreach ($part in $Path.Split('\')) {
+        if (-not $part -or $part -match '[ .]$' -or
+            $part.ToUpperInvariant() -cmatch '\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9\u00b9\u00b2\u00b3]) *(?:\.|\z)') {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Assert-Wp03CanonicalPath {
+    param($Path)
+    if ($Path -isnot [string] -or $Path -notmatch '\A[A-Za-z]:\\' -or
+        ($Path.Length -gt 3 -and -not (Test-Wp03RelativePath $Path.Substring(3))) -or
+        -not [string]::Equals([System.IO.Path]::GetFullPath($Path), $Path, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Expected a canonical, drive-qualified Windows path: $Path"
+    }
+}
+
+function Test-Wp03PathWithin {
+    # Both paths have already passed the lexical canonical check. Includes equality.
+    param([string]$Parent, [string]$Child)
+    return [string]::Equals($Parent, $Child, [StringComparison]::OrdinalIgnoreCase) -or
+        $Child.StartsWith($Parent.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-Wp03PathKind {
+    param([string]$Path)
+    Assert-Wp03CanonicalPath $Path
+    $parent = $Path.Substring(0, 3)
+    $drive = [System.IO.DriveInfo]::new($parent)
+    if ($drive.DriveType -notin @('Fixed', 'Removable') -or -not $drive.IsReady) {
+        throw "Expected a ready local drive: $parent"
+    }
+    # A SUBST drive can look fixed and have no reparse point along its path.
+    # Query the current mappings once per script, before using a drive for containment.
+    if ($null -eq $script:Wp03SubstitutedDrives) {
+        $subst = Join-Path ([Environment]::SystemDirectory) 'subst.exe'
+        $mappings = Invoke-Checked -FilePath $subst
+        $script:Wp03SubstitutedDrives = @(
+            foreach ($line in ($mappings -split '\r?\n')) {
+                if (-not $line) { continue }
+                if ($line -notmatch '\A([A-Za-z]:)\\:\s*=>\s*') { throw 'Cannot verify substituted drive mappings.' }
+                $Matches[1]
+            }
+        )
+    }
+    if ($parent.Substring(0, 2) -in $script:Wp03SubstitutedDrives) {
+        throw "Substituted drive refused: $parent"
+    }
+    $kind = 'directory'
+    if ($Path.Length -eq 3) { return $kind }
+
+    # Walk from the volume down. Enumeration sees a dangling link as an item,
+    # exposes the long name of a short-name alias, and propagates access errors.
+    foreach ($part in $Path.Substring(3).Split('\')) {
+        if ($kind -ne 'directory') { throw "Expected a parent directory: $parent" }
+        $entries = @([System.IO.Directory]::EnumerateFileSystemEntries($parent, $part))
+        if ($entries.Count -eq 0) { return 'absent' }
+        $actual = $entries[0]
+        if ($entries.Count -ne 1 -or -not [string]::Equals([System.IO.Path]::GetFileName($actual), $part,
+                [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Noncanonical or ambiguous Windows path component: $parent\$part"
+        }
+        $attributes = [System.IO.File]::GetAttributes($actual)
+        if ($attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "Reparse point refused: $actual"
+        }
+        $kind = if ($attributes -band [System.IO.FileAttributes]::Directory) { 'directory' } else { 'file' }
+        $parent = $actual
+    }
+    return $kind
+}
+
+function Assert-Wp03OutsideUserProfile {
+    param([string]$Path)
+    Assert-Wp03CanonicalPath $Path
+    $profile = $env:USERPROFILE
+    if (-not [string]::Equals($profile, [Environment]::GetFolderPath('UserProfile'), [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'USERPROFILE does not match the Windows user profile.'
+    }
+    if ((Get-Wp03PathKind $profile) -ne 'directory' -or
+        (Test-Wp03PathWithin -Parent $profile -Child $Path) -or
+        (Test-Wp03PathWithin -Parent $Path -Child $profile)) {
+        throw "The campaign path must be outside the user profile: $Path"
+    }
+}
+
+function Get-VSCodeCampaignPaths {
+    param([psobject]$Layout)
+    $user = Join-Path $Layout.VSCodeData 'User'
+    return [pscustomobject]@{
+        User = $user
+        Settings = Join-Path $user 'settings.json'
+        StagedVsix = Join-Path $Layout.VSCodeExt $script:CanonicalVSixName
+        Workspace = Join-Path $Layout.Project $script:CampaignWorkspaceName
+        Preparation = Join-Path $Layout.Root 'preparation.json'
+        Artifacts = Join-Path $Layout.Evidence 'artifacts.json'
+        Session = Join-Path $Layout.Evidence 'session.json'
+        LaunchContract = Join-Path $Layout.Evidence 'launch-contract.json'
+        Retired = Join-Path $Layout.Root 'campaign-retired.json'
+    }
+}
+
 function Test-CampaignPathBudget {
     [CmdletBinding()]
     param(
@@ -2016,20 +2146,117 @@ function Test-CampaignPathBudget {
     if ($CampaignRoot.Length -gt $MaxRootLength) {
         throw "Campaign root exceeds path budget ($($CampaignRoot.Length) > $MaxRootLength): $CampaignRoot"
     }
-    if ($CampaignRoot -match '(^|[\\/])\.\.([\\/]|$)') {
-        throw "Path traversal refused in campaign root: $CampaignRoot"
-    }
-    if (Test-ReparsePointOnPath -Path $CampaignRoot) {
-        throw "Reparse point refused in campaign root: $CampaignRoot"
+    if ((Get-Wp03PathKind $CampaignRoot) -ne 'directory') { throw "The campaign root does not exist: $CampaignRoot" }
+    foreach ($name in @('project', 'storage')) {
+        $directory = Join-Path $CampaignRoot $name
+        if ((Get-Wp03PathKind $directory) -ne 'directory') { throw "Campaign layout is incomplete: $directory" }
     }
     $budgetLayout = Get-CampaignLayout -CampaignRoot $CampaignRoot
-    foreach ($prop in $budgetLayout.PSObject.Properties) {
-        $val = [string]$prop.Value
-        if ($val.Length -gt $MaxGeneratedPathLength) {
-            throw "Generated campaign path exceeds budget ($($val.Length) > $MaxGeneratedPathLength): $val"
+    $paths = Get-VSCodeCampaignPaths -Layout $budgetLayout
+    $generated = @($budgetLayout.PSObject.Properties.Value) + @($paths.PSObject.Properties.Value) + @(
+        (Join-Path $paths.Workspace 'metadata.txt'), (Join-Path $paths.Workspace 'notes.md')
+    )
+    foreach ($path in $generated) {
+        Assert-Wp03CanonicalPath $path
+        if (-not (Test-Wp03PathWithin -Parent $CampaignRoot -Child $path)) { throw "Path escapes campaign root: $path" }
+        if ($path.Length -gt $MaxGeneratedPathLength) {
+            throw "Generated campaign path exceeds budget ($($path.Length) > $MaxGeneratedPathLength): $path"
+        }
+    }
+
+    # Check existing descendants too, including hidden entries and empty dirs.
+    # Check the item's own attributes before queueing a directory for descent.
+    $pending = [System.Collections.Generic.Stack[string]]::new()
+    $pending.Push($CampaignRoot)
+    while ($pending.Count -gt 0) {
+        $directory = [System.IO.DirectoryInfo]::new($pending.Pop())
+        foreach ($item in $directory.EnumerateFileSystemInfos()) {
+            if ($item.FullName.Length -gt $MaxGeneratedPathLength) {
+                throw "Existing campaign descendant exceeds path budget: $($item.FullName)"
+            }
+            Assert-Wp03CanonicalPath $item.FullName
+            if (-not (Test-Wp03PathWithin -Parent $CampaignRoot -Child $item.FullName)) {
+                throw "Existing path escapes campaign root: $($item.FullName)"
+            }
+            if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Reparse point refused in campaign: $($item.FullName)"
+            }
+            if ($item -is [System.IO.DirectoryInfo]) { $pending.Push($item.FullName) }
         }
     }
     return $true
+}
+
+function Assert-Wp03ObjectFields {
+    param($Object, [string]$Label, [string[]]$Fields)
+    if ($Object -is [System.Collections.IDictionary]) {
+        $keys = @($Object.Keys)
+    } elseif ($Object -is [System.Management.Automation.PSCustomObject]) {
+        $keys = @($Object.PSObject.Properties | ForEach-Object { $_.Name })
+    } else {
+        throw "$Label must be an object."
+    }
+    foreach ($field in $Fields) {
+        if ([Array]::IndexOf($keys, $field) -lt 0) { throw "$Label is missing required field: $field" }
+    }
+    if ($keys.Count -ne $Fields.Count) { throw "$Label contains unexpected fields." }
+}
+
+function Test-Wp03HexDigest {
+    param($Value, [int]$Length = 64)
+    return $Value -is [string] -and $Value -match "\A[0-9a-f]{$Length}\z"
+}
+
+function Test-Wp03ByteCount {
+    param($Value)
+    return ($Value -is [int] -or $Value -is [long]) -and $Value -ge 0
+}
+
+function Get-OrdinaryVSCodeStateTargets {
+    [CmdletBinding()]
+    param([hashtable[]]$Targets)
+
+    if (-not $PSBoundParameters.ContainsKey('Targets')) {
+        if (-not [string]::Equals($env:APPDATA, [Environment]::GetFolderPath('ApplicationData'), [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'APPDATA does not match the Windows roaming application data path.'
+        }
+        $Targets = @(
+            @{ Name = 'appdata_code'; Path = (Join-Path $env:APPDATA 'Code') },
+            @{ Name = 'user_vscode'; Path = (Join-Path $env:USERPROFILE '.vscode') },
+            @{ Name = 'user_vscode_shared'; Path = (Join-Path $env:USERPROFILE '.vscode-shared') }
+        )
+    }
+    $names = @('appdata_code', 'user_vscode', 'user_vscode_shared')
+    $byName = @{}
+    if ($null -eq $Targets -or $Targets.Count -ne $names.Count) {
+        throw 'Exactly three ordinary VS Code state targets are required.'
+    }
+    foreach ($target in $Targets) {
+        Assert-Wp03ObjectFields $target 'Ordinary VS Code state target' @('Name', 'Path')
+        if ($target.Name -isnot [string] -or [Array]::IndexOf($names, $target.Name) -lt 0 -or $byName.ContainsKey($target.Name)) {
+            throw 'Invalid or duplicate ordinary VS Code state target name.'
+        }
+        Assert-Wp03CanonicalPath $target.Path
+        if ($target.Path.Length -eq 3) { throw 'An ordinary VS Code state target cannot be a drive root.' }
+        foreach ($other in $byName.Values) {
+            if ((Test-Wp03PathWithin -Parent $other.Path -Child $target.Path) -or
+                (Test-Wp03PathWithin -Parent $target.Path -Child $other.Path)) {
+                throw 'Ordinary VS Code state targets must not overlap.'
+            }
+        }
+        $byName[$target.Name] = $target
+    }
+    foreach ($name in $names) { $byName[$name] }
+}
+
+function Assert-Wp03SeparateOrdinaryState {
+    param([string]$CampaignRoot, [hashtable[]]$Targets)
+    foreach ($target in $Targets) {
+        if ((Test-Wp03PathWithin -Parent $target.Path -Child $CampaignRoot) -or
+            (Test-Wp03PathWithin -Parent $CampaignRoot -Child $target.Path)) {
+            throw "Ordinary VS Code state target overlaps the campaign: $($target.Name)"
+        }
+    }
 }
 
 function Get-OrdinaryVSCodeStateFingerprint {
@@ -2045,81 +2272,118 @@ function Get-OrdinaryVSCodeStateFingerprint {
     if ($MaxFiles -le 0 -or $MaxDirectories -le 0 -or $MaxDepth -lt 0 -or $MaxBytes -le 0 -or $MaxSeconds -le 0) {
         throw 'Invalid ordinary-state traversal budget parameter.'
     }
-    if (-not $Targets -or $Targets.Count -eq 0) {
-        $Targets = @(
-            @{ Name = 'appdata_code'; Path = (Join-Path $env:APPDATA 'Code') },
-            @{ Name = 'user_vscode'; Path = (Join-Path $env:USERPROFILE '.vscode') },
-            @{ Name = 'user_vscode_shared'; Path = (Join-Path $env:USERPROFILE '.vscode-shared') }
-        )
-    }
+    $targetArgs = @{}
+    if ($PSBoundParameters.ContainsKey('Targets')) { $targetArgs.Targets = $Targets }
+    $Targets = @(Get-OrdinaryVSCodeStateTargets @targetArgs)
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     $result = [ordered]@{}
-    foreach ($t in $Targets) {
-        if (-not (Test-Path -LiteralPath $t.Path)) {
-            $result[$t.Name] = [ordered]@{ status = 'absent'; members = @() }
-            continue
-        }
+    $fileCount = 0
+    $dirCount = 0
+    [long]$totalBytes = 0
+    foreach ($target in $Targets) {
         try {
-            if (Test-ReparsePointOnPath -Path $t.Path) {
-                $result[$t.Name] = [ordered]@{ status = 'unverifiable'; members = @() }
+            $kind = Get-Wp03PathKind $target.Path
+            if ($stopwatch.Elapsed.TotalSeconds -gt $MaxSeconds) { throw "duration budget exceeded ($MaxSeconds s)" }
+            if ($kind -eq 'absent') {
+                $result[$target.Name] = [ordered]@{ path = $target.Path; status = 'absent'; members = @() }
                 continue
             }
-            $rootFull = [System.IO.Path]::GetFullPath($t.Path).TrimEnd('\') + '\'
-            $stack = New-Object System.Collections.Generic.Stack[object]
-            $stack.Push(@{ Dir = $t.Path; Depth = 0 })
-            $members = @()
-            [int]$dirCount = 0
-            [int64]$totalBytes = 0
+            if ($kind -ne 'directory') { throw "target is not a directory: $($target.Path)" }
+            $prefixLength = $target.Path.Length + 1
+            $stack = [System.Collections.Generic.Stack[object]]::new()
+            $stack.Push(@{ Path = $target.Path; Depth = 0 })
+            $members = [System.Collections.Generic.List[object]]::new()
+            if (++$dirCount -gt $MaxDirectories) { throw "directory-count budget exceeded ($MaxDirectories)" }
             while ($stack.Count -gt 0) {
-                if ($stopwatch.Elapsed.TotalSeconds -gt $MaxSeconds) {
-                    throw "Ordinary-state traversal exceeded duration budget ($MaxSeconds s)"
-                }
-                $curr = $stack.Pop()
-                $dirCount += 1
-                if ($dirCount -gt $MaxDirectories) {
-                    throw "Ordinary-state traversal exceeded directory-count budget ($MaxDirectories)"
-                }
-                if ($curr.Depth -gt $MaxDepth) {
-                    throw "Ordinary-state traversal exceeded depth budget ($MaxDepth)"
-                }
-                if (Test-ReparsePointOnPath -Path $curr.Dir) {
-                    throw "Reparse point refused: $($curr.Dir)"
-                }
-                foreach ($item in @(Get-ChildItem -LiteralPath $curr.Dir -Force -ErrorAction Stop | Sort-Object FullName)) {
-                    if (Test-ReparsePointOnPath -Path $item.FullName) {
-                        throw "Reparse point refused: $($item.FullName)"
+                $entry = $stack.Pop()
+                if ((Get-Wp03PathKind $entry.Path) -ne 'directory') { throw "directory disappeared: $($entry.Path)" }
+                $directory = [System.IO.DirectoryInfo]::new($entry.Path)
+                $children = $directory.EnumerateFileSystemInfos().GetEnumerator()
+                try {
+                    while ($children.MoveNext()) {
+                        if ($stopwatch.Elapsed.TotalSeconds -gt $MaxSeconds) { throw "duration budget exceeded ($MaxSeconds s)" }
+                        $item = $children.Current
+                        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                            throw "reparse point refused: $($item.FullName)"
+                        }
+                        $relative = $item.FullName.Substring($prefixLength)
+                        if (-not (Test-Wp03RelativePath $relative)) { throw "noncanonical member path: $relative" }
+                        if ($item -is [System.IO.DirectoryInfo]) {
+                            if (++$dirCount -gt $MaxDirectories) { throw "directory-count budget exceeded ($MaxDirectories)" }
+                            $depth = $entry.Depth + 1
+                            if ($depth -gt $MaxDepth) { throw "depth budget exceeded ($MaxDepth)" }
+                            $stack.Push(@{ Path = $item.FullName; Depth = $depth })
+                            $members.Add([ordered]@{ relativePath = $relative; kind = 'directory'; length = $null; sha256 = $null })
+                            continue
+                        }
+                        if (++$fileCount -gt $MaxFiles) { throw "file-count budget exceeded ($MaxFiles)" }
+                        $stream = [System.IO.File]::Open($item.FullName, 'Open', 'Read', 'Read')
+                        try {
+                            $length = $stream.Length
+                            if ($length -gt ($MaxBytes - $totalBytes)) { throw "byte-count budget exceeded ($MaxBytes)" }
+                            $totalBytes += $length
+                            $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+                        } finally {
+                            $stream.Dispose()
+                        }
+                        $members.Add([ordered]@{ relativePath = $relative; kind = 'file'; length = $length; sha256 = $hash })
                     }
-                    if ($item.PSIsContainer) {
-                        $stack.Push(@{ Dir = $item.FullName; Depth = ($curr.Depth + 1) })
-                    } else {
-                        if ($members.Count -ge $MaxFiles) {
-                            throw "Ordinary-state traversal exceeded file-count budget ($MaxFiles)"
-                        }
-                        $totalBytes += [int64]$item.Length
-                        if ($totalBytes -gt $MaxBytes) {
-                            throw "Ordinary-state traversal exceeded byte-count budget ($MaxBytes)"
-                        }
-                        $rel = $item.FullName.Substring($rootFull.Length)
-                        $members += [ordered]@{
-                            relativePath = $rel
-                            length = [int64]$item.Length
-                            sha256 = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
-                        }
-                        if ($stopwatch.Elapsed.TotalSeconds -gt $MaxSeconds) {
-                            throw "Ordinary-state traversal exceeded duration budget ($MaxSeconds s)"
-                        }
-                    }
+                } finally {
+                    $children.Dispose()
                 }
+                if ($stopwatch.Elapsed.TotalSeconds -gt $MaxSeconds) { throw "duration budget exceeded ($MaxSeconds s)" }
             }
-            $result[$t.Name] = [ordered]@{
+            $result[$target.Name] = [ordered]@{
+                path = $target.Path
                 status = 'present'
                 members = @($members | Sort-Object { $_.relativePath })
             }
         } catch {
-            $result[$t.Name] = [ordered]@{ status = 'unverifiable'; members = @() }
+            throw "Ordinary VS Code state is unverifiable for $($target.Name): $($_.Exception.Message)"
         }
     }
     return $result
+}
+
+function ConvertTo-ValidatedOrdinaryState {
+    param($Fingerprint, [string]$Label)
+    $names = @('appdata_code', 'user_vscode', 'user_vscode_shared')
+    Assert-Wp03ObjectFields $Fingerprint $Label $names
+    $validated = [ordered]@{}
+    foreach ($name in $names) {
+        $location = $Fingerprint.$name
+        $context = "$Label.$name"
+        Assert-Wp03ObjectFields $location $context @('path', 'status', 'members')
+        Assert-Wp03CanonicalPath $location.path
+        if ($location.status -isnot [string] -or [Array]::IndexOf(@('absent', 'present'), $location.status) -lt 0 -or
+            $location.members -isnot [array] -or ($location.status -eq 'absent' -and $location.members.Length -ne 0)) {
+            throw "Invalid status or member array in $context."
+        }
+        $members = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($member in $location.members) {
+            Assert-Wp03ObjectFields $member "$context member" @('relativePath', 'kind', 'length', 'sha256')
+            if (-not (Test-Wp03RelativePath $member.relativePath) -or $members.ContainsKey($member.relativePath)) {
+                throw "Invalid or duplicate relative path in $context."
+            }
+            if ($member.kind -isnot [string] -or [Array]::IndexOf(@('file', 'directory'), $member.kind) -lt 0 -or
+                ($member.kind -eq 'directory' -and ($null -ne $member.length -or $null -ne $member.sha256)) -or
+                ($member.kind -eq 'file' -and (-not (Test-Wp03ByteCount $member.length) -or -not (Test-Wp03HexDigest $member.sha256)))) {
+                throw "Invalid member type, length or SHA-256 in $context for $($member.relativePath)."
+            }
+            $members[$member.relativePath] = $member
+        }
+        foreach ($relative in $members.psbase.Keys) {
+            $separator = $relative.LastIndexOf('\')
+            if ($separator -lt 0) { continue }
+            $parent = $relative.Substring(0, $separator)
+            if (-not $members.ContainsKey($parent) -or $members[$parent].kind -ne 'directory' -or
+                -not [string]::Equals($members[$parent].relativePath, $parent, [StringComparison]::Ordinal)) {
+                throw "Missing inventory directory in $context for $relative."
+            }
+        }
+        $validated[$name] = @{ path = $location.path; status = $location.status; members = $members }
+    }
+    return $validated
 }
 
 function Compare-OrdinaryVSCodeStateFingerprint {
@@ -2128,43 +2392,322 @@ function Compare-OrdinaryVSCodeStateFingerprint {
         [Parameter(Mandatory)]$Baseline,
         [Parameter(Mandatory)]$Current
     )
+    $old = ConvertTo-ValidatedOrdinaryState $Baseline 'Ordinary VS Code state baseline'
+    $now = ConvertTo-ValidatedOrdinaryState $Current 'Current ordinary VS Code state'
     $outcomes = [ordered]@{}
-    foreach ($key in @('appdata_code', 'user_vscode', 'user_vscode_shared')) {
-        $hasKey = ($Baseline -is [System.Collections.IDictionary] -and $Baseline.Contains($key)) -or ($Baseline.PSObject.Properties.Name -contains $key)
-        if (-not $hasKey) {
-            $outcomes[$key] = 'unverifiable'
-            continue
-        }
-        $b = $Baseline.$key
-        $c = $Current.$key
-        if ($null -eq $b -or $null -eq $c -or $b.status -notin @('absent', 'present') -or $c.status -notin @('absent', 'present')) {
-            $outcomes[$key] = 'unverifiable'
-            continue
-        }
-        if ($b.status -eq 'absent' -and @($b.members).Count -gt 0) {
-            $outcomes[$key] = 'unverifiable'
-            continue
-        }
-        $seen = @{}
-        $validMembers = $true
-        foreach ($m in @($b.members)) {
-            if ([string]::IsNullOrWhiteSpace($m.relativePath) -or $m.relativePath -match '(^|[\\/])\.\.([\\/]|$)' -or [int64]$m.length -lt 0 -or $m.sha256 -notmatch '^[A-Fa-f0-9]{64}$' -or $seen.ContainsKey($m.relativePath)) {
-                $validMembers = $false
-                break
+    foreach ($name in $old.Keys) {
+        $before = $old[$name]
+        $after = $now[$name]
+        $same = [string]::Equals($before.path, $after.path, [StringComparison]::OrdinalIgnoreCase) -and
+            $before.status -eq $after.status -and $before.members.psbase.Count -eq $after.members.psbase.Count
+        if ($same) {
+            foreach ($relative in $before.members.psbase.Keys) {
+                $left = $before.members[$relative]
+                $right = $after.members[$relative]
+                if ($null -eq $right -or -not [string]::Equals($left.relativePath, $right.relativePath, [StringComparison]::Ordinal) -or
+                    $left.kind -ne $right.kind -or $left.length -ne $right.length -or $left.sha256 -ne $right.sha256) {
+                    $same = $false
+                    break
+                }
             }
-            $seen[$m.relativePath] = $true
         }
-        if (-not $validMembers) {
-            $outcomes[$key] = 'unverifiable'
-        } elseif ($b.status -eq 'absent' -and $c.status -eq 'absent') {
-            $outcomes[$key] = 'absent'
-        } elseif (($b | ConvertTo-Json -Depth 6 -Compress) -eq ($c | ConvertTo-Json -Depth 6 -Compress)) {
-            $outcomes[$key] = 'unchanged'
-        } else {
-            $outcomes[$key] = 'modified'
-        }
+        $outcomes[$name] = if (-not $same) { 'modified' } elseif ($before.status -eq 'absent') { 'absent' } else { 'unchanged' }
     }
     return $outcomes
+}
+
+function Read-Wp03HashedText {
+    param([string]$Path, [string]$Label, [long]$MaxBytes, [string]$ExpectedSha256)
+
+    if ((Get-Wp03PathKind $Path) -ne 'file') { throw "$Label not found at its canonical path: $Path" }
+    $stream = [System.IO.File]::Open($Path, 'Open', 'Read', 'Read')
+    try {
+        if ($stream.Length -eq 0 -or $stream.Length -gt $MaxBytes) { throw "$Label has an invalid file size." }
+        $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($PSBoundParameters.ContainsKey('ExpectedSha256') -and $hash -ne $ExpectedSha256) {
+            throw "$Label SHA-256 mismatch: expected $ExpectedSha256, got $hash"
+        }
+        $stream.Position = 0
+        $reader = [System.IO.StreamReader]::new($stream, [System.Text.UTF8Encoding]::new($false, $true), $false)
+        try {
+            $text = $reader.ReadToEnd()
+            if ($text.Length -gt 0 -and $text[0] -eq [char]0xfeff) { $text = $text.Substring(1) }
+            return [pscustomobject]@{ Text = $text; Sha256 = $hash }
+        }
+        finally { $reader.Dispose() }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Read-Wp03JsonEvidence {
+    param([string]$Path, [string]$Label, [string]$ExpectedSha256)
+
+    $evidence = Read-Wp03HashedText -Path $Path -Label $Label -MaxBytes 8MB -ExpectedSha256 $ExpectedSha256
+    $json = $evidence.Text
+    if ($json -notmatch '\A[ \t\r\n]*\{') { throw "$Label must be a JSON object." }
+
+    # WinPS ConvertFrom-Json discards exact duplicate keys. Inspect the .NET
+    # JSON reader's XML projection first, which retains each property occurrence.
+    Add-Type -AssemblyName System.Runtime.Serialization
+    $quotas = [System.Xml.XmlDictionaryReaderQuotas]::new()
+    $quotas.MaxStringContentLength = 8MB
+    $quotas.MaxNameTableCharCount = 8MB
+    $reader = [System.Runtime.Serialization.Json.JsonReaderWriterFactory]::CreateJsonReader(
+        [System.Text.Encoding]::UTF8.GetBytes($json), $quotas)
+    $document = [xml]::new()
+    try { $document.Load($reader) }
+    finally { $reader.Close() }
+    foreach ($jsonObject in $document.SelectNodes('//*[@type="object"]')) {
+        $keys = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($property in $jsonObject.psbase.ChildNodes) {
+            $name = $property.psbase.LocalName
+            if ($property.psbase.NamespaceURI -eq 'item') { $name = $property.psbase.GetAttribute('item') }
+            if (-not $keys.Add($name)) { throw "$Label contains a duplicate JSON property: $name" }
+        }
+    }
+    return (ConvertFrom-Json -InputObject $json -ErrorAction Stop)
+}
+
+function Read-Wp03PreparedArtifactRecord {
+    param([string]$Path, [string]$ExpectedSha256)
+
+    $record = Read-Wp03JsonEvidence -Path $Path -Label 'Prepared artifact record' -ExpectedSha256 $ExpectedSha256
+    Assert-Wp03ObjectFields $record 'Prepared artifact record' @('schema', 'campaign', 'candidateCommit', 'branch', 'recordedAt',
+        'toolchain', 'artifacts', 'lockfiles')
+    if ($record.schema -isnot [string] -or -not $record.schema.Equals('wp03-artifacts/1') -or
+        $record.campaign -isnot [string] -or -not $record.campaign.Equals($script:CampaignSchema) -or
+        -not (Test-Wp03HexDigest $record.candidateCommit -Length 40) -or
+        $record.branch -isnot [string] -or [string]::IsNullOrWhiteSpace($record.branch) -or
+        $record.recordedAt -isnot [string]) {
+        throw 'Invalid wp03-artifacts/1 metadata-only campaign evidence.'
+    }
+    $timestamp = [DateTime]::MinValue
+    if (-not [DateTime]::TryParseExact($record.recordedAt, "yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::None, [ref]$timestamp)) { throw 'Invalid prepared artifact timestamp.' }
+    $toolchain = @{ node = $script:ExpectedNodeVersion; npm = $script:ExpectedNpmVersion; python = $script:ExpectedPythonVersion }
+    Assert-Wp03ObjectFields $record.toolchain 'Prepared artifact toolchain' @($toolchain.Keys)
+    foreach ($tool in $toolchain.Keys) {
+        if ($record.toolchain.$tool -isnot [string] -or -not $record.toolchain.$tool.Equals($toolchain[$tool])) {
+            throw "Invalid prepared artifact toolchain version for $tool."
+        }
+    }
+    Assert-Wp03ObjectFields $record.artifacts 'Prepared artifact map' @($script:Wp03ArtifactPaths.Keys)
+    Assert-Wp03ObjectFields $record.lockfiles 'Prepared lockfile identities' $script:Wp03LockfilePaths
+    foreach ($name in $script:Wp03ArtifactPaths.Keys) {
+        if (-not (Test-Wp03HexDigest $record.artifacts.$name)) { throw "Invalid SHA-256 for prepared artifact: $name" }
+    }
+    foreach ($name in $script:Wp03LockfilePaths) {
+        if (-not (Test-Wp03HexDigest $record.lockfiles.$name)) { throw "Invalid SHA-256 for prepared lockfile: $name" }
+    }
+    return $record
+}
+
+function Read-Wp03GeneratedInventory {
+    param([string]$Path, [string]$ExpectedSha256)
+
+    $inventory = Read-Wp03JsonEvidence -Path $Path -Label 'VSIX inventory file' -ExpectedSha256 $ExpectedSha256
+    Assert-Wp03ObjectFields $inventory 'Generated VSIX inventory' @('entries', 'inventorySha256')
+    if ($inventory.entries -isnot [array] -or -not (Test-Wp03HexDigest $inventory.inventorySha256)) {
+        throw 'Generated VSIX inventory must contain an entries array and an inventory-content SHA-256.'
+    }
+    foreach ($entry in $inventory.entries) {
+        Assert-Wp03ObjectFields $entry 'Generated VSIX inventory entry' @('path', 'bytes', 'sha256')
+        if ($entry.path -isnot [string] -or [string]::IsNullOrWhiteSpace($entry.path) -or
+            -not (Test-Wp03ByteCount $entry.bytes) -or -not (Test-Wp03HexDigest $entry.sha256)) {
+            throw 'Invalid path, byte count or SHA-256 in generated VSIX inventory entry.'
+        }
+    }
+    return $inventory
+}
+
+function Resolve-VSCodeCliEntryPoint {
+    param([string]$VSCodeExePath)
+
+    if ((Get-Wp03PathKind $VSCodeExePath) -ne 'file' -or [System.IO.Path]::GetFileName($VSCodeExePath) -ne 'Code.exe') {
+        throw "Expected a canonical Code.exe path: $VSCodeExePath"
+    }
+    $installRoot = Split-Path -Parent $VSCodeExePath
+    $codeCmd = Join-Path $installRoot 'bin\code.cmd'
+    $wrapper = Read-Wp03HashedText -Path $codeCmd -Label 'VS Code CLI wrapper' -MaxBytes 1MB
+    $entries = [regex]::Matches($wrapper.Text, '(?i)"%~dp0\.\.\\((?:[^"\\\r\n]+\\)*resources\\app\\out\\cli\.js)"')
+    if ($entries.Count -ne 1) { throw "Could not parse exactly one cli.js entry point from code.cmd: $codeCmd" }
+    $relative = $entries[0].Groups[1].Value
+    if (-not (Test-Wp03RelativePath $relative)) { throw "Noncanonical cli.js path in code.cmd: $relative" }
+    $cliJs = Join-Path $installRoot $relative
+    $cli = Read-Wp03HashedText -Path $cliJs -Label 'VS Code CLI entry point' -MaxBytes 32MB
+
+    # Some supported options are intentionally omitted from code.cmd --help.
+    # Inspect the entry point without executing the wrapper or Code.exe.
+    foreach ($option in @('user-data-dir', 'extensions-dir', 'shared-data-dir')) {
+        if (-not $cli.Text.Contains($option)) { throw "VS Code CLI does not support required isolation option: --$option" }
+    }
+    return [ordered]@{
+        VSCodeExe = $VSCodeExePath
+        VSCodeExeSha256 = Get-Sha256 -Path $VSCodeExePath
+        CodeCmd = $codeCmd
+        CodeCmdSha256 = $wrapper.Sha256
+        CliJs = $cliJs
+        CliJsSha256 = $cli.Sha256
+    }
+}
+
+function Get-VSCodeCampaignSettings {
+    return [ordered]@{
+        'update.mode' = 'none'
+        'extensions.autoUpdate' = $false
+        'extensions.autoCheckUpdates' = $false
+        'telemetry.telemetryLevel' = 'off'
+        'settingsSync.enable' = $false
+        'workbench.enableExperiments' = $false
+        'security.workspace.trust.enabled' = $true
+    }
+}
+
+function Get-VSCodeWorkspaceState {
+    param([string]$Path)
+    $kind = Get-Wp03PathKind $Path
+    if ($kind -eq 'file') { throw "A file occupies the synthetic workspace directory: $Path" }
+    $files = [System.Collections.Generic.List[object]]::new()
+    $directories = [System.Collections.Generic.List[string]]::new()
+    if ($kind -eq 'directory') {
+        $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $pending = [System.Collections.Generic.Stack[string]]::new()
+        $pending.Push($Path)
+        while ($pending.Count -gt 0) {
+            $directory = [System.IO.DirectoryInfo]::new($pending.Pop())
+            foreach ($item in $directory.EnumerateFileSystemInfos()) {
+                if ($item.Attributes -band ([System.IO.FileAttributes]::ReparsePoint -bor [System.IO.FileAttributes]::Hidden)) {
+                    throw "The synthetic workspace contains a hidden item or reparse point: $($item.FullName)"
+                }
+                $relative = $item.FullName.Substring($Path.Length + 1)
+                if (-not (Test-Wp03RelativePath $relative) -or -not $seen.Add($relative)) {
+                    throw "Noncanonical or ambiguous synthetic workspace member: $($item.FullName)"
+                }
+                if ($item -is [System.IO.DirectoryInfo]) {
+                    $directories.Add($relative)
+                    $pending.Push($item.FullName)
+                } elseif ([Array]::IndexOf(@('.txt', '.md'), $item.Extension.ToLowerInvariant()) -lt 0) {
+                    throw "The synthetic workspace contains a file that is not permitted: $($item.FullName)"
+                } else {
+                    $files.Add([ordered]@{ name = $relative; bytes = $item.Length; sha256 = (Get-Sha256 -Path $item.FullName) })
+                }
+            }
+        }
+    }
+    return [ordered]@{
+        path = $Path
+        state = if ($kind -eq 'absent') { 'absent' } else { 'present' }
+        files = @($files | Sort-Object { $_.name })
+        directories = @($directories | Sort-Object)
+        untouched = $true
+        isSynthetic = $true
+    }
+}
+
+function Assert-VSCodeWorkspacePreserved {
+    param($Baseline, $Current, [switch]$LaunchContractVerified)
+
+    Assert-Wp03ObjectFields $Baseline 'Prepared workspace' @('path', 'state', 'files', 'directories', 'untouched', 'isSynthetic')
+    if ($Baseline.path -isnot [string] -or -not [string]::Equals($Baseline.path, $Current.path, [StringComparison]::OrdinalIgnoreCase) -or
+        $Baseline.state -isnot [string] -or [Array]::IndexOf(@('absent', 'present'), $Baseline.state) -lt 0 -or
+        $Baseline.files -isnot [array] -or $Baseline.directories -isnot [array] -or
+        $Baseline.untouched -isnot [bool] -or -not $Baseline.untouched -or
+        $Baseline.isSynthetic -isnot [bool] -or -not $Baseline.isSynthetic -or
+        ($Baseline.state -eq 'absent' -and ($Baseline.files.Length -or $Baseline.directories.Length))) {
+        throw 'Invalid prepared synthetic workspace state.'
+    }
+    if ((-not $LaunchContractVerified -and $Baseline.state -ne $Current.state) -or
+        $Baseline.directories.Length -ne $Current.directories.Length) {
+        throw 'Synthetic workspace state or directory inventory drift detected.'
+    }
+    $seen = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($directory in $Baseline.directories) {
+        if (-not (Test-Wp03RelativePath $directory) -or $seen.ContainsKey($directory) -or
+            [Array]::IndexOf($Current.directories, $directory) -lt 0) {
+            throw 'Invalid or changed prepared workspace directory inventory.'
+        }
+        $seen[$directory] = $true
+    }
+    $currentFiles = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in $Current.files) { $currentFiles.Add($file.name, $file) }
+    foreach ($file in $Baseline.files) {
+        Assert-Wp03ObjectFields $file 'Prepared workspace file' @('name', 'bytes', 'sha256')
+        if (-not (Test-Wp03RelativePath $file.name) -or $seen.ContainsKey($file.name) -or
+            -not (Test-Wp03ByteCount $file.bytes) -or -not (Test-Wp03HexDigest $file.sha256)) {
+            throw 'Invalid or duplicate prepared workspace file entry.'
+        }
+        $seen[$file.name] = $true
+        $now = $currentFiles[$file.name]
+        if ($null -eq $now -or -not [string]::Equals($now.name, $file.name, [StringComparison]::Ordinal) -or
+            $now.sha256 -ne $file.sha256 -or $now.bytes -ne $file.bytes) {
+            throw "Synthetic workspace file drift detected: $($file.name)"
+        }
+        $currentFiles.Remove($file.name)
+    }
+    foreach ($added in $currentFiles.psbase.Keys) {
+        if (-not $LaunchContractVerified -or [Array]::IndexOf(@('metadata.txt', 'notes.md'), $added) -lt 0) {
+            throw "Synthetic workspace file added after preparation: $added"
+        }
+    }
+}
+
+function Assert-VSCodeLaunchContract {
+    param([psobject]$Layout, $Workspace, [string]$CandidateCommit, [string]$ExpectedSha256, [switch]$NonOperationalTestFixture)
+
+    if (-not (Test-Wp03HexDigest $ExpectedSha256)) { throw 'An independently reviewed launch-contract.json SHA-256 is required.' }
+    $paths = Get-VSCodeCampaignPaths -Layout $Layout
+    $contract = Read-Wp03JsonEvidence -Path $paths.LaunchContract -Label 'Launch contract' -ExpectedSha256 $ExpectedSha256
+    $bindingFields = @('schema', 'campaign', 'candidateCommit', 'metadataOnly', 'fixtureDb', 'workspace', 'workspaceHashes')
+    $fixtureMarker = $contract.PSObject.Properties['nonOperationalTestFixture']
+    if ($null -ne $fixtureMarker) {
+        if (-not $NonOperationalTestFixture -or $fixtureMarker.Value -isnot [bool] -or -not $fixtureMarker.Value) {
+            throw 'Non-operational launch contract is permitted only for a marked test fixture.'
+        }
+        Assert-Wp03ObjectFields $contract 'Synthetic launch contract' ($bindingFields + 'nonOperationalTestFixture')
+    } else {
+        # Other launch observations are covered by the pin. C1 consumes the
+        # campaign and workspace binding, and makes no claim about those observations.
+        $producerFields = @('electron', 'electronArgs', 'python', 'environment', 'channelPort', 'disabled',
+            'enforcedBy', 'portBeforeLaunch', 'storageBaseline')
+        Assert-Wp03ObjectFields $contract 'Launch contract' ($bindingFields + $producerFields)
+    }
+    if ($contract.schema -isnot [string] -or -not $contract.schema.Equals('wp03-launch-contract/1')) {
+        throw 'Unsupported launch contract schema.'
+    }
+    if ($contract.candidateCommit -isnot [string] -or $contract.candidateCommit -ne $CandidateCommit) {
+        throw 'Launch contract candidate commit mismatch.'
+    }
+    if ($contract.campaign -isnot [string] -or -not $contract.campaign.Equals($script:CampaignSchema) -or
+        $contract.metadataOnly -isnot [bool] -or -not $contract.metadataOnly -or
+        $contract.fixtureDb -isnot [string] -or -not [string]::Equals($contract.fixtureDb, $Layout.Database, [StringComparison]::OrdinalIgnoreCase) -or
+        $contract.workspace -isnot [string] -or -not [string]::Equals($contract.workspace, $paths.Workspace, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Launch contract is not bound to this metadata-only campaign and workspace.'
+    }
+    if (-not [string]::Equals($Workspace.path, $paths.Workspace, [StringComparison]::OrdinalIgnoreCase) -or
+        $Workspace.state -ne 'present' -or $Workspace.directories.Length -ne 0) {
+        throw 'Launch contract requires the flat synthetic workspace created by Start-IsolatedSession.ps1.'
+    }
+    $workspaceNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $hashes = $contract.workspaceHashes
+    if ($hashes -isnot [System.Management.Automation.PSCustomObject]) { throw 'Launch contract workspace inventory must be an object.' }
+    foreach ($file in $Workspace.files) {
+        [void]$workspaceNames.Add($file.name)
+        $filePath = Join-Path $paths.Workspace $file.name
+        $property = $hashes.PSObject.Properties[$filePath]
+        if ($null -eq $property -or -not [string]::Equals($property.Name, $filePath, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Launch contract workspace inventory is missing required field: $filePath"
+        }
+        if (-not (Test-Wp03HexDigest $property.Value) -or $property.Value -ne $file.sha256) {
+            throw "Launch contract synthetic workspace inventory drift detected: $filePath"
+        }
+    }
+    if (@($hashes.PSObject.Properties).Count -ne $Workspace.files.Length) {
+        throw 'Launch contract workspace inventory contains unexpected files.'
+    }
+    if (-not $workspaceNames.Contains('metadata.txt') -or -not $workspaceNames.Contains('notes.md')) {
+        throw 'Launch contract requires metadata.txt and notes.md.'
+    }
 }
 
 function Assert-OrdinaryVSCodeStatePreserved {
@@ -2173,10 +2716,12 @@ function Assert-OrdinaryVSCodeStatePreserved {
         [Parameter(Mandatory)]$Baseline,
         [hashtable[]]$Targets
     )
-    $current = Get-OrdinaryVSCodeStateFingerprint -Targets $Targets
+    $targetArgs = @{}
+    if ($PSBoundParameters.ContainsKey('Targets')) { $targetArgs.Targets = $Targets }
+    $current = Get-OrdinaryVSCodeStateFingerprint @targetArgs
     $outcomes = Compare-OrdinaryVSCodeStateFingerprint -Baseline $Baseline -Current $current
     foreach ($k in $outcomes.Keys) {
-        if ($outcomes[$k] -eq 'modified' -or $outcomes[$k] -eq 'unverifiable') {
+        if ($outcomes[$k] -eq 'modified') {
             throw "Ordinary VS Code state check failed for $($k): $($outcomes[$k])"
         }
     }

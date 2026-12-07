@@ -5,7 +5,8 @@
 .DESCRIPTION
     WP03 producer-consumer integration test. This is the test the contract stage
     cannot be: it runs Prepare-Candidate.ps1 for real, consumes the record it
-    actually writes, and stages against that exact root.
+    actually writes, stages against that exact root, and passes its genuine
+    preparation.json to Start-VSCodeCampaign.ps1 -PreflightOnly.
 
     It requires artifacts that already exist in the checkout -- the canonical
     VSIX, its inventory, and the desktop and extension build outputs. It does
@@ -21,16 +22,13 @@
     refuses a dirty tree, so the working tree must be clean.
 
 .PARAMETER Parent
-    An existing directory to create campaign roots under. Defaults to a
-    GUID-named directory under the OS temp path.
+    An explicit, existing, short scratch directory outside the user profile
+    and the checkout. The harness does not create a parent automatically.
 
 .PARAMETER KeepRoots
     Leaves the created campaign roots in place for inspection. By default they
     are left in place too -- this script never deletes a campaign root, because
     campaign cleanup is the owner's.
-
-.EXAMPLE
-    .\Test-PreparationIntegration.ps1
 
 .EXAMPLE
     .\Test-PreparationIntegration.ps1 -Parent D:\aether-campaign -CandidateCommit <sha>
@@ -120,8 +118,7 @@ foreach ($name in $requiredArtifacts.Keys) {
 
 if ($missing.Count -gt 0) {
     Write-NotRun ("the following artifacts are absent, so the producer-consumer boundary " +
-        "cannot be exercised: " + ($missing -join '; ') + '. Build them with ' +
-        'Prepare-Candidate.ps1 without -VerifyExistingArtifacts, then re-run this test.')
+        "cannot be exercised: " + ($missing -join '; ') + '. This test requires pre-existing reviewed artifacts.')
 }
 Write-Pass "all $($requiredArtifacts.Count) required artifacts are present"
 
@@ -146,7 +143,7 @@ Write-Check 'the canonical VSIX is the accepted artifact' (
 if ($canonicalActual -ne $script:ApprovedCanonicalSha256) {
     Write-Host ''
     Write-Host '  The archive present is not the approved one; staging would be measured' -ForegroundColor Yellow
-    Write-Host '  against the wrong bytes. Rebuild before running this test.' -ForegroundColor Yellow
+    Write-Host '  against the wrong bytes. Use existing artifacts with the approved identity.' -ForegroundColor Yellow
     exit 1
 }
 
@@ -161,7 +158,8 @@ Write-Check 'the candidate is the checkout HEAD' (
 ) "requested $CandidateCommit; HEAD $headCandidate"
 
 # Preparation refuses a dirty tree, so this is a precondition, not a preference.
-$dirty = (Invoke-Checked -FilePath 'git' -Arguments @('-C', $repo, 'status', '--porcelain')).Trim()
+$dirty = (Invoke-Checked -FilePath 'git' -Arguments @('--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', $repo,
+    'status', '--porcelain', '--untracked-files=normal')).Trim()
 Write-Check 'the working tree is clean' ($dirty.Length -eq 0) $dirty
 
 if ($failures -gt 0) {
@@ -171,37 +169,92 @@ if ($failures -gt 0) {
 }
 
 if (-not $Parent) {
-    # The default must not be inside %USERPROFILE%. On Windows the OS temp path
-    # is usually %LOCALAPPDATA%\Temp, which IS under the profile, and staging
-    # refuses a campaign root there (exit 36). A harness that defaults to a path
-    # its own subject refuses would fail every run for a reason that is not a
-    # defect. It is also the exact reason the owner procedure now requires an
-    # explicit parent.
-    $Parent = Join-Path ([System.IO.Path]::GetTempPath()) ("wp03-integration-" + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $Parent -ErrorAction Stop | Out-Null
+    Write-NotRun 'Pass -Parent with an existing scratch directory, for example D:\wp03-c1-tests.'
 }
 
 # Stated as a precondition rather than left to fail inside staging: an operator
 # who passes a parent under their profile should be told so before anything is
 # created under it.
-$parentFull = [System.IO.Path]::GetFullPath($Parent)
-$profileFull = [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd([char[]]@('\', '/'))
-Write-Check 'the campaign parent is outside the user profile' (
-    -not $parentFull.StartsWith($profileFull + [System.IO.Path]::DirectorySeparatorChar,
-        [System.StringComparison]::OrdinalIgnoreCase)
-) "$parentFull"
-if ($failures -gt 0) {
-    Write-Host '' -ForegroundColor Red
-    Write-Host '  Pass -Parent with a directory outside your user profile, e.g.' -ForegroundColor Red
-    Write-Host '    -Parent D:\aether-campaigns' -ForegroundColor Red
-    Write-Host '  Staging refuses a campaign root under the profile, so every case would fail.' -ForegroundColor Red
-    exit 1
+Assert-Wp03OutsideUserProfile $Parent
+Write-Check 'the campaign parent is outside the user profile' $true $Parent
+if ((Get-Wp03PathKind $Parent) -ne 'directory' -or (Test-Wp03PathWithin -Parent $repo -Child $Parent) -or
+    (Join-Path $Parent ($script:MetadataOnlyMarker + ('x' * 40) + '-00000000T000000Z')).Length -gt 120) {
+    throw 'The test parent must be an existing, short scratch directory outside the checkout.'
 }
 Write-Host "     roots under  $Parent" -ForegroundColor DarkGray
 
 $vsixForStaging = $canonicalPath
 $vscodeExe = $env:AETHER_TEST_VSCODE_EXE
 $vscodeSha256 = $env:AETHER_TEST_VSCODE_SHA256
+$reviewedPins = @{
+    ExpectedVSCodeSha256 = $vscodeSha256
+    ExpectedCodeCmdSha256 = $env:AETHER_TEST_CODE_CMD_SHA256
+    ExpectedCliJsSha256 = $env:AETHER_TEST_CLI_JS_SHA256
+}
+if (-not $vscodeExe -or -not (Test-Wp03HexDigest $vscodeSha256) -or
+    -not (Test-Wp03HexDigest $reviewedPins.ExpectedCodeCmdSha256) -or -not (Test-Wp03HexDigest $reviewedPins.ExpectedCliJsSha256)) {
+    Write-NotRun ('Set AETHER_TEST_VSCODE_EXE and independently reviewed SHA-256 values in ' +
+        'AETHER_TEST_VSCODE_SHA256, AETHER_TEST_CODE_CMD_SHA256, and AETHER_TEST_CLI_JS_SHA256.')
+}
+$cli = Resolve-VSCodeCliEntryPoint -VSCodeExePath $vscodeExe
+Write-Check 'Code.exe, code.cmd and cli.js match the independently reviewed identities' (
+    $cli.VSCodeExeSha256 -eq $vscodeSha256 -and $cli.CodeCmdSha256 -eq $reviewedPins.ExpectedCodeCmdSha256 -and
+    $cli.CliJsSha256 -eq $reviewedPins.ExpectedCliJsSha256
+)
+Stop-IfFailed 'reviewed executable and CLI identities'
+
+# Capture the whole campaign, including empty directories and hidden files.
+# Never follow a reparse point introduced by a negative test.
+function Get-StagingState {
+    param([psobject]$Layout)
+    $pending = [System.Collections.Generic.Stack[string]]::new()
+    $pending.Push($Layout.Root)
+    [string[]]$entries = @(
+        $rootItem = Get-Item -LiteralPath $Layout.Root -Force -ErrorAction Stop
+        "$($rootItem.FullName)=$($rootItem.Attributes):$($rootItem.LastWriteTimeUtc.Ticks)"
+        while ($pending.Count -gt 0) {
+            foreach ($item in Get-ChildItem -LiteralPath ($pending.Pop()) -Force -ErrorAction Stop) {
+                $metadata = "$($item.FullName)=$($item.Attributes):$($item.LastWriteTimeUtc.Ticks)"
+                if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                    $metadata
+                } elseif ($item.PSIsContainer) {
+                    $metadata
+                    $pending.Push($item.FullName)
+                } else {
+                    "${metadata}:$(Get-Sha256 -Path $item.FullName)"
+                }
+            }
+        }
+    )
+    [System.Array]::Sort($entries, [StringComparer]::Ordinal)
+    return $entries -join "`n"
+}
+
+function Invoke-C1PreflightCheck {
+    param([psobject]$Layout, [string]$Name, [string]$MustRefuse, [hashtable]$Override = @{})
+    $preflightPath = Join-Path $Layout.Root 'preparation.json'
+    $parameters = @{
+        PreparationRecordPath = $preflightPath
+        ExpectedPreparationRecordSha256 = Get-Sha256 -Path $preflightPath
+        ExpectedCandidateCommit = $CandidateCommit
+        PreflightOnly = $true
+        ExpectedVSCodeSha256 = $reviewedPins.ExpectedVSCodeSha256
+        ExpectedCodeCmdSha256 = $reviewedPins.ExpectedCodeCmdSha256
+        ExpectedCliJsSha256 = $reviewedPins.ExpectedCliJsSha256
+    }
+    foreach ($key in $Override.Keys) { $parameters[$key] = $Override[$key] }
+    $before = Get-StagingState -Layout $Layout
+    $refusal = ''
+    $result = @()
+    try { $result = @(& (Join-Path $PSScriptRoot 'Start-VSCodeCampaign.ps1') @parameters) }
+    catch { $refusal = $_.Exception.Message }
+    if ($MustRefuse) {
+        Write-Check $Name ($refusal -match $MustRefuse) "Expected '$MustRefuse'; got '$refusal'"
+    } else {
+        Write-Check $Name (-not $refusal -and $result.Count -eq 1 -and $result[0] -like 'C1 preflight passed*') $refusal
+    }
+    Write-Check "$Name - preflight wrote nothing" ((Get-StagingState -Layout $Layout) -ceq $before)
+}
 
 # --- 2. Real preparation ----------------------------------------------------
 Write-Host ''
@@ -262,27 +315,6 @@ Write-Check 'the inventory file hash is distinct from the content digest' (
 Write-Host ''
 Write-Host '3. Prepare-VSCodeCampaign.ps1 against that exact root' -ForegroundColor White
 
-# The executable is a reviewed input, so its digest is a reviewed input too.
-# Staging accepts -RecordedVSCodeSha256 and fails closed when the file does not
-# match, which means an unreviewed binary cannot reach the staging measurements
-# this test makes.
-if (-not $vscodeExe -or -not (Test-Path -LiteralPath $vscodeExe -PathType Leaf)) {
-    Write-NotRun ('no reviewed Code.exe available. Set $env:AETHER_TEST_VSCODE_EXE to the ' +
-        'executable the campaign is being prepared for, and re-run. Staging verifies the ' +
-        'executable before anything else, so substituting a different binary would test ' +
-        'the wrong contract.')
-}
-if (-not $vscodeSha256) {
-    Write-NotRun ('no reviewed Code.exe digest supplied. Set $env:AETHER_TEST_VSCODE_SHA256 to ' +
-        'the SHA-256 you independently reviewed for that executable. Without it this test ' +
-        'would stage against an unverified binary and measure the wrong contract.')
-}
-$vscodeActualSha = Get-Sha256 -Path $vscodeExe
-Write-Check 'the supplied executable is the reviewed one' (
-    $vscodeActualSha -eq $vscodeSha256.ToLowerInvariant()
-) "on disk $vscodeActualSha; reviewed $vscodeSha256"
-Stop-IfFailed 'reviewed executable identity'
-
 $workspacePath = Join-Path $layout.Project $script:CampaignWorkspaceName
 $directoriesBefore = @(Get-ChildItem -LiteralPath $Parent -Directory).Count
 
@@ -317,9 +349,7 @@ Write-Host ''
 Write-Host '3a. Staging with a permitted pre-existing workspace' -ForegroundColor White
 
 New-Item -ItemType Directory -Path $workspacePath -ErrorAction Stop | Out-Null
-# Flat on purpose: the record stores each entry's base name, not its relative
-# path, so a nested fixture could not be matched back to what was written. That
-# is a limitation of the record, and this test must not depend on it either way.
+# Flat like the workspace Start-IsolatedSession.ps1 inventories.
 $fixtureFiles = [ordered]@{
     'notes.md'      = "# pre-existing note`r`n"
     'metadata.txt'  = "pre-existing metadata`r`n"
@@ -388,7 +418,7 @@ $hasRecord = Test-Path -LiteralPath $stagingRecord -PathType Leaf
 Write-Check 'staging wrote its own record' $hasRecord $stagingRecord
 Stop-IfFailed 'staging wrote no record'
 
-$prep = Get-Content -LiteralPath $stagingRecord -Raw | ConvertFrom-Json
+$prep = Read-JsonFile $stagingRecord
 Write-Check 'the record has schema wp03-vscode-prep/1' (
     [string]$prep.schema -eq 'wp03-vscode-prep/1'
 ) ([string]$prep.schema)
@@ -458,6 +488,11 @@ Write-Check 'no launch record exists after staging' (
     -not (Test-Path -LiteralPath (Join-Path $layout.Evidence 'session.json')) -and
     -not (Test-Path -LiteralPath (Join-Path $layout.Evidence 'launch-contract.json'))
 ) 'session.json and launch-contract.json must both be absent'
+Stop-IfFailed 'genuine preparation record checks'
+Invoke-C1PreflightCheck -Layout $layout -Name 'real preflight consumes the present-workspace preparation record'
+Invoke-C1PreflightCheck -Layout $layout -Name 'real preflight refuses an independently wrong CLI digest' `
+    -MustRefuse 'does not match independently reviewed -ExpectedCliJsSha256' -Override @{ ExpectedCliJsSha256 = ('0' * 64) }
+Stop-IfFailed 'present-workspace preflight'
 
 # --- 3c. The absent workspace ----------------------------------------------
 # The other half of the contract: a root with no synthetic workspace must stage
@@ -501,7 +536,7 @@ Write-Check 'staging did not create the workspace' (
 ) 'the launch stage creates it; preparation records the absence'
 $absentRecordPath = Join-Path $absentLayout.Root 'preparation.json'
 if (Test-Path -LiteralPath $absentRecordPath -PathType Leaf) {
-    $absentRecord = Get-Content -LiteralPath $absentRecordPath -Raw | ConvertFrom-Json
+    $absentRecord = Read-JsonFile $absentRecordPath
     Write-Check 'the record says the workspace was absent' (
         [string]$absentRecord.workspace.state -eq 'absent'
     ) ([string]$absentRecord.workspace.state)
@@ -512,6 +547,10 @@ if (Test-Path -LiteralPath $absentRecordPath -PathType Leaf) {
 else {
     Write-Check 'the absent case wrote a record' $false $absentRecordPath
 }
+
+Stop-IfFailed 'absent-workspace preparation record checks'
+Invoke-C1PreflightCheck -Layout $absentLayout -Name 'real preflight consumes the absent-workspace preparation record'
+Stop-IfFailed 'absent-workspace preflight'
 
 # --- 4. The combined driver on a fresh root ---------------------------------
 Write-Host ''
@@ -619,28 +658,6 @@ function New-GenuineRoot {
     return (Get-CampaignLayout -CampaignRoot $freshRoot)
 }
 
-# What staging would write, described so two observations can be compared. Only
-# the paths this stage is allowed to create are included; a refusal must leave
-# every one of them exactly as it found it.
-function Get-StagingState {
-    param([psobject]$Layout)
-    $stagedName = Split-Path -Leaf $vsixForStaging
-    $parts = foreach ($target in @(
-            (Join-Path $Layout.VSCodeExt $stagedName),
-            (Join-Path $Layout.Root 'preparation.json'))) {
-        if (-not (Test-Path -LiteralPath $target)) {
-            "$target=ABSENT"
-        }
-        elseif (Test-Path -LiteralPath $target -PathType Container) {
-            "$target=DIRECTORY"
-        }
-        else {
-            "$target=FILE:$(Get-Sha256 -Path $target)"
-        }
-    }
-    return ($parts -join '|')
-}
-
 # Get-CampaignLayout returns [pscustomobject]. Declaring this parameter as
 # IDictionary did not merely weaken the check -- PSCustomObject does not convert
 # to IDictionary, so the call failed at parameter binding and no case ever ran.
@@ -651,7 +668,8 @@ function Invoke-StagingExpecting {
         [string]$Because,
         [string]$MustMatch,
         [string]$Fixture = '',
-        [scriptblock]$Mutate = $null
+        [scriptblock]$Mutate = $null,
+        [hashtable]$Options = @{}
     )
     if ($Mutate) { & $Mutate $Layout }
 
@@ -661,12 +679,12 @@ function Invoke-StagingExpecting {
 
     $output = & (Join-Path $PSScriptRoot 'Prepare-VSCodeCampaign.ps1') `
         -CampaignRoot $Layout.Root -VSCodeExe $vscodeExe -VsixPath $vsixForStaging `
-        -RecordedVSCodeSha256 $vscodeSha256 *>&1
+        -RecordedVSCodeSha256 $vscodeSha256 @Options *>&1
     $exitCode = $LASTEXITCODE
     $text = ($output | ForEach-Object { [string]$_ }) -join "`n"
     Write-Check $Because (
         $exitCode -ne 0 -and $text -match $MustMatch
-    ) "exit $exitCode; expected a match for '$MustMatch'"
+    ) "exit $exitCode; expected a match for '$MustMatch'`n$text"
 
     # The refusal must not be accompanied by a partial write.
     #
@@ -677,7 +695,7 @@ function Invoke-StagingExpecting {
     # path is free. Asserting absence would fail those cases for being correct.
     $stateAfter = Get-StagingState -Layout $Layout
     Write-Check "$Because - the refusal wrote nothing" (
-        $stateAfter -eq $stateBefore
+        $stateAfter -ceq $stateBefore
     ) "before: $stateBefore`nafter:  $stateAfter"
 
     # And a path supplied by the caller must survive the refusal intact.
@@ -871,22 +889,55 @@ if (-not (Test-Path -LiteralPath $junctionWorkspace -PathType Container)) {
 }
 $junctionCreated = $false
 try {
-    New-Item -ItemType Junction -Path $junctionPath -Target $Parent -ErrorAction Stop | Out-Null
+    New-Item -ItemType Junction -Path $junctionPath -Target $reparseLayout.Evidence -ErrorAction Stop | Out-Null
     $junctionCreated = $true
 }
 catch {
     Write-Host '  SKIP  a reparse descendant could not be created on this host' -ForegroundColor Yellow
 }
 if ($junctionCreated) {
-    $reparseOutput = & (Join-Path $PSScriptRoot 'Prepare-VSCodeCampaign.ps1') `
-        -CampaignRoot $reparseLayout.Root -VSCodeExe $vscodeExe -VsixPath $vsixForStaging `
-        -RecordedVSCodeSha256 $vscodeSha256 *>&1
-    $reparseExit = $LASTEXITCODE
-    $reparseText = ($reparseOutput | ForEach-Object { [string]$_ }) -join "`n"
-    Write-Check 'a reparse descendant in the workspace is refused before descent' (
-        $reparseExit -ne 0 -and $reparseText -match 'reparse point'
-    ) "exit $reparseExit"
+    Invoke-StagingExpecting -Layout $reparseLayout `
+        -Because 'a reparse descendant in the workspace is refused before descent' -MustMatch 'reparse point' -Fixture $junctionPath
 }
+
+$settingsLayout = New-GenuineRoot -Label 'negsettings'
+Invoke-StagingExpecting -Layout $settingsLayout -Because 'existing settings are refused before staging' -MustMatch 'overwrite existing campaign settings.json' `
+    -Mutate {
+        param($Layout)
+        $user = Join-Path $Layout.VSCodeData 'User'
+        [void][System.IO.Directory]::CreateDirectory($user)
+        [System.IO.File]::WriteAllText((Join-Path $user 'settings.json'), '{}')
+    }
+
+$longDescendantLayout = New-GenuineRoot -Label 'negdescendant'
+Invoke-StagingExpecting -Layout $longDescendantLayout -Because 'the path budget checks existing descendants' -MustMatch 'descendant exceeds path budget' `
+    -Mutate {
+        param($Layout)
+        New-Item -ItemType Directory -Path $Layout.VSCodeSharedData -ErrorAction Stop | Out-Null
+        $name = 'x' * (221 - $Layout.VSCodeSharedData.Length - 1)
+        [System.IO.File]::WriteAllText((Join-Path $Layout.VSCodeSharedData $name), 'over budget')
+    }
+
+$ordinaryLayout = New-GenuineRoot -Label 'negordinary'
+Invoke-StagingExpecting -Layout $ordinaryLayout -Because 'an invalid ordinary-state override is refused before staging' `
+    -MustMatch 'Exactly three ordinary VS Code state targets' -Options @{ OrdinaryStateTargets = @() }
+
+# Change only disposable staged bytes in a separate test root, never the repo
+# artifact or a successful integration root. Re-pinning the edited record and
+# its internal file hash must still fail the independently approved identity.
+$tamperedLayout = New-GenuineRoot -Label 'negarchive'
+$tamperedStageOutput = & (Join-Path $PSScriptRoot 'Prepare-VSCodeCampaign.ps1') `
+    -CampaignRoot $tamperedLayout.Root -VSCodeExe $vscodeExe -VsixPath $vsixForStaging `
+    -RecordedVSCodeSha256 $vscodeSha256 *>&1
+Write-Check 'staging succeeded before testing staged archive tampering' ($LASTEXITCODE -eq 0) ($tamperedStageOutput -join "`n")
+Stop-IfFailed 'archive tampering prerequisite'
+$tamperedPaths = Get-VSCodeCampaignPaths -Layout $tamperedLayout
+$tamperedRecord = Read-JsonFile $tamperedPaths.Preparation
+[System.IO.File]::AppendAllText($tamperedPaths.StagedVsix, 'WP03-C1 tamper probe')
+$tamperedRecord.vsix.sha256 = Get-Sha256 -Path $tamperedPaths.StagedVsix
+[System.IO.File]::WriteAllText($tamperedPaths.Preparation, (ConvertTo-Json -InputObject $tamperedRecord -Depth 8))
+Invoke-C1PreflightCheck -Layout $tamperedLayout -Name 'a staged archive matching its edited record still fails the approved pin' `
+    -MustRefuse 'Staged VSIX does not match the independently approved archive SHA-256'
 
 # --- Every source artifact is unchanged ------------------------------------
 Write-Host ''

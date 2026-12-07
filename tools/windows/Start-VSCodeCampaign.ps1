@@ -1,6 +1,12 @@
 <#
 .SYNOPSIS
-    Separately authorized VS Code VSIX installation and isolated GUI launch for WP03 Native-04.
+    Read-only WP03-C1 preflight for the VS Code metadata-only campaign.
+
+.DESCRIPTION
+    -PreflightOnly checks the prepared state before a session exists, or binds
+    the original Start-IsolatedSession.ps1 launch contract when its independently
+    reviewed SHA-256 is supplied. Install and GUI requests are blocked in C1
+    even when all evidence and identity checks pass.
 #>
 [CmdletBinding()]
 param(
@@ -10,11 +16,13 @@ param(
     [string]$ExpectedVSCodeSha256,
     [string]$ExpectedCodeCmdSha256,
     [string]$ExpectedCliJsSha256,
+    [string]$ExpectedLaunchContractSha256,
     [switch]$PreflightOnly,
     [switch]$InstallExtension,
     [switch]$LaunchGui,
     [switch]$AuthorizeGuiLaunch,
     [hashtable[]]$OrdinaryStateTargets,
+    # Retain parameter binding for existing callers while installation is closed.
     [int]$InstallTimeoutSeconds = 90
 )
 
@@ -23,235 +31,191 @@ $ErrorActionPreference = 'Stop'
 
 . "$PSScriptRoot\Wp03AcceptanceCommon.ps1"
 
-$modeCount = @($PreflightOnly, $InstallExtension, $LaunchGui | Where-Object { $_ }).Count
-if ($modeCount -ne 1) {
-    throw 'Specify exactly one of -PreflightOnly, -InstallExtension, or -LaunchGui.'
-}
-if (($InstallExtension -or $LaunchGui) -and $PSBoundParameters.ContainsKey('OrdinaryStateTargets')) {
-    throw 'OrdinaryStateTargets is permitted only with -PreflightOnly.'
-}
-if ($LaunchGui -and -not $AuthorizeGuiLaunch) {
-    throw 'GUI launch requires explicit -AuthorizeGuiLaunch.'
+$modeCount = @(@($PreflightOnly, $InstallExtension, $LaunchGui) | Where-Object { $_ }).Count
+if ($modeCount -ne 1) { throw 'Specify exactly one of -PreflightOnly, -InstallExtension, or -LaunchGui.' }
+$hasTestTargets = $PSBoundParameters.ContainsKey('OrdinaryStateTargets')
+if (-not $PreflightOnly -and $hasTestTargets) { throw 'OrdinaryStateTargets is permitted only with -PreflightOnly.' }
+if ($LaunchGui -and -not $AuthorizeGuiLaunch) { throw 'GUI launch requires explicit -AuthorizeGuiLaunch.' }
+if (-not (Test-Wp03HexDigest $ExpectedPreparationRecordSha256) -or -not (Test-Wp03HexDigest $ExpectedCandidateCommit -Length 40)) {
+    throw 'A full expected preparation record SHA-256 and candidate commit are required.'
 }
 
-if (-not (Test-Path -LiteralPath $PreparationRecordPath -PathType Leaf)) {
-    throw "Preparation record not found: $PreparationRecordPath"
+Assert-Wp03CanonicalPath $PreparationRecordPath
+$campaignRoot = [System.IO.Path]::GetDirectoryName($PreparationRecordPath)
+Assert-Wp03OutsideUserProfile $campaignRoot
+$null = Test-CampaignPathBudget -CampaignRoot $campaignRoot
+$layout = Get-CampaignLayout -CampaignRoot $campaignRoot
+$paths = Get-VSCodeCampaignPaths -Layout $layout
+if (-not [string]::Equals($PreparationRecordPath, $paths.Preparation, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Preparation record is not at its canonical location (<CampaignRoot>\preparation.json).'
 }
-if (Test-ReparsePointOnPath -Path $PreparationRecordPath) {
-    throw "Reparse point refused on preparation record: $PreparationRecordPath"
+if ((Get-Wp03PathKind $paths.Retired) -ne 'absent') { throw "Refusing reuse of retired campaign: $campaignRoot" }
+$record = Read-Wp03JsonEvidence -Path $paths.Preparation -Label 'Preparation record' -ExpectedSha256 $ExpectedPreparationRecordSha256
+Assert-Wp03ObjectFields $record 'Preparation record' @('schema', 'status', 'preparedAtUtc', 'root', 'nonOperationalTestFixture',
+    'preparedRecord', 'vscode', 'vsix', 'workspace', 'cliEntryPoint', 'ordinaryStateBaseline', 'settingsPath', 'settingsSha256',
+    'isolation', 'launchRequirements', 'notProven')
+if ($record.schema -isnot [string] -or -not $record.schema.Equals('wp03-vscode-prep/1') -or
+    $record.status -isnot [string] -or -not $record.status.Equals('PREPARED-NOT-AUTHORIZED-NOT-RUN') -or
+    $record.preparedAtUtc -isnot [string] -or $record.nonOperationalTestFixture -isnot [bool] -or
+    $record.root -isnot [string] -or -not [string]::Equals($record.root, $layout.Root, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Invalid preparation record schema, status, campaign root or fixture marker.'
 }
-
-$actualRecordHash = (Get-FileHash -LiteralPath $PreparationRecordPath -Algorithm SHA256).Hash
-if ($actualRecordHash -ne $ExpectedPreparationRecordSha256) {
-    throw "Preparation record SHA-256 mismatch: expected $ExpectedPreparationRecordSha256, got $actualRecordHash"
+$preparedAt = [DateTime]::MinValue
+if (-not [DateTime]::TryParseExact($record.preparedAtUtc, 'o', [Globalization.CultureInfo]::InvariantCulture,
+        [Globalization.DateTimeStyles]::RoundtripKind, [ref]$preparedAt) -or $preparedAt.Kind -ne 'Utc') {
+    throw 'Invalid preparation UTC timestamp.'
 }
-
-$record = Get-Content -LiteralPath $PreparationRecordPath -Raw -Encoding UTF8 | ConvertFrom-Json
-foreach ($required in @('schema', 'root', 'preparedRecord', 'vscode', 'vsix', 'workspace', 'cliEntryPoint', 'ordinaryStateBaseline', 'settingsPath', 'settingsSha256')) {
-    if (-not ($record.PSObject.Properties.Name -contains $required) -or $null -eq $record.$required) {
-        throw "Preparation record missing required field: $required"
-    }
-}
-if ([string]$record.schema -ne 'wp03-vscode-prep/1') {
-    throw "Unsupported preparation schema: $($record.schema)"
-}
-if ([string]$record.preparedRecord.candidateCommit -ne $ExpectedCandidateCommit) {
-    throw "Candidate commit mismatch: expected $ExpectedCandidateCommit, got $($record.preparedRecord.candidateCommit)"
-}
-
-$repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-$actualHead = (& git -C $repoRoot rev-parse HEAD 2>$null).Trim()
-if ($LASTEXITCODE -ne 0 -or $actualHead -ne $ExpectedCandidateCommit) {
-    throw "Executing repository HEAD ($actualHead) does not match ExpectedCandidateCommit ($ExpectedCandidateCommit)."
-}
-$dirty = (& git -C $repoRoot status --porcelain 2>$null)
-if ($LASTEXITCODE -ne 0 -or @($dirty).Count -gt 0) {
-    throw 'Executing repository checkout is not clean; refusing to proceed.'
-}
-
-$campaignRoot = [string]$record.root
-$expectedPrepPath = [System.IO.Path]::GetFullPath((Join-Path $campaignRoot 'preparation.json'))
-$actualPrepPath = [System.IO.Path]::GetFullPath($PreparationRecordPath)
-if ($actualPrepPath -ne $expectedPrepPath) {
-    throw "Preparation record is not at canonical location (<CampaignRoot>\preparation.json): $PreparationRecordPath"
-}
-if (-not $PreflightOnly -and ($record.PSObject.Properties.Name -contains 'nonOperationalTestFixture') -and [bool]$record.nonOperationalTestFixture) {
+if ($record.nonOperationalTestFixture -and -not $PreflightOnly) {
     throw 'Non-operational test fixture cannot be used for operational installation or GUI launch.'
 }
+if ($record.nonOperationalTestFixture -ne $hasTestTargets) {
+    throw 'Only a marked non-operational test fixture may be checked with explicit OrdinaryStateTargets, and it requires them.'
+}
+Assert-Wp03ObjectFields $record.preparedRecord 'Prepared artifact identity' @('path', 'sha256', 'schema', 'candidateCommit',
+    'canonicalSha256', 'inventoryFileSha256', 'inventoryContentSha256', 'entryCount')
+if (-not (Test-Wp03HexDigest $record.preparedRecord.candidateCommit -Length 40) -or
+    $record.preparedRecord.candidateCommit -ne $ExpectedCandidateCommit) {
+    throw 'Candidate commit mismatch in preparation record.'
+}
 
-foreach ($nested in @(
-    @('preparedRecord', 'candidateCommit'),
-    @('vscode', 'executable'),
-    @('vscode', 'sha256'),
-    @('vscode', 'userDataDir'),
-    @('vscode', 'extensionsDir'),
-    @('vscode', 'sharedDataDir'),
-    @('vsix', 'staged'),
-    @('vsix', 'sha256'),
-    @('workspace', 'path'),
-    @('cliEntryPoint', 'CodeCmd'),
-    @('cliEntryPoint', 'CodeCmdSha256'),
-    @('cliEntryPoint', 'CliJs'),
-    @('cliEntryPoint', 'CliJsSha256')
-)) {
-    $parentObj = $record.($nested[0])
-    if (-not ($parentObj.PSObject.Properties.Name -contains $nested[1]) -or [string]::IsNullOrWhiteSpace([string]$parentObj.($nested[1]))) {
-        throw "Preparation record missing required nested field: $($nested[0]).$($nested[1])"
+$reviewedPins = [ordered]@{
+    ExpectedVSCodeSha256 = 'VSCodeExeSha256'
+    ExpectedCodeCmdSha256 = 'CodeCmdSha256'
+    ExpectedCliJsSha256 = 'CliJsSha256'
+}
+foreach ($parameter in $reviewedPins.Keys) {
+    if ($PreflightOnly -and -not $PSBoundParameters.ContainsKey($parameter)) { continue }
+    if (-not (Test-Wp03HexDigest $PSBoundParameters[$parameter])) { throw "An independently reviewed -$parameter is required." }
+}
+$checkLaunchContract = $PSBoundParameters.ContainsKey('ExpectedLaunchContractSha256')
+if ($checkLaunchContract -or -not $PreflightOnly -or (Get-Wp03PathKind $paths.LaunchContract) -ne 'absent' -or
+    (Get-Wp03PathKind $paths.Session) -ne 'absent') {
+    if (-not (Test-Wp03HexDigest $ExpectedLaunchContractSha256)) {
+        throw 'An independently reviewed -ExpectedLaunchContractSha256 is required for an existing session or an operational request.'
+    }
+    $checkLaunchContract = $true
+}
+
+$repo = Get-RepoRoot -ScriptRoot $PSScriptRoot
+$actualHead = (Invoke-Checked -FilePath 'git' -Arguments @('-C', $repo, 'rev-parse', 'HEAD')).Trim()
+if ($actualHead -ne $ExpectedCandidateCommit) { throw "Executing repository HEAD ($actualHead) does not match ExpectedCandidateCommit." }
+$dirty = (Invoke-Checked -FilePath 'git' -Arguments @('--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', $repo,
+    'status', '--porcelain', '--untracked-files=normal')).Trim()
+if ($dirty.Length -ne 0) { throw 'Executing repository checkout is not clean; refusing to proceed.' }
+
+foreach ($directory in @($layout.Evidence, $layout.VSCodeData, $layout.VSCodeExt, $layout.VSCodeSharedData, $paths.User)) {
+    if ((Get-Wp03PathKind $directory) -ne 'directory') { throw "Required campaign directory is missing: $directory" }
+}
+Assert-Wp03ObjectFields $record.isolation 'Preparation isolation' @('ownerProfileUntouched')
+if ($record.isolation.ownerProfileUntouched -isnot [bool] -or -not $record.isolation.ownerProfileUntouched) {
+    throw 'The preparation record does not describe an isolated profile.'
+}
+foreach ($field in @('launchRequirements', 'notProven')) {
+    if ($record.$field -isnot [array] -or $record.$field.Length -eq 0) { throw "Invalid preparation field: $field" }
+    foreach ($entry in $record.$field) {
+        if ($entry -isnot [string] -or [string]::IsNullOrWhiteSpace($entry)) { throw "Invalid entry in preparation field: $field" }
     }
 }
-if (Test-Path -LiteralPath (Join-Path $campaignRoot 'campaign-retired.json')) {
-    throw "Refusing reuse of retired campaign: $campaignRoot"
-}
-$null = Test-CampaignPathBudget -CampaignRoot $campaignRoot
-$null = Assert-OrdinaryVSCodeStatePreserved -Baseline $record.ordinaryStateBaseline -Targets $OrdinaryStateTargets
-$layout = Get-CampaignLayout -CampaignRoot $campaignRoot
-$userDataDir = [string]$record.vscode.userDataDir
-$extensionsDir = [string]$record.vscode.extensionsDir
-$sharedDataDir = [string]$layout.VSCodeSharedData
 
-if ($userDataDir -ne $layout.VSCodeData) {
-    throw "Profile mismatch: prepared userDataDir ($userDataDir) != layout.VSCodeData ($($layout.VSCodeData))"
+Assert-Wp03ObjectFields $record.vscode 'Prepared VS Code identity' @('executable', 'sha256', 'reviewedSha256', 'hashWasVerified',
+    'userDataDir', 'extensionsDir', 'sharedDataDir', 'profileIsRegular')
+$expectedDirectories = @{ userDataDir = $layout.VSCodeData; extensionsDir = $layout.VSCodeExt; sharedDataDir = $layout.VSCodeSharedData }
+foreach ($field in $expectedDirectories.Keys) {
+    if ($record.vscode.$field -isnot [string] -or
+        -not [string]::Equals($record.vscode.$field, $expectedDirectories[$field], [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Profile mismatch in prepared $field."
+    }
 }
-if ($extensionsDir -ne $layout.VSCodeExt) {
-    throw "Profile mismatch: prepared extensionsDir ($extensionsDir) != layout.VSCodeExt ($($layout.VSCodeExt))"
+if ($record.vscode.profileIsRegular -isnot [bool] -or $record.vscode.profileIsRegular -or
+    $record.vscode.hashWasVerified -isnot [bool] -or -not (Test-Wp03HexDigest $record.vscode.sha256) -or
+    ($record.vscode.hashWasVerified -and (-not (Test-Wp03HexDigest $record.vscode.reviewedSha256) -or
+        $record.vscode.reviewedSha256 -ne $record.vscode.sha256)) -or
+    (-not $record.vscode.hashWasVerified -and $null -ne $record.vscode.reviewedSha256)) {
+    throw 'Invalid prepared executable identity or profile flags.'
 }
-if ([string]$record.vscode.sharedDataDir -ne $layout.VSCodeSharedData) {
-    throw "Profile mismatch: prepared sharedDataDir ($($record.vscode.sharedDataDir)) != layout.VSCodeSharedData ($($layout.VSCodeSharedData))"
+Assert-Wp03CanonicalPath $record.vscode.executable
+if ((Test-Wp03PathWithin -Parent $campaignRoot -Child $record.vscode.executable) -or
+    (Test-Wp03PathWithin -Parent (Join-Path $env:USERPROFILE '.vscode') -Child $record.vscode.executable)) {
+    throw 'Code.exe cannot be inside the campaign or the owner regular VS Code profile.'
 }
-$expectedWorkspace = Join-Path $layout.Project $script:CampaignWorkspaceName
-if ([string]$record.workspace.path -ne $expectedWorkspace) {
-    throw "Workspace path mismatch: $($record.workspace.path) != $expectedWorkspace"
+$cli = Resolve-VSCodeCliEntryPoint -VSCodeExePath $record.vscode.executable
+Assert-Wp03ObjectFields $record.cliEntryPoint 'Prepared CLI entry point' @($cli.Keys)
+foreach ($field in $cli.Keys) {
+    if ($record.cliEntryPoint.$field -isnot [string] -or
+        -not [string]::Equals($cli[$field], $record.cliEntryPoint.$field, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Executable or CLI identity mismatch: $field"
+    }
+}
+if ($cli.VSCodeExeSha256 -ne $record.vscode.sha256) { throw 'Code.exe SHA-256 mismatch.' }
+foreach ($parameter in $reviewedPins.Keys) {
+    if ($PSBoundParameters.ContainsKey($parameter) -and $cli[$reviewedPins[$parameter]] -ne $PSBoundParameters[$parameter]) {
+        throw "VS Code identity does not match independently reviewed -$parameter."
+    }
 }
 
-$expectedSettingsPath = Join-Path (Join-Path $userDataDir 'User') 'settings.json'
-if ([string]$record.settingsPath -ne $expectedSettingsPath) {
-    throw "Settings path mismatch: $($record.settingsPath) != $expectedSettingsPath"
+if ($record.settingsPath -isnot [string] -or
+    -not [string]::Equals($record.settingsPath, $paths.Settings, [StringComparison]::OrdinalIgnoreCase) -or
+    -not (Test-Wp03HexDigest $record.settingsSha256)) { throw 'Invalid campaign settings path or digest.' }
+$settings = Read-Wp03JsonEvidence -Path $paths.Settings -Label 'Campaign settings.json' -ExpectedSha256 $record.settingsSha256
+$expectedSettings = Get-VSCodeCampaignSettings
+Assert-Wp03ObjectFields $settings 'Campaign settings.json' @($expectedSettings.Keys)
+foreach ($name in $expectedSettings.Keys) {
+    if ($null -eq $settings.$name -or $settings.$name.GetType() -ne $expectedSettings[$name].GetType() -or
+        -not $settings.$name.Equals($expectedSettings[$name])) { throw "Unsafe or invalid campaign setting: $name" }
 }
-$actualSettingsHash = (Get-FileHash -LiteralPath ([string]$record.settingsPath) -Algorithm SHA256).Hash
-if ($actualSettingsHash -ne [string]$record.settingsSha256) {
-    throw 'Campaign settings.json SHA-256 mismatch; refusing to proceed.'
+
+$ordinaryTargets = @(Get-OrdinaryVSCodeStateTargets)
+Assert-Wp03SeparateOrdinaryState -CampaignRoot $campaignRoot -Targets $ordinaryTargets
+if ($hasTestTargets) { $ordinaryTargets = @(Get-OrdinaryVSCodeStateTargets -Targets $OrdinaryStateTargets) }
+Assert-Wp03SeparateOrdinaryState -CampaignRoot $campaignRoot -Targets $ordinaryTargets
+$null = Assert-OrdinaryVSCodeStatePreserved -Baseline $record.ordinaryStateBaseline -Targets $ordinaryTargets
+
+$workspace = Get-VSCodeWorkspaceState -Path $paths.Workspace
+if ($checkLaunchContract) {
+    Assert-VSCodeLaunchContract -Layout $layout -Workspace $workspace `
+        -CandidateCommit $ExpectedCandidateCommit -ExpectedSha256 $ExpectedLaunchContractSha256 `
+        -NonOperationalTestFixture:$record.nonOperationalTestFixture
 }
-$actualVsixHash = (Get-FileHash -LiteralPath ([string]$record.vsix.staged) -Algorithm SHA256).Hash
-if ($actualVsixHash -ne [string]$record.vsix.sha256) {
-    throw 'VSIX SHA-256 mismatch; refusing to proceed.'
+Assert-VSCodeWorkspacePreserved -Baseline $record.workspace -Current $workspace -LaunchContractVerified:$checkLaunchContract
+
+$identity = $record.preparedRecord
+if ($identity.path -isnot [string] -or -not [string]::Equals($identity.path, $paths.Artifacts, [StringComparison]::OrdinalIgnoreCase) -or
+    $identity.schema -isnot [string] -or -not $identity.schema.Equals('wp03-artifacts/1') -or
+    -not (Test-Wp03HexDigest $identity.sha256) -or -not (Test-Wp03HexDigest $identity.inventoryFileSha256) -or
+    -not (Test-Wp03HexDigest $identity.canonicalSha256) -or $identity.canonicalSha256 -ne $script:ApprovedCanonicalSha256 -or
+    -not (Test-Wp03HexDigest $identity.inventoryContentSha256) -or $identity.inventoryContentSha256 -ne $script:ApprovedInventorySha256 -or
+    -not (Test-Wp03ByteCount $identity.entryCount) -or $identity.entryCount -ne $script:ApprovedEntryCount -or
+    $identity.inventoryFileSha256 -eq $identity.inventoryContentSha256) {
+    throw 'Invalid prepared archive or inventory identity.'
 }
-$actualCodeHash = (Get-FileHash -LiteralPath ([string]$record.vscode.executable) -Algorithm SHA256).Hash
-if ($actualCodeHash -ne [string]$record.vscode.sha256) {
-    throw 'Code.exe SHA-256 mismatch; refusing to proceed.'
+$artifacts = Read-Wp03PreparedArtifactRecord -Path $paths.Artifacts -ExpectedSha256 $identity.sha256
+if ($artifacts.candidateCommit -ne $ExpectedCandidateCommit -or
+    $artifacts.artifacts.'extension/vsix/canonical' -ne $script:ApprovedCanonicalSha256 -or
+    $artifacts.artifacts.'extension/vsix/inventory' -ne $identity.inventoryFileSha256) {
+    throw 'Prepared artifact record no longer binds the candidate, archive and inventory file.'
 }
-$actualCmdHash = (Get-FileHash -LiteralPath ([string]$record.cliEntryPoint.CodeCmd) -Algorithm SHA256).Hash
-if ($actualCmdHash -ne [string]$record.cliEntryPoint.CodeCmdSha256) {
-    throw 'code.cmd SHA-256 mismatch; refusing to proceed.'
+$inventory = Join-Path $repo $script:GeneratedVSixInventory
+Assert-Wp03ObjectFields $record.vsix 'Staged VSIX identity' @('staged', 'sha256', 'isCanonical')
+if ($record.vsix.staged -isnot [string] -or -not [string]::Equals($record.vsix.staged, $paths.StagedVsix, [StringComparison]::OrdinalIgnoreCase) -or
+    $record.vsix.isCanonical -isnot [bool] -or -not $record.vsix.isCanonical -or -not (Test-Wp03HexDigest $record.vsix.sha256)) {
+    throw 'Invalid canonical staged VSIX path or identity.'
 }
-$actualCliHash = (Get-FileHash -LiteralPath ([string]$record.cliEntryPoint.CliJs) -Algorithm SHA256).Hash
-if ($actualCliHash -ne [string]$record.cliEntryPoint.CliJsSha256) {
-    throw 'cli.js SHA-256 mismatch; refusing to proceed.'
+if ((Get-Wp03PathKind $paths.StagedVsix) -ne 'file') { throw 'The canonical staged VSIX file is missing.' }
+$stagedSha = Get-Sha256 -Path $paths.StagedVsix
+if ($stagedSha -ne $record.vsix.sha256) {
+    throw 'Staged VSIX SHA-256 mismatch against the preparation record.'
 }
+if ($stagedSha -ne $script:ApprovedCanonicalSha256) { throw 'Staged VSIX does not match the independently approved archive SHA-256.' }
+$verification = Test-ArtifactIdentity -ArchivePath $paths.StagedVsix -InventoryPath $inventory `
+    -ExpectedCanonicalSha256 $script:ApprovedCanonicalSha256 -ExpectedInventorySha256 $script:ApprovedInventorySha256 `
+    -ExpectedEntryCount $script:ApprovedEntryCount -RepositoryRoot $repo -ExpectedInventoryFileSha256 $identity.inventoryFileSha256
+if (-not $verification.Ok) { throw "Staged VSIX failed approved artifact identity: $($verification.Failure)" }
+
 if (-not $PreflightOnly) {
-    if ([string]::IsNullOrWhiteSpace($ExpectedVSCodeSha256) -or $actualCodeHash -ne $ExpectedVSCodeSha256) {
-        throw 'Code.exe identity does not match reviewed expectation.'
-    }
-    if ([string]::IsNullOrWhiteSpace($ExpectedCodeCmdSha256) -or $actualCmdHash -ne $ExpectedCodeCmdSha256) {
-        throw 'code.cmd identity does not match reviewed expectation.'
-    }
-    if ([string]::IsNullOrWhiteSpace($ExpectedCliJsSha256) -or $actualCliHash -ne $ExpectedCliJsSha256) {
-        throw 'cli.js identity does not match reviewed expectation.'
-    }
+    throw 'WP03-C1 blocks VSIX installation and GUI launch pending separate review and owner authorization.'
 }
-
-$campFull = [System.IO.Path]::GetFullPath($campaignRoot).TrimEnd('\')
-foreach ($dir in @($userDataDir, $extensionsDir, $sharedDataDir)) {
-    if (Test-Path -LiteralPath $dir) {
-        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
-            throw "Expected directory but found non-directory: $dir"
-        }
-        if (-not (Test-CanonicalContainment -Parent $campaignRoot -Child $dir)) {
-            throw "Directory escapes campaign root: $dir"
-        }
-        if (Test-ReparsePointOnPath -Path $dir) {
-            throw "Reparse point refused: $dir"
-        }
-    } else {
-        $parentDir = Split-Path -Parent $dir
-        $parentFull = [System.IO.Path]::GetFullPath($parentDir).TrimEnd('\')
-        if ($parentFull -ne $campFull -and -not (Test-CanonicalContainment -Parent $campaignRoot -Child $parentDir)) {
-            throw "Parent directory escapes campaign root: $parentDir"
-        }
-        if (Test-ReparsePointOnPath -Path $parentDir) {
-            throw "Reparse point refused on parent: $parentDir"
-        }
-    }
-}
-
-if ($PreflightOnly) {
-    Write-Output "Preflight passed for $campaignRoot"
-    return
-}
-
-foreach ($dir in @($userDataDir, $extensionsDir, $sharedDataDir)) {
-    if (-not (Test-Path -LiteralPath $dir)) {
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    }
-}
-
-$receiptPath = Join-Path $campaignRoot 'install-receipt.json'
-
-if ($InstallExtension) {
-    $codeCmd = [string]$record.cliEntryPoint.CodeCmd
-    $args = @(
-        '--user-data-dir', $userDataDir,
-        '--extensions-dir', $extensionsDir,
-        '--shared-data-dir', $sharedDataDir,
-        '--install-extension', [string]$record.vsix.staged
-    )
-    $proc = Start-Process -FilePath $codeCmd -ArgumentList $args -NoNewWindow -PassThru
-    if (-not $proc.WaitForExit($InstallTimeoutSeconds * 1000)) {
-        throw "VSIX installation timed out after $InstallTimeoutSeconds seconds; no automatic retry."
-    }
-    if ($proc.ExitCode -ne 0) {
-        throw "VSIX installation failed with exit code $($proc.ExitCode)."
-    }
-    $installed = @(Get-ChildItem -LiteralPath $extensionsDir -Directory -ErrorAction Stop)
-    if ($installed.Count -eq 0) {
-        throw 'VSIX installation completed with zero installed extension directories.'
-    }
-    $pkgMatches = @(Get-ChildItem -LiteralPath $extensionsDir -Filter 'package.json' -Recurse -ErrorAction Stop)
-    if ($pkgMatches.Count -eq 0) {
-        throw 'VSIX installation completed without any extension package.json.'
-    }
-    $receipt = [ordered]@{
-        installedAtUtc = [DateTime]::UtcNow.ToString('o')
-        vsixSha256     = $actualVsixHash
-        extensionsDir  = $extensionsDir
-        packageCount   = $pkgMatches.Count
-    }
-    $receipt | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receiptPath -Encoding UTF8
-    Write-Output "VSIX installed into isolated extensions dir: $extensionsDir (receipt: $receiptPath)"
-}
-
-if ($LaunchGui) {
-    if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) {
-        throw "Refusing GUI launch without verified installation receipt: $receiptPath"
-    }
-    $launchContractPath = Join-Path $layout.Evidence 'launch-contract.json'
-    if (-not (Test-Path -LiteralPath $launchContractPath -PathType Leaf)) {
-        throw "Refusing GUI launch without launch-contract.json: $launchContractPath"
-    }
-    $launchContract = Get-Content -LiteralPath $launchContractPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if (-not ($launchContract.PSObject.Properties.Name -contains 'workspaceHashes') -or $null -eq $launchContract.workspaceHashes) {
-        throw 'launch-contract.json missing workspaceHashes.'
-    }
-    $wsCheck = Compare-WorkspaceInventory -Baseline $launchContract.workspaceHashes -WorkspacePath $expectedWorkspace
-    if (-not $wsCheck.Ok) {
-        throw "Synthetic workspace inventory drift detected: $($wsCheck.Error)"
-    }
-    $guiArgs = @(
-        '--user-data-dir', $userDataDir,
-        '--extensions-dir', $extensionsDir,
-        '--shared-data-dir', $sharedDataDir,
-        '--new-window',
-        [string]$record.workspace.path
-    )
-    $guiProc = Start-Process -FilePath ([string]$record.vscode.executable) -ArgumentList $guiArgs -PassThru
-    Write-Output "Isolated VS Code GUI launched (PID $($guiProc.Id)) into $($record.workspace.path)"
+if ($record.nonOperationalTestFixture) {
+    Write-Output "Synthetic C1 preflight passed (non-operational fixture): $campaignRoot"
+} else {
+    Write-Output "C1 preflight passed (preparation evidence only; install and GUI remain blocked): $campaignRoot"
 }

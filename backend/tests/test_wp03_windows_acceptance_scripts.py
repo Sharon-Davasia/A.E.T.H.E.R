@@ -42,6 +42,8 @@ STOP = TOOLS / "Stop-IsolatedSession.ps1"
 ROOT = TOOLS / "New-CampaignRoot.ps1"
 DRIVER = TOOLS / "Invoke-MetadataOnlyCampaign.ps1"
 VSCODE = TOOLS / "Prepare-VSCodeCampaign.ps1"
+VSCODE_PREFLIGHT = TOOLS / "Start-VSCodeCampaign.ps1"
+C1_CONTRACT = TOOLS / "Test-C1PreparationContract.ps1"
 NEW_ROOT = TOOLS / "New-CampaignRoot.ps1"
 VERIFY = TOOLS / "Test-CandidateVerification.ps1"
 PAIRING = TOOLS / "Test-IsolatedPairing.ps1"
@@ -96,26 +98,8 @@ def read_code(path: Path) -> str:
 # cmdlets. Anything else is a command that resolves only if a human happens to
 # have it loaded -- which on the owner's machine means the script dies at that
 # line, partway through a procedure that has already changed state.
-COMMON_HELPERS = (
-    "Test-CampaignPathBudget",
-    "Get-OrdinaryVSCodeStateFingerprint",
-    "Compare-OrdinaryVSCodeStateFingerprint",
-    "Assert-OrdinaryVSCodeStatePreserved",
-    "Assert-SourceContract", "Compare-StorageFingerprint", "Compare-WorkspaceInventory",
-    "Format-StorageDifferences", "Get-CampaignLayout", "Get-InventoryDigest",
-    "Get-ListeningPortOwners", "Get-OwnedProcessSet", "Get-ProcessIdentity",
-    "Get-ProcessTree", "Get-RepoRoot", "Get-Sha256", "Get-StorageFingerprint",
-    "Get-StorageSuffixes", "Get-StringSha256", "Get-WorkspaceEntries", "Invoke-Checked",
-    "New-CampaignRoot", "Read-JsonFile", "Stop-Campaign", "Test-ArtifactIdentity",
-    "Test-CanonicalContainment", "Test-ChannelEndpoint", "Test-CommandAvailable",
-    "Test-ProcessIdentity", "Test-ReparsePointOnPath", "Test-StorageFingerprintShape",
-    "Test-StorageRecordType", "Test-Sustained", "Wait-Until", "Write-Banner",
-    "Write-Evidence", "Write-Fail", "Write-Observed", "Write-Pass", "Write-Skip",
-    "Write-Step",
-)
-
 BUILTIN_CMDLETS = (
-    "Add-Content", "Add-Type", "Clear-Host", "ConvertTo-Json", "Copy-Item", "ForEach-Object",
+    "Add-Content", "Add-Member", "Add-Type", "Clear-Host", "ConvertFrom-Json", "ConvertTo-Json", "Copy-Item", "ForEach-Object",
     "Get-Acl", "Get-ChildItem", "Get-CimInstance", "Get-Command", "Get-Content", "Get-Date",
     "Get-EventLog", "Get-FileHash", "Get-Host", "Get-Item", "Get-ItemProperty", "Get-Job",
     "Get-Location", "Get-NetTCPConnection", "Get-Process", "Get-Random", "Get-Variable",
@@ -153,7 +137,17 @@ def test_every_custom_command_resolves(script: Path) -> None:
     """
 
     text = read(script)
-    available = set(COMMON_HELPERS) | set(BUILTIN_CMDLETS) | _function_names(text)
+    available = set(BUILTIN_CMDLETS) | _function_names(text)
+    source = read_code(script)
+    common_import = re.search(
+        r"(?mi)^[ \t]*(?:(\$\w+)\s*=\s*Join-Path |\.\s+)[^\n]*\bWp03AcceptanceCommon\.ps1\b",
+        source,
+    )
+    if common_import and (
+        common_import[1] is None
+        or re.search(rf"(?mi)^[ \t]*\.\s+{re.escape(common_import[1])}\b", source)
+    ):
+        available |= _function_names(read_code(COMMON))
     # Functions extracted from another script and dot-sourced via a scriptblock
     # are legitimately called without a local definition.
     available |= set(re.findall(r"Get-FunctionText\b[\s\S]{0,80}?Name\s+'([A-Za-z][\w-]*)'", text))
@@ -168,7 +162,7 @@ def test_every_custom_command_resolves(script: Path) -> None:
     calls = set(
         re.findall(
             r"\b((?:Write|Stop|Get|New|Resolve|Format|Test|Invoke|Remove|Set|Start|Read|"
-            r"Assert|Add|Clear|Select|Send|Wait|Compare|Show)-[A-Za-z]+)\b",
+            r"Assert|Add|Clear|Select|Send|Wait|Compare|Show|ConvertTo|ConvertFrom)-[A-Za-z][\w-]*)\b",
             code,
         )
     )
@@ -1107,33 +1101,35 @@ def test_prepare_vscode_stages_without_launching_or_installing() -> None:
 def test_prepare_vscode_refuses_a_redirected_or_mismatched_binary() -> None:
     """An unreviewed or redirected executable must block preparation."""
 
-    text = PREPARE_VSCODE.read_text(encoding="utf-8")
-
-    assert "Test-ReparsePointOnPath -Path $VSCodeExe" in text, (
-        "a reparse point on the executable path makes the recorded hash "
-        "unreliable and must block"
-    )
-    assert re.search(
-        r"if\s*\(\s*\$exeHash\s+-ne\s+\$RecordedVSCodeSha256\.ToLowerInvariant\(\)\s*\)",
-        text,
-    ), "a mismatched reviewed hash must be rejected"
-    assert "exit $exitBlocked" in text
+    staging = read_code(VSCODE)
+    common = read_code(COMMON)
+    cli = ps_function_body(common, "Resolve-VSCodeCliEntryPoint")
+    path_kind = ps_function_body(common, "Get-Wp03PathKind")
+    hashed_text = ps_function_body(common, "Read-Wp03HashedText")
+    assert "Resolve-VSCodeCliEntryPoint -VSCodeExePath $VSCodeExe" in staging
+    assert "Get-Wp03PathKind $VSCodeExePath" in cli
+    for path in ("$codeCmd", "$cliJs"):
+        assert f"Read-Wp03HashedText -Path {path}" in cli
+    assert "Get-Wp03PathKind $Path" in hashed_text
+    assert "Get-FileHash -InputStream $stream" in hashed_text and "$reader.ReadToEnd()" in hashed_text
+    assert "ReparsePoint" in path_kind and "throw" in path_kind
+    assert "$exeHash -ne $RecordedVSCodeSha256" in staging
+    assert "throw 'The executable does not match the reviewed hash.'" in staging
+    assert "exit $exitBlocked" in staging
 
 
 def test_prepare_vscode_keeps_the_campaign_out_of_the_user_profile() -> None:
     """Isolation must not depend on the owner remembering to choose wisely."""
 
-    text = PREPARE_VSCODE.read_text(encoding="utf-8")
-    assert re.search(
-        r"if\s*\(\s*\$campaignFull\.StartsWith\(\s*\$profilePrefix", text
-    ), "the campaign root must be refused when nested inside the user profile"
-    assert "Test-ReparsePointOnPath -Path (Split-Path -Parent $campaignFull)" in text, (
-        "a reparse point above the campaign root must be refused"
-    )
-    assert re.search(
-        r"Test-CanonicalContainment\s+-Parent\s+\(Join-Path\s+\$env:USERPROFILE\s+'\.vscode'\)\s+-Child\s+\$VSCodeExe",
-        text,
-    ), "an executable inside the owner's .vscode must be refused"
+    staging = read_code(VSCODE)
+    common = read_code(COMMON)
+    assert "Assert-Wp03OutsideUserProfile $CampaignRoot" in staging
+    assert "Test-CampaignPathBudget -CampaignRoot $CampaignRoot" in staging
+    profile = ps_function_body(common, "Assert-Wp03OutsideUserProfile")
+    assert "$profile = $env:USERPROFILE" in profile
+    assert "Test-Wp03PathWithin -Parent $profile -Child $Path" in profile
+    assert "Test-Wp03PathWithin -Parent $Path -Child $profile" in profile
+    assert "Test-Wp03PathWithin -Parent (Join-Path $env:USERPROFILE '.vscode') -Child $VSCodeExe" in staging
 
 
 IDENTITY_RECORD = REPO / "docs" / "engineering" / "WP03_VSIX_ARTIFACT_IDENTITY.json"
@@ -1215,11 +1211,18 @@ def test_the_acceptance_stages_pin_the_approved_identity() -> None:
     approved = _approved_identity()["artifact"]["canonicalSha256"]
     approved_inventory = _approved_identity()["artifact"]["inventorySha256"]
 
-    prepare = PREPARE_VSCODE.read_text(encoding="utf-8")
-    launch = (TOOLS / "Start-IsolatedSession.ps1").read_text(encoding="utf-8")
+    prepare = read_code(VSCODE)
+    preflight = read_code(VSCODE_PREFLIGHT)
+    common = read_code(COMMON)
+    launch = read_code(LAUNCH)
 
-    assert approved in prepare, "the prepare stage must pin the approved canonical digest"
-    assert approved_inventory in prepare, "the prepare stage must pin the approved inventory"
+    assert approved in common and approved_inventory in common
+    assert "Test-ArtifactIdentity -ArchivePath $VsixPath" in prepare
+    assert "Test-ArtifactIdentity -ArchivePath $paths.StagedVsix" in preflight
+    for stage in (prepare, preflight):
+        assert "-ExpectedCanonicalSha256 $script:ApprovedCanonicalSha256" in stage
+        assert "-ExpectedInventorySha256 $script:ApprovedInventorySha256" in stage
+        assert "-ExpectedEntryCount $script:ApprovedEntryCount" in stage
     assert approved in launch, "the launch stage must pin the approved canonical digest"
     assert approved_inventory in launch, "the launch stage must pin the approved inventory"
 
@@ -1228,6 +1231,7 @@ def test_the_acceptance_stages_pin_the_approved_identity() -> None:
         "the superseded historical digest must not remain an acceptance pin"
     )
     assert superseded not in launch
+    assert superseded not in common and superseded not in preflight
 
     assert re.search(
         r"if\s*\(\s*\$installedHash\s+-ne\s+\$vsixHash\s*\)", prepare
@@ -1241,20 +1245,9 @@ def test_a_mismatched_artifact_blocks_preparation() -> None:
     and nothing downstream re-read that field. The mismatch has to stop the stage.
     """
 
-    text = PREPARE_VSCODE.read_text(encoding="utf-8")
-    match = re.search(
-        r"if\s*\(\s*\$vsixHash\s+-ne\s+\$expectedCanonical\s*\)\s*\{(?P<body>.*?)\n\}",
-        text,
-        re.DOTALL,
-    )
-    assert match, "the prepare stage must compare the VSIX against the approved digest"
-    body = match.group("body")
-    assert "exit $exitBlocked" in body, (
-        "a mismatched artifact must stop preparation, not merely be recorded"
-    )
-    assert "vsixIsCanonical = $false" not in body, (
-        "the stage must not continue with a recorded-but-unenforced mismatch"
-    )
+    staging = read_code(VSCODE)
+    assert re.search(r"if \(\$vsixHash -ne \$script:ApprovedCanonicalSha256\) \{ throw ", staging)
+    assert staging.index("$vsixHash -ne $script:ApprovedCanonicalSha256") < staging.index("'CreateNew'")
 
 
 def test_the_launch_stage_rechecks_the_approved_identity_independently() -> None:
@@ -2207,36 +2200,132 @@ def test_staging_requires_the_exact_candidate() -> None:
     """40 hex characters is a format check, not an identity check."""
 
     staging = read_code(VSCODE)
+    common = read_code(COMMON)
     assert "liveCandidate" in staging, "the checkout's HEAD must be consulted"
-    assert "> $prepared.candidateCommit -ne $liveCandidate" in staging or (
-        "$prepared.candidateCommit -ne $liveCandidate" in staging
-    ), "the recorded candidate must equal the live one"
+    assert "$prepared.candidateCommit -ne $liveCandidate" in staging
+    assert "Read-Wp03PreparedArtifactRecord -Path $preparedRecordPath" in staging
+    assert "Read-Wp03PreparedArtifactRecord -Path $paths.Artifacts" in read_code(VSCODE_PREFLIGHT)
 
     # All seven artifact hashes are recomputed, not just the archive.
+    paths = common[common.index("$script:Wp03ArtifactPaths = [ordered]@{"):]
+    paths = paths[:paths.index("}")]
     for key in ("desktop/renderer/index.html", "desktop/main/main.js",
                 "desktop/main/backend-client.js", "extension/dist/src/extension.js",
                 "extension/vsix/raw", "extension/vsix/canonical",
                 "extension/vsix/inventory"):
-        assert f"'{key}'" in staging, f"the artifact {key} must be recomputed"
-    assert "lockfiles" in staging, "recorded lockfile identities must be checked"
+        assert f"'{key}'" in paths, f"the artifact {key} must be recomputed"
+    checks = staging[staging.index("foreach ($key in $script:Wp03ArtifactPaths.Keys)"):]
+    assert "Join-Path $repo $script:Wp03ArtifactPaths[$key]" in checks
+    assert "(Get-Sha256 -Path $full) -ne $recorded" in checks
 
 
 def test_staging_refuses_before_writing_anything() -> None:
     """A refusal that has already created directories has changed the campaign."""
 
     staging = read_code(VSCODE)
-    first_write = min(
-        staging.index("New-Item -ItemType Directory"),
-        staging.index("Copy-Item -LiteralPath"),
-    )
-    # Workspace validation and the reparse checks must both precede any write.
-    assert staging.index("not permitted") < first_write, (
-        "workspace validation must precede directory creation"
-    )
-    assert staging.index("reparse point") < first_write
-    # Evidence and workspace descendants are covered, not just extension dirs.
-    assert "layout.Evidence" in staging
-    assert "CampaignWorkspaceName" in staging
+    first_write = staging.index("::Open($paths.Preparation, 'CreateNew'")
+    for refusal in (
+        "Assert-Wp03OutsideUserProfile $CampaignRoot",
+        "Test-CampaignPathBudget -CampaignRoot $CampaignRoot",
+        "Get-VSCodeWorkspaceState -Path $paths.Workspace",
+        "Resolve-VSCodeCliEntryPoint -VSCodeExePath $VSCodeExe",
+        "Read-Wp03PreparedArtifactRecord -Path $preparedRecordPath",
+        "Test-ArtifactIdentity -ArchivePath $VsixPath",
+        "Get-OrdinaryVSCodeStateFingerprint",
+        "ConvertTo-ValidatedOrdinaryState",
+        "overwrite existing campaign settings.json",
+        "$stageDirectories = @($layout.VSCodeData, $layout.VSCodeExt, $layout.VSCodeSharedData, $paths.User)",
+        "no evidence directory",
+    ):
+        assert staging.index(refusal) < first_write, refusal
+    before, after = staging[:first_write], staging[first_write:]
+    for mutation in ("::CreateDirectory(", "::Copy(", ".Write("):
+        assert mutation not in before and mutation in after
+    assert "::Copy($VsixPath, $paths.StagedVsix, $false)" in after
+    assert "'CreateNew', 'Write', 'None'" in after
+
+
+def test_c1_path_budget_checks_generated_and_existing_paths() -> None:
+    common = read_code(COMMON)
+    kind = ps_function_body(common, "Get-Wp03PathKind")
+    assert "subst.exe" in kind and "Substituted drive refused" in kind
+    assert kind.index("GetAttributes($actual)") < kind.index("$parent = $actual")
+    budget = ps_function_body(common, "Test-CampaignPathBudget")
+    assert "$budgetLayout.PSObject.Properties.Value" in budget and "$paths.PSObject.Properties.Value" in budget
+    assert "Test-Wp03PathWithin -Parent $CampaignRoot -Child $path" in budget
+    assert "$item.FullName.Length -gt $MaxGeneratedPathLength" in budget
+    assert budget.index("ReparsePoint") < budget.index("$pending.Push($item.FullName)")
+
+
+def test_c1_fingerprints_ordinary_state_with_aggregate_budgets() -> None:
+    common = read_code(COMMON)
+    fingerprint = ps_function_body(common, "Get-OrdinaryVSCodeStateFingerprint")
+    for count in ("$fileCount = 0", "$dirCount = 0", "$totalBytes = 0", "::StartNew()"):
+        assert fingerprint.index(count) < fingerprint.index("foreach ($target in $Targets)")
+    assert "kind = 'directory'; length = $null; sha256 = $null" in fingerprint
+    assert fingerprint.index("byte-count budget exceeded") < fingerprint.index("Get-FileHash -InputStream")
+    validator = ps_function_body(common, "ConvertTo-ValidatedOrdinaryState")
+    assert "$location.members -isnot [array]" in validator
+    assert "$members.ContainsKey($member.relativePath)" in validator
+    assert "Test-Wp03ByteCount $member.length" in validator
+    assert "Missing inventory directory" in validator
+
+
+def test_c1_preflight_rejects_self_consistent_but_unapproved_archive() -> None:
+    preflight = read_code(VSCODE_PREFLIGHT)
+    pin = preflight.index("$stagedSha -ne $script:ApprovedCanonicalSha256")
+    assert preflight.index("$stagedSha = Get-Sha256 -Path $paths.StagedVsix") < pin
+    assert pin < preflight.index("Test-ArtifactIdentity -ArchivePath $paths.StagedVsix")
+    assert "if (-not $verification.Ok) { throw" in preflight
+    assert "-ExpectedInventoryFileSha256 $identity.inventoryFileSha256" in preflight
+    assert "-ExpectedInventorySha256 $script:ApprovedInventorySha256" in preflight
+
+
+def test_c1_strict_evidence_validators_read_the_same_bytes_they_hash() -> None:
+    common = read_code(COMMON)
+    verify = ps_function_body(common, "Test-ArtifactIdentity")
+    assert "Read-Wp03GeneratedInventory -Path $InventoryPath -ExpectedSha256 $ExpectedInventoryFileSha256" in verify
+    for reader in ("Read-Wp03GeneratedInventory", "Read-Wp03PreparedArtifactRecord"):
+        code = ps_function_body(common, reader)
+        assert "Read-Wp03JsonEvidence -Path $Path" in code and "-ExpectedSha256 $ExpectedSha256" in code
+        assert "Assert-Wp03ObjectFields" in code
+    json_reader = re.search(r"(?ms)^function Read-Wp03JsonEvidence \{.*?^\}", common)[0]
+    assert "-ExpectedSha256 $ExpectedSha256" in json_reader
+    assert json_reader.index("contains a duplicate JSON property") < json_reader.index("ConvertFrom-Json -InputObject")
+    text_reader = ps_function_body(common, "Read-Wp03HashedText")
+    assert text_reader.index("Get-FileHash -InputStream $stream") < text_reader.index("$reader.ReadToEnd()")
+
+
+def test_c1_operational_modes_remain_closed_even_with_valid_evidence() -> None:
+    preflight = read_code(VSCODE_PREFLIGHT)
+    for parameter, measurement in (
+        ("ExpectedVSCodeSha256", "VSCodeExeSha256"),
+        ("ExpectedCodeCmdSha256", "CodeCmdSha256"),
+        ("ExpectedCliJsSha256", "CliJsSha256"),
+    ):
+        assert f"{parameter} = '{measurement}'" in preflight
+    assert "-not (Test-Wp03HexDigest $PSBoundParameters[$parameter])" in preflight
+    assert "$cli[$reviewedPins[$parameter]] -ne $PSBoundParameters[$parameter]" in preflight
+    assert "$record.nonOperationalTestFixture -and -not $PreflightOnly" in preflight
+    assert re.search(r"if \(-not \$PreflightOnly\) \{\s+throw 'WP03-C1 blocks VSIX installation and GUI launch", preflight)
+    for effect in ("Start-Process", "[System.Diagnostics.Process]", "--install-extension", "CreateNew", "Write-Evidence"):
+        assert effect not in preflight
+
+
+def test_c1_requires_the_original_independently_pinned_launch_contract() -> None:
+    preflight = read_code(VSCODE_PREFLIGHT)
+    assert "(Get-Wp03PathKind $paths.LaunchContract) -ne 'absent'" in preflight
+    assert "-not (Test-Wp03HexDigest $ExpectedLaunchContractSha256)" in preflight
+    assert "-CandidateCommit $ExpectedCandidateCommit -ExpectedSha256 $ExpectedLaunchContractSha256" in preflight
+    assert "-LaunchContractVerified:$checkLaunchContract" in preflight
+    assert not re.search(r"\$ExpectedLaunchContractSha256\s*=", preflight)
+    validator = ps_function_body(read_code(COMMON), "Assert-VSCodeLaunchContract")
+    assert "Read-Wp03JsonEvidence -Path $paths.LaunchContract" in validator
+    assert "-ExpectedSha256 $ExpectedSha256" in validator
+    for binding in ("'wp03-launch-contract/1'", "$contract.candidateCommit -ne $CandidateCommit", "$contract.campaign.Equals($script:CampaignSchema)",
+                    "$contract.fixtureDb", "$contract.workspace", "$contract.workspaceHashes", "$property.Value -ne $file.sha256"):
+        assert binding in validator
+    assert "@($hashes.PSObject.Properties).Count -ne $Workspace.files.Length" in validator
 
 
 def test_no_script_references_an_undefined_variable() -> None:
@@ -2282,27 +2371,25 @@ def test_staging_requires_all_three_lockfiles() -> None:
     """An empty lockfiles map was previously tolerated."""
 
     staging = read_code(VSCODE)
-    assert "apps\\desktop\\package-lock.json" in staging
-    assert "apps\\vscode-extension\\package-lock.json" in staging
-    assert "backend\\uv.lock" in staging
-    assert "carries no lockfiles map" in staging, "absence must be refused, not tolerated"
-    assert "lockfile identities; " in staging or "are required" in staging
-
-    # Paths are resolved from the fixed mapping, not from record-supplied keys.
-    assert "$prepared.lockfiles.PSObject.Properties[$lockName]" in staging
-    assert "Join-Path (Get-RepoRoot -ScriptRoot $PSScriptRoot) $lockName" in staging
+    common = read_code(COMMON)
+    paths = next(line for line in common.splitlines() if line.startswith("$script:Wp03LockfilePaths ="))
+    for path in (r"apps\desktop\package-lock.json", r"apps\vscode-extension\package-lock.json", r"backend\uv.lock"):
+        assert f"'{path}'" in paths
+    validator = ps_function_body(common, "Read-Wp03PreparedArtifactRecord")
+    assert "Assert-Wp03ObjectFields $record.lockfiles 'Prepared lockfile identities' $script:Wp03LockfilePaths" in validator
+    checks = staging[staging.index("foreach ($name in $script:Wp03LockfilePaths)"):]
+    assert "Join-Path $repo $name" in checks and "(Get-Sha256 -Path $full) -ne $recorded" in checks
 
 
 def test_the_workspace_enumeration_is_fail_closed() -> None:
     """SilentlyContinue turns an unreadable directory into 'nothing found'."""
 
-    staging = read_code(VSCODE)
-    assert "Get-ChildItem -LiteralPath $synthetic -File -Recurse" not in staging
-    assert "-ErrorAction SilentlyContinue" not in staging
-    assert "cannot enumerate" in staging, "an unreadable path must be refused"
-    assert "ReparsePoint" in staging and "Hidden" in staging
+    checks = ps_function_body(read_code(COMMON), "Get-VSCodeWorkspaceState")
+    assert "-Recurse" not in checks and "SilentlyContinue" not in checks
+    assert ".EnumerateFileSystemInfos()" in checks and "catch" not in checks
+    assert "ReparsePoint" in checks and "Hidden" in checks
     # The reparse check happens before descent, not after.
-    assert staging.index("contains a reparse point") < staging.index("pendingDirectories.Push")
+    assert checks.index("ReparsePoint") < checks.index("$pending.Push($item.FullName)")
 
 
 def test_staging_refuses_a_prior_staging_record() -> None:
@@ -2310,11 +2397,7 @@ def test_staging_refuses_a_prior_staging_record() -> None:
 
     staging = read_code(VSCODE)
     assert "already been staged" in staging
-    first_write = min(
-        staging.index("New-Item -ItemType Directory"),
-        staging.index("Copy-Item -LiteralPath"),
-    )
-    assert staging.index("already been staged") < first_write
+    assert staging.index("already been staged") < staging.index("::Open($paths.Preparation, 'CreateNew'")
 
 
 def test_the_driver_emits_its_own_root_contract() -> None:
@@ -2403,8 +2486,10 @@ def test_the_integration_requires_a_reviewed_executable_digest() -> None:
 
     integration = read_code(INTEGRATION)
     assert "AETHER_TEST_VSCODE_SHA256" in integration
+    assert "AETHER_TEST_CODE_CMD_SHA256" in integration and "AETHER_TEST_CLI_JS_SHA256" in integration
     assert "RecordedVSCodeSha256" in integration
-    assert "the supplied executable is the reviewed one" in integration
+    checks = integration.index("Stop-IfFailed 'reviewed executable and CLI identities'")
+    assert checks < integration.index("'New-CampaignRoot.ps1'")
     # It seeds a permitted workspace before staging, rather than assuming success.
     assert "pre-existing" in integration
 
@@ -2419,13 +2504,35 @@ def test_the_integration_test_names_the_real_staging_record() -> None:
     staging = read_code(VSCODE)
     integration = read_code(INTEGRATION)
 
-    assert "'preparation.json'" in staging, "staging writes <root>\\preparation.json"
+    paths = ps_function_body(read_code(COMMON), "Get-VSCodeCampaignPaths")
+    assert "Preparation = Join-Path $Layout.Root 'preparation.json'" in paths
+    assert "::Open($paths.Preparation, 'CreateNew'" in staging
     assert "'preparation.json'" in integration, (
         "the integration test must assert the record that staging writes"
     )
     assert "'vscode-preparation.json'" not in integration, (
         "that filename does not exist"
     )
+    preflight = ps_function_body(integration, "Invoke-C1PreflightCheck")
+    assert "PreparationRecordPath = $preflightPath" in preflight
+    assert "ExpectedPreparationRecordSha256 = Get-Sha256 -Path $preflightPath" in preflight
+    assert "PreflightOnly = $true" in preflight and "'Start-VSCodeCampaign.ps1') @parameters" in preflight
+    assert "(Get-StagingState -Layout $Layout) -ceq $before" in preflight
+    for layout in ("$layout", "$absentLayout"):
+        assert f"Invoke-C1PreflightCheck -Layout {layout} -Name 'real preflight consumes" in integration
+
+
+def test_c1_synthetic_fixture_cannot_substitute_for_real_artifacts() -> None:
+    staging = read_code(VSCODE)
+    assert "nonOperationalTestFixture = $nonOperational" in staging
+    assert "$nonOperational = $PSBoundParameters.ContainsKey('OrdinaryStateTargets')" in staging
+    fixture = read_code(C1_CONTRACT)
+    assert "$otherCandidate = ConvertFrom-Json $prepJson" in fixture
+    assert ".Clone()" not in fixture
+    assert "nonOperationalTestFixture = $true" in fixture
+    assert "'Prepared artifact record not found'" in fixture
+    assert "'duplicate JSON property: schema'" in fixture
+    assert "NO NATIVE READINESS CLAIM" in fixture
 
 
 def test_the_integration_test_reports_not_run_without_artifacts() -> None:
@@ -2598,15 +2705,19 @@ def test_vscode_preparation_adopts_and_never_creates_a_root() -> None:
     assert "New-CampaignRoot -Parent" not in text, (
         "the stage must adopt the prepared root, not create a second one"
     )
-    assert "Get-CampaignLayout -CampaignRoot $campaignFull" in text
+    assert "Get-CampaignLayout -CampaignRoot $CampaignRoot" in text
 
     # It must consume the record preparation actually writes, not an invented
     # one. Prepare-Candidate.ps1:501 writes evidence\artifacts.json.
-    assert "'artifacts.json'" in text, "the real prepared record must be required"
+    paths = ps_function_body(read_code(COMMON), "Get-VSCodeCampaignPaths")
+    assert "Artifacts = Join-Path $Layout.Evidence 'artifacts.json'" in paths
+    assert "$preparedRecordPath = $paths.Artifacts" in text
     assert "identity.json" not in text, (
         "staging must not expect a record preparation never writes"
     )
-    assert "wp03-artifacts/1" in text, "the record schema must be checked"
+    assert "Read-Wp03PreparedArtifactRecord -Path $preparedRecordPath" in text
+    reader = ps_function_body(read_code(COMMON), "Read-Wp03PreparedArtifactRecord")
+    assert "$record.schema.Equals('wp03-artifacts/1')" in reader
 
     # And it must refuse a record whose digests are not the accepted identity,
     # rather than merely parsing whatever JSON it finds.
@@ -2614,7 +2725,7 @@ def test_vscode_preparation_adopts_and_never_creates_a_root() -> None:
     assert "not the accepted identity" in text
 
     # It must refuse a root that has already launched, using both real records.
-    assert "'session.json'" in text and "'launch-contract.json'" in text
+    assert "@($paths.Session, $paths.LaunchContract)" in text
     assert "already been launched" in text
 
     # It must not write a .py fixture: the launcher refuses those.
@@ -2625,18 +2736,13 @@ def test_preparation_leaves_the_workspace_to_the_launcher() -> None:
     """Two writers of one baseline is one writer too many."""
 
     text = read_code(VSCODE)
-    assert "CampaignWorkspaceName" in text, "it still inspects the workspace"
-    # It asserts permitted contents but does not populate, and it establishes no
-    # replacement baseline for the launch stage to be measured against.
-    assert "Set-Content -LiteralPath $target" not in text
-    assert "[System.IO.File]::WriteAllText($target" not in text
-    assert "not permitted" in text, "unexpected content must be refused by name"
-
-    # Absence is recorded explicitly rather than omitted.
-    assert "state     = 'absent'" in text or "state      = 'absent'" in text or (
-        "'absent'" in text
-    )
-    assert "workspaceState" in text
+    assert "$workspaceState = Get-VSCodeWorkspaceState -Path $paths.Workspace" in text
+    assert "workspace = $workspaceState" in text
+    check = ps_function_body(read_code(COMMON), "Get-VSCodeWorkspaceState")
+    assert "not permitted" in check
+    assert "state = if ($kind -eq 'absent') { 'absent' }" in check
+    apply = text[text.index("::Open($paths.Preparation, 'CreateNew'"):]
+    assert "$paths.Workspace" not in apply and "$paths.LaunchContract" not in apply
 
 
 def test_preparation_refuses_a_launched_root_by_its_real_records() -> None:
@@ -2644,10 +2750,12 @@ def test_preparation_refuses_a_launched_root_by_its_real_records() -> None:
 
     text = read_code(VSCODE)
     launch = read_code(LAUNCH)
+    paths = ps_function_body(read_code(COMMON), "Get-VSCodeCampaignPaths")
 
     # The names staging refuses must be the names the launch stage creates.
-    for record in ("session.json", "launch-contract.json"):
-        assert f"'{record}'" in text, f"staging must refuse {record}"
+    for field, record in (("Session", "session.json"), ("LaunchContract", "launch-contract.json")):
+        assert f"{field} = Join-Path $Layout.Evidence '{record}'" in paths
+        assert f"$paths.{field}" in text
         assert f"'{record}'" in launch, f"the launch stage must create {record}"
 
     assert "'launch.json'" not in text, "staging must not invent a launch record"
@@ -3100,28 +3208,22 @@ def test_the_campaign_workspace_contract_matches_the_backend() -> None:
         f"$script:CampaignWorkspaceRelative = '{relative}'" in common
     ), "the launcher's workspace path must equal the backend's"
 
-    # Both scripts must build from the shared constant, not a literal.
-    for script, path in ((LAUNCH, "launcher"), (VSCODE, "VS Code preparation")):
-        text = read(script)
-        assert "$script:CampaignWorkspaceName" in text, (
-            f"the {path} must use the shared workspace constant"
-        )
-        for stale in ("Join-Path $layout.Project 'workspace'",
-                      "Join-Path $layout.Project 'synthetic-workspace'"):
-            assert stale not in text, f"the {path} still hard-codes {stale!r}"
+    assert "Join-Path $layout.Project $script:CampaignWorkspaceName" in read_code(LAUNCH)
+    paths = ps_function_body(common, "Get-VSCodeCampaignPaths")
+    assert "Workspace = Join-Path $Layout.Project $script:CampaignWorkspaceName" in paths
+    for stage in (VSCODE, VSCODE_PREFLIGHT):
+        assert "Get-VSCodeWorkspaceState -Path $paths.Workspace" in read_code(stage)
 
 
 def test_the_campaign_workspace_is_checked_not_merely_created() -> None:
     """Creating the right directory is not the same as proving it is the right one."""
 
-    for script, label in ((LAUNCH, "launcher"), (VSCODE, "VS Code preparation")):
-        text = read(script)
-        assert "ReparsePoint" in text, (
-            f"the {label} must reject a reparse point at the workspace path"
-        )
-        assert "Resolve-Path -LiteralPath $workspace" in text or (
-            "Resolve-Path -LiteralPath $synthetic" in text
-        ), f"the {label} must resolve the workspace before using it"
+    launch = read_code(LAUNCH)
+    assert "ReparsePoint" in launch and "Resolve-Path -LiteralPath $workspace" in launch
+    common = read_code(COMMON)
+    workspace = ps_function_body(common, "Get-VSCodeWorkspaceState")
+    assert workspace.index("Get-Wp03PathKind $Path") < workspace.index(".EnumerateFileSystemInfos()")
+    assert "Get-Wp03PathKind $CampaignRoot" in ps_function_body(common, "Test-CampaignPathBudget")
 
 
 def test_preparation_and_verification_are_separate_stages() -> None:
@@ -3500,7 +3602,7 @@ def test_every_negative_case_asserts_nothing_was_written() -> None:
     # several cases deliberately place an object at the staged destination and
     # the requirement is that the refusal preserved it, not that it is absent.
     assert "Get-StagingState" in helper
-    assert "$stateAfter -eq $stateBefore" in helper
+    assert "$stateAfter -ceq $stateBefore" in helper
     assert "the refusal wrote nothing" in helper
     assert "the refused fixture is preserved" in helper
     # The snapshot is taken after the mutation and before staging.

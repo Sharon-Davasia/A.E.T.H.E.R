@@ -1,9 +1,15 @@
 <#
 .SYNOPSIS
-    WP03-C1 behavioral regression harness for trusted preparation and evidence validation.
+    WP03-C1 behavioral checks using non-operational synthetic fixtures only.
+
+.DESCRIPTION
+    Writes fixtures in a unique directory under an explicit scratch parent.
+    The fake VS Code files and launch contract have no operational authority.
+    Use Test-PreparationIntegration.ps1 for genuine producer-to-preflight evidence.
 #>
 [CmdletBinding()]
 param(
+    [Parameter(Mandatory)][string]$Parent,
     [switch]$Keep
 )
 
@@ -12,192 +18,321 @@ $ErrorActionPreference = 'Stop'
 
 . "$PSScriptRoot\Wp03AcceptanceCommon.ps1"
 
-$script:Failures = 0
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) {
-        $script:Failures += 1
-        Write-Error "FAIL: $Message" -ErrorAction Continue
-    } else {
-        Write-Output "PASS: $Message"
-    }
+function Assert-Check {
+    param([bool]$Condition, [string]$Name)
+    if (-not $Condition) { throw "FAIL: $Name" }
+    Write-Output "PASS: $Name"
 }
 
-$tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("wp03-c1-" + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
+function Assert-Refusal {
+    param([string]$Name, [string]$Reason, [scriptblock]$Action)
+    $failure = ''
+    try { $null = & $Action }
+    catch { $failure = $_.Exception.Message }
+    Assert-Check ($failure -match $Reason) "$Name (expected '$Reason'; got '$failure')"
+}
+
+$repo = Get-RepoRoot -ScriptRoot $PSScriptRoot
+$candidate = (Invoke-Checked -FilePath 'git' -Arguments @('-C', $repo, 'rev-parse', 'HEAD')).Trim()
+$dirty = (Invoke-Checked -FilePath 'git' -Arguments @('--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', $repo,
+    'status', '--porcelain', '--untracked-files=normal')).Trim()
+if ($dirty) { throw 'Run this harness from the clean candidate checkout.' }
+Assert-Wp03OutsideUserProfile $Parent
+if ((Get-Wp03PathKind $Parent) -ne 'directory' -or (Test-Wp03PathWithin -Parent $repo -Child $Parent)) {
+    throw 'Pass an existing scratch parent outside the checkout.'
+}
+$tmpRoot = Join-Path $Parent ('wp03-c1-' + [guid]::NewGuid().ToString('N'))
+$shortCamp = Join-Path $tmpRoot ($script:MetadataOnlyMarker + 'c1 test')
+if ($shortCamp.Length -gt 120) { throw 'Pass a shorter scratch parent.' }
+New-Item -ItemType Directory -Path $tmpRoot -ErrorAction Stop | Out-Null
 
 try {
-    # Synthetic ordinary-state directories (never touches owner's real %APPDATA%\Code or .vscode)
     $appDataCode = Join-Path $tmpRoot 'ordinary-appdata-code'
     $userVscode = Join-Path $tmpRoot 'ordinary-user-vscode'
     $userShared = Join-Path $tmpRoot 'ordinary-user-vscode-shared'
-    New-Item -ItemType Directory -Path $appDataCode, $userVscode, $userShared -Force | Out-Null
-    Set-Content -LiteralPath (Join-Path $appDataCode 'state.vscdb') -Value 'baseline-db' -Encoding UTF8
-    Set-Content -LiteralPath (Join-Path $userShared 'shared.json') -Value '{}' -Encoding UTF8
-
+    [void][System.IO.Directory]::CreateDirectory((Join-Path $appDataCode 'empty'))
+    [void][System.IO.Directory]::CreateDirectory($userVscode)
+    $stateFile = Join-Path $appDataCode 'state.vscdb'
+    [System.IO.File]::WriteAllText($stateFile, 'baseline-state')
+    [System.IO.File]::WriteAllText((Join-Path $userVscode 'Count'), 'literal filename')
     $targets = @(
         @{ Name = 'appdata_code'; Path = $appDataCode },
         @{ Name = 'user_vscode'; Path = $userVscode },
         @{ Name = 'user_vscode_shared'; Path = $userShared }
     )
 
-    # 1. Baseline capture & unchanged comparison
     $baseline = Get-OrdinaryVSCodeStateFingerprint -Targets $targets
-    $outcomes = Assert-OrdinaryVSCodeStatePreserved -Baseline $baseline -Targets $targets
-    Assert-True ($outcomes['appdata_code'] -eq 'unchanged') 'unchanged ordinary state passes'
+    $baselineJson = ConvertTo-Json -InputObject $baseline -Depth 8
+    $outcomes = Assert-OrdinaryVSCodeStatePreserved -Baseline (ConvertFrom-Json $baselineJson) -Targets $targets
+    Assert-Check ($outcomes.appdata_code -eq 'unchanged' -and $outcomes.user_vscode -eq 'unchanged' -and
+        $outcomes.user_vscode_shared -eq 'absent') 'strict JSON round-trip preserves present and absent targets'
 
-    # 2. Modified ordinary-state member rejected
-    Set-Content -LiteralPath (Join-Path $appDataCode 'state.vscdb') -Value 'mutated-db' -Encoding UTF8
-    $threw = $false
-    try { $null = Assert-OrdinaryVSCodeStatePreserved -Baseline $baseline -Targets $targets } catch { $threw = $true }
-    Assert-True $threw 'modified ordinary-state member is rejected'
-    Set-Content -LiteralPath (Join-Path $appDataCode 'state.vscdb') -Value 'baseline-db' -Encoding UTF8
-
-    # 3. Added ordinary-state member (including hidden file) rejected
-    $hidden = Join-Path $userVscode '.hidden-sidecar'
-    Set-Content -LiteralPath $hidden -Value 'x' -Encoding UTF8
-    (Get-Item -LiteralPath $hidden -Force).Attributes = (Get-Item -LiteralPath $hidden -Force).Attributes -bor [System.IO.FileAttributes]::Hidden
-    $threw = $false
-    try { $null = Assert-OrdinaryVSCodeStatePreserved -Baseline $baseline -Targets $targets } catch { $threw = $true }
-    Assert-True $threw 'added hidden ordinary-state member is rejected'
-    Remove-Item -LiteralPath $hidden -Force
-
-    # 4. Removed ordinary-state member rejected
-    Remove-Item -LiteralPath (Join-Path $userShared 'shared.json') -Force
-    $threw = $false
-    try { $null = Assert-OrdinaryVSCodeStatePreserved -Baseline $baseline -Targets $targets } catch { $threw = $true }
-    Assert-True $threw 'removed ordinary-state member is rejected'
-    Set-Content -LiteralPath (Join-Path $userShared 'shared.json') -Value '{}' -Encoding UTF8
-
-    # 5. Malformed / missing baseline member rejected
-    $badBaseline = [ordered]@{ appdata_code = $baseline['appdata_code'] }
-    $threw = $false
-    try { $null = Assert-OrdinaryVSCodeStatePreserved -Baseline $badBaseline -Targets $targets } catch { $threw = $true }
-    Assert-True $threw 'malformed baseline missing required members is rejected'
-
-    # 6. JSON round-trip of ordinaryStateBaseline
-    $baselineJson = $baseline | ConvertTo-Json -Depth 6 | ConvertFrom-Json
-    $outcomesRt = Assert-OrdinaryVSCodeStatePreserved -Baseline $baselineJson -Targets $targets
-    Assert-True ($outcomesRt['appdata_code'] -eq 'unchanged') 'JSON round-tripped baseline passes'
-
-    # 7. Path budget validation (valid short path with spaces, excessive length, traversal)
-    $shortCamp = Join-Path $tmpRoot 'AETHER-Phase2-MetadataOnly-c1 test'
-    New-Item -ItemType Directory -Path (Join-Path $shortCamp 'project'), (Join-Path $shortCamp 'storage') -Force | Out-Null
-    Assert-True (Test-CampaignPathBudget -CampaignRoot $shortCamp) 'short campaign path with spaces passes budget'
-
-    $longCamp = Join-Path $tmpRoot ('AETHER-Phase2-MetadataOnly-' + ('x' * 130))
-    $threw = $false
-    try { $null = Test-CampaignPathBudget -CampaignRoot $longCamp } catch { $threw = $true }
-    Assert-True $threw 'excessive campaign path length is rejected'
-
-    $threw = $false
-    try { $null = Test-CampaignPathBudget -CampaignRoot (Join-Path $tmpRoot '..\escape') } catch { $threw = $true }
-    Assert-True $threw 'path traversal in campaign root is rejected'
-
-    # 8. Start-VSCodeCampaign.ps1 -PreflightOnly integration (synthetic fake executables)
-    $startScript = Join-Path $PSScriptRoot 'Start-VSCodeCampaign.ps1'
-    $fakeCode = Join-Path $tmpRoot 'Code.exe'
-    $fakeCmd = Join-Path $tmpRoot 'code.cmd'
-    $fakeCli = Join-Path $tmpRoot 'cli.js'
-    $fakeVsix = Join-Path $tmpRoot 'aether.vsix'
-    Set-Content -LiteralPath $fakeCode -Value 'fake-exe' -Encoding UTF8
-    Set-Content -LiteralPath $fakeCmd -Value 'fake-cmd' -Encoding UTF8
-    Set-Content -LiteralPath $fakeCli -Value 'fake-cli' -Encoding UTF8
-    Set-Content -LiteralPath $fakeVsix -Value 'fake-vsix' -Encoding UTF8
-
-    $userData = Join-Path $shortCamp 'vscode-user-data'
-    $extDir = Join-Path $shortCamp 'vscode-extensions'
-    New-Item -ItemType Directory -Path (Join-Path $userData 'User') -Force | Out-Null
-    $settingsPath = Join-Path (Join-Path $userData 'User') 'settings.json'
-    Set-Content -LiteralPath $settingsPath -Value '{"update.mode":"none"}' -Encoding UTF8
-
-    $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-    $actualCommit = (& git -C $repoRoot rev-parse HEAD 2>$null).Trim()
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($actualCommit)) {
-        throw 'Could not resolve executing repository HEAD.'
+    [System.IO.File]::WriteAllText($stateFile, 'modified-state')
+    Assert-Refusal 'same-length edit changes the fingerprint' 'modified' {
+        Assert-OrdinaryVSCodeStatePreserved -Baseline $baseline -Targets $targets
     }
-    $syntheticWs = Join-Path (Join-Path $shortCamp 'project') 'synthetic-workspace'
-    New-Item -ItemType Directory -Path $syntheticWs -Force | Out-Null
+    [System.IO.File]::WriteAllText($stateFile, 'baseline-state')
+    [System.IO.File]::Delete($stateFile)
+    Assert-Refusal 'removed file changes the fingerprint' 'modified' {
+        Assert-OrdinaryVSCodeStatePreserved -Baseline $baseline -Targets $targets
+    }
+    [System.IO.File]::WriteAllText($stateFile, 'baseline-state')
+    $hiddenPath = Join-Path $userVscode 'hidden-sidecar'
+    [System.IO.File]::WriteAllText($hiddenPath, 'hidden')
+    [System.IO.File]::SetAttributes($hiddenPath, [System.IO.FileAttributes]::Hidden)
+    Assert-Refusal 'hidden addition changes the fingerprint' 'modified' {
+        Assert-OrdinaryVSCodeStatePreserved -Baseline $baseline -Targets $targets
+    }
+    [System.IO.File]::Delete($hiddenPath)
+    [void][System.IO.Directory]::CreateDirectory($userShared)
+    Assert-Refusal 'an empty directory differs from absence' 'modified' {
+        Assert-OrdinaryVSCodeStatePreserved -Baseline $baseline -Targets $targets
+    }
+    [System.IO.Directory]::Delete($userShared)
+    [System.IO.Directory]::Delete((Join-Path $appDataCode 'empty'))
+    Assert-Refusal 'removed empty descendant changes the fingerprint' 'modified' {
+        Assert-OrdinaryVSCodeStatePreserved -Baseline $baseline -Targets $targets
+    }
+    [void][System.IO.Directory]::CreateDirectory((Join-Path $appDataCode 'empty'))
 
-    $prepRecord = [ordered]@{
+    foreach ($probe in @(
+        @{ Label = 'incomplete target set'; Reason = 'missing required field'; Edit = { param($value) $value.PSObject.Properties.Remove('user_vscode_shared') } },
+        @{ Label = 'scalar instead of member array'; Reason = 'Invalid status or member array'; Edit = { param($value) $value.user_vscode.members = $value.user_vscode.members[0] } },
+        @{ Label = 'string file length'; Reason = 'Invalid member type, length or SHA-256'; Edit = { param($value) $value.user_vscode.members[0].length = '16' } },
+        @{ Label = 'rooted member'; Reason = 'Invalid or duplicate relative path'; Edit = { param($value) $value.user_vscode.members[0].relativePath = 'C:\escape' } },
+        @{ Label = 'alternate stream member'; Reason = 'Invalid or duplicate relative path'; Edit = { param($value) $value.user_vscode.members[0].relativePath = 'Count:stream' } },
+        @{ Label = 'duplicate member'; Reason = 'Invalid or duplicate relative path'; Edit = { param($value) $value.user_vscode.members += $value.user_vscode.members[0] } }
+    )) {
+        $badBaseline = ConvertFrom-Json $baselineJson
+        & $probe.Edit $badBaseline
+        Assert-Refusal "rejects $($probe.Label)" $probe.Reason {
+            Compare-OrdinaryVSCodeStateFingerprint -Baseline $badBaseline -Current $baseline
+        }
+    }
+    Assert-Refusal 'aggregate file count is bounded across targets' 'file-count budget' {
+        Get-OrdinaryVSCodeStateFingerprint -Targets $targets -MaxFiles 1
+    }
+    Assert-Refusal 'aggregate directory count is bounded' 'directory-count budget' {
+        Get-OrdinaryVSCodeStateFingerprint -Targets $targets -MaxDirectories 2
+    }
+    Assert-Refusal 'nested directories are bounded' 'depth budget' {
+        Get-OrdinaryVSCodeStateFingerprint -Targets $targets -MaxDepth 0
+    }
+    Assert-Refusal 'file bytes are bounded before hashing' 'byte-count budget' {
+        Get-OrdinaryVSCodeStateFingerprint -Targets $targets -MaxBytes 1
+    }
+    Assert-Refusal 'a partial override does not fall back to real profiles' 'Exactly three ordinary VS Code state targets' {
+        Get-OrdinaryVSCodeStateFingerprint -Targets @($targets[0])
+    }
+    $linkedOrdinary = Join-Path $userVscode 'junction'
+    $junctionCreated = $false
+    try {
+        New-Item -ItemType Junction -Path $linkedOrdinary -Target $appDataCode -ErrorAction Stop | Out-Null
+        $junctionCreated = $true
+    } catch {
+        Write-Output 'NOT RUN: the ordinary-state junction case requires a filesystem that supports junctions.'
+    }
+    if ($junctionCreated) {
+        try {
+            Assert-Refusal 'ordinary inventory rejects a junction before descent' 'reparse point refused' {
+                Get-OrdinaryVSCodeStateFingerprint -Targets $targets
+            }
+        } finally { [System.IO.Directory]::Delete($linkedOrdinary, $false) }
+    }
+
+    foreach ($name in @('project', 'storage', 'evidence')) {
+        [void][System.IO.Directory]::CreateDirectory((Join-Path $shortCamp $name))
+    }
+    $layout = Get-CampaignLayout -CampaignRoot $shortCamp
+    $paths = Get-VSCodeCampaignPaths -Layout $layout
+    Assert-Check (Test-CampaignPathBudget -CampaignRoot $shortCamp) 'a short campaign path with spaces passes'
+    Assert-Refusal 'campaign root path length is bounded' 'Campaign root exceeds path budget' {
+        Test-CampaignPathBudget -CampaignRoot (Join-Path $tmpRoot ('x' * 130))
+    }
+    Assert-Refusal 'planned descendants count against the path budget' 'Generated campaign path exceeds path budget' {
+        Test-CampaignPathBudget -CampaignRoot $shortCamp -MaxGeneratedPathLength ($shortCamp.Length + 40)
+    }
+    foreach ($aliasPath in @('C:relative', '\drive-relative', '\\?\D:\scratch', "$Parent\..\escape", "$Parent\trail.")) {
+        Assert-Refusal "noncanonical path '$aliasPath' is rejected" 'canonical, drive-qualified Windows path' {
+            Test-CampaignPathBudget -CampaignRoot $aliasPath
+        }
+    }
+
+    # Inert text files stand in for executable paths. Never run any of them.
+    $installRoot = Join-Path $tmpRoot 'inert-vscode'
+    $fakeCode = Join-Path $installRoot 'Code.exe'
+    $fakeCmd = Join-Path $installRoot 'bin\code.cmd'
+    $fakeCli = Join-Path $installRoot 'test-version\resources\app\out\cli.js'
+    [void][System.IO.Directory]::CreateDirectory((Split-Path -Parent $fakeCmd))
+    [void][System.IO.Directory]::CreateDirectory((Split-Path -Parent $fakeCli))
+    [System.IO.File]::WriteAllText($fakeCode, 'NOT AN EXECUTABLE')
+    [System.IO.File]::WriteAllText($fakeCmd, 'rem "%~dp0..\test-version\resources\app\out\cli.js"')
+    [System.IO.File]::WriteAllText($fakeCli, '// user-data-dir extensions-dir shared-data-dir')
+    $cli = Resolve-VSCodeCliEntryPoint -VSCodeExePath $fakeCode
+    Assert-Check ($cli.CliJs -eq $fakeCli) 'exact versioned CLI path is resolved without executing the wrapper'
+    [System.IO.File]::WriteAllText($fakeCmd, 'rem "%~dp0..\..\resources\app\out\cli.js"')
+    Assert-Refusal 'the wrapper cannot redirect cli.js outside the installation' 'Noncanonical cli.js path' {
+        Resolve-VSCodeCliEntryPoint -VSCodeExePath $fakeCode
+    }
+    [System.IO.File]::WriteAllText($fakeCmd, 'rem "%~dp0..\test-version\resources\app\out\cli.js"')
+    [System.IO.File]::WriteAllText($fakeCli, '// user-data-dir extensions-dir')
+    Assert-Refusal 'a CLI without the shared-data option is rejected' 'does not support required isolation option' {
+        Resolve-VSCodeCliEntryPoint -VSCodeExePath $fakeCode
+    }
+    [System.IO.File]::WriteAllText($fakeCli, '// user-data-dir extensions-dir shared-data-dir')
+
+    foreach ($directory in @($paths.User, $layout.VSCodeExt, $layout.VSCodeSharedData)) {
+        [void][System.IO.Directory]::CreateDirectory($directory)
+    }
+    [System.IO.File]::WriteAllText($paths.Settings, (Get-VSCodeCampaignSettings | ConvertTo-Json -Depth 4))
+    [System.IO.File]::WriteAllText($paths.StagedVsix, 'NOT AN APPROVED ARCHIVE')
+    $beforeLaunch = Get-VSCodeWorkspaceState -Path $paths.Workspace
+    $prep = [ordered]@{
         schema = 'wp03-vscode-prep/1'
-        root = $shortCamp
-        preparedRecord = [ordered]@{ candidateCommit = $actualCommit }
+        status = 'PREPARED-NOT-AUTHORIZED-NOT-RUN'
+        preparedAtUtc = [DateTime]::UtcNow.ToString('o')
+        nonOperationalTestFixture = $true
+        root = $layout.Root
+        preparedRecord = [ordered]@{
+            path = $paths.Artifacts; sha256 = ('1' * 64); schema = 'wp03-artifacts/1'; candidateCommit = $candidate
+            canonicalSha256 = $script:ApprovedCanonicalSha256; inventoryFileSha256 = ('2' * 64)
+            inventoryContentSha256 = $script:ApprovedInventorySha256; entryCount = $script:ApprovedEntryCount
+        }
         vscode = [ordered]@{
-            executable = $fakeCode
-            sha256 = (Get-FileHash -LiteralPath $fakeCode -Algorithm SHA256).Hash
-            userDataDir = $userData
-            extensionsDir = $extDir
-            sharedDataDir = (Join-Path $shortCamp 'vscode-shared')
+            executable = $fakeCode; sha256 = $cli.VSCodeExeSha256; reviewedSha256 = $null; hashWasVerified = $false
+            userDataDir = $layout.VSCodeData; extensionsDir = $layout.VSCodeExt; sharedDataDir = $layout.VSCodeSharedData; profileIsRegular = $false
         }
-        vsix = [ordered]@{
-            staged = $fakeVsix
-            sha256 = (Get-FileHash -LiteralPath $fakeVsix -Algorithm SHA256).Hash
-        }
-        workspace = [ordered]@{ path = $syntheticWs }
-        cliEntryPoint = [ordered]@{
-            CodeCmd = $fakeCmd
-            CodeCmdSha256 = (Get-FileHash -LiteralPath $fakeCmd -Algorithm SHA256).Hash
-            CliJs = $fakeCli
-            CliJsSha256 = (Get-FileHash -LiteralPath $fakeCli -Algorithm SHA256).Hash
-        }
+        vsix = [ordered]@{ staged = $paths.StagedVsix; sha256 = (Get-Sha256 -Path $paths.StagedVsix); isCanonical = $true }
+        workspace = $beforeLaunch
+        cliEntryPoint = $cli
         ordinaryStateBaseline = $baseline
-        settingsPath = $settingsPath
-        settingsSha256 = (Get-FileHash -LiteralPath $settingsPath -Algorithm SHA256).Hash
+        settingsPath = $paths.Settings
+        settingsSha256 = Get-Sha256 -Path $paths.Settings
+        isolation = [ordered]@{ ownerProfileUntouched = $true }
+        launchRequirements = @('always non-operational')
+        notProven = @('an operational preparation or launch')
     }
-    $prepPath = Join-Path $shortCamp 'preparation.json'
-    $prepRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $prepPath -Encoding UTF8
-    $prepHash = (Get-FileHash -LiteralPath $prepPath -Algorithm SHA256).Hash
-
-    $out = & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit $actualCommit -PreflightOnly -OrdinaryStateTargets $targets
-    Assert-True ($out -match 'Preflight passed') 'Start-VSCodeCampaign.ps1 -PreflightOnly accepts valid synthetic record'
-
-    $errMsg = ''
-    try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 ('0' * 64) -ExpectedCandidateCommit $actualCommit -PreflightOnly -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
-    Assert-True ($errMsg -match 'Preparation record SHA-256 mismatch') 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects digest mismatch'
-
-    # Record-candidate mismatch (record B, expected A, actual A)
-    $badCand = '0' * 40
-    $badCandRecord = $prepRecord.Clone()
-    $badCandRecord.preparedRecord = [ordered]@{ candidateCommit = $badCand }
-    $badCandPath = Join-Path $shortCamp 'preparation.json'
-    $badCandRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $badCandPath -Encoding UTF8
-    $badCandHash = (Get-FileHash -LiteralPath $badCandPath -Algorithm SHA256).Hash
-    $errMsg = ''
-    try { & $startScript -PreparationRecordPath $badCandPath -ExpectedPreparationRecordSha256 $badCandHash -ExpectedCandidateCommit $actualCommit -PreflightOnly -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
-    Assert-True ($errMsg -match 'Candidate commit mismatch') 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects record-candidate mismatch'
-
-    # Actual-checkout mismatch (record B, expected B, actual A)
-    $errMsg = ''
-    try { & $startScript -PreparationRecordPath $badCandPath -ExpectedPreparationRecordSha256 $badCandHash -ExpectedCandidateCommit $badCand -PreflightOnly -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
-    Assert-True ($errMsg -match 'does not match ExpectedCandidateCommit') 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects checkout mismatch'
-
-    # Workspace inventory comparison (positive + drift)
-    $wsFile = Join-Path $syntheticWs 'sample.txt'
-    Set-Content -LiteralPath $wsFile -Value 'hello' -Encoding UTF8
-    $wsBase = @{
-        $wsFile = (Get-FileHash -LiteralPath $wsFile -Algorithm SHA256).Hash
+    $prepJson = ConvertTo-Json -InputObject $prep -Depth 8
+    [System.IO.File]::WriteAllText($paths.Preparation, $prepJson)
+    $consumer = Join-Path $PSScriptRoot 'Start-VSCodeCampaign.ps1'
+    $consumerParams = @{
+        PreparationRecordPath = $paths.Preparation
+        ExpectedPreparationRecordSha256 = Get-Sha256 -Path $paths.Preparation
+        ExpectedCandidateCommit = $candidate
     }
-    $wsOk = Compare-WorkspaceInventory -Baseline $wsBase -WorkspacePath $syntheticWs
-    Assert-True ($wsOk.Ok -eq $true) 'Compare-WorkspaceInventory accepts matching workspace'
-    Set-Content -LiteralPath $wsFile -Value 'drifted' -Encoding UTF8
-    $wsDrift = Compare-WorkspaceInventory -Baseline $wsBase -WorkspacePath $syntheticWs
-    Assert-True ($wsDrift.Ok -eq $false -and @($wsDrift.Changed).Count -eq 1) 'Compare-WorkspaceInventory rejects drifted workspace with Changed entry'
-
-    $errMsg = ''
-    try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit $actualCommit -InstallExtension -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
-    Assert-True ($errMsg -match 'OrdinaryStateTargets is permitted only with -PreflightOnly') 'Start-VSCodeCampaign.ps1 rejects OrdinaryStateTargets in effectful mode'
-
-    $errMsg = ''
-    try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit $actualCommit -PreflightOnly -InstallExtension } catch { $errMsg = $_.Exception.Message }
-    Assert-True ($errMsg -match 'Specify exactly one of') 'Start-VSCodeCampaign.ps1 rejects combined modes'
-
-    if ($script:Failures -gt 0) {
-        throw "C1 behavioral regression failed with $($script:Failures) failure(s)."
+    Assert-Refusal 'synthetic record does not pass the genuine artifact boundary' 'Prepared artifact record not found' {
+        & $consumer @consumerParams -PreflightOnly -OrdinaryStateTargets $targets
     }
-    Write-Output 'ALL C1 BEHAVIORAL CHECKS PASSED'
+    Assert-Refusal 'synthetic record requires explicit test targets' 'requires them' {
+        & $consumer @consumerParams -PreflightOnly
+    }
+    Assert-Refusal 'install refuses a marked fixture' 'Non-operational test fixture' {
+        & $consumer @consumerParams -InstallExtension
+    }
+    Assert-Refusal 'GUI refuses a marked fixture even with its switch' 'Non-operational test fixture' {
+        & $consumer @consumerParams -LaunchGui -AuthorizeGuiLaunch
+    }
+    Assert-Refusal 'operational mode refuses a target override' 'permitted only with -PreflightOnly' {
+        & $consumer @consumerParams -InstallExtension -OrdinaryStateTargets $targets
+    }
+    Assert-Refusal 'combined modes are refused' 'Specify exactly one' {
+        & $consumer @consumerParams -PreflightOnly -InstallExtension
+    }
+
+    $prepHash = $consumerParams.ExpectedPreparationRecordSha256
+    $consumerParams.ExpectedPreparationRecordSha256 = '0' * 64
+    Assert-Refusal 'wrong expected preparation record digest is refused' 'Preparation record SHA-256 mismatch' {
+        & $consumer @consumerParams -PreflightOnly -OrdinaryStateTargets $targets
+    }
+    [System.IO.File]::WriteAllText($paths.Preparation, $prepJson.Insert(1, '"schema":"duplicate",'))
+    $consumerParams.ExpectedPreparationRecordSha256 = Get-Sha256 -Path $paths.Preparation
+    Assert-Refusal 'a repinned record with duplicate JSON properties is refused' 'duplicate JSON property: schema' {
+        & $consumer @consumerParams -PreflightOnly -OrdinaryStateTargets $targets
+    }
+    # Deep-copy using the serialized JSON; OrderedDictionary has no Clone().
+    $otherCandidate = ConvertFrom-Json $prepJson
+    $otherCandidate.preparedRecord.candidateCommit = '0' * 40
+    [System.IO.File]::WriteAllText($paths.Preparation, (ConvertTo-Json -InputObject $otherCandidate -Depth 8))
+    $consumerParams.ExpectedPreparationRecordSha256 = Get-Sha256 -Path $paths.Preparation
+    Assert-Refusal 'record candidate differs from the expected candidate' 'Candidate commit mismatch' {
+        & $consumer @consumerParams -PreflightOnly -OrdinaryStateTargets $targets
+    }
+    $consumerParams.ExpectedCandidateCommit = $otherCandidate.preparedRecord.candidateCommit
+    Assert-Refusal 'record and expected candidate both differ from the checkout' 'does not match ExpectedCandidateCommit' {
+        & $consumer @consumerParams -PreflightOnly -OrdinaryStateTargets $targets
+    }
+    [System.IO.File]::WriteAllText($paths.Preparation, $prepJson)
+    $consumerParams.ExpectedPreparationRecordSha256 = $prepHash
+    $consumerParams.ExpectedCandidateCommit = $candidate
+
+    # Simulate only the two files that the genuine session producer adds to an
+    # absent workspace. This synthetic contract cannot stand in for that record.
+    [void][System.IO.Directory]::CreateDirectory($paths.Workspace)
+    $workspaceHashes = [ordered]@{}
+    foreach ($name in @('metadata.txt', 'notes.md')) {
+        $file = Join-Path $paths.Workspace $name
+        [System.IO.File]::WriteAllText($file, 'Synthetic fixture only')
+        $workspaceHashes[$file] = Get-Sha256 -Path $file
+    }
+    $workspace = Get-VSCodeWorkspaceState -Path $paths.Workspace
+    $contract = [ordered]@{
+        schema = 'wp03-launch-contract/1'; campaign = $script:CampaignSchema; candidateCommit = $candidate
+        fixtureDb = $layout.Database; metadataOnly = $true; nonOperationalTestFixture = $true
+        workspace = $paths.Workspace; workspaceHashes = $workspaceHashes
+    }
+    $contractJson = ConvertTo-Json -InputObject $contract -Depth 8
+    [System.IO.File]::WriteAllText($paths.LaunchContract, $contractJson)
+    $contractHash = Get-Sha256 -Path $paths.LaunchContract
+    Assert-VSCodeLaunchContract -Layout $layout -Workspace $workspace -CandidateCommit $candidate -ExpectedSha256 $contractHash -NonOperationalTestFixture
+    Assert-VSCodeWorkspacePreserved -Baseline $beforeLaunch -Current $workspace -LaunchContractVerified
+    Write-Output 'PASS: synthetic launch-contract shape and exact workspace inventory (fixture only)'
+    Assert-Refusal 'a synthetic contract is refused in the genuine contract gate' 'Non-operational launch contract' {
+        Assert-VSCodeLaunchContract -Layout $layout -Workspace $workspace -CandidateCommit $candidate -ExpectedSha256 $contractHash
+    }
+    Assert-Refusal 'a present contract is never trusted without its independent pin' 'independently reviewed -ExpectedLaunchContractSha256' {
+        & $consumer @consumerParams -PreflightOnly -OrdinaryStateTargets $targets
+    }
+    Assert-Refusal 'consumer verifies the pinned launch contract before claiming anything' 'Launch contract SHA-256 mismatch' {
+        & $consumer @consumerParams -PreflightOnly -OrdinaryStateTargets $targets -ExpectedLaunchContractSha256 ('0' * 64)
+    }
+    foreach ($probe in @(
+        @{ Field = 'schema'; Value = 'wp03-launch-contract/0'; Reason = 'Unsupported launch contract schema' },
+        @{ Field = 'candidateCommit'; Value = ('0' * 40); Reason = 'candidate commit mismatch' },
+        @{ Field = 'campaign'; Value = 'foreign'; Reason = 'not bound to this metadata-only campaign' },
+        @{ Field = 'fixtureDb'; Value = (Join-Path $tmpRoot 'foreign.sqlite3'); Reason = 'not bound to this metadata-only campaign' },
+        @{ Field = 'metadataOnly'; Value = 'true'; Reason = 'not bound to this metadata-only campaign' },
+        @{ Field = 'workspaceHashes'; Value = [ordered]@{}; Reason = 'workspace inventory is missing required field' }
+    )) {
+        $changed = ConvertFrom-Json $contractJson
+        $changed.($probe.Field) = $probe.Value
+        [System.IO.File]::WriteAllText($paths.LaunchContract, (ConvertTo-Json -InputObject $changed -Depth 8))
+        $fakePin = Get-Sha256 -Path $paths.LaunchContract
+        Assert-Refusal "repinned contract with invalid $($probe.Field) is refused" $probe.Reason {
+            Assert-VSCodeLaunchContract -Layout $layout -Workspace $workspace -CandidateCommit $candidate -ExpectedSha256 $fakePin -NonOperationalTestFixture
+        }
+    }
+    $extraEntry = ConvertFrom-Json $contractJson
+    $unlistedPath = Join-Path $paths.Workspace 'unlisted.md'
+    $extraEntry.workspaceHashes | Add-Member -NotePropertyName $unlistedPath -NotePropertyValue ('0' * 64)
+    [System.IO.File]::WriteAllText($paths.LaunchContract, (ConvertTo-Json -InputObject $extraEntry -Depth 8))
+    $fakePin = Get-Sha256 -Path $paths.LaunchContract
+    Assert-Refusal 'a repinned contract must not describe any extra workspace file' 'workspace inventory contains unexpected files' {
+        Assert-VSCodeLaunchContract -Layout $layout -Workspace $workspace -CandidateCommit $candidate -ExpectedSha256 $fakePin -NonOperationalTestFixture
+    }
+    [System.IO.File]::WriteAllText($paths.LaunchContract, $contractJson)
+    [System.IO.File]::WriteAllText((Join-Path $paths.Workspace 'notes.md'), 'Drifted fixture file')
+    Assert-Refusal 'original contract rejects workspace byte drift' 'workspace inventory drift' {
+        $drifted = Get-VSCodeWorkspaceState -Path $paths.Workspace
+        Assert-VSCodeLaunchContract -Layout $layout -Workspace $drifted -CandidateCommit $candidate -ExpectedSha256 $contractHash -NonOperationalTestFixture
+    }
+
+    Write-Output 'SYNTHETIC C1 CHECKS PASSED / NON-OPERATIONAL; NO NATIVE READINESS CLAIM'
 } finally {
-    if (-not $Keep -and (Test-Path -LiteralPath $tmpRoot)) {
-        Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+    if ($Keep) {
+        Write-Output "Synthetic fixture retained at $tmpRoot"
+    } else {
+        # .NET recursive delete does not follow reparse points; only this GUID
+        # directory, previously created without overwrite, belongs to the test.
+        [System.IO.Directory]::Delete($tmpRoot, $true)
     }
 }
