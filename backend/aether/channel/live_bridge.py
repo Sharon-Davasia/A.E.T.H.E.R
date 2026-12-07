@@ -283,19 +283,22 @@ class LiveBridge:
 
     def recovery_status(self, payload: object) -> dict[str, object]:
         """Return metadata-only recovery state without touching target paths."""
+
         def run() -> dict[str, object]:
             if payload != {}:
                 raise _Refused("invalid_request")
             composition = self._composition
             report = composition.startup_reconciliation
-            intents = {
-                intent.intent_id: intent
-                for intent in composition.journal.open_intents()
-            } if composition.journal is not None else {}
-            pending = {
-                str(item.consumption_id): item
-                for item in composition.consumption.pending()
-            } if composition.consumption is not None else {}
+            intents = (
+                {intent.intent_id: intent for intent in composition.journal.open_intents()}
+                if composition.journal is not None
+                else {}
+            )
+            pending = (
+                {str(item.consumption_id): item for item in composition.consumption.pending()}
+                if composition.consumption is not None
+                else {}
+            )
             results: list[dict[str, str]] = []
             if report is not None:
                 for item in report.needs_review:
@@ -316,16 +319,21 @@ class LiveBridge:
             represented = {item["taskId"] for item in results}
             for task_id, _prior_state in composition.store.recovered_task_origins():
                 if str(task_id) not in represented:
-                    results.append({
-                        "taskId": str(task_id),
-                        "status": "recovery_required",
-                        "reasonCode": "recovery_authorization_deferred",
-                    })
+                    results.append(
+                        {
+                            "taskId": str(task_id),
+                            "status": "recovery_required",
+                            "reasonCode": "recovery_authorization_deferred",
+                        }
+                    )
             return {
                 "correlationId": str(uuid4()),
-                "status": "recovery_required" if composition.reconciliation_failed or results else "ready",
+                "status": "recovery_required"
+                if composition.reconciliation_failed or results
+                else "ready",
                 "results": results,
             }
+
         return self._guarded(run)
 
     def resolve_resource(self, payload: object) -> dict[str, object]:

@@ -58,8 +58,10 @@ def test_review_presents_handle_based_design_as_recommendation() -> None:
         "not as an implemented feature"
     )
     # It must not claim the recommendation is done.
-    assert "not a" in text.lower() or "not implemented" in text.lower() or (
-        "is absent" in text.lower()
+    assert (
+        "not a" in text.lower()
+        or "not implemented" in text.lower()
+        or ("is absent" in text.lower())
     )
 
 
@@ -88,7 +90,7 @@ def test_no_test_or_doc_claims_windows_native_race_resistance() -> None:
         for match in forbidden.finditer(text):
             snippet = match.group(0)
             # A sentence that *denies* the claim is fine.
-            context = text[max(0, match.start() - 120):match.end() + 120].lower()
+            context = text[max(0, match.start() - 120) : match.end() + 120].lower()
             if "not " in context or "no " in context or "never" in context:
                 continue
             offenders.append(f"{path.name}: {snippet!r}")

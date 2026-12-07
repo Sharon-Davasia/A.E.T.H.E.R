@@ -770,8 +770,11 @@ class _WindowsApi:
         try:
             for index, trustee_sid in enumerate((user_sid, system_sid)):
                 entries[index].grfAccessPermissions = (
-                    FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE
-                    | DELETE | FILE_DELETE_CHILD
+                    FILE_GENERIC_READ
+                    | FILE_GENERIC_WRITE
+                    | FILE_GENERIC_EXECUTE
+                    | DELETE
+                    | FILE_DELETE_CHILD
                 )
                 entries[index].grfAccessMode = GRANT_ACCESS
                 entries[index].grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT
@@ -849,7 +852,11 @@ class _WindowsApi:
                 ),
                 "acl_owner_readback_failed",
             )
-            if not owner_present.value or not owner.value or not self.advapi.EqualSid(owner, owner_sid):
+            if (
+                not owner_present.value
+                or not owner.value
+                or not self.advapi.EqualSid(owner, owner_sid)
+            ):
                 raise NativeCandidateError("acl_owner_mismatch")
             dacl_present = wintypes.BOOL()
             dacl_defaulted = wintypes.BOOL()
@@ -924,10 +931,16 @@ class _WindowsApi:
         entries = (_EXPLICIT_ACCESSW * 3)()
         sid_values = (user_sid, system_sid, sid)
         perm_values = (
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE
-            | DELETE | FILE_DELETE_CHILD,
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE
-            | DELETE | FILE_DELETE_CHILD,
+            FILE_GENERIC_READ
+            | FILE_GENERIC_WRITE
+            | FILE_GENERIC_EXECUTE
+            | DELETE
+            | FILE_DELETE_CHILD,
+            FILE_GENERIC_READ
+            | FILE_GENERIC_WRITE
+            | FILE_GENERIC_EXECUTE
+            | DELETE
+            | FILE_DELETE_CHILD,
             permissions,
         )
         try:

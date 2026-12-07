@@ -49,13 +49,22 @@ class CodingModelRuntime:
                     settings.model_root and settings.manifest_path and settings.llama_server_path
                 ):
                     return self._failed("not_installed", "model_manifest_pending")
-                if not self._manifest_sha256 or not re.fullmatch(r"[a-f0-9]{64}", self._manifest_sha256):
+                if not self._manifest_sha256 or not re.fullmatch(
+                    r"[a-f0-9]{64}", self._manifest_sha256
+                ):
                     return self._failed("not_installed", "coding_model_manifest_pin_missing")
-                if not all(path.is_absolute() for path in (
-                    settings.model_root, settings.manifest_path, settings.llama_server_path
-                )):
+                if not all(
+                    path.is_absolute()
+                    for path in (
+                        settings.model_root,
+                        settings.manifest_path,
+                        settings.llama_server_path,
+                    )
+                ):
                     return self._failed("failed", "coding_model_paths_not_absolute")
-                manifest = load_manifest(settings.manifest_path, expected_sha256=self._manifest_sha256)
+                manifest = load_manifest(
+                    settings.manifest_path, expected_sha256=self._manifest_sha256
+                )
                 if not manifest.text_generation:
                     return self._failed("failed", "model_text_generation_unsupported")
                 supervisor = LlamaCppSupervisor(

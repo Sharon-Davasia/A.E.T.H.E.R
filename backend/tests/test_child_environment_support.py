@@ -123,9 +123,7 @@ def test_explicit_path_override_is_still_available() -> None:
     """A test that genuinely needs an exact PATH can still say so, visibly."""
 
     custom = "/nonexistent/interpreter/bin"
-    env = restricted_child_env(
-        {"AETHER_APP_DB": "/tmp/example/app.sqlite3"}, path_override=custom
-    )
+    env = restricted_child_env({"AETHER_APP_DB": "/tmp/example/app.sqlite3"}, path_override=custom)
     assert env["PATH"] == custom
 
 
@@ -220,9 +218,7 @@ def test_windows_variable_construction_from_a_real_root(tmp_path: Path) -> None:
     """
 
     root = _synthetic_system_root(tmp_path)
-    system = windows_system_environment_for(
-        {"SYSTEMROOT": str(root), "WINDIR": str(root)}
-    )
+    system = windows_system_environment_for({"SYSTEMROOT": str(root), "WINDIR": str(root)})
     assert system["SYSTEMROOT"] == str(root)
     assert system["WINDIR"] == str(root)
     assert str(root / "System32") in system["PATH"]
@@ -302,9 +298,7 @@ def find_unguarded_environment_sites(roots: list[Path]) -> list[str]:
     return offenders
 
 
-def _site_supplies_root(
-    lines: list[str], number: int, relative: str, line: str
-) -> bool:
+def _site_supplies_root(lines: list[str], number: int, relative: str, line: str) -> bool:
     """Does *this* site establish the Windows system root?
 
     Two ways to qualify, both checked at the site rather than for the module:
@@ -384,8 +378,7 @@ def test_a_module_with_one_unsafe_site_is_still_reported(tmp_path: Path) -> None
     offenders = find_unguarded_environment_sites([tmp_path])
 
     assert len(offenders) == 1, (
-        "the valid construction must not excuse the invalid one; "
-        f"reported: {offenders}"
+        f"the valid construction must not excuse the invalid one; reported: {offenders}"
     )
     assert offenders[0].endswith(":10"), (
         f"the invalid site is the one that must be named; reported: {offenders}"
@@ -402,9 +395,7 @@ def test_an_exemption_lapses_when_the_system_root_supply_is_removed(tmp_path: Pa
     )
 
     without_root = tmp_path / "test_no_root.py"
-    without_root.write_text(
-        "\n".join([line, '    env["AETHER_X"] = "1"', ""]), encoding="utf-8"
-    )
+    without_root.write_text("\n".join([line, '    env["AETHER_X"] = "1"', ""]), encoding="utf-8")
     # Rename so the scan sees the exempted relative path.
     target = tmp_path / "backend" / "tests"
     target.mkdir(parents=True)
@@ -415,8 +406,7 @@ def test_an_exemption_lapses_when_the_system_root_supply_is_removed(tmp_path: Pa
     offenders = find_unguarded_environment_sites([target.parent.parent])
 
     assert offenders, (
-        "the site builds an environment with no SYSTEMROOT supply, so its "
-        "exemption must not apply"
+        "the site builds an environment with no SYSTEMROOT supply, so its exemption must not apply"
     )
 
 

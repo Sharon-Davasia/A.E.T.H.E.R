@@ -522,8 +522,6 @@ def test_per_resource_source_consent_is_opaque_bounded_and_one_use(tmp_path: Pat
 # ---------------------------------------------------------------------------
 
 
-
-
 def _notify_and_authorize(
     bridge: CodingBridge, active: ExtensionSession, root: Path, source: Path
 ) -> dict[str, object]:
@@ -618,9 +616,12 @@ def test_crlf_disk_with_crlf_buffer_is_accepted(tmp_path: Path) -> None:
     # asserts the positive case is coherent, not merely accepted.
     evidence = response["evidence"]  # type: ignore[index]
     assert evidence["line_ending"] == "crlf", evidence["line_ending"]
-    assert evidence["buffer_sha256"] == hashlib.sha256(
-        str(evidence["source_text"]).encode("utf-8")  # type: ignore[union-attr]
-    ).hexdigest()
+    assert (
+        evidence["buffer_sha256"]
+        == hashlib.sha256(
+            str(evidence["source_text"]).encode("utf-8")  # type: ignore[union-attr]
+        ).hexdigest()
+    )
     assert evidence["disk_sha256"] == crlf  # saved and unsaved agree here
     bridge.accept_server_context(active, response, consent_token=token)
     assert bridge.context(active).source_text == "value = 1\r\n"

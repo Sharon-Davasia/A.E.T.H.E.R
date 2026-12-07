@@ -140,9 +140,7 @@ def _approve(bridge: LiveBridge, composition: TrustedComposition, task_id: str) 
     begun = bridge.begin_gesture({"taskId": task_id})
     assert "nonce" in begun, begun
     binding = composition.gesture_binding(UUID(begun["binding"]["taskId"]))
-    signed = composition.gestures.sign(
-        nonce=begun["nonce"], binding=binding, user_intent="APPROVE"
-    )
+    signed = composition.gestures.sign(nonce=begun["nonce"], binding=binding, user_intent="APPROVE")
     submitted = bridge.submit_gesture(
         {
             "nonce": signed.nonce,
@@ -194,9 +192,7 @@ def _spend_without_mutation(
         # the grant use is gone, but nothing records what it was for.
         raise _CrashAfterReplace()
 
-    monkeypatch.setattr(
-        executor_module.EditExecutor, "_begin_journal", die_before_journal
-    )
+    monkeypatch.setattr(executor_module.EditExecutor, "_begin_journal", die_before_journal)
     try:
         with pytest.raises(_CrashAfterReplace):
             bridge.execute_edit({"taskId": task_id})
@@ -213,9 +209,7 @@ def _facts(composition: TrustedComposition, task_id: str) -> dict[str, object]:
         "state": str(composition.store.get_task(UUID(task_id)).state),
         "pending": len(consumption.pending()),
         "open_intents": len(journal.open_intents()),
-        "receipts": [
-            (str(item.receipt_id), item.status) for item in receipts.for_task(task_id)
-        ],
+        "receipts": [(str(item.receipt_id), item.status) for item in receipts.for_task(task_id)],
         "spent": len(
             composition.store._connection.execute(
                 "SELECT 1 FROM exact_approval_grant_consumptions WHERE task_id = ?",
@@ -247,9 +241,7 @@ def _crash_world(tmp_path, monkeypatch, *, consume_only: bool = False):
 # ----------------------------------------------------------------------
 
 
-def test_startup_without_registered_roots_reads_nothing_and_defers(
-    tmp_path, monkeypatch
-) -> None:
+def test_startup_without_registered_roots_reads_nothing_and_defers(tmp_path, monkeypatch) -> None:
     task_id, _resource_id, before, project = _crash_world(tmp_path, monkeypatch)
     # The crash left a spent-but-unverified mutation; the bytes did move and
     # the process died mid-execution (PAUSED is recorded by the *restart*).
@@ -266,13 +258,9 @@ def test_startup_without_registered_roots_reads_nothing_and_defers(
         assert composition.registry.known_roots() == ()
         report = composition.startup_reconciliation
         assert report is not None
-        deferred = [
-            item for item in report.reconciliations if item.verdict == "DEFERRED"
-        ]
+        deferred = [item for item in report.reconciliations if item.verdict == "DEFERRED"]
         assert deferred, report.reconciliations
-        assert all(
-            item.reason_code == "reconcile_authorization_deferred" for item in deferred
-        )
+        assert all(item.reason_code == "reconcile_authorization_deferred" for item in deferred)
         # No read happened: the deferred verdict is produced *instead of* one.
         status = bridge.recovery_status({})
         assert status["status"] == "recovery_required", status
@@ -312,9 +300,7 @@ def test_startup_never_opens_the_journaled_path(tmp_path, monkeypatch) -> None:
 # ----------------------------------------------------------------------
 
 
-def test_missing_root_authorization_keeps_recovery_required(
-    tmp_path, monkeypatch
-) -> None:
+def test_missing_root_authorization_keeps_recovery_required(tmp_path, monkeypatch) -> None:
     task_id, _resource_id, _before, project = _crash_world(tmp_path, monkeypatch)
     store, composition, bridge = _restart(tmp_path, monkeypatch)
     try:
@@ -333,9 +319,7 @@ def test_missing_root_authorization_keeps_recovery_required(
         store.close()
 
 
-def test_registering_a_different_root_at_the_same_path_cannot_settle(
-    tmp_path, monkeypatch
-) -> None:
+def test_registering_a_different_root_at_the_same_path_cannot_settle(tmp_path, monkeypatch) -> None:
     """Deterministic root ids do not create authority across a swap."""
 
     task_id, _resource_id, _before, project = _crash_world(tmp_path, monkeypatch)
@@ -405,9 +389,7 @@ def test_missing_receipt_keeps_recovery_required(tmp_path, monkeypatch) -> None:
         store.close()
 
 
-def test_conflicting_duplicate_receipt_is_not_arbitrarily_selected(
-    tmp_path, monkeypatch
-) -> None:
+def test_conflicting_duplicate_receipt_is_not_arbitrarily_selected(tmp_path, monkeypatch) -> None:
     task_id, _resource_id, _before, project = _crash_world(tmp_path, monkeypatch)
 
     store, composition, bridge = _restart(tmp_path, monkeypatch)
@@ -439,9 +421,7 @@ def test_conflicting_duplicate_receipt_is_not_arbitrarily_selected(
 
         for receipt_id in (uuid4(), uuid4()):
             receipts.record(
-                ActionReceiptRecord(
-                    receipt_id=receipt_id, status="SUCCEEDED", warnings=(), **base
-                )
+                ActionReceiptRecord(receipt_id=receipt_id, status="SUCCEEDED", warnings=(), **base)
             )
         before = _facts(composition, task_id)
         assert len(before["receipts"]) == 2
@@ -497,8 +477,7 @@ def test_mismatched_consumption_identity_is_refused(tmp_path, monkeypatch) -> No
         result = _register(bridge, project)["deferredRecovery"]
         assert result["status"] == "recovery_required", result
         assert any(
-            item["reasonCode"] == "recovery_receipt_intent_mismatch"
-            for item in result["results"]
+            item["reasonCode"] == "recovery_receipt_intent_mismatch" for item in result["results"]
         ), result
         facts = _facts(composition, task_id)
         assert facts["pending"] == 1
@@ -540,9 +519,7 @@ def test_repeated_recovery_invocation_is_idempotent(tmp_path, monkeypatch) -> No
         store.close()
 
 
-def test_second_restart_during_settlement_preserves_the_spend(
-    tmp_path, monkeypatch
-) -> None:
+def test_second_restart_during_settlement_preserves_the_spend(tmp_path, monkeypatch) -> None:
     task_id, _resource_id, _before, project = _crash_world(tmp_path, monkeypatch)
 
     # Restart A: reconciliation is deferred again, nothing settles.
@@ -574,9 +551,7 @@ def test_second_restart_during_settlement_preserves_the_spend(
 # ----------------------------------------------------------------------
 
 
-def test_attempted_reuse_of_consumed_authority_is_refused(
-    tmp_path, monkeypatch
-) -> None:
+def test_attempted_reuse_of_consumed_authority_is_refused(tmp_path, monkeypatch) -> None:
     task_id, resource_id, before, project = _crash_world(tmp_path, monkeypatch)
     assert before["spent"] == 1
 
@@ -614,14 +589,10 @@ def test_attempted_reuse_of_consumed_authority_is_refused(
         store.close()
 
 
-def test_consumed_before_any_mutation_stays_pending_with_no_intent(
-    tmp_path, monkeypatch
-) -> None:
+def test_consumed_before_any_mutation_stays_pending_with_no_intent(tmp_path, monkeypatch) -> None:
     """The other real crash window: spent, nothing written, no intent."""
 
-    task_id, _resource_id, _before, project = _crash_world(
-        tmp_path, monkeypatch, consume_only=True
-    )
+    task_id, _resource_id, _before, project = _crash_world(tmp_path, monkeypatch, consume_only=True)
     assert (project / "sample.txt").read_bytes() == ORIGINAL
 
     store, composition, bridge = _restart(tmp_path, monkeypatch)
@@ -715,9 +686,7 @@ def test_generic_reconciler_never_prefers_the_journaled_path(monkeypatch) -> Non
     assert not report.consistent
 
 
-def test_reconciler_refuses_unauthorized_read_even_when_path_exists(
-    tmp_path, monkeypatch
-) -> None:
+def test_reconciler_refuses_unauthorized_read_even_when_path_exists(tmp_path, monkeypatch) -> None:
     """The read is refused *before* the filesystem, not after it fails."""
 
     from aether.core.edits.journal import MutationIntent

@@ -363,8 +363,7 @@ def test_executable_helper_configuration_is_still_refused_when_probed_keys_are_p
     helper.chmod(0o700)
     _write_local_config(
         repo,
-        _WINDOWS_LOCAL_CONFIG
-        + f'[diff]\n\texternal = {helper}\n[core]\n\tpager = {helper}\n',
+        _WINDOWS_LOCAL_CONFIG + f"[diff]\n\texternal = {helper}\n[core]\n\tpager = {helper}\n",
     )
     with pytest.raises(EvidenceError, match="repository_configuration_unsupported"):
         make_inspector(repo).status()
@@ -462,9 +461,13 @@ def test_secret_filtering_hides_protected_filenames_and_canaries(
     git(
         executable,
         repo,
-        "-c", "user.name=Fixture",
-        "-c", "user.email=fixture@example.invalid",
-        "commit", "-qm", "mixed-case protected fixtures",
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "mixed-case protected fixtures",
     )
 
     # 2. Modify every protected file *and* the legitimate file.
@@ -524,6 +527,7 @@ def test_secret_filtering_hides_protected_filenames_and_canaries(
         "diff content for an allowed path should be present; if it is not, the "
         "protected-canary assertions are not proving anything"
     )
+
 
 @pytest.mark.skipif(
     shutil.which("git") is None, reason="Git executable unavailable in this environment"

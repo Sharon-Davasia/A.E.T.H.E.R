@@ -116,9 +116,7 @@ def test_eviction_invalidates_the_undelivered_proposal(store) -> None:
 
         assert first_id not in fixture.host._proposal_operations
         assert first_assistant is not None
-        assert first_assistant.cancelled, (
-            "eviction discarded a proposal without invalidating it"
-        )
+        assert first_assistant.cancelled, "eviction discarded a proposal without invalidating it"
         assert first_assistant.cancelled[0][1] == "coding_proposal_cancelled_after_delivery"
 
 
@@ -356,8 +354,7 @@ def test_unconfirmed_cancellation_keeps_the_capacity_slot(store) -> None:
         # Both workers may still be computing, so both slots stay reserved.
         refused = fixture.start()
         assert refused["status"] == "unavailable", (
-            "an unconfirmed cancellation must not free an admission slot: "
-            f"got {refused}"
+            f"an unconfirmed cancellation must not free an admission slot: got {refused}"
         )
         assert refused["reason"] == "proposal_operation_capacity", refused
     gate.clear()
@@ -458,9 +455,7 @@ def test_repeated_admission_while_work_remains_active(store) -> None:
                 item.created_at = time.monotonic() - 10_000
 
         assert all(status == "unavailable" for status, _ in refusals), refusals
-        assert all(reason == "proposal_operation_capacity" for _, reason in refusals), (
-            refusals
-        )
+        assert all(reason == "proposal_operation_capacity" for _, reason in refusals), refusals
         assert len(fixture.host._provider_reservations) == 2
     gate.clear()
 

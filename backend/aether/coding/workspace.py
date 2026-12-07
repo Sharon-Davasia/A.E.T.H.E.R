@@ -274,15 +274,18 @@ def _snapshot_git_member(parts: tuple[str, ...]) -> bool:
         return parts[0] in {"HEAD", "index", "packed-refs", "refs", "objects"}
     if parts[0] == "refs":
         return parts[1] in {"heads", "tags", "remotes"} and all(
-            re.fullmatch(r"[\w.-]+", part) and not part.startswith(".") and not part.endswith(".lock")
+            re.fullmatch(r"[\w.-]+", part)
+            and not part.startswith(".")
+            and not part.endswith(".lock")
             for part in parts[2:]
         )
     if parts[0] != "objects":
         return False
     if parts[1] == "pack":
-        return len(parts) == 2 or (len(parts) == 3 and re.fullmatch(
-            r"pack-[a-f0-9]{40}\.(?:idx|pack)", parts[2]
-        ) is not None)
+        return len(parts) == 2 or (
+            len(parts) == 3
+            and re.fullmatch(r"pack-[a-f0-9]{40}\.(?:idx|pack)", parts[2]) is not None
+        )
     return re.fullmatch(r"[a-f0-9]{2}", parts[1]) is not None and (
         len(parts) == 2 or (len(parts) == 3 and re.fullmatch(r"[a-f0-9]{38}", parts[2]) is not None)
     )
@@ -316,7 +319,9 @@ class RepositoryInspector:
         self._registry = registry
         self._root_id = root_id
         self._approved_runtime = approved_runtime
-        if approved_runtime is not None and (executable is not None or executable_sha256 is not None):
+        if approved_runtime is not None and (
+            executable is not None or executable_sha256 is not None
+        ):
             raise ValueError("approved Git runtime cannot be overridden")
         self._executable = None if approved_runtime else self._resolve_executable(executable)
         self._expected_sha256 = executable_sha256
@@ -414,7 +419,9 @@ class RepositoryInspector:
             with config.open("rb") as stream:
                 data = stream.read(65_537)
             if len(data) > 65_536:
-                raise EvidenceError("repository_configuration_unsupported", "Git config exceeds its bound")
+                raise EvidenceError(
+                    "repository_configuration_unsupported", "Git config exceeds its bound"
+                )
             lines = data.decode("utf-8").splitlines()
         except (OSError, UnicodeError, PathSafetyError) as exc:
             raise EvidenceError(
@@ -511,15 +518,20 @@ class RepositoryInspector:
                         visited += 1
                         if visited > 20_000 or time.monotonic() >= deadline:
                             raise EvidenceError(
-                                "repository_entry_limit", "repository preflight exceeded its count or time bound"
+                                "repository_entry_limit",
+                                "repository preflight exceeded its count or time bound",
                             )
                         candidate = Path(entry.path)
-                        is_directory = self._check_repository_entry(repo, git_metadata, candidate, pack_dir)
+                        is_directory = self._check_repository_entry(
+                            repo, git_metadata, candidate, pack_dir
+                        )
                         if not is_directory and candidate == git_metadata:
                             continue
                         relative = candidate.relative_to(repo)
                         if len(relative.parts) > 24:
-                            raise EvidenceError("repository_depth_limit", "repository path depth is unsupported")
+                            raise EvidenceError(
+                                "repository_depth_limit", "repository path depth is unsupported"
+                            )
                         if is_directory:
                             pending.append(candidate)
                         if worktree_copy is None or is_protected_relative(relative.as_posix()):
@@ -528,34 +540,48 @@ class RepositoryInspector:
                         if is_directory:
                             target.mkdir()
                         else:
-                            remaining -= self._copy_snapshot_file(candidate, target, candidate.lstat(), remaining, deadline)
+                            remaining -= self._copy_snapshot_file(
+                                candidate, target, candidate.lstat(), remaining, deadline
+                            )
         except (OSError, PathSafetyError) as exc:
             raise EvidenceError(
                 "repository_preflight_failed", "repository structure could not be verified"
             ) from exc
 
     @staticmethod
-    def _check_repository_entry(repo: Path, metadata: Path, candidate: Path, pack_dir: Path) -> bool:
+    def _check_repository_entry(
+        repo: Path, metadata: Path, candidate: Path, pack_dir: Path
+    ) -> bool:
         folded = candidate.name.casefold()
         if folded == ".git" and candidate.parent == repo and candidate == metadata:
             return False  # Git metadata has its own allowlisted copy and bounds.
-        if folded in {".git", ".gitmodules"} or (candidate.parent == pack_dir and folded.endswith(".promisor")):
-            raise EvidenceError("repository_layout_unsupported", "nested repositories and submodules are unsupported")
+        if folded in {".git", ".gitmodules"} or (
+            candidate.parent == pack_dir and folded.endswith(".promisor")
+        ):
+            raise EvidenceError(
+                "repository_layout_unsupported",
+                "nested repositories and submodules are unsupported",
+            )
         if folded == ".gitattributes":
-            raise EvidenceError("repository_attributes_unsupported", "repository attributes are unsupported")
+            raise EvidenceError(
+                "repository_attributes_unsupported", "repository attributes are unsupported"
+            )
         if candidate.is_symlink():
             raise EvidenceError("repository_symlink_unsupported", "symbolic links are unsupported")
         try:
             reject_reparse_components(candidate)
         except PathSafetyError as exc:
             raise EvidenceError(
-                "repository_reparse_unsupported", "reparse points in the selected checkout are unsupported"
+                "repository_reparse_unsupported",
+                "reparse points in the selected checkout are unsupported",
             ) from exc
         return candidate.is_dir()
 
     def _verify_identity(self) -> str:
         if self._executable is None:
-            raise EvidenceError("git_snapshot_required", "approved Git must execute from a private snapshot")
+            raise EvidenceError(
+                "git_snapshot_required", "approved Git must execute from a private snapshot"
+            )
         path = Path(self._executable)
         if (
             not path.is_absolute()
@@ -602,7 +628,9 @@ class RepositoryInspector:
                 status = entry[:2].decode("ascii")
                 filename = entry[3:].decode("utf-8")
             except UnicodeError as exc:
-                raise EvidenceError("git_path_encoding_unsupported", "Git path is not supported UTF-8") from exc
+                raise EvidenceError(
+                    "git_path_encoding_unsupported", "Git path is not supported UTF-8"
+                ) from exc
             source = ""
             if "R" in status or "C" in status:
                 if index >= len(entries):
@@ -615,7 +643,9 @@ class RepositoryInspector:
                 continue
             # Porcelain -z can contain literal controls. Review displays those
             # paths quoted so a filename cannot impersonate a separate entry.
-            safe_lines.append(f"{status} {filename}" if filename.isprintable() else f"{status} {filename!r}")
+            safe_lines.append(
+                f"{status} {filename}" if filename.isprintable() else f"{status} {filename!r}"
+            )
             if len(safe_lines) > self._max_entries:
                 raise EvidenceError("git_entry_limit", "the repository has too many status entries")
         diagnostic = "" if code == 0 else "git_status_failed"
@@ -678,7 +708,9 @@ class RepositoryInspector:
         try:
             text = diff.decode("utf-8")
         except UnicodeDecodeError as exc:
-            raise EvidenceError("git_diff_encoding_unsupported", "Git diff is not supported UTF-8") from exc
+            raise EvidenceError(
+                "git_diff_encoding_unsupported", "Git diff is not supported UTF-8"
+            ) from exc
         return GitResult(
             digest,
             code,
@@ -695,7 +727,9 @@ class RepositoryInspector:
         repository = self._repository()
         parent = Path(tempfile.gettempdir()).resolve(strict=True)
         if parent.is_relative_to(repository):
-            raise EvidenceError("git_scratch_outside_scope_required", "Git scratch must be outside the checkout")
+            raise EvidenceError(
+                "git_scratch_outside_scope_required", "Git scratch must be outside the checkout"
+            )
         with tempfile.TemporaryDirectory(prefix="aether-git-inspection-", dir=parent) as scratch:
             staging = Path(scratch)
             worktree = staging / "worktree"
@@ -703,7 +737,9 @@ class RepositoryInspector:
             git_metadata = repository / ".git"
             self._preflight_repository(repository, git_metadata, worktree_copy=worktree)
             self._stage_git_metadata(git_metadata, staging / "git")
-            digest = self._approved_runtime.stage(staging / "runtime", deadline=time.monotonic() + self._timeout)
+            digest = self._approved_runtime.stage(
+                staging / "runtime", deadline=time.monotonic() + self._timeout
+            )
             staged = (staging, digest)
             return self._status(worktree, staged), self._diff(worktree, staged)
 
@@ -727,16 +763,26 @@ class RepositoryInspector:
                 for entry in entries:
                     visited += 1
                     if visited > 20_000 or time.monotonic() >= deadline:
-                        raise EvidenceError("git_metadata_budget", "Git metadata exceeded the snapshot budget")
+                        raise EvidenceError(
+                            "git_metadata_budget", "Git metadata exceeded the snapshot budget"
+                        )
                     path = Path(entry.path)
-                    if path.parent == source / "objects" / "pack" and path.suffix.casefold() == ".promisor":
-                        raise EvidenceError("repository_layout_unsupported", "promisor packs are unsupported")
+                    if (
+                        path.parent == source / "objects" / "pack"
+                        and path.suffix.casefold() == ".promisor"
+                    ):
+                        raise EvidenceError(
+                            "repository_layout_unsupported", "promisor packs are unsupported"
+                        )
                     relative = path.relative_to(source)
                     parts = relative.parts
                     if not _snapshot_git_member(parts):
                         continue
                     if len(parts) > 24:
-                        raise EvidenceError("git_metadata_budget", "Git reference depth exceeded the snapshot budget")
+                        raise EvidenceError(
+                            "git_metadata_budget",
+                            "Git reference depth exceeded the snapshot budget",
+                        )
                     reject_reparse_components(path)
                     target = destination / relative
                     info = path.lstat()
@@ -753,31 +799,49 @@ class RepositoryInspector:
         path: Path, target: Path, info: os.stat_result, remaining: int, deadline: float
     ) -> int:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > remaining:
-            raise EvidenceError("git_metadata_budget", "Git metadata identity or size is unsupported")
+            raise EvidenceError(
+                "git_metadata_budget", "Git metadata identity or size is unsupported"
+            )
 
         def matches(other: os.stat_result) -> bool:
-            return (os.path.samestat(info, other) and other.st_size == info.st_size
-                    and other.st_mtime_ns == info.st_mtime_ns and other.st_nlink == 1)
+            return (
+                os.path.samestat(info, other)
+                and other.st_size == info.st_size
+                and other.st_mtime_ns == info.st_mtime_ns
+                and other.st_nlink == 1
+            )
 
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         with os.fdopen(os.open(path, flags), "rb") as reader, target.open("xb") as writer:
             reject_reparse_components(path)
             if not matches(path.lstat()):
-                raise EvidenceError("git_snapshot_changed", "the repository changed before snapshot")
+                raise EvidenceError(
+                    "git_snapshot_changed", "the repository changed before snapshot"
+                )
             if not matches(os.fstat(reader.fileno())):
-                raise EvidenceError("git_snapshot_changed", "the repository changed before snapshot")
+                raise EvidenceError(
+                    "git_snapshot_changed", "the repository changed before snapshot"
+                )
             unread = info.st_size
             while unread:
                 if time.monotonic() >= deadline:
                     raise EvidenceError("git_metadata_budget", "Git metadata snapshot timed out")
                 block = reader.read(min(unread, 1024 * 1024))
                 if not block:
-                    raise EvidenceError("git_snapshot_changed", "the repository changed during snapshot")
+                    raise EvidenceError(
+                        "git_snapshot_changed", "the repository changed during snapshot"
+                    )
                 writer.write(block)
                 unread -= len(block)
             reject_reparse_components(path)
-            if reader.read(1) or not matches(path.lstat()) or not matches(os.fstat(reader.fileno())):
-                raise EvidenceError("git_snapshot_changed", "the repository changed during snapshot")
+            if (
+                reader.read(1)
+                or not matches(path.lstat())
+                or not matches(os.fstat(reader.fileno()))
+            ):
+                raise EvidenceError(
+                    "git_snapshot_changed", "the repository changed during snapshot"
+                )
         return info.st_size
 
     def _run_raw(
@@ -814,7 +878,9 @@ class RepositoryInspector:
             "GIT_CONFIG_COUNT": "0",
         }
         if staged:
-            env.update({"GIT_EXEC_PATH": str(cwd), "HOME": str(staging), "XDG_CONFIG_HOME": str(staging)})
+            env.update(
+                {"GIT_EXEC_PATH": str(cwd), "HOME": str(staging), "XDG_CONFIG_HOME": str(staging)}
+            )
         command = [
             executable,
             *scope,
@@ -938,7 +1004,9 @@ def _terminate_tree(process: subprocess.Popen[bytes]) -> None:
             process.kill()  # Popen uses the held child handle on Windows.
             process.wait(timeout=2)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise EvidenceError("git_process_termination_unverified", "the owned Git process did not exit") from exc
+            raise EvidenceError(
+                "git_process_termination_unverified", "the owned Git process did not exit"
+            ) from exc
         return
     try:
         os.killpg(process.pid, signal.SIGTERM)

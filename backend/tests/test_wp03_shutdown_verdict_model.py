@@ -74,9 +74,12 @@ def test_same_source_ticks_compare_exactly() -> None:
 
     for _cim, dotnet in MEASURED_PAIRS:
         assert identity_matches(
-            recorded_ticks=dotnet, live_ticks=dotnet,
-            recorded_path="C:/campaign/electron.exe", live_path="C:/campaign/electron.exe",
-            recorded_sha="a" * 64, live_sha="a" * 64,
+            recorded_ticks=dotnet,
+            live_ticks=dotnet,
+            recorded_path="C:/campaign/electron.exe",
+            live_path="C:/campaign/electron.exe",
+            recorded_sha="a" * 64,
+            live_sha="a" * 64,
         ), "a process must verify against its own .NET start time"
 
 
@@ -86,9 +89,12 @@ def test_cross_interface_ticks_do_not_compare() -> None:
     for cim, dotnet in MEASURED_PAIRS:
         assert cim != dotnet, "the samples must show a real difference"
         assert not identity_matches(
-            recorded_ticks=cim, live_ticks=dotnet,
-            recorded_path="C:/campaign/electron.exe", live_path="C:/campaign/electron.exe",
-            recorded_sha="a" * 64, live_sha="a" * 64,
+            recorded_ticks=cim,
+            live_ticks=dotnet,
+            recorded_path="C:/campaign/electron.exe",
+            live_path="C:/campaign/electron.exe",
+            recorded_sha="a" * 64,
+            live_sha="a" * 64,
         ), "CIM ticks must not be compared against .NET ticks"
 
 
@@ -97,8 +103,12 @@ def test_no_tolerance_is_applied() -> None:
 
     base = 232639321752924665
     assert not identity_matches(
-        recorded_ticks=base, live_ticks=base + 1,
-        recorded_path="p", live_path="p", recorded_sha="a" * 64, live_sha="a" * 64,
+        recorded_ticks=base,
+        live_ticks=base + 1,
+        recorded_path="p",
+        live_path="p",
+        recorded_sha="a" * 64,
+        live_sha="a" * 64,
     ), "one tick of difference must be a refusal, not a rounding case"
 
 
@@ -106,8 +116,12 @@ def test_each_identity_field_is_load_bearing() -> None:
     """Every field refuses independently. None is decorative."""
 
     ok = dict(
-        recorded_ticks=1, live_ticks=1, recorded_path="p", live_path="p",
-        recorded_sha="a" * 64, live_sha="a" * 64,
+        recorded_ticks=1,
+        live_ticks=1,
+        recorded_path="p",
+        live_path="p",
+        recorded_sha="a" * 64,
+        live_sha="a" * 64,
     )
     assert identity_matches(**ok)
 
@@ -138,8 +152,12 @@ def test_old_record_cannot_acquire_authority() -> None:
 
     _cim, dotnet = MEASURED_PAIRS[0]
     agrees = dict(
-        recorded_ticks=dotnet, live_ticks=dotnet,
-        recorded_path="p", live_path="p", recorded_sha="a" * 64, live_sha="a" * 64,
+        recorded_ticks=dotnet,
+        live_ticks=dotnet,
+        recorded_path="p",
+        live_path="p",
+        recorded_sha="a" * 64,
+        live_sha="a" * 64,
     )
     assert identity_matches(**agrees), "precondition: these values do verify"
     assert not identity_matches(**agrees, has_new_field=False), (
@@ -151,6 +169,7 @@ def test_old_record_cannot_acquire_authority() -> None:
 # ---------------------------------------------------------------------------
 # B: shutdown verdict construction
 # ---------------------------------------------------------------------------
+
 
 @dataclass(frozen=True)
 class ShutdownFacts:
@@ -178,11 +197,7 @@ def build_verdict(facts: ShutdownFacts) -> tuple[str, int, bool]:
     status, code = "clean", 0
     # A request that did not complete, with no force used, is incomplete -- not
     # forced. Labelling it forced-termination claimed force that never happened.
-    if (
-        facts.graceful_requested
-        and not facts.graceful_succeeded
-        and not facts.forced_termination
-    ):
+    if facts.graceful_requested and not facts.graceful_succeeded and not facts.forced_termination:
         status, code = "graceful-incomplete", 30
     if facts.forced_termination:
         status, code = "forced-termination", 30
@@ -302,10 +317,9 @@ def test_the_model_and_the_script_agree_on_every_status_token() -> None:
 
     model_path = _Path(__file__).read_text(encoding="utf-8")
     script = (
-        _Path(__file__).resolve().parents[2]
-        / "tools" / "windows" / "Stop-IsolatedSession.ps1"
+        _Path(__file__).resolve().parents[2] / "tools" / "windows" / "Stop-IsolatedSession.ps1"
     ).read_text(encoding="utf-8")
-    function = script[script.index("function Get-ShutdownVerdict"):]
+    function = script[script.index("function Get-ShutdownVerdict") :]
     function = function[: function.index("\n$verdict = Get-ShutdownVerdict")]
 
     ps_tokens = set(re.findall(r"\$status = '([a-z-]+)'", function))
@@ -313,7 +327,8 @@ def test_the_model_and_the_script_agree_on_every_status_token() -> None:
 
     assert py_tokens == ps_tokens, (
         f"the Python model and the PowerShell disagree: model {sorted(py_tokens)}, "
-        f"script {sorted(ps_tokens)}")
+        f"script {sorted(ps_tokens)}"
+    )
     # The corrected label is in both.
     assert "graceful-incomplete" in ps_tokens
     assert "graceful-incomplete" in py_tokens

@@ -131,7 +131,8 @@ def _candidate(
     )
 
 
-def test_mocked_fixed_harness_stages_pinned_runtime_and_records_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_mocked_fixed_harness_stages_pinned_runtime_and_records_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     evidence = FakeEvidence()
     api = FakeNativeApi(
@@ -229,9 +230,7 @@ def test_scratch_root_outside_private_app_data_is_refused(
     manifest = _runtime_manifest(runtime)
 
     for rejected in (tmp_path / "scratch", synthetic / "AETHER" / "elsewhere"):
-        with pytest.raises(
-            NativeCandidateError, match="scratch_root_outside_private_app_data"
-        ):
+        with pytest.raises(NativeCandidateError, match="scratch_root_outside_private_app_data"):
             AppContainerSyntheticHarness(
                 python=python,
                 python_sha256=hashlib.sha256(python.read_bytes()).hexdigest(),
@@ -271,7 +270,8 @@ def test_hash_mismatch_and_stale_run_block_before_native_calls(
     assert not api.calls
 
 
-def test_timeout_or_output_overflow_is_not_a_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_timeout_or_output_overflow_is_not_a_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     for result_tuple, expected in [
         ((None, b"", b"", True, False), "TIMED_OUT"),
@@ -287,7 +287,8 @@ def test_timeout_or_output_overflow_is_not_a_pass(tmp_path: Path, monkeypatch: p
         assert result.reason in {"deadline_exceeded", "output_limit_exceeded"}
 
 
-def test_zero_exit_with_wrong_fixed_output_is_not_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_zero_exit_with_wrong_fixed_output_is_not_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     evidence = FakeEvidence()
     api = FakeNativeApi(

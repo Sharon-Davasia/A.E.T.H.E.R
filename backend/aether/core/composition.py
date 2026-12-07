@@ -171,21 +171,25 @@ class _RegistryResourceResolver:
             or intent.root_device_id is None
             or intent.root_file_id is None
         ):
-            raise RecoveryAuthorizationDeferred(
-                "protected historical root identity is unavailable"
-            )
+            raise RecoveryAuthorizationDeferred("protected historical root identity is unavailable")
         try:
             root = self._registry.root_by_id(intent.root_id)
         except ResourceRegistryError as exc:
-            raise RecoveryAuthorizationDeferred("the historical root is not currently registered") from exc
+            raise RecoveryAuthorizationDeferred(
+                "the historical root is not currently registered"
+            ) from exc
         if "fs.read_file" not in root.allowed_capabilities:
-            raise RecoveryAuthorizationDeferred("the registered root does not authorize recovery reads")
+            raise RecoveryAuthorizationDeferred(
+                "the registered root does not authorize recovery reads"
+            )
         if (
             root.volume.volume_id != intent.root_volume_id
             or root.device_id != intent.root_device_id
             or root.file_id != intent.root_file_id
         ):
-            raise RecoveryAuthorizationDeferred("the registered root identity differs from protected evidence")
+            raise RecoveryAuthorizationDeferred(
+                "the registered root identity differs from protected evidence"
+            )
         asserted_path = Path(intent.target_path)
         if not asserted_path.is_absolute():
             raise RecoveryAuthorizationDeferred("the historical target assertion is not absolute")
@@ -193,13 +197,17 @@ class _RegistryResourceResolver:
             relative = asserted_path.relative_to(root.canonical_root).as_posix()
             resolved = self._registry.resolve(root.root_id, relative)
         except (OSError, ValueError, ResourceRegistryError) as exc:
-            raise RecoveryAuthorizationDeferred("the historical target is outside the authorized root") from exc
+            raise RecoveryAuthorizationDeferred(
+                "the historical target is outside the authorized root"
+            ) from exc
         if (
             resolved.ref.resource_id != intent.resource_id
             or resolved.canonical_path != asserted_path
             or resolved.device_id != root.device_id
         ):
-            raise RecoveryAuthorizationDeferred("the exact historical resource identity did not re-resolve")
+            raise RecoveryAuthorizationDeferred(
+                "the exact historical resource identity did not re-resolve"
+            )
         return resolved
 
     def read_target(self, intent: MutationIntent) -> bytes:
@@ -312,8 +320,7 @@ class TrustedComposition:
                 or intent.resource_version != intent.pre_sha256
                 or len(step.resources) != 1
                 or step.resources[0].resource_id != intent.resource_id
-                or step.expected_effect.get("approved_result_digest")
-                != intent.intended_post_sha256
+                or step.expected_effect.get("approved_result_digest") != intent.intended_post_sha256
             ):
                 return None, "recovery_plan_identity_mismatch"
             arguments_hash, effect_hash = operation_hashes(step)
@@ -339,7 +346,11 @@ class TrustedComposition:
                 ("approval", receipt.approval_id == str(intent.approval_id)),
                 ("capability", receipt.capability_id == intent.capability_id),
                 ("resource", receipt.resource_id == intent.resource_id),
-                ("path", intent.target_path is not None and receipt.attempted_path == Path(intent.target_path).name),
+                (
+                    "path",
+                    intent.target_path is not None
+                    and receipt.attempted_path == Path(intent.target_path).name,
+                ),
                 ("pre_hash", receipt.pre_sha256 == intent.pre_sha256),
                 ("post_hash", receipt.post_sha256 == intent.intended_post_sha256),
                 ("snapshot", receipt.snapshot_id == str(intent.snapshot_id)),
@@ -347,8 +358,14 @@ class TrustedComposition:
                 ("consumption", receipt.detail.get("consumption_id") == str(intent.consumption_id)),
                 ("plan_revision", receipt.detail.get("plan_revision") == revision),
                 ("plan_hash", receipt.detail.get("plan_hash") == task.plan_hash),
-                ("approved_post", receipt.detail.get("approved_post_sha256") == intent.intended_post_sha256),
-                ("arguments_hash", receipt.detail.get("approved_arguments_sha256") == arguments_hash),
+                (
+                    "approved_post",
+                    receipt.detail.get("approved_post_sha256") == intent.intended_post_sha256,
+                ),
+                (
+                    "arguments_hash",
+                    receipt.detail.get("approved_arguments_sha256") == arguments_hash,
+                ),
                 ("effect_hash", receipt.detail.get("approved_effect_sha256") == effect_hash),
             )
             for field, matches_identity in receipt_checks:
@@ -488,7 +505,9 @@ class TrustedComposition:
                         {
                             "taskId": str(intent.task_id),
                             "intentId": str(intent.intent_id),
-                            "status": "verified" if reason in {"recovery_verified", "recovery_settled"} else "recovery_required",
+                            "status": "verified"
+                            if reason in {"recovery_verified", "recovery_settled"}
+                            else "recovery_required",
                             "reasonCode": reason,
                         }
                     )
@@ -507,17 +526,16 @@ class TrustedComposition:
                     result["reasonCode"] = "recovery_task_unresolved"
             for task_id in sorted(unresolved_after, key=str):
                 if not any(
-                    item["taskId"] == task_id and item["status"] != "verified"
-                    for item in outcomes
+                    item["taskId"] == task_id and item["status"] != "verified" for item in outcomes
                 ):
-                    outcomes.append({
-                        "taskId": task_id,
-                        "status": "recovery_required",
-                        "reasonCode": "recovery_required",
-                    })
-            unresolved_for_root = [
-                result for result in outcomes if result["status"] != "verified"
-            ]
+                    outcomes.append(
+                        {
+                            "taskId": task_id,
+                            "status": "recovery_required",
+                            "reasonCode": "recovery_required",
+                        }
+                    )
+            unresolved_for_root = [result for result in outcomes if result["status"] != "verified"]
             return {
                 "correlationId": correlation_id,
                 "rootId": str(root_id),
@@ -586,8 +604,7 @@ class TrustedComposition:
                 continue
             try:
                 if self.consumption is None or any(
-                    getattr(item, "task_id", None) == task_id
-                    for item in self.consumption.pending()
+                    getattr(item, "task_id", None) == task_id for item in self.consumption.pending()
                 ):
                     continue
                 if any(intent.task_id == task_id for intent in self.journal.open_intents()):
@@ -668,7 +685,9 @@ class TrustedComposition:
                         continue
                 else:
                     continue
-                receipt = sorted(successful, key=lambda item: (item.created_at, item.receipt_id.hex))[-1]
+                receipt = sorted(
+                    successful, key=lambda item: (item.created_at, item.receipt_id.hex)
+                )[-1]
                 if receipt.approval_id is None:
                     continue
                 self.store.advance_execution_state(
@@ -721,8 +740,7 @@ class TrustedComposition:
             # A receipt for a step outside this revision: not this revision.
             return False
         if any(
-            receipt.detail.get("plan_revision") not in (None, revision)
-            for receipt in successful
+            receipt.detail.get("plan_revision") not in (None, revision) for receipt in successful
         ):
             return False
         plan_step_ids = {str(step.step_id) for step in steps}
@@ -956,7 +974,8 @@ class TrustedComposition:
                         # consumption never grants authority to replay a later
                         # operation in the same plan.
                         paused_rows = store._connection.execute(
-                            "SELECT id FROM tasks WHERE state = ?", (PersistentTaskState.PAUSED.value,)
+                            "SELECT id FROM tasks WHERE state = ?",
+                            (PersistentTaskState.PAUSED.value,),
                         ).fetchall()
                         for paused_row in paused_rows:
                             task_id = UUID(str(paused_row["id"]))
@@ -969,9 +988,7 @@ class TrustedComposition:
                                 try:
                                     status = ledger.status(approval_id)
                                     if status.uses_remaining > 0:
-                                        ledger.revoke(
-                                            approval_id, reason_code="SCOPE_INVALIDATED"
-                                        )
+                                        ledger.revoke(approval_id, reason_code="SCOPE_INVALIDATED")
                                 except GrantNotFoundError:
                                     continue
                 except Exception:

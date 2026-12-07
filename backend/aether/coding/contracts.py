@@ -328,8 +328,10 @@ class GitFileEvidence(BaseModel):
     def _truncation_is_consistent(self) -> GitFileEvidence:
         if self.truncated and not self.content_digest:
             raise ValueError("a truncated excerpt must still carry the full-content digest")
-        if not self.truncated and self.content_digest and self.content_bytes < len(
-            self.diff_excerpt
+        if (
+            not self.truncated
+            and self.content_digest
+            and self.content_bytes < len(self.diff_excerpt)
         ):
             raise ValueError("content_bytes cannot be smaller than the inline excerpt")
         return self
@@ -407,7 +409,11 @@ class WorkspaceUnavailable(BaseModel):
 
     status: Literal["unavailable"]
     reason: Literal[
-        "no_active_editor", "unsupported_document", "unsafe_path", "consent_revoked", "observation_changed"
+        "no_active_editor",
+        "unsupported_document",
+        "unsafe_path",
+        "consent_revoked",
+        "observation_changed",
     ]
 
 

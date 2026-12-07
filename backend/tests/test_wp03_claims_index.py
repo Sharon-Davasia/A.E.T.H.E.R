@@ -110,7 +110,11 @@ def test_not_claimed_section_covers_the_dangerous_results() -> None:
 
 def test_index_does_not_claim_acceptance() -> None:
     text = _index_text().lower()
-    for forbidden in ("is accepted for release", "acceptance is complete", "accepted for production"):
+    for forbidden in (
+        "is accepted for release",
+        "acceptance is complete",
+        "accepted for production",
+    ):
         assert forbidden not in text, f"claims index asserts {forbidden!r}"
 
 
@@ -129,12 +133,10 @@ def test_acceptance_harness_claim_is_scoped_to_not_executed() -> None:
     corroborating evidence, so both must agree.
     """
 
-    runbook = (REPO / "docs" / "engineering" / "WP03_WINDOWS_ACCEPTANCE_RUNBOOK.md")
+    runbook = REPO / "docs" / "engineering" / "WP03_WINDOWS_ACCEPTANCE_RUNBOOK.md"
     assert runbook.is_file()
     text = runbook.read_text(encoding="utf-8")
-    assert "**Not executed.**" in text, (
-        "the runbook no longer states the campaign was not executed"
-    )
+    assert "**Not executed.**" in text, "the runbook no longer states the campaign was not executed"
 
     section = _index_text().split("## Windows acceptance harness", 1)[1].split("\n---\n", 1)[0]
     assert "not executed" in section.lower(), (

@@ -169,11 +169,15 @@ def _record_receipt(world, **overrides) -> ActionReceiptRecord:
 def _consumption_id(world) -> str | None:
     """The exact authoritative consumption attempt, once this world has spent one."""
 
-    row = world["store"]._connection.execute(
-        "SELECT consumption_id FROM exact_approval_grant_consumptions "
-        "WHERE approval_id = ? AND task_id = ? ORDER BY rowid DESC LIMIT 1",
-        (str(world["approval_id"]), str(world["task_id"])),
-    ).fetchone()
+    row = (
+        world["store"]
+        ._connection.execute(
+            "SELECT consumption_id FROM exact_approval_grant_consumptions "
+            "WHERE approval_id = ? AND task_id = ? ORDER BY rowid DESC LIMIT 1",
+            (str(world["approval_id"]), str(world["task_id"])),
+        )
+        .fetchone()
+    )
     return None if row is None else str(row["consumption_id"])
 
 

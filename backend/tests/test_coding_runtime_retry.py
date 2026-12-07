@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +12,9 @@ from aether.model_runtime.config import RuntimeSettings
 
 
 @pytest.mark.asyncio
-async def test_failed_local_model_startup_retries_after_bounded_backoff(monkeypatch, tmp_path) -> None:
+async def test_failed_local_model_startup_retries_after_bounded_backoff(
+    monkeypatch, tmp_path
+) -> None:
     settings = RuntimeSettings(
         model_root=tmp_path / "model",
         manifest_path=tmp_path / "manifest.json",

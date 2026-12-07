@@ -55,9 +55,7 @@ def test_large_payload_is_marked_truncated_with_full_digest() -> None:
     evidence = record.to_evidence()
     assert evidence.truncated is True
     # The excerpt alone is not enough to reconstruct the digest.
-    assert hashlib.sha256(evidence.diff_excerpt.encode()).hexdigest() != (
-        evidence.content_digest
-    )
+    assert hashlib.sha256(evidence.diff_excerpt.encode()).hexdigest() != (evidence.content_digest)
 
 
 def test_contract_refuses_truncation_without_a_digest() -> None:
@@ -74,8 +72,8 @@ def test_protected_paths_never_produce_review_evidence() -> None:
     for protected in (
         ".env",
         ".git/config",
-        "id_rsa",              # private key with no separator to key on
-        ".ssh/config",         # credential directory
+        "id_rsa",  # private key with no separator to key on
+        ".ssh/config",  # credential directory
         "store.kdbx",
     ):
         with pytest.raises(ReviewEvidenceError) as raised:
@@ -122,9 +120,7 @@ def test_context_binding_refuses_anything_else() -> None:
 def test_binding_is_insensitive_to_digest_case() -> None:
     payload = b"case"
     record = build_review_record(path="a.py", status="M", payload=payload)
-    assert bind_context(
-        reviewed_digest=record.content_digest.upper(), context_payload=payload
-    )
+    assert bind_context(reviewed_digest=record.content_digest.upper(), context_payload=payload)
 
 
 # ---------------------------------------------------------------------------
@@ -245,16 +241,16 @@ def test_no_arbitrary_git_rpc_exists() -> None:
         )
         if not name.startswith("_")
     }
-    assert public == {"status", "diff", "inspect"}, f"unexpected public Git surface: {sorted(public)}"
+    assert public == {"status", "diff", "inspect"}, (
+        f"unexpected public Git surface: {sorted(public)}"
+    )
 
 
 def test_argument_lists_are_literals_not_caller_supplied() -> None:
     """No public method may accept arbitrary Git arguments."""
 
     for name in ("status", "diff"):
-        signature = inspect.signature(
-            getattr(workspace.RepositoryInspector, name)
-        )
+        signature = inspect.signature(getattr(workspace.RepositoryInspector, name))
         assert list(signature.parameters) == ["self"], (
             f"{name} accepts caller-supplied input; Git arguments must stay fixed"
         )
@@ -266,19 +262,12 @@ def test_argument_lists_are_literals_not_caller_supplied() -> None:
 
 
 def test_refusals_are_documented_for_operators() -> None:
-    doc = (
-        workspace.RepositoryInspector.__doc__ or ""
-    ) + (workspace.__doc__ or "")
+    doc = (workspace.RepositoryInspector.__doc__ or "") + (workspace.__doc__ or "")
     # The policy refuses real, legitimate setups; the runbook records them so
     # an operator is not surprised. See the threat-matrix document.
     from pathlib import Path
 
-    matrix = (
-        Path(__file__).parents[2]
-        / "docs"
-        / "engineering"
-        / "WP03_GIT_THREAT_MATRIX.md"
-    )
+    matrix = Path(__file__).parents[2] / "docs" / "engineering" / "WP03_GIT_THREAT_MATRIX.md"
     assert matrix.is_file(), "the Git threat matrix must be documented"
     text = matrix.read_text(encoding="utf-8")
     for refused in (
@@ -332,5 +321,9 @@ def test_desktop_refuses_repository_inclusion_with_an_explicit_reason() -> None:
     assert main.is_file(), "desktop main process source is missing"
     text = main.read_text(encoding="utf-8")
 
-    assert "codingInspectRepository" in text or "coding:repository-inspect" in text or "codingRepositoryInspect" in text
+    assert (
+        "codingInspectRepository" in text
+        or "coding:repository-inspect" in text
+        or "codingRepositoryInspect" in text
+    )
     assert "Authorize inclusion in local proposal" not in text

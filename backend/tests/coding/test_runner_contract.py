@@ -307,9 +307,7 @@ def test_restart_reconciliation_is_idempotent_for_already_uncertain_runs() -> No
     # A second restart over an already-uncertain run must append *nothing*. A
     # state-only assertion cannot see a redundant transition, because the final
     # state is identical either way; the append count is what proves idempotence.
-    assert coordinator.reconcile_abandoned() == (
-        (run_id, RunState.CLEANUP_UNCERTAIN),
-    )
+    assert coordinator.reconcile_abandoned() == ((run_id, RunState.CLEANUP_UNCERTAIN),)
     assert store.lifecycle == after_first, "reconciliation appended a duplicate transition"
     assert len(store.lifecycle) == len(before) + 1
     assert store.unresolved_runs() == ((run_id, RunState.CLEANUP_UNCERTAIN),)

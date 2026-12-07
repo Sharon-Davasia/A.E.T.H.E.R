@@ -516,9 +516,7 @@ def metadata_only_database_carries_no_history(database: Path | str) -> tuple[boo
         connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
         present = {
             row[0]
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
         # Iterate the constant, not the database: a table the schema no longer
         # defines is still history if it has rows, and a table that is absent
@@ -540,16 +538,12 @@ def metadata_only_database_carries_no_history(database: Path | str) -> tuple[boo
     if receipts_path.exists():
         receipt_connection = None
         try:
-            receipt_connection = sqlite3.connect(
-                f"file:{receipts_path}?mode=ro", uri=True
-            )
+            receipt_connection = sqlite3.connect(f"file:{receipts_path}?mode=ro", uri=True)
             counted = receipt_connection.execute(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='action_receipts'"
             ).fetchone()
             if counted and counted[0]:
-                rows = receipt_connection.execute(
-                    "SELECT COUNT(*) FROM action_receipts"
-                ).fetchone()
+                rows = receipt_connection.execute("SELECT COUNT(*) FROM action_receipts").fetchone()
                 inherited = int(rows[0]) if rows else 0
                 if inherited:
                     return False, f"inherited_action_receipts:{inherited}"
@@ -560,7 +554,6 @@ def metadata_only_database_carries_no_history(database: Path | str) -> tuple[boo
                 receipt_connection.close()
 
     return True, "no_historical_authority"
-
 
 
 # Every sidecar ``TrustedComposition`` creates beside the campaign database.
@@ -623,6 +616,7 @@ def metadata_only_storage_is_unused(database: Path | str) -> tuple[bool, str]:
                     return False, f"campaign_storage_in_use:{suffix}"
         return False, f"campaign_storage_in_use:{entries[0] if len(entries) == 1 else 'multiple'}"
     return True, "campaign_storage_empty"
+
 
 @dataclass(frozen=True, slots=True)
 class MetadataOnlyCampaignLayout:
@@ -690,9 +684,7 @@ def validate_metadata_only_campaign_layout(candidate: Path) -> MetadataOnlyCampa
             "the canonical metadata-only storage directory is not exactly "
             "the designated <root>/storage"
         )
-    return MetadataOnlyCampaignLayout(
-        campaign_root=canonical_root, storage_dir=canonical_storage
-    )
+    return MetadataOnlyCampaignLayout(campaign_root=canonical_root, storage_dir=canonical_storage)
 
 
 def validate_metadata_only_launch(env: dict[str, str]) -> None:
@@ -705,9 +697,7 @@ def validate_metadata_only_launch(env: dict[str, str]) -> None:
     """
 
     conflicting = [
-        name
-        for name in (ACCEPTANCE_MODE_ENV, FIXTURE_DB_ENV, "_CONTROLLED_ENTRY")
-        if env.get(name)
+        name for name in (ACCEPTANCE_MODE_ENV, FIXTURE_DB_ENV, "_CONTROLLED_ENTRY") if env.get(name)
     ]
     if conflicting:
         raise MetadataOnlyLaunchError(

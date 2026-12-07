@@ -32,9 +32,7 @@ class DelayedFixtureGateway(FixedAnswerFixtureGateway):
                 if cancelled:
                     Path(cancelled).write_text("gateway-cancel-received", encoding="ascii")
                 raise
-        return await super().generate_structured(
-            messages, schema=schema, max_tokens=max_tokens
-        )
+        return await super().generate_structured(messages, schema=schema, max_tokens=max_tokens)
 
 
 __all__ = ["DelayedFixtureGateway"]

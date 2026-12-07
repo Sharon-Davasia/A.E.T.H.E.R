@@ -70,3 +70,6 @@ warn_unused_configs = true
 disallow_untyped_defs = true
 ignore_missing_imports = false
 packages = ["aether"]
+
+[tool.ruff.format]
+exclude = ["tests/fixtures/**"]

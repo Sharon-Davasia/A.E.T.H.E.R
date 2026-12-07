@@ -904,8 +904,8 @@ def test_the_wrapper_handles_every_exit_code_the_helper_can_return() -> None:
     """
 
     helper = HELPER.read_text(encoding="utf-8")
-    table = helper[helper.index("_EXIT_CODES = {"):]
-    table = table[:table.index("}")]
+    table = helper[helper.index("_EXIT_CODES = {") :]
+    table = table[: table.index("}")]
     codes = {int(m) for m in re.findall(r":\s*(\d+),", table)}
     assert codes, "the exit-code table could not be read"
 

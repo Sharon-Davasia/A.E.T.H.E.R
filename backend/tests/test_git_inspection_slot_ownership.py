@@ -67,8 +67,7 @@ def test_slot_is_released_by_the_worker_not_by_the_await() -> None:
 
     held, remaining = asyncio.run(scenario())
     assert held == 1, (
-        "the semaphore was released by the cancelled await while the worker "
-        "was still running"
+        "the semaphore was released by the cancelled await while the worker was still running"
     )
     assert remaining == 0, "the in-flight set must be cleaned up by the callback"
 
@@ -102,9 +101,9 @@ def test_production_path_holds_the_slot_until_the_thread_finishes() -> None:
 
     from pathlib import Path
 
-    source = (
-        Path(__file__).parents[1] / "aether" / "channel" / "service.py"
-    ).read_text(encoding="utf-8")
+    source = (Path(__file__).parents[1] / "aether" / "channel" / "service.py").read_text(
+        encoding="utf-8"
+    )
 
     assert "async with self._git_inspection_slots:" not in source, (
         "`async with` releases the slot when the await is cancelled, while the "

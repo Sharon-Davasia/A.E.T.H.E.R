@@ -100,9 +100,7 @@ def _approve(bridge: LiveBridge, composition: TrustedComposition, task_id: str) 
     begun = bridge.begin_gesture({"taskId": task_id})
     assert "nonce" in begun, begun
     binding = composition.gesture_binding(UUID(begun["binding"]["taskId"]))
-    signed = composition.gestures.sign(
-        nonce=begun["nonce"], binding=binding, user_intent="APPROVE"
-    )
+    signed = composition.gestures.sign(nonce=begun["nonce"], binding=binding, user_intent="APPROVE")
     submitted = bridge.submit_gesture(
         {
             "nonce": signed.nonce,
@@ -115,9 +113,7 @@ def _approve(bridge: LiveBridge, composition: TrustedComposition, task_id: str) 
     assert "approvalId" in submitted, submitted
 
 
-def _crash_after_consume(
-    bridge: LiveBridge, composition: TrustedComposition, task_id: str
-) -> None:
+def _crash_after_consume(bridge: LiveBridge, composition: TrustedComposition, task_id: str) -> None:
     """Die after the durable spend but before any journal intent.
 
     This is the strongest replay scenario: the authority is genuinely gone,
@@ -225,9 +221,7 @@ def test_exact_plan_gate_refuses_without_recovered_task_state(tmp_path, monkeypa
     try:
         bridge.register_project({"alias": "proj", "path": str(project)})
         # Neutralise gate 1 only (metadata transition, no receipt evidence).
-        composition.store.transition_task(
-            UUID(task_id), PersistentTaskState.CANCELLED
-        )
+        composition.store.transition_task(UUID(task_id), PersistentTaskState.CANCELLED)
         composition.unresolved_task_ids = frozenset()
 
         attempted = bridge.execute_edit({"taskId": task_id})
@@ -275,9 +269,7 @@ def test_consumed_authority_gate_refuses_the_second_spend(tmp_path, monkeypatch)
         # Re-issue resource identity (a metadata read only). This is NOT
         # authority: it only removes the registry gate so the *ledger* is what
         # refuses.
-        bridge.resolve_resource(
-            {"rootId": registered["rootId"], "relativePath": "sample.txt"}
-        )
+        bridge.resolve_resource({"rootId": registered["rootId"], "relativePath": "sample.txt"})
         composition.unresolved_task_ids = frozenset()
         task = composition.store.get_task(UUID(task_id))
         bridge._proposed[(str(task_id), int(task.plan_revision))] = PROPOSED
@@ -285,8 +277,7 @@ def test_consumed_authority_gate_refuses_the_second_spend(tmp_path, monkeypatch)
         attempted = bridge.execute_edit({"taskId": task_id})
         assert attempted["status"] == "unavailable", attempted
         assert attempted["reason"] == "GRANT_EXHAUSTED", (
-            "the consumed-authority gate must be what refuses; "
-            f"got {attempted['reason']!r}"
+            f"the consumed-authority gate must be what refuses; got {attempted['reason']!r}"
         )
         # A refused attempt settles the task into a terminal state with no
         # outbound execution edge, so a second attempt cannot even start.

@@ -111,8 +111,11 @@ class ApprovedGitRuntime:
                     output_path = destination / record.name.casefold()
                     with path.open("rb") as stream, output_path.open("xb") as output:
                         before = os.fstat(stream.fileno())
-                        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
-                                or before.st_size != record.size_bytes):
+                        if (
+                            not stat.S_ISREG(before.st_mode)
+                            or before.st_nlink != 1
+                            or before.st_size != record.size_bytes
+                        ):
                             raise GitRuntimeError("git_runtime_inventory_changed")
                         remaining = record.size_bytes
                         while remaining:
@@ -127,9 +130,12 @@ class ApprovedGitRuntime:
                         reject_reparse_components(path)
                         after = path.lstat()
                         if (
-                            stream.read(1) or not os.path.samestat(before, after)
-                            or before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns
-                            or after.st_nlink != 1 or digest.hexdigest() != record.sha256
+                            stream.read(1)
+                            or not os.path.samestat(before, after)
+                            or before.st_size != after.st_size
+                            or before.st_mtime_ns != after.st_mtime_ns
+                            or after.st_nlink != 1
+                            or digest.hexdigest() != record.sha256
                         ):
                             raise GitRuntimeError("git_runtime_hash_mismatch")
         except (OSError, PathSafetyError) as exc:

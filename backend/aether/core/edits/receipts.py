@@ -161,9 +161,7 @@ class ReceiptStore:
         """
 
         if self._closed:
-            raise ReceiptError(
-                "receipt_store_closed", "the receipt store was closed by shutdown"
-            )
+            raise ReceiptError("receipt_store_closed", "the receipt store was closed by shutdown")
 
     def record(self, receipt: ActionReceiptRecord) -> ActionReceiptRecord:
         """Append one receipt; refuses to rewrite an existing id."""
@@ -261,8 +259,7 @@ class ReceiptStore:
         with self._lock:
             self._require_open()
             rows = self._connection.execute(
-                "SELECT * FROM action_receipts WHERE task_id = ? "
-                "ORDER BY created_at, rowid",
+                "SELECT * FROM action_receipts WHERE task_id = ? ORDER BY created_at, rowid",
                 (task_id,),
             ).fetchall()
         return tuple(_from_row(row) for row in rows)

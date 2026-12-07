@@ -54,7 +54,17 @@ CONTRACT_TEST = TOOLS / "Test-CampaignContract.ps1"
 WRAPPER = TOOLS / "Test-BackendStartupDiagnostic.ps1"
 DOC = REPO / "docs" / "engineering" / "WP03_NATIVE_METADATA_ONLY_PROCEDURE.md"
 
-CAMPAIGN_SCRIPTS = (COMMON, PREPARE, LAUNCH, STOP, ROOT, DRIVER, PAIRING, CONTRACT_TEST, INTEGRATION)
+CAMPAIGN_SCRIPTS = (
+    COMMON,
+    PREPARE,
+    LAUNCH,
+    STOP,
+    ROOT,
+    DRIVER,
+    PAIRING,
+    CONTRACT_TEST,
+    INTEGRATION,
+)
 
 
 def read(path: Path) -> str:
@@ -73,7 +83,7 @@ def ps_function_body(text: str, name: str) -> str:
         elif text[i] == "}":
             depth -= 1
             if depth == 0:
-                return text[start:i + 1]
+                return text[start : i + 1]
     raise AssertionError(f"{name} has no matching closing brace")
 
 
@@ -86,9 +96,7 @@ def read_code(path: Path) -> str:
     """
     text = read(path)
     text = re.sub(r"<#.*?#>", "", text, flags=re.DOTALL)
-    return "\n".join(
-        line for line in text.splitlines() if not line.lstrip().startswith("#")
-    )
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
 
 
 # ---------------------------------------------------------------------------
@@ -101,19 +109,77 @@ def read_code(path: Path) -> str:
 # have it loaded -- which on the owner's machine means the script dies at that
 # line, partway through a procedure that has already changed state.
 BUILTIN_CMDLETS = (
-    "Add-Content", "Add-Member", "Add-Type", "Clear-Host", "Compare-Object", "ConvertFrom-Json", "ConvertTo-Json", "Copy-Item", "ForEach-Object",
-    "Get-Acl", "Get-ChildItem", "Get-CimInstance", "Get-Command", "Get-Content", "Get-Date",
-    "Get-EventLog", "Get-FileHash", "Get-Host", "Get-Item", "Get-ItemProperty", "Get-Job",
-    "Get-Location", "Get-NetTCPConnection", "Get-Process", "Get-Random", "Get-Variable",
-    "Get-WinEvent", "Invoke-WebRequest", "Join-Path", "Measure-Object", "Move-Item",
-    "New-Item", "New-Object", "New-TemporaryFile", "Out-File", "Out-String", "Pop-Location",
-    "Push-Location", "Read-Host", "Receive-Job", "Remove-Item", "Remove-Job", "Rename-Item",
-    "Resolve-Path", "Select-Object", "Select-String", "Set-Acl", "Set-Content",
-    "Set-Location", "Set-StrictMode", "Set-Variable", "Sort-Object", "Split-Path",
-    "Start-Job", "Start-Process", "Start-Sleep", "Stop-Process", "Test-Connection",
-    "Test-NetConnection", "Test-Path", "Wait-Job", "Wait-Process", "Where-Object",
-    "Write-Debug", "Write-Error", "Write-Host", "Write-Information", "Write-Output",
-    "Write-Progress", "Write-Verbose", "Write-Warning",
+    "Add-Content",
+    "Add-Member",
+    "Add-Type",
+    "Clear-Host",
+    "Compare-Object",
+    "ConvertFrom-Json",
+    "ConvertTo-Json",
+    "Copy-Item",
+    "ForEach-Object",
+    "Get-Acl",
+    "Get-ChildItem",
+    "Get-CimInstance",
+    "Get-Command",
+    "Get-Content",
+    "Get-Date",
+    "Get-EventLog",
+    "Get-FileHash",
+    "Get-Host",
+    "Get-Item",
+    "Get-ItemProperty",
+    "Get-Job",
+    "Get-Location",
+    "Get-NetTCPConnection",
+    "Get-Process",
+    "Get-Random",
+    "Get-Variable",
+    "Get-WinEvent",
+    "Invoke-WebRequest",
+    "Join-Path",
+    "Measure-Object",
+    "Move-Item",
+    "New-Item",
+    "New-Object",
+    "New-TemporaryFile",
+    "Out-File",
+    "Out-String",
+    "Pop-Location",
+    "Push-Location",
+    "Read-Host",
+    "Receive-Job",
+    "Remove-Item",
+    "Remove-Job",
+    "Rename-Item",
+    "Resolve-Path",
+    "Select-Object",
+    "Select-String",
+    "Set-Acl",
+    "Set-Content",
+    "Set-Location",
+    "Set-StrictMode",
+    "Set-Variable",
+    "Sort-Object",
+    "Split-Path",
+    "Start-Job",
+    "Start-Process",
+    "Start-Sleep",
+    "Stop-Process",
+    "Test-Connection",
+    "Test-NetConnection",
+    "Test-Path",
+    "Wait-Job",
+    "Wait-Process",
+    "Where-Object",
+    "Write-Debug",
+    "Write-Error",
+    "Write-Host",
+    "Write-Information",
+    "Write-Output",
+    "Write-Progress",
+    "Write-Verbose",
+    "Write-Warning",
 )
 
 
@@ -196,7 +262,7 @@ def _helper_parameters(text: str) -> dict[str, set[str]]:
     found: dict[str, set[str]] = {}
     for match in re.finditer(r"^function\s+([A-Za-z][\w-]*)\s*\{", text, re.MULTILINE):
         name = match.group(1)
-        rest = text[match.end():match.end() + 1200]
+        rest = text[match.end() : match.end() + 1200]
         param = re.search(r"param\s*\(", rest)
         if not param:
             found[name] = set()
@@ -213,7 +279,7 @@ def _helper_parameters(text: str) -> dict[str, set[str]]:
                     end = index
                     break
             index += 1
-        block = rest[param.end():end] if end is not None else ""
+        block = rest[param.end() : end] if end is not None else ""
         found[name] = set(re.findall(r"\$([A-Za-z_]\w*)", block))
     return found
 
@@ -271,7 +337,7 @@ def test_scripts_use_strict_mode_and_stop_on_error(script: Path) -> None:
         assert "Set-StrictMode -Version 2.0" in text
         assert "$ErrorActionPreference = 'Stop'" in text
     else:
-        assert 'Wp03AcceptanceCommon.ps1' in text, (
+        assert "Wp03AcceptanceCommon.ps1" in text, (
             f"{script.name} must dot-source the shared prelude"
         )
 
@@ -456,9 +522,9 @@ def test_stop_treats_forced_termination_as_failure() -> None:
     assert re.search(r"\$status\s*=\s*'forced-termination'", text), (
         "the forced-termination verdict must still be produced"
     )
-    verdict = text[text.index("function Get-ShutdownVerdict"):]
-    forced = verdict[verdict.index("$status = 'forced-termination'"):]
-    forced = forced[:forced.index("}")]
+    verdict = text[text.index("function Get-ShutdownVerdict") :]
+    forced = verdict[verdict.index("$status = 'forced-termination'") :]
+    forced = forced[: forced.index("}")]
     assert re.search(r"\$code\s*=\s*30\b", forced), (
         "forced termination must exit 30 (a failure), not 0"
     )
@@ -502,8 +568,7 @@ def test_stop_proves_containment_of_the_real_database() -> None:
 
     # A shutdown-time hash may not be used to establish the baseline.
     assert "realDbBefore = Get-Sha256" not in stop, (
-        "shutdown-time hashing of the real database would make containment "
-        "campaign-against-itself"
+        "shutdown-time hashing of the real database would make containment campaign-against-itself"
     )
 
 
@@ -616,7 +681,10 @@ def test_the_contract_stage_deletes_only_its_own_scratch() -> None:
     # rename that pointed one of them at a campaign path would fail here.
     derived = tuple(n for n in disposable if n not in ("$scratch", "$prepTmp"))
     for name in derived:
-        if f"Remove-Item -LiteralPath {name} " in code or f"Remove-Item -LiteralPath {name}," in code:
+        if (
+            f"Remove-Item -LiteralPath {name} " in code
+            or f"Remove-Item -LiteralPath {name}," in code
+        ):
             assignment = re.search(rf"^\s*{re.escape(name)} = (.+)$", code, re.MULTILINE)
             assert assignment, f"{name} is deleted but never assigned"
             # Assigned under a GUID-named temp scratch tree, never under a
@@ -748,9 +816,7 @@ def test_driver_stops_at_a_human_checkpoint_before_launch() -> None:
     # No path from the driver to a launch. The names may appear in prose that
     # tells the owner what to run next; they must not appear as a call.
     for forbidden in ("Start-Process", "Test-IsolatedPairing.ps1", "AwaitPairing"):
-        assert forbidden not in code, (
-            f"the driver must not perform {forbidden!r} itself"
-        )
+        assert forbidden not in code, f"the driver must not perform {forbidden!r} itself"
     assert "Start-IsolatedSession.ps1" in text, (
         "the driver must still tell the owner which stage launches"
     )
@@ -778,7 +844,7 @@ def test_driver_cannot_count_down_into_a_launch() -> None:
     # And it must not shut the session down either: an automatic shutdown cannot
     # coexist with a human pairing step the driver cannot see.
     assert "Stop-IsolatedSession.ps1" in read(DRIVER)  # still named for the owner
-    assert "& \"$PSScriptRoot\\Stop-IsolatedSession.ps1\"" not in code, (
+    assert '& "$PSScriptRoot\\Stop-IsolatedSession.ps1"' not in code, (
         "the driver must not run shutdown on the owner's behalf"
     )
 
@@ -859,9 +925,9 @@ def test_shutdown_verifies_identity_before_terminating() -> None:
     # iterated once for reporting, and anchoring there would test the wrong one.
     terminator = survivors.split("terminating the verified campaign tree", 1)[1]
     terminator = terminator.split("Stop-Process -Id")[0]
-    assert re.search(
-        r"if\s*\(\s*-not\s+\(\s*Test-ProcessIdentity", terminator
-    ), "termination must be guarded by `if (-not (Test-ProcessIdentity ...))`"
+    assert re.search(r"if\s*\(\s*-not\s+\(\s*Test-ProcessIdentity", terminator), (
+        "termination must be guarded by `if (-not (Test-ProcessIdentity ...))`"
+    )
     assert "if ($false)" not in terminator
     assert "${false}" not in terminator
 
@@ -973,9 +1039,7 @@ def test_startup_is_sustained_and_listener_ownership_is_verified() -> None:
     assert "Test-Sustained" in launch
     assert "$startup.Held" in launch
     assert "$startup.Samples" in launch and "$startup.Failures" in launch
-    assert "startup did not remain healthy" not in launch, (
-        "the replaced Wait-Until wording is back"
-    )
+    assert "startup did not remain healthy" not in launch, "the replaced Wait-Until wording is back"
 
     # Listener ownership and sustained WebSocket readiness now belong to the
     # pairing stage, because they can only be true after the owner pairs.
@@ -985,7 +1049,9 @@ def test_startup_is_sustained_and_listener_ownership_is_verified() -> None:
     assert "$ownedTree" in pairing
     assert "$foreign" in pairing and "outside the campaign" in pairing
     clean_launch = read_code(LAUNCH)
-    clean_launch = re.sub(r"\$startup = Test-Sustained.*?\$startup\.Held\) \{", "", clean_launch, flags=re.DOTALL)
+    clean_launch = re.sub(
+        r"\$startup = Test-Sustained.*?\$startup\.Held\) \{", "", clean_launch, flags=re.DOTALL
+    )
     assert "sustained.Held" not in clean_launch, (
         "the launch stage must not run a second sustained readiness gate"
     )
@@ -1071,7 +1137,9 @@ def test_syntax_stage_is_present_and_executes_nothing() -> None:
     assert "Start-Process" not in text
     assert "Invoke-Expression" not in text
     assert "& " not in text.replace("&&", ""), "the syntax stage must not invoke a script"
-    assert "AcknowledgeNotAuthorized" not in text, "the syntax stage must not be a campaign launcher"
+    assert "AcknowledgeNotAuthorized" not in text, (
+        "the syntax stage must not be a campaign launcher"
+    )
 
     # It must be explicit that syntax is not acceptance.
     assert "does not mean" in text.lower() or "NOT that a campaign works" in text
@@ -1097,8 +1165,14 @@ def test_prepare_vscode_stages_without_launching_or_installing() -> None:
     text = PREPARE_VSCODE.read_text(encoding="utf-8")
 
     lowered = text.lower()
-    for launcher in ("start-process", "invoke-expression", "& $vscodeexe",
-                     "& $exe", "code.exe --", "code --"):
+    for launcher in (
+        "start-process",
+        "invoke-expression",
+        "& $vscodeexe",
+        "& $exe",
+        "code.exe --",
+        "code --",
+    ):
         assert launcher not in lowered, f"preparation stage launches a process: {launcher}"
 
     # Nothing may be installed into the owner's regular profile.
@@ -1107,9 +1181,7 @@ def test_prepare_vscode_stages_without_launching_or_installing() -> None:
         "code --install-extension",
         "code-insiders --install-extension",
     ):
-        assert forbidden not in text, (
-            f"preparation stage references the owner profile: {forbidden}"
-        )
+        assert forbidden not in text, f"preparation stage references the owner profile: {forbidden}"
 
     # It must say, in the record and the output, that this is not verification.
     assert "PREPARED-NOT-AUTHORIZED-NOT-RUN" in text
@@ -1130,7 +1202,9 @@ def test_prepare_vscode_refuses_a_redirected_or_mismatched_binary() -> None:
     for path in ("$codeCmd", "$cliJs"):
         assert f"Read-Wp03HashedText -Path {path}" in cli
     assert "Get-Wp03PathKind $Path" in hashed_text
-    assert "Get-FileHash -InputStream $stream" in hashed_text and "$reader.ReadToEnd()" in hashed_text
+    assert (
+        "Get-FileHash -InputStream $stream" in hashed_text and "$reader.ReadToEnd()" in hashed_text
+    )
     assert "ReparsePoint" in path_kind and "throw" in path_kind
     assert "$exeHash -ne $RecordedVSCodeSha256" in staging
     assert "throw 'The executable does not match the reviewed hash.'" in staging
@@ -1148,7 +1222,10 @@ def test_prepare_vscode_keeps_the_campaign_out_of_the_user_profile() -> None:
     assert "$profile = $env:USERPROFILE" in profile
     assert "Test-Wp03PathWithin -Parent $profile -Child $Path" in profile
     assert "Test-Wp03PathWithin -Parent $Path -Child $profile" in profile
-    assert "Test-Wp03PathWithin -Parent (Join-Path $env:USERPROFILE '.vscode') -Child $VSCodeExe" in staging
+    assert (
+        "Test-Wp03PathWithin -Parent (Join-Path $env:USERPROFILE '.vscode') -Child $VSCodeExe"
+        in staging
+    )
 
 
 IDENTITY_RECORD = REPO / "docs" / "engineering" / "WP03_VSIX_ARTIFACT_IDENTITY.json"
@@ -1252,9 +1329,9 @@ def test_the_acceptance_stages_pin_the_approved_identity() -> None:
     assert superseded not in launch
     assert superseded not in common and superseded not in preflight
 
-    assert re.search(
-        r"if\s*\(\s*\$installedHash\s+-ne\s+\$vsixHash\s*\)", prepare
-    ), "the copied artifact must be re-hashed and compared to its source"
+    assert re.search(r"if\s*\(\s*\$installedHash\s+-ne\s+\$vsixHash\s*\)", prepare), (
+        "the copied artifact must be re-hashed and compared to its source"
+    )
 
 
 def test_a_mismatched_artifact_blocks_preparation() -> None:
@@ -1266,7 +1343,9 @@ def test_a_mismatched_artifact_blocks_preparation() -> None:
 
     staging = read_code(VSCODE)
     assert re.search(r"if \(\$vsixHash -ne \$script:ApprovedCanonicalSha256\) \{ throw ", staging)
-    assert staging.index("$vsixHash -ne $script:ApprovedCanonicalSha256") < staging.index("'CreateNew'")
+    assert staging.index("$vsixHash -ne $script:ApprovedCanonicalSha256") < staging.index(
+        "'CreateNew'"
+    )
 
 
 def test_the_launch_stage_rechecks_the_approved_identity_independently() -> None:
@@ -1282,9 +1361,9 @@ def test_the_launch_stage_rechecks_the_approved_identity_independently() -> None
     assert "refusing to launch" in text, (
         "a launch against a non-approved artifact must refuse, not warn"
     )
-    assert re.search(
-        r"\$canonicalNow\s+-ne\s+\$approvedCanonical", text
-    ), "the launch stage must compare the prepared canonical digest to the approved one"
+    assert re.search(r"\$canonicalNow\s+-ne\s+\$approvedCanonical", text), (
+        "the launch stage must compare the prepared canonical digest to the approved one"
+    )
 
 
 def test_the_launch_stage_does_not_require_a_listener_before_pairing() -> None:
@@ -1335,8 +1414,7 @@ def test_the_launch_stage_has_no_resume_path() -> None:
         "the launch stage must start exactly one Electron process"
     )
     assert code.count("'session.json'") == 2, (
-        "the launch stage reads the session record once (single-use guard) "
-        "and writes it once"
+        "the launch stage reads the session record once (single-use guard) and writes it once"
     )
     assert code.count("Write-Native04Record $sessionPath $sessionRecord") == 1, (
         "the launch stage must write the session record exactly once"
@@ -1358,17 +1436,19 @@ def test_startup_readiness_is_not_the_same_as_channel_readiness() -> None:
     """
 
     launch = read(LAUNCH)
-    startup = launch[launch.index("$startup = Test-Sustained") : launch.index("if (-not $startup.Held)")]
-    assert "Get-ListeningPortOwners" not in startup, (
-        "startup readiness must not require a listener"
-    )
+    startup = launch[
+        launch.index("$startup = Test-Sustained") : launch.index("if (-not $startup.Held)")
+    ]
+    assert "Get-ListeningPortOwners" not in startup, "startup readiness must not require a listener"
     assert "Test-ChannelEndpoint" not in startup, (
         "startup readiness must not require a channel endpoint"
     )
     assert "-LiteralPath $fixtureDb" in startup, "startup readiness must check storage"
 
     pairing = read(PAIRING)
-    sustained = pairing[pairing.index("$sustained = Test-Sustained") : pairing.index("if (-not $sustained.Held)")]
+    sustained = pairing[
+        pairing.index("$sustained = Test-Sustained") : pairing.index("if (-not $sustained.Held)")
+    ]
     assert "Get-ListeningPortOwners" in sustained
     assert "Test-ChannelEndpoint" in sustained
 
@@ -1393,9 +1473,7 @@ def test_no_campaign_stage_pairs_on_the_owner_behalf() -> None:
             assert forbidden not in code, (
                 f"{path.name} must not perform pairing itself (found {forbidden!r})"
             )
-        assert "PairingCode" not in code, (
-            f"{path.name} must not request or handle a pairing code"
-        )
+        assert "PairingCode" not in code, f"{path.name} must not request or handle a pairing code"
 
     # Each stage states the boundary where it applies.
     assert "no pairing code is requested" in read(LAUNCH) or (
@@ -1534,7 +1612,9 @@ def test_the_launch_stage_verifies_isolation_before_reporting_awaiting_pairing()
 
     code = read_code(LAUNCH)
 
-    announce_at = _statement_index(read(LAUNCH), "Write-Native04Record $nativeEvidence['desktop-verified']")
+    announce_at = _statement_index(
+        read(LAUNCH), "Write-Native04Record $nativeEvidence['desktop-verified']"
+    )
     for check in (
         "Test-CanonicalContainment -Parent $layout.Root -Child $campaignProfile",
         "Test-CanonicalContainment -Parent $layout.Root -Child $fixtureDb",
@@ -1664,9 +1744,7 @@ def test_the_owner_procedure_states_the_required_native_exchange() -> None:
         "disconnect",
         "Shutdown and verified cleanup",
     ):
-        assert step.lower() in flat.lower(), (
-            f"the procedure does not describe {step!r}"
-        )
+        assert step.lower() in flat.lower(), f"the procedure does not describe {step!r}"
     # And the gate requirement is stated, not left to the reader.
     assert "extension-integration gate" in flat
     assert "NOT" in procedure.upper()
@@ -1689,12 +1767,12 @@ def test_every_stage_initializes_repo_and_layout_before_use() -> None:
 
     for path in (LAUNCH, PAIRING):
         text = read(path)
-        assert re.search(r"^\$repo = Get-RepoRoot -ScriptRoot \$PSScriptRoot$", text, re.MULTILINE), (
-            f"{path.name} never initializes $repo"
-        )
-        assert re.search(r"^\$layout = Get-CampaignLayout -CampaignRoot \$CampaignRoot$", text, re.MULTILINE), (
-            f"{path.name} never initializes $layout"
-        )
+        assert re.search(
+            r"^\$repo = Get-RepoRoot -ScriptRoot \$PSScriptRoot$", text, re.MULTILINE
+        ), f"{path.name} never initializes $repo"
+        assert re.search(
+            r"^\$layout = Get-CampaignLayout -CampaignRoot \$CampaignRoot$", text, re.MULTILINE
+        ), f"{path.name} never initializes $layout"
 
     # The common module must not be providing them: it defines functions only.
     common = read(COMMON)
@@ -1770,7 +1848,9 @@ def test_all_three_stages_use_the_one_shared_comparison() -> None:
 
     # It validates both sides before comparing, so a malformed baseline is
     # reported rather than compared field-by-field into a vacuous match.
-    assert compare.index("Test-StorageFingerprintShape -Fingerprint $Expected") < compare.index("$actualByPath")
+    assert compare.index("Test-StorageFingerprintShape -Fingerprint $Expected") < compare.index(
+        "$actualByPath"
+    )
 
     # Every difference carries a Kind and a Path, so a caller can assert WHAT
     # changed with respect to WHICH file. Without this, "returned false" is
@@ -1822,7 +1902,9 @@ def test_the_workspace_comparison_detects_added_files() -> None:
 
     assert "Added" in inventory and "Removed" in inventory and "Changed" in inventory
     # Both directions: recorded files checked, then current files checked.
-    assert inventory.index("foreach ($entry in $recorded)") < inventory.index("foreach ($path in $current.Keys)")
+    assert inventory.index("foreach ($entry in $recorded)") < inventory.index(
+        "foreach ($path in $current.Keys)"
+    )
     assert "$recordedPaths.ContainsKey" in inventory
     assert "contains no files" in inventory
     # Both representations are normalised first: the in-memory OrderedDictionary
@@ -1864,7 +1946,10 @@ def test_the_owner_stage_verifies_contracts_without_launching() -> None:
 
     # Real parser, not a Python approximation of one.
     assert "Parser]::ParseFile" in stage
-    assert "[$PSVersionTable.PSVersion.Major -ne 5]" in stage or "$PSVersionTable.PSVersion.Major -ne 5" in stage
+    assert (
+        "[$PSVersionTable.PSVersion.Major -ne 5]" in stage
+        or "$PSVersionTable.PSVersion.Major -ne 5" in stage
+    )
 
     # It exercises the actual functions.
     for function in (
@@ -2025,9 +2110,7 @@ def test_the_workspace_comparator_accepts_both_baseline_types() -> None:
 
     inventory = common[common.index("function Compare-WorkspaceInventory") :]
     inventory = inventory[: inventory.index("\nfunction ", 1)]
-    assert "Get-WorkspaceEntries" in inventory, (
-        "the comparator must normalise before comparing"
-    )
+    assert "Get-WorkspaceEntries" in inventory, "the comparator must normalise before comparing"
 
 
 def test_the_contract_stage_exercises_the_production_representation() -> None:
@@ -2074,7 +2157,7 @@ def test_the_quoting_check_reads_the_ast_not_the_text() -> None:
     assert "TokenKind]::StringLiteral" in stage or "TokenKind]::StringExpandable" in stage
     assert "ParseFile" in stage
     # The comment-scanning form is gone.
-    assert '$launchText -notmatch \'``"\'' not in stage
+    assert "$launchText -notmatch '``\"'" not in stage
 
 
 def test_no_display_site_joins_difference_objects() -> None:
@@ -2199,7 +2282,9 @@ def test_the_inventory_file_hash_is_not_the_content_digest() -> None:
     ).hexdigest()
 
     # The premise of the defect: these really are different.
-    assert file_hash != content_digest, "the two identities must differ for this test to mean anything"
+    assert file_hash != content_digest, (
+        "the two identities must differ for this test to mean anything"
+    )
     assert content_digest == "6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6"
 
     staging = read_code(VSCODE)
@@ -2229,14 +2314,19 @@ def test_staging_requires_the_exact_candidate() -> None:
     assert "Read-Wp03PreparedArtifactRecord -Path $paths.Artifacts" in read_code(VSCODE_PREFLIGHT)
 
     # All seven artifact hashes are recomputed, not just the archive.
-    paths = common[common.index("$script:Wp03ArtifactPaths = [ordered]@{"):]
-    paths = paths[:paths.index("}")]
-    for key in ("desktop/renderer/index.html", "desktop/main/main.js",
-                "desktop/main/backend-client.js", "extension/dist/src/extension.js",
-                "extension/vsix/raw", "extension/vsix/canonical",
-                "extension/vsix/inventory"):
+    paths = common[common.index("$script:Wp03ArtifactPaths = [ordered]@{") :]
+    paths = paths[: paths.index("}")]
+    for key in (
+        "desktop/renderer/index.html",
+        "desktop/main/main.js",
+        "desktop/main/backend-client.js",
+        "extension/dist/src/extension.js",
+        "extension/vsix/raw",
+        "extension/vsix/canonical",
+        "extension/vsix/inventory",
+    ):
         assert f"'{key}'" in paths, f"the artifact {key} must be recomputed"
-    checks = staging[staging.index("foreach ($key in $script:Wp03ArtifactPaths.Keys)"):]
+    checks = staging[staging.index("foreach ($key in $script:Wp03ArtifactPaths.Keys)") :]
     assert "Join-Path $repo $script:Wp03ArtifactPaths[$key]" in checks
     assert "(Get-Sha256 -Path $full) -ne $recorded" in checks
 
@@ -2273,15 +2363,26 @@ def test_c1_path_budget_checks_generated_and_existing_paths() -> None:
     assert "subst.exe" in kind and "Substituted drive refused" in kind
     assert kind.index("GetAttributes($actual)") < kind.index("$parent = $actual")
     budget = ps_function_body(common, "Test-CampaignPathBudget")
-    assert "$budgetLayout.PSObject.Properties.Value" in budget and "$paths.PSObject.Properties.Value" in budget
+    assert (
+        "$budgetLayout.PSObject.Properties.Value" in budget
+        and "$paths.PSObject.Properties.Value" in budget
+    )
     assert "Test-Wp03PathWithin -Parent $CampaignRoot -Child $path" in budget
     assert "$item.FullName.Length -gt $MaxGeneratedPathLength" in budget
     descend = budget.index("$pending.Push(@{ Path = $item.FullName; Depth = $depth })")
     assert budget.index("ReparsePoint") < descend
     assert budget.index("$depth -gt $MaxDepth") < descend
-    assert budget.index("$entryCount = $unseenGenerated.Count") < budget.index("while ($children.MoveNext())")
-    assert budget.index("$unseenGenerated.Remove($item.FullName)") < budget.rindex("$entryCount -gt $MaxEntries") < descend
-    assert budget.rindex("$stopwatch.Elapsed.TotalSeconds -ge $MaxSeconds") > budget.index("$children.Dispose()")
+    assert budget.index("$entryCount = $unseenGenerated.Count") < budget.index(
+        "while ($children.MoveNext())"
+    )
+    assert (
+        budget.index("$unseenGenerated.Remove($item.FullName)")
+        < budget.rindex("$entryCount -gt $MaxEntries")
+        < descend
+    )
+    assert budget.rindex("$stopwatch.Elapsed.TotalSeconds -ge $MaxSeconds") > budget.index(
+        "$children.Dispose()"
+    )
 
 
 def test_c1_fingerprints_ordinary_state_with_aggregate_budgets() -> None:
@@ -2290,7 +2391,9 @@ def test_c1_fingerprints_ordinary_state_with_aggregate_budgets() -> None:
     for count in ("$fileCount = 0", "$dirCount = 0", "$totalBytes = 0", "::StartNew()"):
         assert fingerprint.index(count) < fingerprint.index("foreach ($target in $Targets)")
     assert "kind = 'directory'; length = $null; sha256 = $null" in fingerprint
-    assert fingerprint.index("byte-count budget exceeded") < fingerprint.index("Get-FileHash -InputStream")
+    assert fingerprint.index("byte-count budget exceeded") < fingerprint.index(
+        "Get-FileHash -InputStream"
+    )
     validator = ps_function_body(common, "ConvertTo-ValidatedOrdinaryState")
     assert "$location.members -isnot [array]" in validator
     assert "$members.ContainsKey($member.relativePath)" in validator
@@ -2311,16 +2414,26 @@ def test_c1_preflight_rejects_self_consistent_but_unapproved_archive() -> None:
 def test_c1_strict_evidence_validators_read_the_same_bytes_they_hash() -> None:
     common = read_code(COMMON)
     verify = ps_function_body(common, "Test-ArtifactIdentity")
-    assert "Read-Wp03GeneratedInventory -Path $InventoryPath -ExpectedSha256 $ExpectedInventoryFileSha256" in verify
+    assert (
+        "Read-Wp03GeneratedInventory -Path $InventoryPath -ExpectedSha256 $ExpectedInventoryFileSha256"
+        in verify
+    )
     for reader in ("Read-Wp03GeneratedInventory", "Read-Wp03PreparedArtifactRecord"):
         code = ps_function_body(common, reader)
-        assert "Read-Wp03JsonEvidence -Path $Path" in code and "-ExpectedSha256 $ExpectedSha256" in code
+        assert (
+            "Read-Wp03JsonEvidence -Path $Path" in code
+            and "-ExpectedSha256 $ExpectedSha256" in code
+        )
         assert "Assert-Wp03ObjectFields" in code
     json_reader = re.search(r"(?ms)^function Read-Wp03JsonEvidence \{.*?^\}", common)[0]
     assert "-ExpectedSha256 $ExpectedSha256" in json_reader
-    assert json_reader.index("contains a duplicate JSON property") < json_reader.index("ConvertFrom-Json -InputObject")
+    assert json_reader.index("contains a duplicate JSON property") < json_reader.index(
+        "ConvertFrom-Json -InputObject"
+    )
     text_reader = ps_function_body(common, "Read-Wp03HashedText")
-    assert text_reader.index("Get-FileHash -InputStream $stream") < text_reader.index("$reader.ReadToEnd()")
+    assert text_reader.index("Get-FileHash -InputStream $stream") < text_reader.index(
+        "$reader.ReadToEnd()"
+    )
 
 
 def test_c1_preflight_is_read_only_and_cannot_authorize_operational_modes() -> None:
@@ -2337,26 +2450,47 @@ def test_c1_preflight_is_read_only_and_cannot_authorize_operational_modes() -> N
     operational_at = preflight.index("$mutex = Enter-Native04Operation")
     before_operations = preflight[:operational_at]
     assert re.search(r"(?s)if \(\$PreflightOnly\) \{.*?\breturn\s+\}\s*$", before_operations)
-    for effect in ("Start-Process", "[System.Diagnostics.Process]", "--install-extension", "CreateNew", "Write-Evidence",
-                   "Write-Native04Record", "Invoke-Native04Install", "Start-Native04Gui"):
+    for effect in (
+        "Start-Process",
+        "[System.Diagnostics.Process]",
+        "--install-extension",
+        "CreateNew",
+        "Write-Evidence",
+        "Write-Native04Record",
+        "Invoke-Native04Install",
+        "Start-Native04Gui",
+    ):
         assert effect not in before_operations
     assert preflight.index("$InstallExtension -and -not $AuthorizeInstall") < operational_at
     assert preflight.index("$LaunchGui -and -not $AuthorizeGuiLaunch") < operational_at
-    assert preflight.index("$record.nonOperationalTestFixture -and -not $PreflightOnly") < operational_at
+    assert (
+        preflight.index("$record.nonOperationalTestFixture -and -not $PreflightOnly")
+        < operational_at
+    )
 
 
 def test_c1_requires_the_original_independently_pinned_launch_contract() -> None:
     preflight = read_code(VSCODE_PREFLIGHT)
     assert "(Get-Wp03PathKind $paths.LaunchContract) -ne 'absent'" in preflight
     assert "-not (Test-Wp03HexDigest $ExpectedLaunchContractSha256)" in preflight
-    assert "-CandidateCommit $ExpectedCandidateCommit -ExpectedSha256 $ExpectedLaunchContractSha256" in preflight
+    assert (
+        "-CandidateCommit $ExpectedCandidateCommit -ExpectedSha256 $ExpectedLaunchContractSha256"
+        in preflight
+    )
     assert "-LaunchContractVerified:$checkLaunchContract" in preflight
     assert not re.search(r"\$ExpectedLaunchContractSha256\s*=", preflight)
     validator = ps_function_body(read_code(COMMON), "Assert-VSCodeLaunchContract")
     assert "Read-Wp03JsonEvidence -Path $paths.LaunchContract" in validator
     assert "-ExpectedSha256 $ExpectedSha256" in validator
-    for binding in ("'wp03-launch-contract/1'", "$contract.candidateCommit -ne $CandidateCommit", "$contract.campaign.Equals($script:CampaignSchema)",
-                    "$contract.fixtureDb", "$contract.workspace", "$contract.workspaceHashes", "$property.Value -ne $file.sha256"):
+    for binding in (
+        "'wp03-launch-contract/1'",
+        "$contract.candidateCommit -ne $CandidateCommit",
+        "$contract.campaign.Equals($script:CampaignSchema)",
+        "$contract.fixtureDb",
+        "$contract.workspace",
+        "$contract.workspaceHashes",
+        "$property.Value -ne $file.sha256",
+    ):
         assert binding in validator
     assert "@($hashes.PSObject.Properties).Count -ne $Workspace.files.Length" in validator
 
@@ -2405,12 +2539,21 @@ def test_staging_requires_all_three_lockfiles() -> None:
 
     staging = read_code(VSCODE)
     common = read_code(COMMON)
-    paths = next(line for line in common.splitlines() if line.startswith("$script:Wp03LockfilePaths ="))
-    for path in (r"apps\desktop\package-lock.json", r"apps\vscode-extension\package-lock.json", r"backend\uv.lock"):
+    paths = next(
+        line for line in common.splitlines() if line.startswith("$script:Wp03LockfilePaths =")
+    )
+    for path in (
+        r"apps\desktop\package-lock.json",
+        r"apps\vscode-extension\package-lock.json",
+        r"backend\uv.lock",
+    ):
         assert f"'{path}'" in paths
     validator = ps_function_body(common, "Read-Wp03PreparedArtifactRecord")
-    assert "Assert-Wp03ObjectFields $record.lockfiles 'Prepared lockfile identities' $script:Wp03LockfilePaths" in validator
-    checks = staging[staging.index("foreach ($name in $script:Wp03LockfilePaths)"):]
+    assert (
+        "Assert-Wp03ObjectFields $record.lockfiles 'Prepared lockfile identities' $script:Wp03LockfilePaths"
+        in validator
+    )
+    checks = staging[staging.index("foreach ($name in $script:Wp03LockfilePaths)") :]
     assert "Join-Path $repo $name" in checks and "(Get-Sha256 -Path $full) -ne $recorded" in checks
 
 
@@ -2424,10 +2567,20 @@ def test_the_workspace_enumeration_is_fail_closed() -> None:
     descend = checks.index("$pending.Push(@{ Path = $item.FullName; Depth = $depth })")
     assert checks.index("ReparsePoint") < descend
     assert checks.index("$depth -gt $MaxDepth") < descend
-    assert checks.index("while ($children.MoveNext())") < checks.index("++$entryCount -gt $MaxEntries") < descend
-    assert checks.index("$length = $stream.Length") < checks.index("$length -gt ($MaxBytes - $totalBytes)")
-    assert checks.index("$totalBytes += $length") < checks.index("Get-FileHash -InputStream $stream")
-    assert checks.rindex("$stopwatch.Elapsed.TotalSeconds -ge $MaxSeconds") > checks.index("$children.Dispose()")
+    assert (
+        checks.index("while ($children.MoveNext())")
+        < checks.index("++$entryCount -gt $MaxEntries")
+        < descend
+    )
+    assert checks.index("$length = $stream.Length") < checks.index(
+        "$length -gt ($MaxBytes - $totalBytes)"
+    )
+    assert checks.index("$totalBytes += $length") < checks.index(
+        "Get-FileHash -InputStream $stream"
+    )
+    assert checks.rindex("$stopwatch.Elapsed.TotalSeconds -ge $MaxSeconds") > checks.index(
+        "$children.Dispose()"
+    )
 
 
 def test_staging_refuses_a_prior_staging_record() -> None:
@@ -2435,7 +2588,9 @@ def test_staging_refuses_a_prior_staging_record() -> None:
 
     staging = read_code(VSCODE)
     assert "already been staged" in staging
-    assert staging.index("already been staged") < staging.index("::Open($paths.Preparation, 'CreateNew'")
+    assert staging.index("already been staged") < staging.index(
+        "::Open($paths.Preparation, 'CreateNew'"
+    )
 
 
 def test_the_driver_emits_its_own_root_contract() -> None:
@@ -2447,9 +2602,9 @@ def test_the_driver_emits_its_own_root_contract() -> None:
     )
     # It is emitted after the preparation stage, not from an early branch, so a
     # failed run cannot publish a root that looks prepared.
-    assert driver.index('Write-Output "WP03-CAMPAIGN-ROOT=') > driver.index("Prepare-Candidate.ps1"), (
-        "the root must be published only after preparation has run"
-    )
+    assert driver.index('Write-Output "WP03-CAMPAIGN-ROOT=') > driver.index(
+        "Prepare-Candidate.ps1"
+    ), "the root must be published only after preparation has run"
 
     integration = read_code(INTEGRATION)
     assert "owner-decision.json" in integration
@@ -2524,7 +2679,9 @@ def test_the_integration_requires_a_reviewed_executable_digest() -> None:
 
     integration = read_code(INTEGRATION)
     assert "AETHER_TEST_VSCODE_SHA256" in integration
-    assert "AETHER_TEST_CODE_CMD_SHA256" in integration and "AETHER_TEST_CLI_JS_SHA256" in integration
+    assert (
+        "AETHER_TEST_CODE_CMD_SHA256" in integration and "AETHER_TEST_CLI_JS_SHA256" in integration
+    )
     assert "RecordedVSCodeSha256" in integration
     checks = integration.index("Stop-IfFailed 'reviewed executable and CLI identities'")
     assert checks < integration.index("'New-CampaignRoot.ps1'")
@@ -2548,13 +2705,14 @@ def test_the_integration_test_names_the_real_staging_record() -> None:
     assert "'preparation.json'" in integration, (
         "the integration test must assert the record that staging writes"
     )
-    assert "'vscode-preparation.json'" not in integration, (
-        "that filename does not exist"
-    )
+    assert "'vscode-preparation.json'" not in integration, "that filename does not exist"
     preflight = ps_function_body(integration, "Invoke-C1PreflightCheck")
     assert "PreparationRecordPath = $preflightPath" in preflight
     assert "ExpectedPreparationRecordSha256 = Get-Sha256 -Path $preflightPath" in preflight
-    assert "PreflightOnly = $true" in preflight and "'Start-VSCodeCampaign.ps1') @parameters" in preflight
+    assert (
+        "PreflightOnly = $true" in preflight
+        and "'Start-VSCodeCampaign.ps1') @parameters" in preflight
+    )
     invoke = preflight.index("'Start-VSCodeCampaign.ps1') @parameters")
     assert preflight.index("$before = Get-StagingState -Layout $Layout") < invoke
     assert invoke < preflight.index("$after = Get-StagingState -Layout $Layout")
@@ -2563,7 +2721,10 @@ def test_the_integration_test_names_the_real_staging_record() -> None:
     for item in ("$rootItem", "$item"):
         assert snapshot.index(f"{item}.Refresh()") < snapshot.index(f"{item}.LastWriteTimeUtc")
     for layout in ("$layout", "$absentLayout"):
-        assert f"Invoke-C1PreflightCheck -Layout {layout} -Name 'real preflight consumes" in integration
+        assert (
+            f"Invoke-C1PreflightCheck -Layout {layout} -Name 'real preflight consumes"
+            in integration
+        )
 
 
 def test_c1_synthetic_fixture_cannot_substitute_for_real_artifacts() -> None:
@@ -2589,9 +2750,14 @@ def test_c1_preparation_schema_versions_the_required_fixture_marker() -> None:
     assert preflight.index("Read-Wp03JsonEvidence -Path $paths.Preparation") < schema_gate
     assert schema_gate < preflight.index("$record.nonOperationalTestFixture -isnot [bool]")
     assert "'wp03-vscode-prep/1'" not in preflight
-    assert "Value = 'wp03-vscode-prep/1'; Reason = 'Unsupported preparation record schema'" in fixture
+    assert (
+        "Value = 'wp03-vscode-prep/1'; Reason = 'Unsupported preparation record schema'" in fixture
+    )
     assert "$prep.schema -ceq 'wp03-vscode-prep/2'" in integration
-    assert "$prep.nonOperationalTestFixture -is [bool] -and -not $prep.nonOperationalTestFixture" in integration
+    assert (
+        "$prep.nonOperationalTestFixture -is [bool] -and -not $prep.nonOperationalTestFixture"
+        in integration
+    )
 
 
 def test_the_integration_test_reports_not_run_without_artifacts() -> None:
@@ -2638,9 +2804,7 @@ def test_refusal_captures_include_the_information_stream() -> None:
     """Write-Fail uses Write-Host, which is the information stream, not stdout."""
 
     contract = read_code(CONTRACT_TEST)
-    assert "2>&1" not in contract, (
-        "2>&1 does not capture Write-Host; use *>&1"
-    )
+    assert "2>&1" not in contract, "2>&1 does not capture Write-Host; use *>&1"
     assert "*>&1" in contract
 
 
@@ -2655,9 +2819,7 @@ def test_the_approved_identity_constants_match_the_record() -> None:
     import json
 
     common = read(COMMON)
-    record = json.loads(
-        read(REPO / "docs" / "engineering" / "WP03_VSIX_ARTIFACT_IDENTITY.json")
-    )
+    record = json.loads(read(REPO / "docs" / "engineering" / "WP03_VSIX_ARTIFACT_IDENTITY.json"))
     artifact = record["artifact"]
 
     canonical = re.search(r"ApprovedCanonicalSha256 = '([0-9a-f]{64})'", common)
@@ -2694,9 +2856,7 @@ def test_preparation_does_not_trust_a_recorded_digest() -> None:
     # after it -- so a record that passes is still verified against bytes.
     recorded_at = helper.index("$recordedDigest -eq $ExpectedInventorySha256")
     verify_at = helper.index("'--verify'")
-    assert recorded_at < verify_at, (
-        "the record check must not replace the archive comparison"
-    )
+    assert recorded_at < verify_at, "the record check must not replace the archive comparison"
     assert "'--expect'" in helper and "'--inventory'" in helper
     # The measured digests are taken from the canonicalizer's own output, not
     # copied from the record.
@@ -2747,7 +2907,7 @@ def test_the_root_stage_reports_on_the_success_stream() -> None:
 
     root = read_code(NEW_ROOT)
     assert "WP03-CAMPAIGN-ROOT=" in root, "a deliberate machine-readable contract"
-    assert "Write-Output \"WP03-CAMPAIGN-ROOT=" in root
+    assert 'Write-Output "WP03-CAMPAIGN-ROOT=' in root
 
     driver = read_code(DRIVER)
     assert "WP03-CAMPAIGN-ROOT=" in driver
@@ -2771,9 +2931,7 @@ def test_vscode_preparation_adopts_and_never_creates_a_root() -> None:
     paths = ps_function_body(read_code(COMMON), "Get-VSCodeCampaignPaths")
     assert "Artifacts = Join-Path $Layout.Evidence 'artifacts.json'" in paths
     assert "$preparedRecordPath = $paths.Artifacts" in text
-    assert "identity.json" not in text, (
-        "staging must not expect a record preparation never writes"
-    )
+    assert "identity.json" not in text, "staging must not expect a record preparation never writes"
     assert "Read-Wp03PreparedArtifactRecord -Path $preparedRecordPath" in text
     reader = ps_function_body(read_code(COMMON), "Read-Wp03PreparedArtifactRecord")
     assert "$record.schema.Equals('wp03-artifacts/1')" in reader
@@ -2800,7 +2958,7 @@ def test_preparation_leaves_the_workspace_to_the_launcher() -> None:
     check = ps_function_body(read_code(COMMON), "Get-VSCodeWorkspaceState")
     assert "not permitted" in check
     assert "state = if ($kind -eq 'absent') { 'absent' }" in check
-    apply = text[text.index("::Open($paths.Preparation, 'CreateNew'"):]
+    apply = text[text.index("::Open($paths.Preparation, 'CreateNew'") :]
     assert "$paths.Workspace" not in apply and "$paths.LaunchContract" not in apply
 
 
@@ -2908,8 +3066,8 @@ def test_legacy_session_without_identity_cannot_close_a_window() -> None:
         "verification must require a known identity and gate on may-signal, "
         "not treat absence as a pass"
     )
-    verified_block = text[text.index("$verified = "):]
-    verified_block = verified_block[:verified_block.index("\n    }")]
+    verified_block = text[text.index("$verified = ") :]
+    verified_block = verified_block[: verified_block.index("\n    }")]
     assert " -or " not in verified_block, "the verification must not be an OR"
     assert not re.search(r"\$verified\s*=\s*\$true", text)
 
@@ -2925,7 +3083,7 @@ def test_every_signal_revalidates_the_actual_process_object() -> None:
     )
 
     # Forced path: resolve once, verify that object, kill that object.
-    terminate = text[text.index("terminating the verified campaign tree"):]
+    terminate = text[text.index("terminating the verified campaign tree") :]
     assert re.search(r"\$target\s*=\s*Get-Process\s+-Id\s+\$processId", terminate), (
         "the forced path must resolve the process object before verifying it"
     )
@@ -2944,7 +3102,7 @@ def test_identity_verification_rejects_a_recycled_pid_object() -> None:
     """Test-ProcessIdentity must compare the held object's creation time."""
 
     text = COMMON.read_text(encoding="utf-8")
-    body = text[text.index("function Test-ProcessIdentity"):]
+    body = text[text.index("function Test-ProcessIdentity") :]
     body = body[: body.index("\n<#")]
 
     assert "$Process.StartTime" in body, (
@@ -2992,9 +3150,7 @@ def test_stop_documents_its_native_handle_race_limitations() -> None:
     assert "not implemented" in prose, (
         "a Job Object is the real fix; claiming it exists would overstate this"
     )
-    assert re.search(r"recycled pi?d", prose, re.IGNORECASE), (
-        "the pid-reuse window must be stated"
-    )
+    assert re.search(r"recycled pi?d", prose, re.IGNORECASE), "the pid-reuse window must be stated"
     assert "does NOT prove" in prose
 
 
@@ -3030,7 +3186,7 @@ def test_runbook_exit_codes_match_the_scripts() -> None:
     """Every exit code a script can return must appear in the runbook table."""
 
     text = RUNBOOK.read_text(encoding="utf-8")
-    table = text[text.index("| Code | Meaning |"):]
+    table = text[text.index("| Code | Meaning |") :]
     # 36 is the newest verdict. It was added to the script and this test was not
     # told, so it went undocumented -- an operator reading the table would have
     # had no way to interpret the code the script had just printed.
@@ -3049,9 +3205,7 @@ def test_runbook_exit_codes_match_the_scripts() -> None:
             rf"\$?exitCode\s*=\s*{code}\b|\bexit\s+{code}\b|"
             rf"\bCode\s+{code}\b|\$code\s*=\s*{code}\b",
             scripts,
-        ), (
-            f"exit code {code} is documented but no script returns it"
-        )
+        ), f"exit code {code} is documented but no script returns it"
 
 
 # ---------------------------------------------------------------------------
@@ -3071,7 +3225,7 @@ def test_source_contract_inspects_the_real_resolver() -> None:
     """
 
     common = COMMON.read_text(encoding="utf-8")
-    contract = common[common.index("function Assert-SourceContract"):]
+    contract = common[common.index("function Assert-SourceContract") :]
     contract = contract[: contract.index("\nfunction ", 1)]
 
     assert "launch-spec.ts" in contract, "the contract must inspect the real resolver"
@@ -3109,7 +3263,7 @@ def test_prepare_candidate_does_not_require_a_root_lockfile() -> None:
         "this test assumes the repository root has no lockfile; update it if that changed"
     )
     # The root must not be demanded.
-    assert not re.search(r"Path\s*=\s*'package-lock\.json'" , prepare), (
+    assert not re.search(r"Path\s*=\s*'package-lock\.json'", prepare), (
         "Prepare-Candidate still requires a root package-lock.json that cannot exist"
     )
     # The real lockfiles must be.
@@ -3259,13 +3413,13 @@ def test_the_campaign_workspace_contract_matches_the_backend() -> None:
     )
 
     common = read(COMMON)
-    assert (
-        f"$script:CampaignWorkspaceName = '{METADATA_ONLY_WORKSPACE_NAME}'" in common
-    ), "the launcher's workspace name must equal the backend's"
+    assert f"$script:CampaignWorkspaceName = '{METADATA_ONLY_WORKSPACE_NAME}'" in common, (
+        "the launcher's workspace name must equal the backend's"
+    )
     relative = "\\".join(METADATA_ONLY_WORKSPACE_RELATIVE)
-    assert (
-        f"$script:CampaignWorkspaceRelative = '{relative}'" in common
-    ), "the launcher's workspace path must equal the backend's"
+    assert f"$script:CampaignWorkspaceRelative = '{relative}'" in common, (
+        "the launcher's workspace path must equal the backend's"
+    )
 
     assert "Join-Path $layout.Project $script:CampaignWorkspaceName" in read_code(LAUNCH)
     paths = ps_function_body(common, "Get-VSCodeCampaignPaths")
@@ -3281,7 +3435,9 @@ def test_the_campaign_workspace_is_checked_not_merely_created() -> None:
     assert "ReparsePoint" in launch and "Resolve-Path -LiteralPath $workspace" in launch
     common = read_code(COMMON)
     workspace = ps_function_body(common, "Get-VSCodeWorkspaceState")
-    assert workspace.index("Get-Wp03PathKind $Path") < workspace.index(".EnumerateFileSystemInfos()")
+    assert workspace.index("Get-Wp03PathKind $Path") < workspace.index(
+        ".EnumerateFileSystemInfos()"
+    )
     assert "Get-Wp03PathKind $CampaignRoot" in ps_function_body(common, "Test-CampaignPathBudget")
 
 
@@ -3377,7 +3533,7 @@ def test_the_failing_sample_records_its_actual_reason() -> None:
     """
 
     common = read(COMMON)
-    function = common[common.index("function Test-Sustained"):]
+    function = common[common.index("function Test-Sustained") :]
     function = function[: function.index("\nfunction ", 1)]
 
     # A shared, reference-typed carrier - not a by-value parameter.
@@ -3413,7 +3569,7 @@ def test_the_endpoint_probe_validates_the_accept_value() -> None:
     """A 101 alone is a status code, not evidence the WebSocket layer answered."""
 
     common = read(COMMON)
-    probe = common[common.index("function Test-ChannelEndpoint"):]
+    probe = common[common.index("function Test-ChannelEndpoint") :]
     probe = probe[: probe.index("\nfunction ", 1)]
 
     # RFC 6455 §4.2.2 accept derivation.
@@ -3434,12 +3590,12 @@ def test_the_endpoint_probe_stays_unauthenticated_transport_evidence() -> None:
     for text in (read(COMMON), read(PAIRING)):
         lowered = text.lower()
         # The prohibition is stated where it could be violated.
-        assert "not authenticated readiness" in lowered or (
-            "must not claim" in lowered
-        ), "the probe must state that it is not authenticated readiness"
+        assert "not authenticated readiness" in lowered or ("must not claim" in lowered), (
+            "the probe must state that it is not authenticated readiness"
+        )
 
     probe = read(COMMON)
-    probe = probe[probe.index("function Test-ChannelEndpoint"):]
+    probe = probe[probe.index("function Test-ChannelEndpoint") :]
     probe = probe[: probe.index("\nfunction ", 1)]
     for forbidden in ("pairingCode", "pairing_key", "sessionKey", "authorized = $true"):
         assert forbidden not in probe, (
@@ -3502,9 +3658,7 @@ def test_verification_does_not_assume_pip_in_a_uv_environment() -> None:
     body = read(VERIFY)
     assert "'pip', 'freeze'" in body, "provenance must come from uv pip freeze"
     assert "importlib.metadata" in body, "a stdlib fallback must exist"
-    assert "'-m', 'pip', 'freeze'" not in body, (
-        "a uv-created environment has no pip module to run"
-    )
+    assert "'-m', 'pip', 'freeze'" not in body, "a uv-created environment has no pip module to run"
 
 
 INVENTORY = REPO / "docs" / "engineering" / "WP03_WINDOWS_TEST_INVENTORY.md"
@@ -3543,7 +3697,9 @@ def test_inventory_counts_reconcile_with_the_suite() -> None:
 
     text = INVENTORY.read_text(encoding="utf-8")
 
-    suite = re.search(r"\*\*Suite size at the current candidate: (\d+) tests across (\d+) modules\.\*\*", text)
+    suite = re.search(
+        r"\*\*Suite size at the current candidate: (\d+) tests across (\d+) modules\.\*\*", text
+    )
     assert suite, "the inventory no longer states an exact suite size"
     total = int(suite.group(1))
 
@@ -3666,7 +3822,9 @@ def test_every_negative_case_asserts_nothing_was_written() -> None:
     assert "the refused fixture is preserved" in helper
     # The snapshot is taken after the mutation and before staging.
     assert helper.index("& $Mutate $Layout") < helper.index("$stateBefore = Get-StagingState")
-    assert helper.index("$stateBefore = Get-StagingState") < helper.index("'Prepare-VSCodeCampaign.ps1'")
+    assert helper.index("$stateBefore = Get-StagingState") < helper.index(
+        "'Prepare-VSCodeCampaign.ps1'"
+    )
 
 
 def test_the_integration_has_the_artifacts_the_contract_stage_cannot() -> None:
@@ -3820,7 +3978,10 @@ def test_the_modified_entry_assertion_matches_the_real_verification_order() -> N
     # the exception message into $nodeText, and the extraction picks the
     # VERIFY FAILED line. Asserting the bare reason would fail on Windows.
     assert "$verifyFailedPrefix = 'VERIFY FAILED: '" in contract
-    assert "$observedDigestMismatch = $verifyFailedPrefix + 'inventory digest mismatch: recorded '" in contract
+    assert (
+        "$observedDigestMismatch = $verifyFailedPrefix + 'inventory digest mismatch: recorded '"
+        in contract
+    )
     # Asserted by exact equality, not by a loose match.
     assert "([string]$mutatedResult.Failure) -eq $observedDigestMismatch" in contract
     # Both sides of the mismatch are pinned, not left free.
@@ -3845,7 +4006,10 @@ def test_the_digest_cannot_be_substituted_for_the_entry_check() -> None:
 
     # A fixture whose recorded digest is the approved one while its rows differ.
     assert "entry.inventory.json" in contract
-    assert "$entryExpected = $verifyFailedPrefix + 'entry content changed: ' + $mutatedPath" in contract
+    assert (
+        "$entryExpected = $verifyFailedPrefix + 'entry content changed: ' + $mutatedPath"
+        in contract
+    )
     assert "inventorySha256 = $approvedInventory" in contract
     # It is gated on the archive, and reports rather than silently skipping.
     assert "the per-entry refusal did not run: no archive to agree with" in contract
@@ -3873,7 +4037,10 @@ def test_the_recognition_rule_accepts_only_the_reviewed_form() -> None:
     # is ExpandableStringExpressionAst; one that does not is a different node and
     # is refused by the type test rather than by inspecting text.
     assert "ExpandableStringExpressionAst" in contract
-    assert "StringConstantExpressionAst" not in contract.split("function Test-ApprovedScriptInvocation")[1][:2500]
+    assert (
+        "StringConstantExpressionAst"
+        not in contract.split("function Test-ApprovedScriptInvocation")[1][:2500]
+    )
     assert "StringConstantType]::DoubleQuoted" in contract
     # The operator is the parser's own record of & or ., not a re-read of text.
     assert "$CommandAst.InvocationOperator" in contract
@@ -3900,7 +4067,11 @@ def test_the_recognition_rule_accepts_only_the_reviewed_form() -> None:
     assert "$remainder -ceq ($separator + $suffix)" in contract
     assert "return ($operator -eq $script:ApprovedScriptInvocations[$suffix])" in contract
     # The launch, pairing and shutdown stages are not approved leaves.
-    for staged in ("Start-IsolatedSession.ps1", "Test-IsolatedPairing.ps1", "Stop-IsolatedSession.ps1"):
+    for staged in (
+        "Start-IsolatedSession.ps1",
+        "Test-IsolatedPairing.ps1",
+        "Stop-IsolatedSession.ps1",
+    ):
         approved_row = f"'{staged}'"
         assert approved_row not in contract.split("$script:ApprovedScriptInvocations")[1][:400]
     # Never evaluated.
@@ -3917,8 +4088,12 @@ def test_the_recognition_self_test_covers_both_directions() -> None:
     assert "$recognitionPositives -eq 4" in contract
     assert "$recognitionNegatives -eq 21" in contract
     # The refusals include every launch, pairing and shutdown stage.
-    for stage in ("Start-IsolatedSession.ps1", "Test-IsolatedPairing.ps1", "Stop-IsolatedSession.ps1"):
-        assert f"'& \"$PSScriptRoot\\{stage}\"" in contract
+    for stage in (
+        "Start-IsolatedSession.ps1",
+        "Test-IsolatedPairing.ps1",
+        "Stop-IsolatedSession.ps1",
+    ):
+        assert f'\'& "$PSScriptRoot\\{stage}"' in contract
     # And the shapes that look approved but are not.
     for shape in ("$env:TEMP", "$PSHOME", "$script:PSScriptRoot", "$Name", "${PSScriptRoot}"):
         assert shape in contract, f"the rule is not tested against {shape}"
@@ -3979,15 +4154,33 @@ def test_each_approved_target_is_bound_to_one_operator() -> None:
 
     assert "$script:ApprovedScriptInvocations = [ordered]@{" in contract
     # The mapping, stated as the three exact bindings.
-    assert "'Wp03AcceptanceCommon.ps1' = [System.Management.Automation.Language.TokenKind]::Dot" in contract
-    assert "'New-CampaignRoot.ps1'     = [System.Management.Automation.Language.TokenKind]::Ampersand" in contract
-    assert "'Prepare-Candidate.ps1'    = [System.Management.Automation.Language.TokenKind]::Ampersand" in contract
+    assert (
+        "'Wp03AcceptanceCommon.ps1' = [System.Management.Automation.Language.TokenKind]::Dot"
+        in contract
+    )
+    assert (
+        "'New-CampaignRoot.ps1'     = [System.Management.Automation.Language.TokenKind]::Ampersand"
+        in contract
+    )
+    assert (
+        "'Prepare-Candidate.ps1'    = [System.Management.Automation.Language.TokenKind]::Ampersand"
+        in contract
+    )
     # The matched target's binding decides, and the comparison is on the enum.
     assert "return ($operator -eq $script:ApprovedScriptInvocations[$suffix])" in contract
     # Negative parsed-AST cases cover the swaps, in both directions.
-    assert r"""@{ Text = '& "$PSScriptRoot\Wp03AcceptanceCommon.ps1"';                          Expect = $false }""" in contract
-    assert r"""@{ Text = '. "$PSScriptRoot\New-CampaignRoot.ps1"';                              Expect = $false }""" in contract
-    assert r"""@{ Text = '. "$PSScriptRoot\Prepare-Candidate.ps1"';                              Expect = $false }""" in contract
+    assert (
+        r"""@{ Text = '& "$PSScriptRoot\Wp03AcceptanceCommon.ps1"';                          Expect = $false }"""
+        in contract
+    )
+    assert (
+        r"""@{ Text = '. "$PSScriptRoot\New-CampaignRoot.ps1"';                              Expect = $false }"""
+        in contract
+    )
+    assert (
+        r"""@{ Text = '. "$PSScriptRoot\Prepare-Candidate.ps1"';                              Expect = $false }"""
+        in contract
+    )
 
 
 def test_the_expected_failure_carries_the_canonicalizer_prefix() -> None:
@@ -4004,8 +4197,14 @@ def test_the_expected_failure_carries_the_canonicalizer_prefix() -> None:
     contract = read_code(CONTRACT_TEST)
 
     assert "$verifyFailedPrefix = 'VERIFY FAILED: '" in contract
-    assert "$observedDigestMismatch = $verifyFailedPrefix + 'inventory digest mismatch: recorded '" in contract
-    assert "$entryExpected = $verifyFailedPrefix + 'entry content changed: ' + $mutatedPath" in contract
+    assert (
+        "$observedDigestMismatch = $verifyFailedPrefix + 'inventory digest mismatch: recorded '"
+        in contract
+    )
+    assert (
+        "$entryExpected = $verifyFailedPrefix + 'entry content changed: ' + $mutatedPath"
+        in contract
+    )
     # Exact equality survives, and so do both digest identities.
     assert "([string]$mutatedResult.Failure) -eq $observedDigestMismatch" in contract
     assert "([string]$entryResult.Failure) -eq $entryExpected" in contract
@@ -4030,9 +4229,7 @@ def test_the_wrapper_bounds_its_own_execution() -> None:
     text = read(WRAPPER)
     # Comments are stripped: the explanation of WHY -Wait is unbounded necessarily
     # contains "-Wait", and a prose match is not a call.
-    assert "-Wait" not in read_code(WRAPPER), (
-        "an unbounded -Wait has no deadline of its own"
-    )
+    assert "-Wait" not in read_code(WRAPPER), "an unbounded -Wait has no deadline of its own"
     # The bound is now enforced by a polling loop rather than one blocking wait,
     # because a blocking wait cannot observe during execution. What must survive
     # is that a bound EXISTS and that it is checked.
@@ -4108,7 +4305,7 @@ def test_unverified_descendant_cleanup_outranks_a_clean_frame() -> None:
     # The verdict fires when EITHER the helper or a descendant is unverified --
     # the helper is checked against its launch identity, not assumed gone because
     # a wait returned.
-    tail = text[text.index("if (-not $descendantAbsent -or -not $helperAbsent)"):]
+    tail = text[text.index("if (-not $descendantAbsent -or -not $helperAbsent)") :]
     assert "exit 18" in tail, "unverified cleanup must not exit 0"
     assert "cleanup unverified" in tail.lower()
     # And it advises preservation rather than reuse.
@@ -4144,7 +4341,7 @@ def test_the_wrapper_verifies_the_helper_is_absent() -> None:
     )
     assert "$helperAbsent" in text
     # And its absence gates the verdict alongside the descendants.
-    gate = text[text.index("if (-not $descendantAbsent -or -not $helperAbsent)"):]
+    gate = text[text.index("if (-not $descendantAbsent -or -not $helperAbsent)") :]
     assert "exit 18" in gate
 
 
@@ -4166,8 +4363,12 @@ def test_a_native_observation_regression_exists() -> None:
     assert OBSERVATION_TEST.is_file(), "the native observation regression is missing"
     text = read(OBSERVATION_TEST)
     # It exercises the REAL functions, extracted from the wrapper.
-    for name in ("Get-ObservationSnapshot", "Get-ProcessAncestry",
-                 "Get-ObservedLineage", "Get-DescendantObservation"):
+    for name in (
+        "Get-ObservationSnapshot",
+        "Get-ProcessAncestry",
+        "Get-ObservedLineage",
+        "Get-DescendantObservation",
+    ):
         assert f"'{name}'" in text, f"the regression must call {name}"
     # It drives deterministic synthetic tables as well as a live topology.
     assert "New-Snapshot" in text and "New-Row" in text
@@ -4216,7 +4417,7 @@ def test_the_sustained_result_is_interpreted_through_held() -> None:
         "the wrapper must capture the sustained result"
     )
     at = text.index("$descendantAbsent = (")
-    verdict = text[at:text.index("$lineageResolved)", at) + 1]
+    verdict = text[at : text.index("$lineageResolved)", at) + 1]
     assert "$sustained.Held" in verdict, (
         "the verdict must be derived from the Held property, not the object"
     )
@@ -4233,14 +4434,19 @@ def test_unavailable_observation_is_never_absence() -> None:
     observation = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
 
     # The five states exist.
-    for state in ("ConfirmedAbsent", "ContinuedPresence", "IdentityMismatch",
-                  "Unavailable", "Incomplete"):
+    for state in (
+        "ConfirmedAbsent",
+        "ContinuedPresence",
+        "IdentityMismatch",
+        "Unavailable",
+        "Incomplete",
+    ):
         assert state in observation, f"the {state} state must be representable"
 
     # An unavailable snapshot returns Unavailable, before any absence claim.
     at = observation.index("if (-not $Snapshot.Available) {")
     close = observation.index("return [pscustomobject]@{", at)
-    branch = observation[at:observation.index("}", observation.index("}", close) + 1) + 1]
+    branch = observation[at : observation.index("}", observation.index("}", close) + 1) + 1]
     assert "Unavailable" in branch
     assert "ConfirmedAbsent" not in branch
 
@@ -4253,7 +4459,7 @@ def test_a_failed_identity_comparison_is_not_absence() -> None:
 
     text = read(WRAPPER)
     start = text.index("$helperState = 'Unavailable'")
-    helper_block = text[start:text.index("$helperAbsent = ($helperState", start) + 80]
+    helper_block = text[start : text.index("$helperAbsent = ($helperState", start) + 80]
 
     # The catch produces Unavailable, not a mismatch and not an absence. Scope the
     # slice to the catch's own braces: the assertion after it legitimately mentions
@@ -4281,8 +4487,8 @@ def test_a_failed_identity_comparison_is_not_absence() -> None:
 
 def test_the_baseline_is_creation_bound_not_pid_only() -> None:
     text = read(WRAPPER)
-    baseline = text[text.index("$baselineIdentities = @{}"):]
-    baseline = baseline[:baseline.index("Write-Observed (\"pre-launch")]
+    baseline = text[text.index("$baselineIdentities = @{}") :]
+    baseline = baseline[: baseline.index('Write-Observed ("pre-launch')]
     assert "creationTicks" in baseline, "a pid-only baseline cannot detect pid reuse"
     assert "CreationDate" in baseline
 
@@ -4290,6 +4496,7 @@ def test_the_baseline_is_creation_bound_not_pid_only() -> None:
 # ---------------------------------------------------------------------------
 # Observation during execution
 # ---------------------------------------------------------------------------
+
 
 def test_the_wrapper_observes_during_execution_not_after_it() -> None:
     """One blocking wait cannot see an intermediate launcher that has exited.
@@ -4301,7 +4508,6 @@ def test_the_wrapper_observes_during_execution_not_after_it() -> None:
     the relationship.
     """
 
-    text = read(WRAPPER)
     code = read_code(WRAPPER)
 
     # The single blocking wait is gone; a bounded polling loop replaces it.
@@ -4311,7 +4517,7 @@ def test_the_wrapper_observes_during_execution_not_after_it() -> None:
     assert "while ((Get-Date) -lt $executionDeadline)" in code
     # The loop samples the table while the helper is still running.
     loop_start = code.index("while ((Get-Date) -lt $executionDeadline)")
-    loop = code[loop_start:code.index("if (-not $helperReturned)", loop_start)]
+    loop = code[loop_start : code.index("if (-not $helperReturned)", loop_start)]
     assert "Get-ObservationSnapshot" in loop
     assert "Get-ObservedLineage" in loop
     # The overall bound is preserved.
@@ -4346,7 +4552,7 @@ def test_lineage_is_retained_when_an_intermediate_process_exits() -> None:
     assert "[hashtable]$ObservedLineage" in body
 
     at = body.index("Lineage, retained")
-    retained = body[at:body.index("if ($inBaseline)", at)]
+    retained = body[at : body.index("if ($inBaseline)", at)]
 
     # (a) A retained process is compared against ITS OWN record.
     assert "$ObservedLineage.ContainsKey($rowId)" in retained
@@ -4385,9 +4591,9 @@ def test_a_reused_pid_does_not_match_the_old_recorded_child() -> None:
 
     body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
     at = body.index("Lineage, retained")
-    retained = body[at:body.index("if ($inBaseline)", at)]
+    retained = body[at : body.index("if ($inBaseline)", at)]
     # The retained-self branch falls THROUGH on a mismatch rather than continuing.
-    selfBranch = retained[:retained.index("Lineage, retained") if False else retained.index("(b)")]
+    selfBranch = retained[: retained.index("Lineage, retained") if False else retained.index("(b)")]
     assert "the pid has been reused" in selfBranch
     # It does not `continue`, so the row is still classified by the later checks.
     assert selfBranch.count("continue") == 1, (
@@ -4411,8 +4617,8 @@ def test_an_ambiguous_backend_candidate_is_not_an_assertion() -> None:
     """Runtime path plus module arguments are shared with another campaign."""
 
     body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
-    ambiguous_branch = body[body.index("if ($ambiguous.Count -gt 0)"):]
-    ambiguous_branch = ambiguous_branch[:ambiguous_branch.index("}\n    }")]
+    ambiguous_branch = body[body.index("if ($ambiguous.Count -gt 0)") :]
+    ambiguous_branch = ambiguous_branch[: ambiguous_branch.index("}\n    }")]
     assert "NOT attributable" in ambiguous_branch
     # It is reported as presence, which is the conservative direction: it refuses
     # to call the run clean, while never asserting it is ours.
@@ -4439,11 +4645,9 @@ def test_unrelated_command_lines_are_not_written_to_evidence() -> None:
     """A candidate list goes to evidence; another process's argv does not belong."""
 
     body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
-    entry = body[body.index("$entry = [pscustomobject]@{"):]
-    entry = entry[:entry.index("}")]
-    assert "commandLine" not in entry, (
-        "the recorded entry must not carry a command line"
-    )
+    entry = body[body.index("$entry = [pscustomobject]@{") :]
+    entry = entry[: entry.index("}")]
+    assert "commandLine" not in entry, "the recorded entry must not carry a command line"
     # The command line is used locally for matching only, and the source says so.
     assert "$commandLine is used HERE and nowhere else" in body
 
@@ -4451,6 +4655,7 @@ def test_unrelated_command_lines_are_not_written_to_evidence() -> None:
 # ---------------------------------------------------------------------------
 # The native fixture must match the predicate's input contract
 # ---------------------------------------------------------------------------
+
 
 def test_the_fixture_uses_a_real_creation_bound_baseline() -> None:
     """A baseline of `$true` values cannot exercise the branch it claims to.
@@ -4460,8 +4665,7 @@ def test_the_fixture_uses_a_real_creation_bound_baseline() -> None:
     """
 
     text = read(OBSERVATION_TEST)
-    boolean_baselines = re.findall(
-        r"\$\w*[Bb]aseline\s*=\s*@\{[^}]*=\s*\$true", text)
+    boolean_baselines = re.findall(r"\$\w*[Bb]aseline\s*=\s*@\{[^}]*=\s*\$true", text)
     assert not boolean_baselines, f"a boolean baseline cannot be read: {boolean_baselines}"
     # The fixture names the field the predicate actually reads.
     assert "creationTicks = $T1" in text
@@ -4519,8 +4723,7 @@ def test_lineage_attribution_asserts_the_reason_not_merely_a_pid() -> None:
     # A pid appearing is never sufficient on its own.
     for at_least_one_pid_only in re.findall(r"Write-Check\s+'([^']+)'\s*\(\(\$\w+ -contains", text):
         raise AssertionError(
-            f"'{at_least_one_pid_only}' asserts only that a pid is present; "
-            "assert the reason"
+            f"'{at_least_one_pid_only}' asserts only that a pid is present; assert the reason"
         )
 
 
@@ -4591,163 +4794,6 @@ def test_native_cleanup_requires_natural_exit_and_never_kills() -> None:
 # Observation during execution
 # ---------------------------------------------------------------------------
 
-def test_the_wrapper_observes_during_execution_not_after_it() -> None:
-    """One blocking wait cannot see an intermediate launcher that has exited.
-
-    `WaitForExit(milliseconds)` returns only after the helper is gone. On a
-    Windows virtual environment `python.exe` is frequently a launcher that starts
-    the real interpreter as its child, so by then the table no longer connects
-    the backend to the helper. Observing during execution is the only way to keep
-    the relationship.
-    """
-
-    text = read(WRAPPER)
-    code = read_code(WRAPPER)
-
-    # The single blocking wait is gone; a bounded polling loop replaces it.
-    assert "WaitForExit($wrapperBoundSeconds" not in code, (
-        "a single blocking wait cannot observe during execution"
-    )
-    assert "while ((Get-Date) -lt $executionDeadline)" in code
-    # The loop samples the table while the helper is still running.
-    loop_start = code.index("while ((Get-Date) -lt $executionDeadline)")
-    loop = code[loop_start:code.index("if (-not $helperReturned)", loop_start)]
-    assert "Get-ObservationSnapshot" in loop
-    assert "Get-ObservedLineage" in loop
-    # The overall bound is preserved.
-    assert "wrapperBoundSeconds" in code
-    assert "executionDeadline = $executionStarted.AddSeconds($wrapperBoundSeconds)" in code
-
-
-def test_the_execution_bound_is_preserved_and_expiry_is_still_a_failure() -> None:
-    body = read_code(WRAPPER)
-    at = body.index("$executionDeadline = $executionStarted.AddSeconds($wrapperBoundSeconds)")
-    tail = body[at:]
-    # An expired bound still reports a failure to return, and still does not kill.
-    assert "if (-not $helperReturned)" in tail
-    assert "wrapper-timeout" in tail
-    assert "the diagnostic wrapper did not return within" in tail
-    for forbidden in ("Stop-Process", ".Kill(", ".CloseMainWindow("):
-        assert forbidden not in body, f"the wrapper must never signal: {forbidden}"
-
-
-def test_lineage_is_retained_when_an_intermediate_process_exits() -> None:
-    """A grandchild outliving its launcher must stay attributable.
-
-    The retained record is about EACH process, not about who started it. The
-    earlier implementation compared the current child's creation ticks against the
-    recorded PARENT's creation ticks -- two different processes, whose creation
-    times differ -- so the retained path could essentially never match. It passed
-    review because it looked like an identity check.
-    """
-
-    body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
-    # The signature accepts a retained lineage.
-    assert "[hashtable]$ObservedLineage" in body
-
-    at = body.index("Lineage, retained")
-    retained = body[at:body.index("if ($inBaseline)", at)]
-
-    # (a) A retained process is compared against ITS OWN record.
-    assert "$ObservedLineage.ContainsKey($rowId)" in retained
-    assert "[long]$rowTicks -eq [long]$recordedSelfTicks" in retained, (
-        "a retained descendant must be compared against its own recorded identity"
-    )
-    # The reason is recorded, so attribution cannot be satisfied by the fallback.
-    assert "$entry.reason = 'retained-self'" in retained
-
-    # (b) A NEW child of a retained parent validates the PARENT's live identity.
-    assert "$ObservedLineage.ContainsKey($parentId)" in retained
-    assert "[long]$liveParentTicks -eq [long]$recordedParentTicks" in retained, (
-        "a new child must be attributed only after the parent's live identity is validated"
-    )
-    assert "$entry.reason = 'retained-parent'" in retained
-
-    # The old, wrong comparison must be gone.
-    assert "[long]$rowTicks -eq [long]$parentTicks" not in body, (
-        "comparing the child's ticks against the parent's is comparing two processes"
-    )
-
-    # The lineage helper merges rather than replacing, and records nothing it
-    # cannot later identify.
-    lineage = ps_function_body(read(WRAPPER), "Get-ObservedLineage")
-    assert "$Known[$rowId] = $ticks" in lineage
-    assert ".Remove(" not in lineage
-    # Its fixed-point step validates the parent against the same snapshot.
-    assert "[long]$ticksOf[$parentId] -eq [long]$Known[$parentId]" in lineage
-    assert "[long]$ticks -eq [long]$Known[$parentId]" not in lineage, (
-        "the child's ticks are not the parent's ticks"
-    )
-
-
-def test_a_reused_pid_does_not_match_the_old_recorded_child() -> None:
-    """Same pid, different creation time: not the process that was recorded."""
-
-    body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
-    at = body.index("Lineage, retained")
-    retained = body[at:body.index("if ($inBaseline)", at)]
-    # The retained-self branch falls THROUGH on a mismatch rather than continuing.
-    selfBranch = retained[:retained.index("Lineage, retained") if False else retained.index("(b)")]
-    assert "the pid has been reused" in selfBranch
-    # It does not `continue`, so the row is still classified by the later checks.
-    assert selfBranch.count("continue") == 1, (
-        "only the matching case may continue; a reused pid must fall through"
-    )
-
-
-def test_incomplete_lineage_never_becomes_absence() -> None:
-    """A descendant whose ancestry cannot be traced is uncertainty, not absence."""
-
-    body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
-    # States that are not absence outrank the absence return.
-    absent = body.rindex("State      = 'ConfirmedAbsent'")
-    for state in ("ContinuedPresence", "IdentityMismatch", "Incomplete", "Unavailable"):
-        assert body.rindex(f"State      = '{state}'") < absent, (
-            f"{state} must be decided before absence"
-        )
-
-
-def test_an_ambiguous_backend_candidate_is_not_an_assertion() -> None:
-    """Runtime path plus module arguments are shared with another campaign."""
-
-    body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
-    ambiguous_branch = body[body.index("if ($ambiguous.Count -gt 0)"):]
-    ambiguous_branch = ambiguous_branch[:ambiguous_branch.index("}\n    }")]
-    assert "NOT attributable" in ambiguous_branch
-    # It is reported as presence, which is the conservative direction: it refuses
-    # to call the run clean, while never asserting it is ours.
-    assert "ContinuedPresence" in ambiguous_branch
-
-
-def test_no_signal_authority_is_derived_from_observation() -> None:
-    """Observation is evidence. Authority only comes from a prior validated record."""
-
-    body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
-    for forbidden in ("Stop-Process", ".Kill(", ".CloseMainWindow("):
-        assert forbidden not in body, f"the predicate must not signal: {forbidden}"
-
-    # The post-run verdict branch records and refuses; it does not terminate.
-    text = read(WRAPPER)
-    at = text.index("descendant cleanup is UNVERIFIED")
-    branch = text[at:]
-    end = branch.index("\n}\n", branch.index("Write-Evidence"))
-    for forbidden in ("Stop-Process", ".Kill(", ".CloseMainWindow("):
-        assert forbidden not in branch[:end]
-
-
-def test_unrelated_command_lines_are_not_written_to_evidence() -> None:
-    """A candidate list goes to evidence; another process's argv does not belong."""
-
-    body = ps_function_body(read(WRAPPER), "Get-DescendantObservation")
-    entry = body[body.index("$entry = [pscustomobject]@{"):]
-    entry = entry[:entry.index("}")]
-    assert "commandLine" not in entry, (
-        "the recorded entry must not carry a command line"
-    )
-    # The command line is used locally for matching only, and the source says so.
-    assert "$commandLine is used HERE and nowhere else" in body
-
-
 # ---------------------------------------------------------------------------
 # The native fixture must match the predicate's input contract
 # ---------------------------------------------------------------------------
@@ -4756,6 +4802,7 @@ def test_unrelated_command_lines_are_not_written_to_evidence() -> None:
 # ---------------------------------------------------------------------------
 # Execution coverage must reach the verdict
 # ---------------------------------------------------------------------------
+
 
 def test_execution_coverage_conditions_the_final_verdict() -> None:
     """A failed execution observation must not vanish from the assessment.
@@ -4767,7 +4814,7 @@ def test_execution_coverage_conditions_the_final_verdict() -> None:
 
     text = read(WRAPPER)
     at = text.index("$descendantAbsent = (")
-    verdict = text[at:text.index("$lineageResolved)", at) + len("$lineageResolved)")]
+    verdict = text[at : text.index("$lineageResolved)", at) + len("$lineageResolved)")]
 
     # All three coverage conditions are required, not just the post-run state.
     assert "$executionEstablished -and" in verdict
@@ -4786,8 +4833,8 @@ def test_zero_usable_live_samples_remain_unverified() -> None:
 
     text = read(WRAPPER)
     # The established condition requires at least one usable sample.
-    established = text[text.index("$executionEstablished = ("):]
-    established = established[:established.index("\n$executionComplete")]
+    established = text[text.index("$executionEstablished = (") :]
+    established = established[: established.index("\n$executionComplete")]
     assert "$executionSamples -gt 0" in established
     # Unavailable samples are subtracted, not ignored.
     assert "$executionSamples - $executionUnavailableSamples" in established
@@ -4805,10 +4852,8 @@ def test_unresolved_lineage_blocks_a_clean_verdict() -> None:
     # It is set only for a process that really is a descendant.
     body = ps_function_body(read(WRAPPER), "Get-ObservedLineage")
     at = body.index("$null -eq $ticks")
-    branch = body[at:body.index("continue", at) + 200]
-    assert "Get-ProcessAncestry" in branch, (
-        "only a genuine descendant counts as unresolved lineage"
-    )
+    branch = body[at : body.index("continue", at) + 200]
+    assert "Get-ProcessAncestry" in branch, "only a genuine descendant counts as unresolved lineage"
     assert "$script:unresolvedLineage = $unresolved" in branch
     # And it appears in the evidence either way.
     assert text.count("lineageResolved          = $lineageResolved") == 2
@@ -4830,6 +4875,7 @@ def test_the_wrapper_makes_no_containment_claim() -> None:
 # Identity before optional classification
 # ---------------------------------------------------------------------------
 
+
 def test_retained_identity_is_evaluated_before_the_command_line_gate() -> None:
     """An observed descendant stays attributable without a readable command line.
 
@@ -4844,14 +4890,15 @@ def test_retained_identity_is_evaluated_before_the_command_line_gate() -> None:
     # The SKIP gate -- the branch that abandons a row -- must come after the
     # retained check. `-not IsNullOrWhiteSpace(...)` is a positive guard for the
     # optional match and is not the same thing, so match the skip form only.
-    gates = [i for i, line in enumerate(body.splitlines())
-             if "if ([string]::IsNullOrWhiteSpace($commandLine))" in line]
+    gates = [
+        i
+        for i, line in enumerate(body.splitlines())
+        if "if ([string]::IsNullOrWhiteSpace($commandLine))" in line
+    ]
     assert gates, "the fallback still needs a command-line guard"
     retained_line = body[:retained_at].count("\n")
     for g in gates:
-        assert g > retained_line, (
-            "a command-line skip gate precedes the retained-identity check"
-        )
+        assert g > retained_line, "a command-line skip gate precedes the retained-identity check"
     # And the guard says what it is for.
     assert "cannot be classified" in body
 
@@ -4880,6 +4927,7 @@ def test_the_limitation_fixture_covers_an_unreadable_command_line() -> None:
 # The live handshake
 # ---------------------------------------------------------------------------
 
+
 def test_the_live_topology_is_synchronized_not_slept() -> None:
     """Increasing a sleep is not a synchronization fix."""
 
@@ -4897,10 +4945,12 @@ def test_the_live_topology_is_synchronized_not_slept() -> None:
     # prose -- the header comment lists the same steps and would satisfy a text
     # search regardless of what the code does.
     code = read_code(OBSERVATION_TEST)
-    order = ["Set-Content -LiteralPath $releaseFile",
-             "$imExited = $intermediate.WaitForExit",
-             "Test-ProcessIdentity -Identity $gcIdentity -ProcessId $grandchildPid",
-             "retained-self"]
+    order = [
+        "Set-Content -LiteralPath $releaseFile",
+        "$imExited = $intermediate.WaitForExit",
+        "Test-ProcessIdentity -Identity $gcIdentity -ProcessId $grandchildPid",
+        "retained-self",
+    ]
     positions = []
     cursor = 0
     for step in order:
@@ -4985,14 +5035,14 @@ def test_grandchild_exit_is_observed_from_a_verified_handle() -> None:
     # Site 1 (the live check): no handle means an explicit FAILED check, never a
     # passing one, because the exit was never observed.
     marker = code.index("no verified handle was available")
-    no_handle = code[max(0, marker - 300):marker + 120]
+    no_handle = code[max(0, marker - 300) : marker + 120]
     assert "Write-Check 'the grandchild exit could be observed' $false" in no_handle
 
     # Site 2 (the finally block): no handle, or a failed wait, must set the
     # unverified flag so the run cannot report success.
     # read_code() strips comments, so the explanatory comment lives only in
     # `text`. Locate the branch in the raw source, then assert on the code span.
-    finally_raw = text[text.index("finally {"):]
+    finally_raw = text[text.index("finally {") :]
     at = finally_raw.index("No verified handle was ever obtained")
     # Search from the comment backwards; ``at`` is already past the `else {`.
     brace = finally_raw.rindex("else {", 0, at)
@@ -5014,7 +5064,7 @@ def test_grandchild_exit_is_observed_from_a_verified_handle() -> None:
     # And a failed wait must also set it, never treat the failure as an exit.
     # Read the raw block: read_code() strips the comments that delimit it.
     wait_at = finally_raw.index("$gcExit = [bool]$gcProcess.WaitForExit(60000)")
-    handler = finally_raw[wait_at:wait_at + 500]
+    handler = finally_raw[wait_at : wait_at + 500]
     catch_at = handler.index("catch {")
     depth, end = 0, catch_at
     for k in range(catch_at, len(handler)):

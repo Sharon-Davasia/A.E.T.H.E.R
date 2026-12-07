@@ -53,7 +53,9 @@ def test_exactly_one_current_status_document() -> None:
 def test_status_names_its_evidence_scope() -> None:
     text = _status()
     lowered = text.lower()
-    assert "cpython 3.11.2" in lowered, "status must state the interpreter that produced the numbers"
+    assert "cpython 3.11.2" in lowered, (
+        "status must state the interpreter that produced the numbers"
+    )
     assert "3.12.10" in text, "status must name the pinned interpreter it does not establish"
     assert "no windows result" in lowered
     assert "incomplete" in lowered
@@ -91,7 +93,7 @@ def test_status_does_not_claim_acceptance() -> None:
     ):
         start = 0
         while (index := text.find(forbidden, start)) != -1:
-            prefix = text[max(0, index - 60):index]
+            prefix = text[max(0, index - 60) : index]
             assert any(word in prefix for word in negations), (
                 f"status asserts {forbidden!r} in: ...{prefix}{forbidden}..."
             )

@@ -154,9 +154,9 @@ try {
     }
     # Independently enumerated planned descendants:
     # 8 (Get-CampaignLayout excl. root) + 9 (Get-VSCodeCampaignPaths)
-    # + 22 (Get-Native04EvidencePaths) + 2 (workspace files)
-    # + 1 (artifact identity) + 1 (CLI env dir) + 6 (CLI env subdirs) = 49
-    $plannedEntries = 49
+    # + 23 (Get-Native04EvidencePaths) + 2 (workspace files)
+    # + 1 (artifact identity) + 1 (CLI env dir) + 6 (CLI env subdirs) = 50
+    $plannedEntries = 50
     Assert-Check (Test-CampaignPathBudget -CampaignRoot $shortCamp -MaxEntries $plannedEntries) 'existing layout and planned descendants count once'
     $extraDirectory = Join-Path $layout.Project 'empty-directory'
     [void][System.IO.Directory]::CreateDirectory($extraDirectory)

@@ -10,11 +10,10 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
-from aether.coding.assistant import MAX_LOCAL_OUTPUT_TOKENS
 from stage4_support import NOW, open_tests_scoped_ledger, stage4_store
 
 from aether.channel.live_bridge import LiveBridge
-from aether.coding.assistant import CodingAssistantService
+from aether.coding.assistant import MAX_LOCAL_OUTPUT_TOKENS, CodingAssistantService
 from aether.coding.bridge import CodingBridge
 from aether.coding.transport import ExtensionSession
 from aether.core.composition import TrustedComposition

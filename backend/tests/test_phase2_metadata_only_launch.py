@@ -53,6 +53,8 @@ from aether.channel.app_storage import (
 )
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
+
+
 # The child must be the *interpreter that has the backend's dependencies*, not
 # whatever `sys.executable` happens to be. `-P -I` isolate the child from the
 # parent's import state either way, so a wrong interpreter fails as a silent
@@ -230,9 +232,9 @@ def test_allowed_kinds_contain_no_authority_granting_operation() -> None:
 def _canonical(value: object) -> bytes:
     import json
 
-    return json.dumps(
-        value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-    ).encode("utf-8")
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode(
+        "utf-8"
+    )
 
 
 def _sign(value: dict[str, object], key: bytes) -> dict[str, object]:
@@ -456,7 +458,12 @@ def test_clean_exit_after_observation(process: MetadataOnlyProcess) -> None:
 
 
 def _run_native04_pipe(
-    monkeypatch, database: Path, requests, *, wrong_session: bool = False, failed_close: bool = False
+    monkeypatch,
+    database: Path,
+    requests,
+    *,
+    wrong_session: bool = False,
+    failed_close: bool = False,
 ):
     """Drive real framing and dispatch in memory; use a fresh synthetic store."""
     from aether.channel import protocol, service
@@ -489,12 +496,22 @@ def _run_native04_pipe(
             seq = len(request_ids) + 1
             request_id = f"00000000-0000-4000-8000-{seq:012x}"
             request_ids.append(request_id)
-            body = _canonical(_sign({
-                "v": 1, "session": "0" * 32 if wrong_session else session,
-                "seq": seq, "direction": "parent-to-child", "requestId": request_id,
-                "nonce": secrets.token_hex(16), "timestamp": int(time.time() * 1000),
-                "kind": kind, "payload": payload,
-            }, key))
+            body = _canonical(
+                _sign(
+                    {
+                        "v": 1,
+                        "session": "0" * 32 if wrong_session else session,
+                        "seq": seq,
+                        "direction": "parent-to-child",
+                        "requestId": request_id,
+                        "nonce": secrets.token_hex(16),
+                        "timestamp": int(time.time() * 1000),
+                        "kind": kind,
+                        "payload": payload,
+                    },
+                    key,
+                )
+            )
             self.buffer = io.BytesIO(struct.pack(">I", len(body)) + body)
             return self.buffer.read(count)
 
@@ -515,10 +532,16 @@ def _run_native04_pipe(
     seen: set[str] = set()
     responses = []
     while (frame := protocol.read_frame(output)) is not None:
-        responses.append(protocol.validate(
-            frame, key=key, session=session, seq=len(responses),
-            direction="child-to-parent", seen_nonces=seen,
-        ))
+        responses.append(
+            protocol.validate(
+                frame,
+                key=key,
+                session=session,
+                seq=len(responses),
+                direction="child-to-parent",
+                seen_nonces=seen,
+            )
+        )
     assert responses[0]["kind"] == "channel.hello"
     assert responses[0]["payload"]["runtimePid"] == os.getpid()
     assert [response["requestId"] for response in responses[1:]] == (
@@ -528,7 +551,9 @@ def _run_native04_pipe(
 
 
 @pytest.mark.parametrize("outcome", ["acknowledged", "cancelled", "failed-close"])
-def test_native04_metadata_dispatch_and_shutdown(monkeypatch, isolated_db: Path, outcome: str) -> None:
+def test_native04_metadata_dispatch_and_shutdown(
+    monkeypatch, isolated_db: Path, outcome: str
+) -> None:
     from aether.channel import service
     from aether.coding.transport import ExtensionSession
 
@@ -547,18 +572,31 @@ def test_native04_metadata_dispatch_and_shutdown(monkeypatch, isolated_db: Path,
             self.bridge = bridge
             now = datetime.now(UTC)
             self.peer = ExtensionSession(
-                session_id="b" * 32, key=bytes(32), instance_id="d" * 32, workspace_id="",
-                created_at=now, expires_at=now + timedelta(minutes=5), loopback_client_port=50001,
+                session_id="b" * 32,
+                key=bytes(32),
+                instance_id="d" * 32,
+                workspace_id="",
+                created_at=now,
+                expires_at=now + timedelta(minutes=5),
+                loopback_client_port=50001,
                 connected=False,
             )
 
         def metadata(self):
             return {
-                "session_id": self.peer.session_id, "workspace_folders": [workspace.as_uri()],
-                "active_editor_uri": editor.as_uri(), "document_version": 1, "dirty": False,
-                "line_ending": "lf", "encoding": "utf-8", "user_invoked": True,
-                "source_consent": False, "include_diagnostics": False, "diagnostics": [],
-                "buffer_sha256": disk_sha, "disk_sha256": disk_sha,
+                "session_id": self.peer.session_id,
+                "workspace_folders": [workspace.as_uri()],
+                "active_editor_uri": editor.as_uri(),
+                "document_version": 1,
+                "dirty": False,
+                "line_ending": "lf",
+                "encoding": "utf-8",
+                "user_invoked": True,
+                "source_consent": False,
+                "include_diagnostics": False,
+                "diagnostics": [],
+                "buffer_sha256": disk_sha,
+                "disk_sha256": disk_sha,
                 "observed_at": datetime.now(UTC).isoformat(),
             }
 
@@ -583,9 +621,14 @@ def test_native04_metadata_dispatch_and_shutdown(monkeypatch, isolated_db: Path,
                 return ()
             if not self.peer.connected:
                 self.peer.connected = True
-                self.bridge.handle(self.peer, "coding.editor.notify", {
-                    "event": "workspace_context", "evidence": self.metadata(),
-                })
+                self.bridge.handle(
+                    self.peer,
+                    "coding.editor.notify",
+                    {
+                        "event": "workspace_context",
+                        "evidence": self.metadata(),
+                    },
+                )
             return (self.peer,)
 
         def session(self, session_id):
@@ -622,7 +665,11 @@ def test_native04_metadata_dispatch_and_shutdown(monkeypatch, isolated_db: Path,
         assert last()["deferredRecovery"]["fresh"] is True
         yield "coding.pairing.create", {}
         assert last()["pairingCode"] == dummy_code
-        assert datetime.now(UTC) < datetime.fromisoformat(last()["expiresAt"]) <= datetime.now(UTC) + timedelta(seconds=30)
+        assert (
+            datetime.now(UTC)
+            < datetime.fromisoformat(last()["expiresAt"])
+            <= datetime.now(UTC) + timedelta(seconds=30)
+        )
         if outcome == "cancelled":
             yield "coding.pairing.cancel", {"pairingCode": dummy_code}
             assert last() == {"status": "cancelled"}
@@ -634,15 +681,26 @@ def test_native04_metadata_dispatch_and_shutdown(monkeypatch, isolated_db: Path,
             yield "channel.shutdown", {}
             return
         [observation] = last()["sessions"]
-        scope = {name: observation[name] for name in (
-            "sessionId", "observationId", "observationRevision", "observationDigest",
-        )}
+        scope = {
+            name: observation[name]
+            for name in (
+                "sessionId",
+                "observationId",
+                "observationRevision",
+                "observationDigest",
+            )
+        }
         scope.update(includeSource=False, includeDiagnostics=False)
         for field in ("includeSource", "includeDiagnostics"):
             yield "coding.context.authorize", {**scope, field: True}
             assert last() == denied
-        for operation in ("edit.execute", "coding.sources.authorize", "coding.repository.inspect",
-                          "coding.goal.start", "phase3.prepare_launch"):
+        for operation in (
+            "edit.execute",
+            "coding.sources.authorize",
+            "coding.repository.inspect",
+            "coding.goal.start",
+            "phase3.prepare_launch",
+        ):
             yield operation, {}
             assert last() == denied
         disclosing_reply = True
@@ -653,21 +711,32 @@ def test_native04_metadata_dispatch_and_shutdown(monkeypatch, isolated_db: Path,
         ack = last()
         assert ack["status"] == "authorized", ack
         assert set(ack) == set(scope) - {"sessionId"} | {
-            "status", "activeEditorUri", "documentVersion", "diskSha256", "clientPort", "expiresAt",
+            "status",
+            "activeEditorUri",
+            "documentVersion",
+            "diskSha256",
+            "clientPort",
+            "expiresAt",
         }
         assert ack["clientPort"] == 50001
         assert ack["includeSource"] is False and ack["includeDiagnostics"] is False
         assert ack["activeEditorUri"] == editor.as_uri() and ack["diskSha256"] == disk_sha
         assert ack["documentVersion"] == 1 and ack["observationId"] != scope["observationId"]
         assert ack["observationRevision"] == scope["observationRevision"] + 1
-        assert datetime.now(UTC) < datetime.fromisoformat(ack["expiresAt"]) <= datetime.fromisoformat(observation["expiresAt"])
+        assert (
+            datetime.now(UTC)
+            < datetime.fromisoformat(ack["expiresAt"])
+            <= datetime.fromisoformat(observation["expiresAt"])
+        )
         yield "coding.context.authorize", scope
         assert last() == {"status": "unavailable", "reason": "context_collection_refused"}
         yield "demo.ping", {"text": "synthetic-only"}
         assert last() == {"text": "synthetic-only"}
         yield "channel.shutdown", {}
 
-    replies = _run_native04_pipe(monkeypatch, isolated_db, requests, failed_close=outcome == "failed-close")
+    replies = _run_native04_pipe(
+        monkeypatch, isolated_db, requests, failed_close=outcome == "failed-close"
+    )
     if outcome == "failed-close":
         assert all(reply["kind"] != "channel.shutdown.complete" for reply in replies)
         assert transport_calls == ["start", "issue", "close"]
@@ -679,7 +748,9 @@ def test_native04_metadata_dispatch_and_shutdown(monkeypatch, isolated_db: Path,
     assert editor.read_bytes() == contents
 
 
-def test_native04_shutdown_refuses_a_different_signed_session(monkeypatch, isolated_db: Path) -> None:
+def test_native04_shutdown_refuses_a_different_signed_session(
+    monkeypatch, isolated_db: Path
+) -> None:
     def requests(_last):
         yield "channel.shutdown", {}
 
@@ -961,6 +1032,7 @@ def test_metadata_only_registration_grants_no_source_or_edit_capability(
     assert "fs.read_file" in plain_root.allowed_capabilities
     assert "fs.apply_approved_edit" in plain_root.allowed_capabilities
 
+
 def test_metadata_only_registration_cannot_cause_a_target_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1152,7 +1224,9 @@ def test_an_inherited_recovery_database_cannot_produce_a_success_hello(
         assert process.stdin is not None and process.stdout is not None
         key = secrets.token_bytes(32)
         session = secrets.token_hex(16)
-        process.stdin.write(MAGIC + bytes.fromhex(session) + key + secrets.token_bytes(32) + bytes(32))
+        process.stdin.write(
+            MAGIC + bytes.fromhex(session) + key + secrets.token_bytes(32) + bytes(32)
+        )
         process.stdin.flush()
 
         # The first frame must NOT be a hello. Reading with a deadline keeps a
@@ -1178,6 +1252,7 @@ def test_an_inherited_recovery_database_cannot_produce_a_success_hello(
     # No hello frame may appear anywhere in the child's output.
     assert b"channel.hello" not in raw, "the child emitted a hello over inherited recovery state"
     assert raw or stderr_tail, "the child must say something rather than exit silently"
+
 
 def _isolated_store_database(tmp_path: Path) -> Path:
     """A store path outside any campaign layout, for probe-level tests."""
@@ -1380,9 +1455,7 @@ def test_an_inherited_consumed_authority_cannot_produce_a_success_hello(
         "something-nobody-anticipated.bin",
     ],
 )
-def test_any_existing_artifact_refuses_startup(
-    tmp_path: Path, artifact: str
-) -> None:
+def test_any_existing_artifact_refuses_startup(tmp_path: Path, artifact: str) -> None:
     """The contract is "unused storage", so an unknown artifact must also refuse.
 
     The parametrised cases include the consumption database, which the earlier
@@ -1547,9 +1620,7 @@ def _run_child(env: dict[str, str]) -> tuple[int, bytes, bytes]:
     return code, raw, stderr_tail
 
 
-def _metadata_only_env(
-    database: str, extra: dict[str, str] | None = None
-) -> dict[str, str]:
+def _metadata_only_env(database: str, extra: dict[str, str] | None = None) -> dict[str, str]:
     """A restricted metadata-only child environment, correct on every platform.
 
     The isolation is deliberate and is preserved: this replaces the environment
@@ -1657,9 +1728,7 @@ def _prove_directory_denied(directory: Path) -> None:
         (directory / "denial-canary").write_bytes(b"x")
     except OSError:
         return
-    raise AssertionError(
-        f"the denial precondition did not hold: {directory} was writable"
-    )
+    raise AssertionError(f"the denial precondition did not hold: {directory} was writable")
 
 
 def test_the_service_refuses_a_store_returning_none_on_every_platform(

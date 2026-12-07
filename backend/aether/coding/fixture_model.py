@@ -50,7 +50,8 @@ class FixedAnswerFixtureGateway:
                 or len(repository_evidence) != 1
                 or not isinstance(repository_evidence[0], dict)
                 or "context.md" not in str(repository_evidence[0].get("status_text", ""))
-                or "approved local context evidence" not in str(repository_evidence[0].get("diff_text", ""))
+                or "approved local context evidence"
+                not in str(repository_evidence[0].get("diff_text", ""))
             ):
                 raise ValueError("fixture_repository_evidence_not_included")
             resources = request.get("source_resources_untrusted")

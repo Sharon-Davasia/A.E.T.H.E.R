@@ -7,10 +7,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from aether.coding.assistant import MAX_LOCAL_OUTPUT_TOKENS
 from pydantic import ValidationError
 
 from aether.coding.assistant import (
+    MAX_LOCAL_OUTPUT_TOKENS,
     CodingAssistantError,
     CodingAssistantService,
     CodingModelDecision,

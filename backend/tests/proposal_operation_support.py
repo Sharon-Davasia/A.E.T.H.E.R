@@ -60,8 +60,14 @@ class _FakeBridge:
         self._observation_listeners: list[Any] = []
 
     # -- freshness control ------------------------------------------------
-    def context_for_proposal(self, session: Any, *, observation_id: str,
-                             observation_revision: int, observation_digest: str) -> Any:
+    def context_for_proposal(
+        self,
+        session: Any,
+        *,
+        observation_id: str,
+        observation_revision: int,
+        observation_digest: str,
+    ) -> Any:
         if not self.fresh or not self.connected(session):
             raise RuntimeError("context_not_authorized")
         return object()
@@ -98,10 +104,18 @@ class _FakeAssistant:
         self.gate = gate
         self._post_images: dict[str, dict[str, bytes]] = {}
 
-    async def propose(self, *, goal: str, session_id: str, evidence_raw: Any,
-                      include_source: bool, additional_sources: Any,
-                      repository_evidence: Any, context_is_current: Any,
-                      on_inference_start: Any) -> tuple[UUID, Any, str, str]:
+    async def propose(
+        self,
+        *,
+        goal: str,
+        session_id: str,
+        evidence_raw: Any,
+        include_source: bool,
+        additional_sources: Any,
+        repository_evidence: Any,
+        context_is_current: Any,
+        on_inference_start: Any,
+    ) -> tuple[UUID, Any, str, str]:
         on_inference_start()
         if self.gate is not None:
             while self.gate.is_set():
@@ -236,9 +250,13 @@ def _ensure_loop() -> asyncio.AbstractEventLoop:
 
 
 @contextmanager
-def proposal_host(store: Any, *, gate: threading.Event | None = None,
-                  confirms_cancellation: bool = True,
-                  assistant_kwargs: dict[str, Any] | None = None):
+def proposal_host(
+    store: Any,
+    *,
+    gate: threading.Event | None = None,
+    confirms_cancellation: bool = True,
+    assistant_kwargs: dict[str, Any] | None = None,
+):
     """Yield a HostFixture and restore the patched seams afterwards."""
 
     loop = _ensure_loop()
@@ -278,7 +296,10 @@ def proposal_host(store: Any, *, gate: threading.Event | None = None,
     service_module.CodingAssistantService = factory  # type: ignore[misc]
     try:
         fixture = HostFixture(
-            host=host, loop=loop, bridge=bridge, store=store,
+            host=host,
+            loop=loop,
+            bridge=bridge,
+            store=store,
             assistant_factory=lambda: created[-1] if created else None,
             runtime=host._model_runtime,
         )

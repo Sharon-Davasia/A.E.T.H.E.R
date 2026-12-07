@@ -102,9 +102,7 @@ def _two_step_plan(project: Path):
                 _patch(first_ref, FIRST_BEFORE, FIRST_AFTER, "rate.py"),
                 _patch(second_ref, SECOND_BEFORE, SECOND_AFTER, "test_rate.py"),
             ),
-            dependencies=(
-                {"resource_id": second_ref, "depends_on_resource_ids": (first_ref,)},
-            ),
+            dependencies=({"resource_id": second_ref, "depends_on_resource_ids": (first_ref,)},),
             created_at=datetime.now(UTC),
         ),
         registry=registry,
@@ -139,7 +137,9 @@ def composition(tmp_path: Path, monkeypatch):
         store.close()
 
 
-def _receipt(step_id: UUID, task_id: UUID, *, revision: int = 1, index: int = 0) -> ActionReceiptRecord:
+def _receipt(
+    step_id: UUID, task_id: UUID, *, revision: int = 1, index: int = 0
+) -> ActionReceiptRecord:
     """A receipt shaped like the executor's, for the pure predicate only.
 
     Nothing here is persisted or verified; ``_is_complete_approved_revision``
@@ -170,9 +170,7 @@ def test_one_proven_step_out_of_two_is_a_complete_revision(
     first, second = plan.steps
     proven = [_receipt(first.step_id, plan.task_id)]
 
-    assert composition._is_complete_approved_revision(
-        _task(plan.task_id), plan.steps, proven
-    ), (
+    assert composition._is_complete_approved_revision(_task(plan.task_id), plan.steps, proven), (
         "a partly executed two-step revision must still be promotable to "
         "PARTIALLY_COMPLETED; requiring every step proof makes the predicate "
         "unsatisfiable and strands the task in PAUSED forever"
@@ -206,9 +204,7 @@ def test_a_receipt_for_another_revision_is_refused(
     ), "a receipt belonging to another plan revision must not settle this one"
 
 
-def test_a_receipt_for_an_unknown_step_is_refused(
-    planned, composition: TrustedComposition
-) -> None:
+def test_a_receipt_for_an_unknown_step_is_refused(planned, composition: TrustedComposition) -> None:
     plan = planned.plan
     proven = [_receipt(uuid4(), plan.task_id)]
 
@@ -217,18 +213,14 @@ def test_a_receipt_for_an_unknown_step_is_refused(
     ), "a receipt whose step is not in this revision is not evidence for it"
 
 
-def test_no_evidence_is_never_a_complete_revision(
-    planned, composition: TrustedComposition
-) -> None:
+def test_no_evidence_is_never_a_complete_revision(planned, composition: TrustedComposition) -> None:
     plan = planned.plan
-    assert not composition._is_complete_approved_revision(
-        _task(plan.task_id), plan.steps, []
-    ), "an empty evidence list must never justify PARTIALLY_COMPLETED"
+    assert not composition._is_complete_approved_revision(_task(plan.task_id), plan.steps, []), (
+        "an empty evidence list must never justify PARTIALLY_COMPLETED"
+    )
 
 
-def test_duplicate_receipt_ids_are_refused(
-    planned, composition: TrustedComposition
-) -> None:
+def test_duplicate_receipt_ids_are_refused(planned, composition: TrustedComposition) -> None:
     """Two references to one receipt is not two proven steps."""
 
     plan = planned.plan

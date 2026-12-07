@@ -181,10 +181,18 @@ class CodingBridge:
             len((evidence.source_text or "").encode("utf-8")) > _MAX_SOURCE_BYTES
             or len((evidence.selected_text or "").encode("utf-8")) > 8_192
             or len(evidence.diagnostics) > 32
-            or len(json.dumps([d.model_dump() for d in evidence.diagnostics], ensure_ascii=False,
-                              separators=(",", ":")).encode("utf-8")) > 8_192
+            or len(
+                json.dumps(
+                    [d.model_dump() for d in evidence.diagnostics],
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            )
+            > 8_192
         ):
-            raise TransportError("context_disclosure_budget", "sensitive context exceeded its bound")
+            raise TransportError(
+                "context_disclosure_budget", "sensitive context exceeded its bound"
+            )
         metadata = self._metadata.get(session.session_id)
         if server_grant is not None and (
             metadata is None
@@ -339,7 +347,10 @@ class CodingBridge:
         # Retain the last identity for explicit revocation even if the editor
         # was already closed. Missing metadata makes it unusable for collection.
         observation = self._observations.get(session.session_id)
-        if observation is not None and unavailable.reason in {"consent_revoked", "observation_changed"}:
+        if observation is not None and unavailable.reason in {
+            "consent_revoked",
+            "observation_changed",
+        }:
             for callback in tuple(self._observation_change_callbacks):
                 callback(session.session_id, observation.observation_id)
         session.documents.clear()
@@ -506,8 +517,12 @@ class CodingBridge:
         """Return the current authenticated observation for scoped evidence."""
         self.evict_expired_evidence()
         observation = self._observations.get(session.session_id)
-        if (not session.connected or datetime.now(UTC) >= session.expires_at
-                or observation is None or session.session_id not in self._metadata):
+        if (
+            not session.connected
+            or datetime.now(UTC) >= session.expires_at
+            or observation is None
+            or session.session_id not in self._metadata
+        ):
             raise TransportError(
                 "coding_context_unavailable", "the paired observation is unavailable"
             )
@@ -722,13 +737,22 @@ class CodingBridge:
             "observationDigest": grant.observation_digest,
             "includeSource": grant.include_source,
             "includeDiagnostics": grant.include_diagnostics,
-            **({"expectedEditor": {
-                "uri": grant.editor_uri,
-                "version": grant.document_version,
-                "bufferSha256": grant.buffer_sha256,
-                "diskSha256": grant.disk_sha256,
-                "selectionSha256": metadata.selection.selected_text_sha256 if metadata.selection else None,
-            }, "expiresAt": grant.expires_at.isoformat()} if grant.include_source or grant.include_diagnostics else {}),
+            **(
+                {
+                    "expectedEditor": {
+                        "uri": grant.editor_uri,
+                        "version": grant.document_version,
+                        "bufferSha256": grant.buffer_sha256,
+                        "diskSha256": grant.disk_sha256,
+                        "selectionSha256": metadata.selection.selected_text_sha256
+                        if metadata.selection
+                        else None,
+                    },
+                    "expiresAt": grant.expires_at.isoformat(),
+                }
+                if grant.include_source or grant.include_diagnostics
+                else {}
+            ),
         }
 
     def accept_server_context(

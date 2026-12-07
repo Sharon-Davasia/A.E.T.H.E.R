@@ -93,7 +93,8 @@ def read_bounded_recovery_target(path: Path, *, max_bytes: int = 4 * 1024 * 1024
         if (
             len(data) > max_bytes
             or identity != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
-            or identity != (final_path.st_dev, final_path.st_ino, final_path.st_size, final_path.st_mtime_ns)
+            or identity
+            != (final_path.st_dev, final_path.st_ino, final_path.st_size, final_path.st_mtime_ns)
         ):
             raise OSError("recovery target changed during read")
         reject_reparse_components(path)
@@ -310,8 +311,12 @@ class MutationReconciler:
                 observed = resolver_reader(intent)
             else:
                 path = self._resources.path_for(intent.resource_id)
-                if intent.target_path is not None and os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(intent.target_path)):
-                    raise RecoveryAuthorizationDeferred("journal target does not match the authorized resource")
+                if intent.target_path is not None and os.path.normcase(
+                    os.path.abspath(path)
+                ) != os.path.normcase(os.path.abspath(intent.target_path)):
+                    raise RecoveryAuthorizationDeferred(
+                        "journal target does not match the authorized resource"
+                    )
                 observed = (
                     self._read_target(path)
                     if self._read_target is not None
@@ -322,7 +327,8 @@ class MutationReconciler:
                 intent_id=intent.intent_id,
                 verdict="DEFERRED",
                 reason_code="reconcile_authorization_deferred",
-                detail=str(exc)[:256] or "explicit root registration is required before target access",
+                detail=str(exc)[:256]
+                or "explicit root registration is required before target access",
             )
         except OSError:
             return Reconciliation(
@@ -459,7 +465,6 @@ class MutationReconciler:
         ):
             return None
         return record
-
 
 
 __all__ = [

@@ -99,9 +99,7 @@ class _CrashAtVerifiedCheckpoint(BaseException):
 def _crash_mid_mutation(bridge: LiveBridge, composition: TrustedComposition, task_id: str):
     begun = bridge.begin_gesture({"taskId": task_id})
     binding = composition.gesture_binding(UUID(begun["binding"]["taskId"]))
-    signed = composition.gestures.sign(
-        nonce=begun["nonce"], binding=binding, user_intent="APPROVE"
-    )
+    signed = composition.gestures.sign(nonce=begun["nonce"], binding=binding, user_intent="APPROVE")
     submitted = bridge.submit_gesture(
         {
             "nonce": signed.nonce,
@@ -327,7 +325,9 @@ def test_conflicting_attempt_history_never_settles(
                     composition.store.get_plan(
                         UUID(task_id),
                         int(composition.store.get_task(UUID(task_id)).plan_revision),
-                    ).steps[0].arguments["approval_id"]
+                    )
+                    .steps[0]
+                    .arguments["approval_id"]
                 )
             )
         )
@@ -342,9 +342,7 @@ def test_conflicting_attempt_history_never_settles(
         store.close()
 
 
-def test_settled_historical_record_blocks_promotion_permanently(
-    tmp_path, monkeypatch
-) -> None:
+def test_settled_historical_record_blocks_promotion_permanently(tmp_path, monkeypatch) -> None:
     """A second restart must not forget the contradiction."""
 
     task_id, project = _prepare_crash(tmp_path, monkeypatch)
@@ -371,9 +369,7 @@ def test_settled_historical_record_blocks_promotion_permanently(
 # ---------------------------------------------------------------------------
 
 
-def test_never_executed_task_is_not_promoted_and_not_contradictory(
-    tmp_path, monkeypatch
-) -> None:
+def test_never_executed_task_is_not_promoted_and_not_contradictory(tmp_path, monkeypatch) -> None:
     """No attempt row at all is a different case from a settled row."""
 
     store, composition, bridge, project = _world(tmp_path, monkeypatch)
@@ -410,9 +406,7 @@ def test_never_executed_task_is_not_promoted_and_not_contradictory(
         store.close()
 
 
-def test_refusals_are_reported_on_the_composition_not_on_the_store(
-    tmp_path, monkeypatch
-) -> None:
+def test_refusals_are_reported_on_the_composition_not_on_the_store(tmp_path, monkeypatch) -> None:
     """Refusal records are in-memory metadata; nothing is persisted."""
 
     task_id, project = _prepare_crash(tmp_path, monkeypatch)

@@ -544,9 +544,7 @@ def test_concurrent_receipts_are_not_lost_to_transaction_interleaving(tmp_path) 
 
         assert not [thread for thread in threads if thread.is_alive()]
         assert errors == [], [f"{type(e).__name__}: {e}" for e in errors]
-        rows = store._connection.execute(
-            "SELECT COUNT(*) FROM action_receipts"
-        ).fetchone()[0]
+        rows = store._connection.execute("SELECT COUNT(*) FROM action_receipts").fetchone()[0]
         assert rows == 8, "every concurrent verified receipt was recorded exactly once"
     finally:
         store.close()

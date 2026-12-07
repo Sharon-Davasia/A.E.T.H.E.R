@@ -151,7 +151,7 @@ def test_readiness_document_does_not_claim_native_success() -> None:
     forbidden = re.compile(r"(?:passed|succeeded|verified) on windows", re.IGNORECASE)
     match = forbidden.search(text)
     if match:
-        context = text[max(0, match.start() - 140):match.end() + 40].lower()
+        context = text[max(0, match.start() - 140) : match.end() + 40].lower()
         assert "not " in context or "no " in context, (
             "the readiness document claims a native Windows success"
         )
@@ -183,20 +183,15 @@ def test_host_deletion_rights_are_still_granted() -> None:
     assert windows_appcontainer.FILE_DELETE_CHILD == 0x00000040
 
     # Every place that grants the scratch DACL must include both bits.
-    grants = [
-        line
-        for line in source.splitlines()
-        if "| DELETE | FILE_DELETE_CHILD" in line
-    ]
-    assert len(grants) >= 3, (
+    normalized = " ".join(source.split())
+    grant_count = normalized.count("| DELETE | FILE_DELETE_CHILD")
+    assert grant_count >= 3, (
         "a scratch-root ACL grant dropped DELETE or FILE_DELETE_CHILD; "
-        f"found {len(grants)} granting lines"
+        f"found {grant_count} granting expressions"
     )
 
     # Every readback that verifies host deletion must actually require it.
-    readbacks = [
-        line for line in source.splitlines() if "require_host_delete=" in line
-    ]
+    readbacks = [line for line in source.splitlines() if "require_host_delete=" in line]
     assert readbacks, "no require_host_delete readback call sites"
     for line in readbacks:
         assert "require_host_delete=True" in line, (

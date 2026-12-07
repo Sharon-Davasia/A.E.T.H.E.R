@@ -305,7 +305,8 @@ class CodingAssistantService:
         model_health = await self._gateway.health()
         if not model_health.ready:
             raise CodingAssistantError(
-                model_health.detail_code or "local_model_unavailable", "verified local model is not ready"
+                model_health.detail_code or "local_model_unavailable",
+                "verified local model is not ready",
             )
         model_id = model_health.model_id or "local-model-unidentified"
         response_contract = CodingModelDecision.model_json_schema()
@@ -342,7 +343,8 @@ class CodingAssistantService:
                             for item in sources
                         ],
                         "diagnostics_untrusted": [
-                            d.model_dump(mode="json") for d in evidence.diagnostics
+                            d.model_dump(mode="json")
+                            for d in evidence.diagnostics
                             if evidence.include_diagnostics
                         ],
                         **(
@@ -363,7 +365,9 @@ class CodingAssistantService:
                 "context_budget_exceeded", "the local coding context exceeds its fixed byte budget"
             )
         if context_is_current is not None and not context_is_current():
-            raise CodingAssistantError("coding_context_stale", "editor consent changed before inference")
+            raise CodingAssistantError(
+                "coding_context_stale", "editor consent changed before inference"
+            )
         if on_inference_start is not None:
             on_inference_start()
         try:

@@ -37,7 +37,10 @@ def test_synthetic_archive_generates_stable_manifest_without_trusting_it(tmp_pat
         (row["path"] for row in doc["files"]), key=lambda value: value.encode("utf-8")
     )
     assert {row["role"] for row in doc["files"]} == {
-        "interpreter", "dll", "startup_config", "library"
+        "interpreter",
+        "dll",
+        "startup_config",
+        "library",
     }
     assert archive_hash != OFFICIAL_SHA256
 

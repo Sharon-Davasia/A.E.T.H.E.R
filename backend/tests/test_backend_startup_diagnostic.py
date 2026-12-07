@@ -187,9 +187,14 @@ def _hello_from_real_backend() -> tuple[dict[str, object], bytes, str, str]:
             process.stdin.flush()
             process.stdin.close()
             body = protocol.read_frame(process.stdout)
-        finally:
-            process.terminate()
             process.wait(timeout=10)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                if pipe is not None and not pipe.closed:
+                    pipe.close()
 
     assert body is not None, "the real backend emitted no hello"
     envelope = json.loads(body)
@@ -1293,6 +1298,7 @@ def test_the_natural_exit_grace_is_bounded_and_modest() -> None:
     source = Path(diag.__file__).read_text(encoding="utf-8")
     assert "min(NATURAL_EXIT_GRACE_SECONDS, terminate_timeout)" in source
 
+
 # ---------------------------------------------------------------------------
 # The evidence-serialization boundary -- the NonStringKeyInDictionary defect
 # ---------------------------------------------------------------------------
@@ -1334,7 +1340,9 @@ def test_the_lineage_map_is_never_handed_to_the_evidence_writer() -> None:
     # converter. A bare `observedLineage = $observedLineage` is the defect.
     assert "observedLineage      = $observedLineage" not in script
     assert "observedLineage          = $observedLineage" not in script
-    converted = script.count("observedLineage      = @(ConvertTo-EvidenceLineage -Lineage $observedLineage)")
+    converted = script.count(
+        "observedLineage      = @(ConvertTo-EvidenceLineage -Lineage $observedLineage)"
+    )
     converted += script.count(
         "observedLineage          = @(ConvertTo-EvidenceLineage -Lineage $observedLineage)"
     )
@@ -1407,6 +1415,7 @@ def test_a_failed_evidence_write_fails_the_campaign() -> None:
     assert "exit 19" in gate.split("exit 18")[0] or "exit 19" in gate[:1200]
     # Cleanup-unverified still outranks it: the evidence gate comes after it.
     assert script.index("exit 18") < script.index("if ($script:evidenceWriteFailures -gt 0)")
+
 
 # ---------------------------------------------------------------------------
 # Evidence control flow: definitions and initialisation precede use
