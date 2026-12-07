@@ -7,6 +7,9 @@ param(
     [Parameter(Mandatory)][string]$PreparationRecordPath,
     [Parameter(Mandatory)][string]$ExpectedPreparationRecordSha256,
     [Parameter(Mandatory)][string]$ExpectedCandidateCommit,
+    [string]$ExpectedVSCodeSha256,
+    [string]$ExpectedCodeCmdSha256,
+    [string]$ExpectedCliJsSha256,
     [switch]$PreflightOnly,
     [switch]$InstallExtension,
     [switch]$LaunchGui,
@@ -67,6 +70,12 @@ if ($LASTEXITCODE -ne 0 -or @($dirty).Count -gt 0) {
 }
 
 $campaignRoot = [string]$record.root
+if ((Split-Path -Leaf $PreparationRecordPath) -ne 'preparation.json' -or -not (Test-CanonicalContainment -Parent $campaignRoot -Child $PreparationRecordPath)) {
+    throw "Preparation record is not at canonical location (<CampaignRoot>\preparation.json): $PreparationRecordPath"
+}
+if (-not $PreflightOnly -and ($record.PSObject.Properties.Name -contains 'nonOperationalTestFixture') -and [bool]$record.nonOperationalTestFixture) {
+    throw 'Non-operational test fixture cannot be used for operational installation or GUI launch.'
+}
 if (Test-Path -LiteralPath (Join-Path $campaignRoot 'campaign-retired.json')) {
     throw "Refusing reuse of retired campaign: $campaignRoot"
 }
@@ -82,6 +91,12 @@ if ($userDataDir -ne $layout.VSCodeData) {
 }
 if ($extensionsDir -ne $layout.VSCodeExt) {
     throw "Profile mismatch: prepared extensionsDir ($extensionsDir) != layout.VSCodeExt ($($layout.VSCodeExt))"
+}
+if ([string]$record.vscode.sharedDataDir -ne $layout.VSCodeSharedData) {
+    throw "Profile mismatch: prepared sharedDataDir ($($record.vscode.sharedDataDir)) != layout.VSCodeSharedData ($($layout.VSCodeSharedData))"
+}
+if ([string]$record.workspace.path -ne $layout.SyntheticWorkspace) {
+    throw "Workspace path mismatch: $($record.workspace.path) != $($layout.SyntheticWorkspace)"
 }
 
 $expectedSettingsPath = Join-Path (Join-Path $userDataDir 'User') 'settings.json'
@@ -107,6 +122,17 @@ if ($actualCmdHash -ne [string]$record.cliEntryPoint.CodeCmdSha256) {
 $actualCliHash = (Get-FileHash -LiteralPath ([string]$record.cliEntryPoint.CliJs) -Algorithm SHA256).Hash
 if ($actualCliHash -ne [string]$record.cliEntryPoint.CliJsSha256) {
     throw 'cli.js SHA-256 mismatch; refusing to proceed.'
+}
+if (-not $PreflightOnly) {
+    if ([string]::IsNullOrWhiteSpace($ExpectedVSCodeSha256) -or $actualCodeHash -ne $ExpectedVSCodeSha256) {
+        throw 'Code.exe identity does not match reviewed expectation.'
+    }
+    if ([string]::IsNullOrWhiteSpace($ExpectedCodeCmdSha256) -or $actualCmdHash -ne $ExpectedCodeCmdSha256) {
+        throw 'code.cmd identity does not match reviewed expectation.'
+    }
+    if ([string]::IsNullOrWhiteSpace($ExpectedCliJsSha256) -or $actualCliHash -ne $ExpectedCliJsSha256) {
+        throw 'cli.js identity does not match reviewed expectation.'
+    }
 }
 
 $campFull = [System.IO.Path]::GetFullPath($campaignRoot).TrimEnd('\')
@@ -182,6 +208,14 @@ if ($InstallExtension) {
 if ($LaunchGui) {
     if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) {
         throw "Refusing GUI launch without verified installation receipt: $receiptPath"
+    }
+    $launchContractPath = Join-Path $campaignRoot 'launch-contract.json'
+    if (-not (Test-Path -LiteralPath $launchContractPath -PathType Leaf)) {
+        throw "Refusing GUI launch without launch-contract.json: $launchContractPath"
+    }
+    $launchContract = Get-Content -LiteralPath $launchContractPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not ($launchContract.PSObject.Properties.Name -contains 'workspaceHashes') -or $null -eq $launchContract.workspaceHashes) {
+        throw 'launch-contract.json missing workspaceHashes.'
     }
     $guiArgs = @(
         '--user-data-dir', $userDataDir,

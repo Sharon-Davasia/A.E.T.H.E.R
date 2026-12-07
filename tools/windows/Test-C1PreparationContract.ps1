@@ -128,6 +128,7 @@ try {
             sha256 = (Get-FileHash -LiteralPath $fakeCode -Algorithm SHA256).Hash
             userDataDir = $userData
             extensionsDir = $extDir
+            sharedDataDir = (Join-Path $shortCamp 'vscode-shared')
         }
         vsix = [ordered]@{
             staged = $fakeVsix
@@ -144,7 +145,7 @@ try {
         settingsPath = $settingsPath
         settingsSha256 = (Get-FileHash -LiteralPath $settingsPath -Algorithm SHA256).Hash
     }
-    $prepPath = Join-Path $shortCamp 'prep.json'
+    $prepPath = Join-Path $shortCamp 'preparation.json'
     $prepRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $prepPath -Encoding UTF8
     $prepHash = (Get-FileHash -LiteralPath $prepPath -Algorithm SHA256).Hash
 
@@ -155,9 +156,21 @@ try {
     try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 ('0' * 64) -ExpectedCandidateCommit $actualCommit -PreflightOnly -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
     Assert-True ($errMsg -match 'Preparation record SHA-256 mismatch') 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects digest mismatch'
 
+    # Record-candidate mismatch (record B, expected A, actual A)
+    $badCandRecord = $prepRecord.Clone()
+    $badCandRecord.preparedRecord = [ordered]@{ candidateCommit = '0000000' }
+    $badCandPath = Join-Path $shortCamp 'preparation.json'
+    $badCandRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $badCandPath -Encoding UTF8
+    $badCandHash = (Get-FileHash -LiteralPath $badCandPath -Algorithm SHA256).Hash
+    $errMsg = ''
+    try { & $startScript -PreparationRecordPath $badCandPath -ExpectedPreparationRecordSha256 $badCandHash -ExpectedCandidateCommit $actualCommit -PreflightOnly -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
+    Assert-True ($errMsg -match 'Candidate commit mismatch') 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects record-candidate mismatch'
+
+    # Restore valid preparation.json and test actual-checkout mismatch (record B, expected B, actual A)
+    $prepRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $prepPath -Encoding UTF8
     $errMsg = ''
     try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit '0000000' -PreflightOnly -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
-    Assert-True ($errMsg -match 'does not match ExpectedCandidateCommit') 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects candidate mismatch'
+    Assert-True ($errMsg -match 'Candidate commit mismatch|does not match ExpectedCandidateCommit') 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects checkout mismatch'
 
     $errMsg = ''
     try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit $actualCommit -InstallExtension -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }

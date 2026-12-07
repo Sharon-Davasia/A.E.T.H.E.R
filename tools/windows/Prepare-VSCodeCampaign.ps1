@@ -46,7 +46,8 @@ param(
     [Parameter(Mandatory = $true)][string]$VSCodeExe,
     [string]$RecordedVSCodeSha256,
     [Parameter(Mandatory = $true)][string]$VsixPath,
-    [Parameter(Mandatory = $true)][string]$CampaignRoot
+    [Parameter(Mandatory = $true)][string]$CampaignRoot,
+    [hashtable[]]$OrdinaryStateTargets
 )
 
 Set-StrictMode -Version Latest
@@ -911,15 +912,25 @@ function Write-CampaignVSCodeSettings {
     return $settingsPath
 }
 
+$null = Test-CampaignPathBudget -CampaignRoot $campaignRoot
 $cliInfo = Resolve-VSCodeCliEntryPoint -VSCodeExePath $VSCodeExe
 $null = Test-VSCodeIsolationSupport -CliJsPath $cliInfo.CliJs
-$ordinaryStateBaseline = Get-OrdinaryVSCodeStateFingerprint
+$ordinaryStateBaseline = Get-OrdinaryVSCodeStateFingerprint -Targets $OrdinaryStateTargets
+foreach ($k in $ordinaryStateBaseline.Keys) {
+    if ($ordinaryStateBaseline[$k].status -eq 'unverifiable') {
+        throw "Ordinary VS Code state is unverifiable during preparation for $($k)"
+    }
+}
 $campaignSettingsPath = Write-CampaignVSCodeSettings -CampaignRoot $campaignRoot -UserDataDir $layout.VSCodeData
 $campaignSettingsSha256 = (Get-FileHash -LiteralPath $campaignSettingsPath -Algorithm SHA256).Hash
 Write-Step "verified VS Code CLI entry point: $($cliInfo.CliJs)"
 Write-Step "wrote campaign VS Code settings: $campaignSettingsPath"
 
 $record['schema'] = 'wp03-vscode-prep/1'
+if ($PSBoundParameters.ContainsKey('OrdinaryStateTargets')) {
+    $record['nonOperationalTestFixture'] = $true
+}
+$record['vscode']['sharedDataDir'] = $layout.VSCodeSharedData
 $record['cliEntryPoint'] = $cliInfo
 $record['ordinaryStateBaseline'] = $ordinaryStateBaseline
 $record['settingsPath'] = $campaignSettingsPath
