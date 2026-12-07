@@ -833,3 +833,97 @@ Write-Banner 'RESULT: PREPARED / NOT AUTHORIZED / NOT RUN'
 Write-Observed 'No process was started. No extension was installed into any profile.'
 Write-Observed 'A launch requires separate authorisation and re-verification of both hashes.'
 exit $exitPrepared
+
+function Resolve-VSCodeCliEntryPoint {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$VSCodeExePath
+    )
+    $installRoot = Split-Path -Parent $VSCodeExePath
+    $codeCmd = Join-Path $installRoot 'bin\code.cmd'
+    if (-not (Test-Path -LiteralPath $codeCmd -PathType Leaf)) {
+        throw "VS Code CLI wrapper not found: $codeCmd"
+    }
+    $cliMatches = Get-ChildItem -Path $installRoot -Filter 'cli.js' -Recurse -ErrorAction Stop |
+        Where-Object { $_.FullName -match 'resources\\app\\out\\cli\.js$' }
+    if (-not $cliMatches -or @($cliMatches).Count -ne 1) {
+        throw "VS Code CLI entry point (resources\app\out\cli.js) could not be uniquely resolved under $installRoot"
+    }
+    $cliJs = @($cliMatches)[0].FullName
+    return [pscustomobject]@{
+        VSCodeExe = $VSCodeExePath
+        CodeCmd = $codeCmd
+        CliJs = $cliJs
+        VSCodeExeSha256 = (Get-FileHash -LiteralPath $VSCodeExePath -Algorithm SHA256).Hash
+        CodeCmdSha256 = (Get-FileHash -LiteralPath $codeCmd -Algorithm SHA256).Hash
+        CliJsSha256 = (Get-FileHash -LiteralPath $cliJs -Algorithm SHA256).Hash
+    }
+}
+
+function Test-VSCodeIsolationSupport {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$CodeCmdPath
+    )
+    $helpOutput = & $CodeCmdPath '--help' 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        throw "VS Code CLI --help failed with exit code $LASTEXITCODE"
+    }
+    foreach ($flag in @('--user-data-dir', '--extensions-dir', '--shared-data-dir')) {
+        if ($helpOutput -notmatch [regex]::Escape($flag)) {
+            throw "Installed VS Code distribution does not advertise required isolation flag: $flag"
+        }
+    }
+    return $true
+}
+
+function Get-OrdinaryVSCodeStateFingerprint {
+    [CmdletBinding()]
+    param()
+    $targets = @(
+        @{ Name = 'appdata_code'; Path = (Join-Path $env:APPDATA 'Code') },
+        @{ Name = 'user_vscode'; Path = (Join-Path $env:USERPROFILE '.vscode') },
+        @{ Name = 'user_vscode_shared'; Path = (Join-Path $env:USERPROFILE '.vscode-shared') }
+    )
+    $result = [ordered]@{}
+    foreach ($t in $targets) {
+        if (-not (Test-Path -LiteralPath $t.Path)) {
+            $result[$t.Name] = [ordered]@{ status = 'absent' }
+            continue
+        }
+        try {
+            $files = @(Get-ChildItem -LiteralPath $t.Path -Recurse -File -ErrorAction Stop | Sort-Object FullName)
+            $result[$t.Name] = [ordered]@{
+                status = 'present'
+                fileCount = $files.Count
+                lastWriteUtc = if ($files.Count -gt 0) {
+                    ($files | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc.ToString('o')
+                } else { $null }
+            }
+        } catch {
+            $result[$t.Name] = [ordered]@{ status = 'unverifiable' }
+        }
+    }
+    return $result
+}
+
+function Write-CampaignVSCodeSettings {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$UserDataDir
+    )
+    $userDir = Join-Path $UserDataDir 'User'
+    if (-not (Test-Path -LiteralPath $userDir)) {
+        New-Item -ItemType Directory -Path $userDir -Force | Out-Null
+    }
+    $settingsPath = Join-Path $userDir 'settings.json'
+    $settings = [ordered]@{
+        'update.mode' = 'none'
+        'extensions.autoUpdate' = $false
+        'extensions.autoCheckUpdates' = $false
+        'telemetry.telemetryLevel' = 'off'
+        'settingsSync.keybindingsPerPlatform' = $false
+    }
+    $settings | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $settingsPath -Encoding UTF8
+    return $settingsPath
+}

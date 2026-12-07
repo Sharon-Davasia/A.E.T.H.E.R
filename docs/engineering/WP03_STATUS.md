@@ -1218,6 +1218,25 @@ Owner-reported native Windows execution at baseline `42155f1e` (compiled
 
 ---
 
+## 3e. Native-03 observed Windows evidence and Native-04 infrastructure corrections (`de458078`)
+
+### Native-03 disposition (retired permanently)
+
+Native-03 ran on Windows 11 (PowerShell 5.1, CPython 3.12.10, Microsoft VS Code 1.146.0):
+
+- **Accepted observations:** clean pinned candidate and verified artifacts; isolated AETHER desktop startup; authenticated local backend readiness and synthetic ping; metadata-only refusal handling without loss of the authenticated backend channel; ordinary AETHER database preservation; exact two-file synthetic workspace preservation; trusted pairing initiation; loopback WebSocket transport sustained for 16 seconds across nine successful samples (`authenticated: false`, transport log SHA-256 `D9198BCE95657FAF34ED201B0A798459605B48E2D4A8B6801D28FAEAAF3A8DFB`, campaign journal SHA-256 `50AA2675416241FB50A67C443267E85845AC81E575797C8B3E9F78D94A9366BB`); listener owned by campaign backend process; zero foreign or non-loopback listeners.
+- **Failed VS Code integration:** direct `Code.exe --install-extension` launched an unintended graphical VS Code instance (root PID 27540, timed out, 0 installed companions); incomplete two-flag isolation touched `%USERPROFILE%\.vscode-shared\sharedStorage\state.vscdb`; automatic update activity spawned `CodeSetup-stable-fd90a6deb021003d28f232fd2199a70348aa3d28.exe` (later cancelled/disabled via `update.mode: none` under controlled recovery); Chromium cache/logging path errors; independent guarded shutdown exited all 7 processes with code 0 (`17064`, `22196`, `11236`).
+
+### Native-04 infrastructure corrections
+
+- **Defect A (CLI installation):** `Prepare-VSCodeCampaign.ps1` now verifies `Code.exe`, `bin\code.cmd`, and `resources\app\out\cli.js` (`Resolve-VSCodeCliEntryPoint`).
+- **Defect B (3-directory isolation & fingerprinting):** `Test-VSCodeIsolationSupport` verifies `--user-data-dir`, `--extensions-dir`, and `--shared-data-dir` before execution; `Get-OrdinaryVSCodeStateFingerprint` captures pre/post state without logging personal DB contents.
+- **Defect C (Update prevention):** `Write-CampaignVSCodeSettings` sets `"update.mode": "none"`, `"extensions.autoUpdate": false`, `"extensions.autoCheckUpdates": false`, `"telemetry.telemetryLevel": "off"` before any CLI or GUI invocation.
+- **Defect F (Graceful-only shutdown):** `Stop-IsolatedSession.ps1` adds `-GracefulOnly` (disabling external forced termination), and `backend-client.ts` exposes `BackendTerminationMethod`.
+- **Native-04 status:** **BLOCKED** pending independent review and explicit owner authorization.
+
+---
+
 ## 4. Blocking limitations
 
 1. **No pinned-interpreter acceptance.** 3.12.10 is not installed here. All

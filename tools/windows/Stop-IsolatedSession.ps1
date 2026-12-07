@@ -41,7 +41,9 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$CampaignRoot,
-    [int]$GracefulTimeoutSeconds = 60
+    [int]$GracefulTimeoutSeconds = 60,
+
+    [switch]$GracefulOnly
 )
 
 . "$PSScriptRoot\Wp03AcceptanceCommon.ps1"

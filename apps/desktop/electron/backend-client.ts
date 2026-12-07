@@ -66,6 +66,13 @@ interface RequestOptions {
   failSessionOnTimeout?: boolean;
   signal?: AbortSignal;
 }
+export type BackendTerminationMethod =
+  | 'normal_exit'
+  | 'internal_fallback_kill'
+  | 'external_forced_termination'
+  | 'unknown_termination'
+  | 'already_absent';
+
 export class MetadataOnlyLaunchRefusedError extends Error {
   readonly code = 'metadata_only_launch_refused';
   constructor() {
@@ -191,6 +198,7 @@ function classifyDecoderFailure(error: unknown): StartupRejection {
 
 export class BackendClient {
   private active: Session | undefined;
+  private lastTermination: BackendTerminationMethod | undefined;
   private state: BackendStatus['state'] = 'stopped';
   private message = 'Backend not started';
   private startPromise: Promise<BackendStatus> | undefined;
@@ -904,6 +912,10 @@ export class BackendClient {
     }
     const session = this.reviewSession();
     return this.request(session, 'edit.execute', { taskId, ...(stepId ? { stepId } : {}) }, ['edit.executed', 'live.error']);
+  }
+
+  lastTerminationMethod(): BackendTerminationMethod | undefined {
+    return this.lastTermination;
   }
 
   stop(): Promise<void> {
