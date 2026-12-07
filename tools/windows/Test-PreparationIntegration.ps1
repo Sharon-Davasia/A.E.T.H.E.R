@@ -419,9 +419,12 @@ Write-Check 'staging wrote its own record' $hasRecord $stagingRecord
 Stop-IfFailed 'staging wrote no record'
 
 $prep = Read-JsonFile $stagingRecord
-Write-Check 'the record has schema wp03-vscode-prep/1' (
-    [string]$prep.schema -eq 'wp03-vscode-prep/1'
+Write-Check 'the record has schema wp03-vscode-prep/2' (
+    $prep.schema -is [string] -and $prep.schema -ceq 'wp03-vscode-prep/2'
 ) ([string]$prep.schema)
+Write-Check 'genuine staging records an explicit false fixture marker' (
+    $prep.nonOperationalTestFixture -is [bool] -and -not $prep.nonOperationalTestFixture
+) ([string]$prep.nonOperationalTestFixture)
 Write-Check 'the record is prepared, not authorized, not run' (
     [string]$prep.status -eq 'PREPARED-NOT-AUTHORIZED-NOT-RUN'
 ) ([string]$prep.status)

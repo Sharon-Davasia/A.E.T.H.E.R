@@ -152,6 +152,19 @@ try {
     Assert-Refusal 'planned descendants count against the path budget' 'Generated campaign path exceeds budget' {
         Test-CampaignPathBudget -CampaignRoot $shortCamp -MaxGeneratedPathLength ($shortCamp.Length + 40)
     }
+    # Exclude the root and include the two planned workspace files.
+    $plannedEntries = @($layout.PSObject.Properties).Count - 1 + @($paths.PSObject.Properties).Count + 2
+    Assert-Check (Test-CampaignPathBudget -CampaignRoot $shortCamp -MaxEntries $plannedEntries) 'existing layout and planned descendants count once'
+    $extraDirectory = Join-Path $layout.Project 'empty-directory'
+    [void][System.IO.Directory]::CreateDirectory($extraDirectory)
+    try {
+        Assert-Refusal 'an extra empty directory exhausts the campaign entry budget' 'Campaign traversal entry-count budget exceeded' {
+            Test-CampaignPathBudget -CampaignRoot $shortCamp -MaxEntries $plannedEntries
+        }
+        Assert-Refusal 'nested campaign directories count against the depth budget' 'Campaign traversal depth budget exceeded' {
+            Test-CampaignPathBudget -CampaignRoot $shortCamp -MaxDepth 1
+        }
+    } finally { [System.IO.Directory]::Delete($extraDirectory, $false) }
     foreach ($aliasPath in @('C:relative', '\drive-relative', '\\?\D:\scratch', "$Parent\..\escape", "$Parent\trail.")) {
         Assert-Refusal "noncanonical path '$aliasPath' is rejected" 'canonical, drive-qualified Windows path' {
             Test-CampaignPathBudget -CampaignRoot $aliasPath
@@ -186,9 +199,10 @@ try {
     }
     [System.IO.File]::WriteAllText($paths.Settings, (Get-VSCodeCampaignSettings | ConvertTo-Json -Depth 4))
     [System.IO.File]::WriteAllText($paths.StagedVsix, 'NOT AN APPROVED ARCHIVE')
+    Assert-Check (Test-CampaignPathBudget -CampaignRoot $shortCamp -MaxEntries $plannedEntries) 'staged entries fit the same campaign budget'
     $beforeLaunch = Get-VSCodeWorkspaceState -Path $paths.Workspace
     $prep = [ordered]@{
-        schema = 'wp03-vscode-prep/1'
+        schema = 'wp03-vscode-prep/2'
         status = 'PREPARED-NOT-AUTHORIZED-NOT-RUN'
         preparedAtUtc = [DateTime]::UtcNow.ToString('o')
         nonOperationalTestFixture = $true
@@ -249,6 +263,20 @@ try {
     Assert-Refusal 'a repinned record with duplicate JSON properties is refused' 'duplicate JSON property: schema' {
         & $consumer @consumerParams -PreflightOnly -OrdinaryStateTargets $targets
     }
+    foreach ($probe in @(
+        @{ Name = 'legacy schema'; Field = 'schema'; Value = 'wp03-vscode-prep/1'; Reason = 'Unsupported preparation record schema' },
+        @{ Name = 'string fixture marker'; Field = 'nonOperationalTestFixture'; Value = 'true'; Reason = 'Invalid preparation record status, campaign root or fixture marker' },
+        @{ Name = 'missing fixture marker'; Field = 'nonOperationalTestFixture'; Reason = 'missing required field: nonOperationalTestFixture' }
+    )) {
+        $changed = ConvertFrom-Json $prepJson
+        if ($probe.ContainsKey('Value')) { $changed.($probe.Field) = $probe.Value }
+        else { $changed.PSObject.Properties.Remove($probe.Field) }
+        [System.IO.File]::WriteAllText($paths.Preparation, (ConvertTo-Json -InputObject $changed -Depth 8))
+        $consumerParams.ExpectedPreparationRecordSha256 = Get-Sha256 -Path $paths.Preparation
+        Assert-Refusal "repinned preparation record with $($probe.Name) is refused" $probe.Reason {
+            & $consumer @consumerParams -PreflightOnly -OrdinaryStateTargets $targets
+        }
+    }
     # Deep-copy using the serialized JSON; OrderedDictionary has no Clone().
     $otherCandidate = ConvertFrom-Json $prepJson
     $otherCandidate.preparedRecord.candidateCommit = '0' * 40
@@ -275,6 +303,25 @@ try {
         $workspaceHashes[$file] = Get-Sha256 -Path $file
     }
     $workspace = Get-VSCodeWorkspaceState -Path $paths.Workspace
+    $fixtureBytes = $workspace.files[0].bytes + $workspace.files[1].bytes
+    $boundedWorkspace = Get-VSCodeWorkspaceState -Path $paths.Workspace -MaxEntries 2 -MaxDepth 0 -MaxBytes $fixtureBytes
+    Assert-Check ($boundedWorkspace.files.Count -eq 2 -and $boundedWorkspace.directories.Count -eq 0) 'workspace accepts the exact entry and byte limits'
+    Assert-Refusal 'workspace files count against the entry budget' 'Synthetic workspace entry-count budget exceeded' {
+        Get-VSCodeWorkspaceState -Path $paths.Workspace -MaxEntries 1
+    }
+    Assert-Refusal 'individually permitted file sizes still count against the aggregate byte budget' 'Synthetic workspace byte-count budget exceeded' {
+        Get-VSCodeWorkspaceState -Path $paths.Workspace -MaxBytes $workspace.files[0].bytes
+    }
+    $extraDirectory = Join-Path $paths.Workspace 'empty-directory'
+    [void][System.IO.Directory]::CreateDirectory($extraDirectory)
+    try {
+        Assert-Refusal 'an empty directory counts against the workspace entry budget' 'Synthetic workspace entry-count budget exceeded' {
+            Get-VSCodeWorkspaceState -Path $paths.Workspace -MaxEntries 2
+        }
+        Assert-Refusal 'workspace descent is bounded by depth' 'Synthetic workspace depth budget exceeded' {
+            Get-VSCodeWorkspaceState -Path $paths.Workspace -MaxDepth 0
+        }
+    } finally { [System.IO.Directory]::Delete($extraDirectory, $false) }
     $contract = [ordered]@{
         schema = 'wp03-launch-contract/1'; campaign = $script:CampaignSchema; candidateCommit = $candidate
         fixtureDb = $layout.Database; metadataOnly = $true; nonOperationalTestFixture = $true

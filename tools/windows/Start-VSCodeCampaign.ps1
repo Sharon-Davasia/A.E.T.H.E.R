@@ -51,14 +51,17 @@ if (-not [string]::Equals($PreparationRecordPath, $paths.Preparation, [StringCom
 }
 if ((Get-Wp03PathKind $paths.Retired) -ne 'absent') { throw "Refusing reuse of retired campaign: $campaignRoot" }
 $record = Read-Wp03JsonEvidence -Path $paths.Preparation -Label 'Preparation record' -ExpectedSha256 $ExpectedPreparationRecordSha256
+$schema = $record.PSObject.Properties['schema']
+if ($null -eq $schema -or $schema.Value -isnot [string] -or -not $schema.Value.Equals('wp03-vscode-prep/2')) {
+    throw 'Unsupported preparation record schema; expected wp03-vscode-prep/2.'
+}
 Assert-Wp03ObjectFields $record 'Preparation record' @('schema', 'status', 'preparedAtUtc', 'root', 'nonOperationalTestFixture',
     'preparedRecord', 'vscode', 'vsix', 'workspace', 'cliEntryPoint', 'ordinaryStateBaseline', 'settingsPath', 'settingsSha256',
     'isolation', 'launchRequirements', 'notProven')
-if ($record.schema -isnot [string] -or -not $record.schema.Equals('wp03-vscode-prep/1') -or
-    $record.status -isnot [string] -or -not $record.status.Equals('PREPARED-NOT-AUTHORIZED-NOT-RUN') -or
+if ($record.status -isnot [string] -or -not $record.status.Equals('PREPARED-NOT-AUTHORIZED-NOT-RUN') -or
     $record.preparedAtUtc -isnot [string] -or $record.nonOperationalTestFixture -isnot [bool] -or
     $record.root -isnot [string] -or -not [string]::Equals($record.root, $layout.Root, [StringComparison]::OrdinalIgnoreCase)) {
-    throw 'Invalid preparation record schema, status, campaign root or fixture marker.'
+    throw 'Invalid preparation record status, campaign root or fixture marker.'
 }
 $preparedAt = [DateTime]::MinValue
 if (-not [DateTime]::TryParseExact($record.preparedAtUtc, 'o', [Globalization.CultureInfo]::InvariantCulture,

@@ -2141,8 +2141,13 @@ function Test-CampaignPathBudget {
     param(
         [Parameter(Mandatory)][string]$CampaignRoot,
         [int]$MaxRootLength = 120,
-        [int]$MaxGeneratedPathLength = 220
+        [int]$MaxGeneratedPathLength = 220,
+        [int]$MaxEntries = 4096,
+        [int]$MaxDepth = 24,
+        [int]$MaxSeconds = 15
     )
+    if ($MaxEntries -le 0 -or $MaxDepth -lt 0 -or $MaxSeconds -le 0) { throw 'Invalid campaign traversal budget parameter.' }
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     if ($CampaignRoot.Length -gt $MaxRootLength) {
         throw "Campaign root exceeds path budget ($($CampaignRoot.Length) > $MaxRootLength): $CampaignRoot"
     }
@@ -2156,34 +2161,57 @@ function Test-CampaignPathBudget {
     $generated = @($budgetLayout.PSObject.Properties.Value) + @($paths.PSObject.Properties.Value) + @(
         (Join-Path $paths.Workspace 'metadata.txt'), (Join-Path $paths.Workspace 'notes.md')
     )
+    # Count planned descendants even if absent, so staging within budget cannot
+    # exceed the entry limit simply by writing its own files and directories.
+    $unseenGenerated = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($path in $generated) {
         Assert-Wp03CanonicalPath $path
         if (-not (Test-Wp03PathWithin -Parent $CampaignRoot -Child $path)) { throw "Path escapes campaign root: $path" }
         if ($path.Length -gt $MaxGeneratedPathLength) {
             throw "Generated campaign path exceeds budget ($($path.Length) > $MaxGeneratedPathLength): $path"
         }
+        [void]$unseenGenerated.Add($path)
     }
+    [void]$unseenGenerated.Remove($CampaignRoot)
+    $entryCount = $unseenGenerated.Count
+    if ($entryCount -gt $MaxEntries) { throw "Campaign traversal entry-count budget exceeded ($MaxEntries)." }
 
     # Check existing descendants too, including hidden entries and empty dirs.
     # Check the item's own attributes before queueing a directory for descent.
-    $pending = [System.Collections.Generic.Stack[string]]::new()
-    $pending.Push($CampaignRoot)
+    $pending = [System.Collections.Generic.Stack[object]]::new()
+    $pending.Push(@{ Path = $CampaignRoot; Depth = 0 })
     while ($pending.Count -gt 0) {
-        $directory = [System.IO.DirectoryInfo]::new($pending.Pop())
-        foreach ($item in $directory.EnumerateFileSystemInfos()) {
-            if ($item.FullName.Length -gt $MaxGeneratedPathLength) {
-                throw "Existing campaign descendant exceeds path budget: $($item.FullName)"
+        if ($stopwatch.Elapsed.TotalSeconds -ge $MaxSeconds) { throw "Campaign traversal duration budget exceeded ($MaxSeconds s)." }
+        $entry = $pending.Pop()
+        $directory = [System.IO.DirectoryInfo]::new($entry.Path)
+        $children = $directory.EnumerateFileSystemInfos().GetEnumerator()
+        try {
+            while ($children.MoveNext()) {
+                if ($stopwatch.Elapsed.TotalSeconds -ge $MaxSeconds) { throw "Campaign traversal duration budget exceeded ($MaxSeconds s)." }
+                $item = $children.Current
+                if (-not $unseenGenerated.Remove($item.FullName)) { $entryCount += 1 }
+                if ($entryCount -gt $MaxEntries) { throw "Campaign traversal entry-count budget exceeded ($MaxEntries)." }
+                if ($item.FullName.Length -gt $MaxGeneratedPathLength) {
+                    throw "Existing campaign descendant exceeds path budget: $($item.FullName)"
+                }
+                Assert-Wp03CanonicalPath $item.FullName
+                if (-not (Test-Wp03PathWithin -Parent $CampaignRoot -Child $item.FullName)) {
+                    throw "Existing path escapes campaign root: $($item.FullName)"
+                }
+                if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                    throw "Reparse point refused in campaign: $($item.FullName)"
+                }
+                if ($item -is [System.IO.DirectoryInfo]) {
+                    $depth = $entry.Depth + 1
+                    if ($depth -gt $MaxDepth) { throw "Campaign traversal depth budget exceeded ($MaxDepth): $($item.FullName)" }
+                    $pending.Push(@{ Path = $item.FullName; Depth = $depth })
+                }
             }
-            Assert-Wp03CanonicalPath $item.FullName
-            if (-not (Test-Wp03PathWithin -Parent $CampaignRoot -Child $item.FullName)) {
-                throw "Existing path escapes campaign root: $($item.FullName)"
-            }
-            if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-                throw "Reparse point refused in campaign: $($item.FullName)"
-            }
-            if ($item -is [System.IO.DirectoryInfo]) { $pending.Push($item.FullName) }
+        } finally {
+            $children.Dispose()
         }
     }
+    if ($stopwatch.Elapsed.TotalSeconds -ge $MaxSeconds) { throw "Campaign traversal duration budget exceeded ($MaxSeconds s)." }
     return $true
 }
 
@@ -2565,36 +2593,72 @@ function Get-VSCodeCampaignSettings {
 }
 
 function Get-VSCodeWorkspaceState {
-    param([string]$Path)
+    [CmdletBinding()]
+    param(
+        [string]$Path,
+        [int]$MaxEntries = 256,
+        [int]$MaxDepth = 8,
+        [long]$MaxBytes = 16MB,
+        [int]$MaxSeconds = 15
+    )
+    if ($MaxEntries -le 0 -or $MaxDepth -lt 0 -or $MaxBytes -le 0 -or $MaxSeconds -le 0) {
+        throw 'Invalid synthetic workspace traversal budget parameter.'
+    }
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     $kind = Get-Wp03PathKind $Path
     if ($kind -eq 'file') { throw "A file occupies the synthetic workspace directory: $Path" }
     $files = [System.Collections.Generic.List[object]]::new()
     $directories = [System.Collections.Generic.List[string]]::new()
     if ($kind -eq 'directory') {
         $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        $pending = [System.Collections.Generic.Stack[string]]::new()
-        $pending.Push($Path)
+        $entryCount = 0
+        [long]$totalBytes = 0
+        $pending = [System.Collections.Generic.Stack[object]]::new()
+        $pending.Push(@{ Path = $Path; Depth = 0 })
         while ($pending.Count -gt 0) {
-            $directory = [System.IO.DirectoryInfo]::new($pending.Pop())
-            foreach ($item in $directory.EnumerateFileSystemInfos()) {
-                if ($item.Attributes -band ([System.IO.FileAttributes]::ReparsePoint -bor [System.IO.FileAttributes]::Hidden)) {
-                    throw "The synthetic workspace contains a hidden item or reparse point: $($item.FullName)"
+            if ($stopwatch.Elapsed.TotalSeconds -ge $MaxSeconds) { throw "Synthetic workspace duration budget exceeded ($MaxSeconds s)." }
+            $entry = $pending.Pop()
+            $directory = [System.IO.DirectoryInfo]::new($entry.Path)
+            $children = $directory.EnumerateFileSystemInfos().GetEnumerator()
+            try {
+                while ($children.MoveNext()) {
+                    if ($stopwatch.Elapsed.TotalSeconds -ge $MaxSeconds) { throw "Synthetic workspace duration budget exceeded ($MaxSeconds s)." }
+                    $item = $children.Current
+                    if (++$entryCount -gt $MaxEntries) { throw "Synthetic workspace entry-count budget exceeded ($MaxEntries)." }
+                    if ($item.Attributes -band ([System.IO.FileAttributes]::ReparsePoint -bor [System.IO.FileAttributes]::Hidden)) {
+                        throw "The synthetic workspace contains a hidden item or reparse point: $($item.FullName)"
+                    }
+                    $relative = $item.FullName.Substring($Path.Length + 1)
+                    if (-not (Test-Wp03RelativePath $relative) -or -not $seen.Add($relative)) {
+                        throw "Noncanonical or ambiguous synthetic workspace member: $($item.FullName)"
+                    }
+                    if ($item -is [System.IO.DirectoryInfo]) {
+                        $depth = $entry.Depth + 1
+                        if ($depth -gt $MaxDepth) { throw "Synthetic workspace depth budget exceeded ($MaxDepth): $($item.FullName)" }
+                        $directories.Add($relative)
+                        $pending.Push(@{ Path = $item.FullName; Depth = $depth })
+                        continue
+                    }
+                    if ([Array]::IndexOf(@('.txt', '.md'), $item.Extension.ToLowerInvariant()) -lt 0) {
+                        throw "The synthetic workspace contains a file that is not permitted: $($item.FullName)"
+                    }
+                    $stream = [System.IO.File]::Open($item.FullName, 'Open', 'Read', 'Read')
+                    try {
+                        $length = $stream.Length
+                        if ($length -gt ($MaxBytes - $totalBytes)) { throw "Synthetic workspace byte-count budget exceeded ($MaxBytes)." }
+                        $totalBytes += $length
+                        $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()
+                    } finally {
+                        $stream.Dispose()
+                    }
+                    $files.Add([ordered]@{ name = $relative; bytes = $length; sha256 = $hash })
                 }
-                $relative = $item.FullName.Substring($Path.Length + 1)
-                if (-not (Test-Wp03RelativePath $relative) -or -not $seen.Add($relative)) {
-                    throw "Noncanonical or ambiguous synthetic workspace member: $($item.FullName)"
-                }
-                if ($item -is [System.IO.DirectoryInfo]) {
-                    $directories.Add($relative)
-                    $pending.Push($item.FullName)
-                } elseif ([Array]::IndexOf(@('.txt', '.md'), $item.Extension.ToLowerInvariant()) -lt 0) {
-                    throw "The synthetic workspace contains a file that is not permitted: $($item.FullName)"
-                } else {
-                    $files.Add([ordered]@{ name = $relative; bytes = $item.Length; sha256 = (Get-Sha256 -Path $item.FullName) })
-                }
+            } finally {
+                $children.Dispose()
             }
         }
     }
+    if ($stopwatch.Elapsed.TotalSeconds -ge $MaxSeconds) { throw "Synthetic workspace duration budget exceeded ($MaxSeconds s)." }
     return [ordered]@{
         path = $Path
         state = if ($kind -eq 'absent') { 'absent' } else { 'present' }

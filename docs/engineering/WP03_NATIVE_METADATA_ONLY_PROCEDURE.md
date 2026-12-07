@@ -130,15 +130,17 @@ a directory, a missing file and a malformed digest are each refused. The paths
 are resolved from the repository root the script computes, so a record cannot
 redirect the check to a file it controls.
 
-`<ROOT>\preparation.json` (`wp03-vscode-prep/1`, `status`
-`PREPARED-NOT-AUTHORIZED-NOT-RUN`) is written once, at the end of a successful
-staging run, and its presence is what makes the root single-use. The artifact
-identities are recorded in its `preparedRecord` member:
+`<ROOT>\preparation.json` (`wp03-vscode-prep/2`, `status`
+`PREPARED-NOT-AUTHORIZED-NOT-RUN`) is reserved exclusively as the first staging
+write and filled at the end of a successful run. Its presence makes the root
+single-use. Preflight refuses `/1` records; use a fresh root for `/2`. The
+artifact identities are recorded in its `preparedRecord` member:
 
 | Field | Meaning |
 | --- | --- |
-| `schema` | `wp03-vscode-prep/1` |
+| `schema` | `wp03-vscode-prep/2` |
 | `status` | `PREPARED-NOT-AUTHORIZED-NOT-RUN` |
+| `nonOperationalTestFixture` | required boolean; `true` for a test-target override, `false` for genuine preparation |
 | `preparedRecord.path` | the `evidence\artifacts.json` this run consumed |
 | `preparedRecord.candidateCommit` | the 40-hex candidate, rechecked live |
 | `preparedRecord.canonicalSha256` | the approved canonical VSIX digest |
@@ -167,12 +169,20 @@ Refused fixtures are preserved; nothing is repaired or overwritten. A
 refused fixture is left in place for review; nothing is overwritten and no
 scratch content is removed from the campaign root.
 
+Staging and preflight cap the campaign at 4,096 files and directories, including
+reserved paths for generated descendants, and 24 directory levels below the
+root. The synthetic workspace has its own limits: 256 entries, eight directory
+levels, and 16 MiB of file content in total. Both scans check a 15-second budget
+between filesystem operations. Exceeding a limit blocks staging before the
+first write and prevents a preflight pass.
+
 ### Verifying it
 
 `Test-PreparationIntegration.ps1` exercises the real boundary:
 
-1. requires the already-built artifacts **and** an independently reviewed
-   `Code.exe` SHA-256;
+1. requires the already-built artifacts **and** independently reviewed
+   SHA-256 values for `Code.exe`, `bin\code.cmd`, and the `cli.js` resolved by
+   that wrapper;
 2. runs `New-CampaignRoot.ps1`;
 3. runs `Prepare-Candidate.ps1 -VerifyExistingArtifacts`;
 4. requires exit 0 and the real `evidence\artifacts.json`;
@@ -208,11 +218,11 @@ compared against "absent" and always reported a change — the positive path cou
 not pass. The fixture is never overwritten: if a file already exists at a
 fixture path, the harness refuses rather than replacing it.
 
-`preparation.json` is validated field by field — schema `wp03-vscode-prep/1`,
-status, exact root, both inventory identities against their own sources and
-against each other, entry count, candidate, canonical digest, the observed and
-reviewed executable digests, and the workspace state with a per-file hash. File
-existence is not treated as evidence anywhere.
+`preparation.json` is validated field by field — schema `wp03-vscode-prep/2`,
+the boolean fixture marker, status, exact root, both inventory identities against
+their own sources and against each other, entry count, candidate, canonical digest,
+the observed and reviewed executable digests, and the workspace state with a
+per-file hash. File existence is not treated as evidence anywhere.
 
 Every source artifact is hashed before the run and again at the end, and must be
 unchanged: the harness stages a copy and must not modify what it read.
@@ -222,12 +232,11 @@ nothing. The harness stops at the first failed prerequisite or stage
 (`Stop-IfFailed`) and checks record *contents*, not the existence of files.
 
 Exit codes: **0** every check passed; **1** a precondition or step failed, with
-the created roots preserved for review; **3** NOT RUN. It reports NOT RUN when
-the artifacts are absent, when `AETHER_TEST_VSCODE_EXE` is absent, **or when
-`AETHER_TEST_VSCODE_SHA256` is absent** — it does not pass on a weaker claim, and
-it does not accept a digest it read from the tree it is checking. The contract
-stage states plainly that it does not run this path, and holds no fabricated
-staging record of its own.
+the created roots preserved for review; **3** NOT RUN. It reports NOT RUN if
+artifacts or `AETHER_TEST_VSCODE_EXE` are absent, or if a digest input is absent
+or malformed. The digest inputs are `AETHER_TEST_VSCODE_SHA256`,
+`AETHER_TEST_CODE_CMD_SHA256`, and `AETHER_TEST_CLI_JS_SHA256`. The contract stage
+does not run this path and holds no fabricated staging record of its own.
 
 ## Measured Windows evidence at candidate `54c5265`
 

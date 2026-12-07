@@ -144,7 +144,7 @@ try {
 
     $settingsJson = Get-VSCodeCampaignSettings | ConvertTo-Json -Depth 4
     $record = [ordered]@{
-        schema = 'wp03-vscode-prep/1'
+        schema = 'wp03-vscode-prep/2'
         status = 'PREPARED-NOT-AUTHORIZED-NOT-RUN'
         preparedAtUtc = [DateTime]::UtcNow.ToString('o')
         root = $layout.Root

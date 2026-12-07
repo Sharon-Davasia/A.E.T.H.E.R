@@ -2254,7 +2254,12 @@ def test_c1_path_budget_checks_generated_and_existing_paths() -> None:
     assert "$budgetLayout.PSObject.Properties.Value" in budget and "$paths.PSObject.Properties.Value" in budget
     assert "Test-Wp03PathWithin -Parent $CampaignRoot -Child $path" in budget
     assert "$item.FullName.Length -gt $MaxGeneratedPathLength" in budget
-    assert budget.index("ReparsePoint") < budget.index("$pending.Push($item.FullName)")
+    descend = budget.index("$pending.Push(@{ Path = $item.FullName; Depth = $depth })")
+    assert budget.index("ReparsePoint") < descend
+    assert budget.index("$depth -gt $MaxDepth") < descend
+    assert budget.index("$entryCount = $unseenGenerated.Count") < budget.index("while ($children.MoveNext())")
+    assert budget.index("$unseenGenerated.Remove($item.FullName)") < budget.rindex("$entryCount -gt $MaxEntries") < descend
+    assert budget.rindex("$stopwatch.Elapsed.TotalSeconds -ge $MaxSeconds") > budget.index("$children.Dispose()")
 
 
 def test_c1_fingerprints_ordinary_state_with_aggregate_budgets() -> None:
@@ -2386,10 +2391,15 @@ def test_the_workspace_enumeration_is_fail_closed() -> None:
 
     checks = ps_function_body(read_code(COMMON), "Get-VSCodeWorkspaceState")
     assert "-Recurse" not in checks and "SilentlyContinue" not in checks
-    assert ".EnumerateFileSystemInfos()" in checks and "catch" not in checks
+    assert ".EnumerateFileSystemInfos().GetEnumerator()" in checks and "catch" not in checks
     assert "ReparsePoint" in checks and "Hidden" in checks
-    # The reparse check happens before descent, not after.
-    assert checks.index("ReparsePoint") < checks.index("$pending.Push($item.FullName)")
+    descend = checks.index("$pending.Push(@{ Path = $item.FullName; Depth = $depth })")
+    assert checks.index("ReparsePoint") < descend
+    assert checks.index("$depth -gt $MaxDepth") < descend
+    assert checks.index("while ($children.MoveNext())") < checks.index("++$entryCount -gt $MaxEntries") < descend
+    assert checks.index("$length = $stream.Length") < checks.index("$length -gt ($MaxBytes - $totalBytes)")
+    assert checks.index("$totalBytes += $length") < checks.index("Get-FileHash -InputStream $stream")
+    assert checks.rindex("$stopwatch.Elapsed.TotalSeconds -ge $MaxSeconds") > checks.index("$children.Dispose()")
 
 
 def test_staging_refuses_a_prior_staging_record() -> None:
@@ -2533,6 +2543,21 @@ def test_c1_synthetic_fixture_cannot_substitute_for_real_artifacts() -> None:
     assert "'Prepared artifact record not found'" in fixture
     assert "'duplicate JSON property: schema'" in fixture
     assert "NO NATIVE READINESS CLAIM" in fixture
+
+
+def test_c1_preparation_schema_versions_the_required_fixture_marker() -> None:
+    staging = read_code(VSCODE)
+    preflight = read_code(VSCODE_PREFLIGHT)
+    fixture = read_code(C1_CONTRACT)
+    integration = read_code(INTEGRATION)
+    assert "schema = 'wp03-vscode-prep/2'" in staging and "schema = 'wp03-vscode-prep/2'" in fixture
+    schema_gate = preflight.index("$schema.Value.Equals('wp03-vscode-prep/2')")
+    assert preflight.index("Read-Wp03JsonEvidence -Path $paths.Preparation") < schema_gate
+    assert schema_gate < preflight.index("$record.nonOperationalTestFixture -isnot [bool]")
+    assert "'wp03-vscode-prep/1'" not in preflight
+    assert "Value = 'wp03-vscode-prep/1'; Reason = 'Unsupported preparation record schema'" in fixture
+    assert "$prep.schema -ceq 'wp03-vscode-prep/2'" in integration
+    assert "$prep.nonOperationalTestFixture -is [bool] -and -not $prep.nonOperationalTestFixture" in integration
 
 
 def test_the_integration_test_reports_not_run_without_artifacts() -> None:
