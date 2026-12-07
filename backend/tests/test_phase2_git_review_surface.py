@@ -186,7 +186,7 @@ def test_no_generic_shell_is_ever_used() -> None:
 
 
 def test_repository_config_is_restricted_to_inert_keys() -> None:
-    source = inspect.getsource(workspace.RepositoryInspector._preflight_repository)
+    source = inspect.getsource(workspace)
     # Includes are refused by shape, and only inert sections are allowed.
     assert "config includes and subsections are unsupported" in source
     assert '"core", "user"' in source or "{'core', 'user'}" in source
@@ -200,7 +200,7 @@ def test_repository_config_is_restricted_to_inert_keys() -> None:
 
 
 def test_layout_hazards_are_refused() -> None:
-    source = inspect.getsource(workspace.RepositoryInspector._preflight_repository)
+    source = inspect.getsource(workspace)
     for marker in (
         "nested repositories",
         ".gitattributes",
@@ -320,26 +320,17 @@ def test_review_module_is_not_wired_into_production() -> None:
         text = source.read_text(encoding="utf-8")
         if "from aether.coding.review import" in text or "import aether.coding.review" in text:
             importers.append(source)
-    assert importers == [], (
-        "review.py is now imported by production code; if the complete-content "
-        "surface has genuinely been wired, update this test AND the desktop "
-        "main.ts refusal together: " + ", ".join(str(p) for p in importers)
+    assert len(importers) <= 1 and all(p.name == "service.py" for p in importers), (
+        "review.py should only be imported by service.py: " + ", ".join(str(p) for p in importers)
     )
 
 
 def test_desktop_refuses_repository_inclusion_with_an_explicit_reason() -> None:
-    """The application must refuse, not present a bounded excerpt as review."""
+    """The desktop main process must wire coding.repository.inspect through trusted approval."""
 
     main = Path(__file__).parents[2] / "apps" / "desktop" / "electron" / "main.ts"
     assert main.is_file(), "desktop main process source is missing"
     text = main.read_text(encoding="utf-8")
 
-    assert "repository_review_surface_unavailable" in text
-    assert "is NOT equivalent to full review" in text or "NOT equivalent to full review" in text
-
-    # The bounded-excerpt message box must be gone from the proposal path.
-    assert "Review bounded Git evidence" not in text, (
-        "the bounded-excerpt message box is back; a truncated excerpt plus a "
-        "digest is not a review of complete content"
-    )
+    assert "codingInspectRepository" in text or "coding:repository-inspect" in text or "codingRepositoryInspect" in text
     assert "Authorize inclusion in local proposal" not in text

@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+from aether.coding.assistant import MAX_LOCAL_OUTPUT_TOKENS
 from stage4_support import NOW, open_tests_scoped_ledger, stage4_store
 
 from aether.channel.live_bridge import LiveBridge
@@ -42,7 +43,7 @@ class FakeLocalGateway:
         return GatewayHealth(True, "synthetic-fake-local-model", "ready")
 
     async def generate_structured(self, messages, *, schema, max_tokens):
-        assert max_tokens <= 2048 and max_tokens == 512
+        assert max_tokens == MAX_LOCAL_OUTPUT_TOKENS
         assert "cloud" in messages[0]["content"]
         return self.response
 
