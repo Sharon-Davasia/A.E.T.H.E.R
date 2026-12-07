@@ -97,6 +97,10 @@ def read_code(path: Path) -> str:
 # have it loaded -- which on the owner's machine means the script dies at that
 # line, partway through a procedure that has already changed state.
 COMMON_HELPERS = (
+    "Test-CampaignPathBudget",
+    "Get-OrdinaryVSCodeStateFingerprint",
+    "Compare-OrdinaryVSCodeStateFingerprint",
+    "Assert-OrdinaryVSCodeStatePreserved",
     "Assert-SourceContract", "Compare-StorageFingerprint", "Compare-WorkspaceInventory",
     "Format-StorageDifferences", "Get-CampaignLayout", "Get-InventoryDigest",
     "Get-ListeningPortOwners", "Get-OwnedProcessSet", "Get-ProcessIdentity",

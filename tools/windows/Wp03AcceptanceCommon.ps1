@@ -2006,10 +2006,40 @@ function Get-InventoryDigest {
     return $digest
 }
 
+function Test-CampaignPathBudget {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$CampaignRoot,
+        [int]$MaxRootLength = 120,
+        [int]$MaxGeneratedPathLength = 220
+    )
+    if ($CampaignRoot.Length -gt $MaxRootLength) {
+        throw "Campaign root exceeds path budget ($($CampaignRoot.Length) > $MaxRootLength): $CampaignRoot"
+    }
+    if ($CampaignRoot -match '(^|[\\/])\.\.([\\/]|$)') {
+        throw "Path traversal refused in campaign root: $CampaignRoot"
+    }
+    if (Test-ReparsePointOnPath -Path $CampaignRoot) {
+        throw "Reparse point refused in campaign root: $CampaignRoot"
+    }
+    $layout = Get-CampaignLayout -CampaignRoot $CampaignRoot
+    foreach ($prop in $layout.PSObject.Properties) {
+        $val = [string]$prop.Value
+        if ($val.Length -gt $MaxGeneratedPathLength) {
+            throw "Generated campaign path exceeds budget ($($val.Length) > $MaxGeneratedPathLength): $val"
+        }
+    }
+    return $true
+}
+
 function Get-OrdinaryVSCodeStateFingerprint {
     [CmdletBinding()]
     param(
-        [hashtable[]]$Targets
+        [hashtable[]]$Targets,
+        [int]$MaxFiles = 2000,
+        [int]$MaxDepth = 8,
+        [int64]$MaxBytes = 536870912,
+        [int]$MaxSeconds = 15
     )
     if (-not $Targets -or $Targets.Count -eq 0) {
         $Targets = @(
@@ -2018,6 +2048,7 @@ function Get-OrdinaryVSCodeStateFingerprint {
             @{ Name = 'user_vscode_shared'; Path = (Join-Path $env:USERPROFILE '.vscode-shared') }
         )
     }
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     $result = [ordered]@{}
     foreach ($t in $Targets) {
         if (-not (Test-Path -LiteralPath $t.Path)) {
@@ -2030,22 +2061,47 @@ function Get-OrdinaryVSCodeStateFingerprint {
                 continue
             }
             $rootFull = [System.IO.Path]::GetFullPath($t.Path).TrimEnd('\') + '\'
-            $files = @(Get-ChildItem -LiteralPath $t.Path -Recurse -Force -File -ErrorAction Stop | Sort-Object FullName)
+            $stack = New-Object System.Collections.Generic.Stack[object]
+            $stack.Push(@{ Dir = $t.Path; Depth = 0 })
             $members = @()
-            foreach ($f in $files) {
-                if (Test-ReparsePointOnPath -Path $f.FullName) {
-                    throw "Reparse point refused: $($f.FullName)"
+            [int64]$totalBytes = 0
+            while ($stack.Count -gt 0) {
+                if ($stopwatch.Elapsed.TotalSeconds -gt $MaxSeconds) {
+                    throw "Ordinary-state traversal exceeded duration budget ($MaxSeconds s)"
                 }
-                $rel = $f.FullName.Substring($rootFull.Length)
-                $members += [ordered]@{
-                    relativePath = $rel
-                    length = [int64]$f.Length
-                    sha256 = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
+                $curr = $stack.Pop()
+                if ($curr.Depth -gt $MaxDepth) {
+                    throw "Ordinary-state traversal exceeded depth budget ($MaxDepth)"
+                }
+                if (Test-ReparsePointOnPath -Path $curr.Dir) {
+                    throw "Reparse point refused: $($curr.Dir)"
+                }
+                foreach ($item in @(Get-ChildItem -LiteralPath $curr.Dir -Force -ErrorAction Stop | Sort-Object FullName)) {
+                    if (Test-ReparsePointOnPath -Path $item.FullName) {
+                        throw "Reparse point refused: $($item.FullName)"
+                    }
+                    if ($item.PSIsContainer) {
+                        $stack.Push(@{ Dir = $item.FullName; Depth = ($curr.Depth + 1) })
+                    } else {
+                        if ($members.Count -ge $MaxFiles) {
+                            throw "Ordinary-state traversal exceeded file-count budget ($MaxFiles)"
+                        }
+                        $totalBytes += [int64]$item.Length
+                        if ($totalBytes -gt $MaxBytes) {
+                            throw "Ordinary-state traversal exceeded byte-count budget ($MaxBytes)"
+                        }
+                        $rel = $item.FullName.Substring($rootFull.Length)
+                        $members += [ordered]@{
+                            relativePath = $rel
+                            length = [int64]$item.Length
+                            sha256 = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+                        }
+                    }
                 }
             }
             $result[$t.Name] = [ordered]@{
                 status = 'present'
-                members = $members
+                members = @($members | Sort-Object { $_.relativePath })
             }
         } catch {
             $result[$t.Name] = [ordered]@{ status = 'unverifiable'; members = @() }
@@ -2062,13 +2118,31 @@ function Compare-OrdinaryVSCodeStateFingerprint {
     )
     $outcomes = [ordered]@{}
     foreach ($key in @('appdata_code', 'user_vscode', 'user_vscode_shared')) {
-        if (-not ($Baseline.PSObject.Properties.Name -contains $key) -and -not ($Baseline -is [System.Collections.IDictionary] -and $Baseline.Contains($key))) {
+        $hasKey = ($Baseline -is [System.Collections.IDictionary] -and $Baseline.Contains($key)) -or ($Baseline.PSObject.Properties.Name -contains $key)
+        if (-not $hasKey) {
             $outcomes[$key] = 'unverifiable'
             continue
         }
         $b = $Baseline.$key
         $c = $Current.$key
-        if ($null -eq $b -or $null -eq $c -or $b.status -eq 'unverifiable' -or $c.status -eq 'unverifiable') {
+        if ($null -eq $b -or $null -eq $c -or $b.status -notin @('absent', 'present') -or $c.status -notin @('absent', 'present')) {
+            $outcomes[$key] = 'unverifiable'
+            continue
+        }
+        if ($b.status -eq 'absent' -and @($b.members).Count -gt 0) {
+            $outcomes[$key] = 'unverifiable'
+            continue
+        }
+        $seen = @{}
+        $validMembers = $true
+        foreach ($m in @($b.members)) {
+            if ([string]::IsNullOrWhiteSpace($m.relativePath) -or $m.relativePath -match '(^|[\\/])\.\.([\\/]|$)' -or [int64]$m.length -lt 0 -or $m.sha256 -notmatch '^[A-Fa-f0-9]{64}$' -or $seen.ContainsKey($m.relativePath)) {
+                $validMembers = $false
+                break
+            }
+            $seen[$m.relativePath] = $true
+        }
+        if (-not $validMembers) {
             $outcomes[$key] = 'unverifiable'
         } elseif ($b.status -eq 'absent' -and $c.status -eq 'absent') {
             $outcomes[$key] = 'absent'

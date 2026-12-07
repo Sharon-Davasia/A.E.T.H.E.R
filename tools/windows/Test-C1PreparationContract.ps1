@@ -75,6 +75,82 @@ try {
     try { $null = Assert-OrdinaryVSCodeStatePreserved -Baseline $badBaseline -Targets $targets } catch { $threw = $true }
     Assert-True $threw 'malformed baseline missing required members is rejected'
 
+    # 6. JSON round-trip of ordinaryStateBaseline
+    $baselineJson = $baseline | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+    $outcomesRt = Assert-OrdinaryVSCodeStatePreserved -Baseline $baselineJson -Targets $targets
+    Assert-True ($outcomesRt['appdata_code'] -eq 'unchanged') 'JSON round-tripped baseline passes'
+
+    # 7. Path budget validation (valid short path with spaces, excessive length, traversal)
+    $shortCamp = Join-Path $tmpRoot 'AETHER-Phase2-MetadataOnly-c1 test'
+    New-Item -ItemType Directory -Path (Join-Path $shortCamp 'project'), (Join-Path $shortCamp 'storage') -Force | Out-Null
+    Assert-True (Test-CampaignPathBudget -CampaignRoot $shortCamp) 'short campaign path with spaces passes budget'
+
+    $longCamp = Join-Path $tmpRoot ('AETHER-Phase2-MetadataOnly-' + ('x' * 130))
+    $threw = $false
+    try { $null = Test-CampaignPathBudget -CampaignRoot $longCamp } catch { $threw = $true }
+    Assert-True $threw 'excessive campaign path length is rejected'
+
+    $threw = $false
+    try { $null = Test-CampaignPathBudget -CampaignRoot (Join-Path $tmpRoot '..\escape') } catch { $threw = $true }
+    Assert-True $threw 'path traversal in campaign root is rejected'
+
+    # 8. Start-VSCodeCampaign.ps1 -PreflightOnly integration (synthetic fake executables)
+    $startScript = Join-Path $PSScriptRoot 'Start-VSCodeCampaign.ps1'
+    $fakeCode = Join-Path $tmpRoot 'Code.exe'
+    $fakeCmd = Join-Path $tmpRoot 'code.cmd'
+    $fakeCli = Join-Path $tmpRoot 'cli.js'
+    $fakeVsix = Join-Path $tmpRoot 'aether.vsix'
+    Set-Content -LiteralPath $fakeCode -Value 'fake-exe' -Encoding UTF8
+    Set-Content -LiteralPath $fakeCmd -Value 'fake-cmd' -Encoding UTF8
+    Set-Content -LiteralPath $fakeCli -Value 'fake-cli' -Encoding UTF8
+    Set-Content -LiteralPath $fakeVsix -Value 'fake-vsix' -Encoding UTF8
+
+    $userData = Join-Path $shortCamp 'vscode-user-data'
+    $extDir = Join-Path $shortCamp 'vscode-extensions'
+    New-Item -ItemType Directory -Path (Join-Path $userData 'User') -Force | Out-Null
+    $settingsPath = Join-Path (Join-Path $userData 'User') 'settings.json'
+    Set-Content -LiteralPath $settingsPath -Value '{"update.mode":"none"}' -Encoding UTF8
+
+    $prepRecord = [ordered]@{
+        schema = 'wp03-vscode-prep/1'
+        root = $shortCamp
+        preparedRecord = [ordered]@{ candidateCommit = '652556ac24864efecaab1c5b4c192581d0af4ff1' }
+        vscode = [ordered]@{
+            executable = $fakeCode
+            sha256 = (Get-FileHash -LiteralPath $fakeCode -Algorithm SHA256).Hash
+            userDataDir = $userData
+            extensionsDir = $extDir
+        }
+        vsix = [ordered]@{
+            staged = $fakeVsix
+            sha256 = (Get-FileHash -LiteralPath $fakeVsix -Algorithm SHA256).Hash
+        }
+        workspace = [ordered]@{ path = (Join-Path $shortCamp 'project') }
+        cliEntryPoint = [ordered]@{
+            CodeCmd = $fakeCmd
+            CodeCmdSha256 = (Get-FileHash -LiteralPath $fakeCmd -Algorithm SHA256).Hash
+            CliJs = $fakeCli
+            CliJsSha256 = (Get-FileHash -LiteralPath $fakeCli -Algorithm SHA256).Hash
+        }
+        ordinaryStateBaseline = $baseline
+        settingsPath = $settingsPath
+        settingsSha256 = (Get-FileHash -LiteralPath $settingsPath -Algorithm SHA256).Hash
+    }
+    $prepPath = Join-Path $shortCamp 'prep.json'
+    $prepRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $prepPath -Encoding UTF8
+    $prepHash = (Get-FileHash -LiteralPath $prepPath -Algorithm SHA256).Hash
+
+    $out = & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit '652556ac24864efecaab1c5b4c192581d0af4ff1' -PreflightOnly -OrdinaryStateTargets $targets
+    Assert-True ($out -match 'Preflight passed') 'Start-VSCodeCampaign.ps1 -PreflightOnly accepts valid synthetic record'
+
+    $threw = $false
+    try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 ('0' * 64) -ExpectedCandidateCommit '652556ac24864efecaab1c5b4c192581d0af4ff1' -PreflightOnly -OrdinaryStateTargets $targets } catch { $threw = $true }
+    Assert-True $threw 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects digest mismatch'
+
+    $threw = $false
+    try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit '0000000' -PreflightOnly -OrdinaryStateTargets $targets } catch { $threw = $true }
+    Assert-True $threw 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects candidate mismatch'
+
     if ($script:Failures -gt 0) {
         throw "C1 behavioral regression failed with $($script:Failures) failure(s)."
     }

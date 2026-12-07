@@ -7,9 +7,11 @@ param(
     [Parameter(Mandatory)][string]$PreparationRecordPath,
     [Parameter(Mandatory)][string]$ExpectedPreparationRecordSha256,
     [Parameter(Mandatory)][string]$ExpectedCandidateCommit,
+    [switch]$PreflightOnly,
     [switch]$InstallExtension,
     [switch]$LaunchGui,
     [switch]$AuthorizeGuiLaunch,
+    [hashtable[]]$OrdinaryStateTargets,
     [int]$InstallTimeoutSeconds = 90
 )
 
@@ -18,8 +20,8 @@ $ErrorActionPreference = 'Stop'
 
 . "$PSScriptRoot\Wp03AcceptanceCommon.ps1"
 
-if (-not $InstallExtension -and -not $LaunchGui) {
-    throw 'Specify -InstallExtension or -LaunchGui.'
+if (-not $PreflightOnly -and -not $InstallExtension -and -not $LaunchGui) {
+    throw 'Specify -PreflightOnly, -InstallExtension, or -LaunchGui.'
 }
 if ($InstallExtension -and $LaunchGui) {
     throw 'Refusing combined -InstallExtension and -LaunchGui; run as separate authorized stages.'
@@ -57,7 +59,8 @@ $campaignRoot = [string]$record.root
 if (Test-Path -LiteralPath (Join-Path $campaignRoot 'campaign-retired.json')) {
     throw "Refusing reuse of retired campaign: $campaignRoot"
 }
-$null = Assert-OrdinaryVSCodeStatePreserved -Baseline $record.ordinaryStateBaseline
+$null = Test-CampaignPathBudget -CampaignRoot $campaignRoot
+$null = Assert-OrdinaryVSCodeStatePreserved -Baseline $record.ordinaryStateBaseline -Targets $OrdinaryStateTargets
 $layout = Get-CampaignLayout -CampaignRoot $campaignRoot
 $userDataDir = [string]$record.vscode.userDataDir
 $extensionsDir = [string]$record.vscode.extensionsDir
@@ -68,18 +71,6 @@ if ($userDataDir -ne $layout.VSCodeData) {
 }
 if ($extensionsDir -ne $layout.VSCodeExt) {
     throw "Profile mismatch: prepared extensionsDir ($extensionsDir) != layout.VSCodeExt ($($layout.VSCodeExt))"
-}
-
-foreach ($dir in @($userDataDir, $extensionsDir, $sharedDataDir)) {
-    if (-not (Test-Path -LiteralPath $dir)) {
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    }
-    if (-not (Test-CanonicalContainment -Parent $campaignRoot -Child $dir)) {
-        throw "Directory escapes campaign root: $dir"
-    }
-    if (Test-ReparsePointOnPath -Path $dir) {
-        throw "Reparse point refused: $dir"
-    }
 }
 
 $expectedSettingsPath = Join-Path (Join-Path $userDataDir 'User') 'settings.json'
@@ -105,6 +96,23 @@ if ($actualCmdHash -ne [string]$record.cliEntryPoint.CodeCmdSha256) {
 $actualCliHash = (Get-FileHash -LiteralPath ([string]$record.cliEntryPoint.CliJs) -Algorithm SHA256).Hash
 if ($actualCliHash -ne [string]$record.cliEntryPoint.CliJsSha256) {
     throw 'cli.js SHA-256 mismatch; refusing to proceed.'
+}
+
+if ($PreflightOnly) {
+    Write-Output "Preflight passed for $campaignRoot"
+    return
+}
+
+foreach ($dir in @($userDataDir, $extensionsDir, $sharedDataDir)) {
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    if (-not (Test-CanonicalContainment -Parent $campaignRoot -Child $dir)) {
+        throw "Directory escapes campaign root: $dir"
+    }
+    if (Test-ReparsePointOnPath -Path $dir) {
+        throw "Reparse point refused: $dir"
+    }
 }
 
 $receiptPath = Join-Path $campaignRoot 'install-receipt.json'
