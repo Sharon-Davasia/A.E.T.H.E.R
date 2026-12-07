@@ -221,7 +221,7 @@ def test_output_and_deadline_are_bounded() -> None:
 
 
 def test_diff_disables_external_tools_and_renames() -> None:
-    source = inspect.getsource(workspace.RepositoryInspector.diff)
+    source = inspect.getsource(workspace.RepositoryInspector._diff)
     for flag in ("--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=all"):
         assert flag in source, f"{flag} removed from the diff invocation"
     # Rename/copy detection could disclose a protected path's old name.
@@ -229,7 +229,7 @@ def test_diff_disables_external_tools_and_renames() -> None:
 
 
 def test_status_disables_renames_and_protected_paths_are_filtered() -> None:
-    source = inspect.getsource(workspace.RepositoryInspector.status)
+    source = inspect.getsource(workspace.RepositoryInspector._status)
     assert "--no-renames" in source
     assert "is_protected_relative" in source
     assert "continue" in source
@@ -245,7 +245,7 @@ def test_no_arbitrary_git_rpc_exists() -> None:
         )
         if not name.startswith("_")
     }
-    assert public == {"status", "diff"}, f"unexpected public Git surface: {sorted(public)}"
+    assert public == {"status", "diff", "inspect"}, f"unexpected public Git surface: {sorted(public)}"
 
 
 def test_argument_lists_are_literals_not_caller_supplied() -> None:

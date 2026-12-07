@@ -42,7 +42,7 @@ class FakeLocalGateway:
         return GatewayHealth(True, "synthetic-fake-local-model", "ready")
 
     async def generate_structured(self, messages, *, schema, max_tokens):
-        assert max_tokens == 2048
+        assert max_tokens <= 2048 and max_tokens == 512
         assert "cloud" in messages[0]["content"]
         return self.response
 
@@ -140,8 +140,8 @@ async def test_synthetic_coding_goal_exact_preview_approval_receipt_and_separate
             key=b"k" * 32,
             instance_id="b" * 32,
             workspace_id="",
-            created_at=NOW,
-            expires_at=NOW + timedelta(hours=1),
+            created_at=datetime.now(UTC),
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
         )
         coding = CodingBridge(composition.registry)
         live = LiveBridge(composition)
