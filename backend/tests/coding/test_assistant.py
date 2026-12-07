@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from aether.coding.assistant import MAX_LOCAL_OUTPUT_TOKENS
 from pydantic import ValidationError
 
 from aether.coding.assistant import (
@@ -36,7 +37,7 @@ class FakeLocalGateway:
         return GatewayHealth(True, "fixture-local-model", "ready")
 
     async def generate_structured(self, messages, *, schema, max_tokens):
-        assert max_tokens == 2048
+        assert max_tokens == MAX_LOCAL_OUTPUT_TOKENS
         self.last_messages = messages
         self.last_schema = schema
         return self.response

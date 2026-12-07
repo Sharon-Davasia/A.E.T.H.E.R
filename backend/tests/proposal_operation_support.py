@@ -257,7 +257,7 @@ def proposal_host(store: Any, *, gate: threading.Event | None = None,
 
     original_assistant = service_module.CodingAssistantService
     host = _CodingTransportHost.__new__(_CodingTransportHost)
-    host._fixture_model = None
+    host._fixture_model = False
     # Reproduce __init__ exactly except for the transport thread.
     host._bridge = bridge
     host._composition = _FakeComposition(store)
