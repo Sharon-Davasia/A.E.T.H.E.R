@@ -149,7 +149,7 @@ try {
     Assert-Refusal 'campaign root path length is bounded' 'Campaign root exceeds path budget' {
         Test-CampaignPathBudget -CampaignRoot (Join-Path $tmpRoot ('x' * 130))
     }
-    Assert-Refusal 'planned descendants count against the path budget' 'Generated campaign path exceeds path budget' {
+    Assert-Refusal 'planned descendants count against the path budget' 'Generated campaign path exceeds budget' {
         Test-CampaignPathBudget -CampaignRoot $shortCamp -MaxGeneratedPathLength ($shortCamp.Length + 40)
     }
     foreach ($aliasPath in @('C:relative', '\drive-relative', '\\?\D:\scratch', "$Parent\..\escape", "$Parent\trail.")) {
