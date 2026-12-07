@@ -1265,23 +1265,55 @@ Those discrepancies are now corrected in executable paths:
 
 ---
 
-## 3f. Phase 4 Containment & Outstanding C1–C4 Ledger (`5da4a9ae`)
+## 3f. Phase 4 ledger — C1 local freeze, 2026-12-07
 
-Phase 4 native-04 remains **BLOCKED** and contained. Unfinished or unverified
-operational paths fail closed:
+**C1 passed locally on Windows.** Tested source commit
+`4c9efb69ec19fd4ddfcaace9727b3a56addaf92f`, parent
+`97fb723f9517f138a230916b85d2f741183227e8`, tree
+`65dbcfd929c957f60270cd5b2096099106966770`. The C1 ledger/index publication is a
+separate documentation commit. Neither C1 test launches VS Code or Electron.
 
-- `Start-VSCodeCampaign.ps1` refuses `-InstallExtension` and `-LaunchGui`
-  when `nonOperationalTestFixture = $true`, when reviewed `Code.exe` / `code.cmd`
-  / `cli.js` SHA-256 expectations are omitted, when `launch-contract.json`
-  (`workspaceHashes`) is absent, or when combined stages are requested.
-- **Outstanding C1 items:** `Test-ArtifactIdentity` invocation in
-  `Start-VSCodeCampaign.ps1`, genuine producer-consumer integration in
-  `Test-PreparationIntegration.ps1`, and native Windows PowerShell 5.1
-  execution of `Test-C1PreparationContract.ps1`.
-- **Outstanding C2–C4 items:** C2 (VSIX installation & receipt verification),
-  C3 (isolated GUI & authenticated metadata exchange), and C4 (graceful-only
-  shutdown evidence & complete owner runbook) remain deferred.
-- **No Phase 4 acceptance is claimed.**
+| Gate | Windows PowerShell 5.1.26100.9818 result | Retained evidence |
+| --- | --- | --- |
+| `Test-C1PreparationContract.ps1 -Parent D:\wp03-c1-tests -Keep` | Exit 0; 63 passed, 0 failed/skipped; completion marker present | `D:\wp03-c1-tests\verification-8ad7ea29d33d4fbda2b65f8cca9aa279\run.json`; fixture `D:\wp03-c1-tests\wp03-c1-2daaace7a9e44dbd94c7bb80ea5bcda1` |
+| `Test-PreparationIntegration.ps1 -Parent D:\wp03-i-dfb5671e2095 -CandidateCommit 4c9efb69ec19fd4ddfcaace9727b3a56addaf92f -KeepRoots` | Exit 0; 128 passed, 0 failed/skipped; 18 roots | `D:\wp03-i-dfb5671e2095\run.json`, `transcript.txt`, `stdout.log`, `stderr.log`, and per-case roots |
+| `New-CampaignRoot.ps1 -Label buildonly` → `Prepare-Candidate.ps1 -CandidateCommit 4c9efb69ec19fd4ddfcaace9727b3a56addaf92f` | Exit 0; seven artifacts and three lockfiles bound to clean HEAD | `D:\wp03-b-93b1b4001b96\verification.json` (SHA-256 `796f806e27922615f111cf889d6d11e3c11fef12f656132b228bee504062b186`) and `transcript.txt` |
+
+The first genuine attempt on `97fb723…` exited 1 (50 passed, one failed,
+later stages not reached) on the present-workspace no-write snapshot. The
+diagnostic saw only the three directory last-write timestamps lagging staging;
+the harness now refreshes metadata before comparison and still compares paths,
+attributes, last-write timestamps, lengths and content hashes. The failed
+attempt and diagnostic are retained at `D:\wp03-i-cf4a6b49901e` and
+`D:\wp03-d-393eca686215`. The corrected commit was rebuilt offline before its
+fresh synthetic and genuine runs.
+
+Portable Node 22.22.3/npm 10.9.8 and CPython 3.12.10 AMD64 were selected by
+process-local PATH; execution policy was process-scoped `RemoteSigned`.
+`npm` resolved to `npm.ps1` and `npm.cmd` separately to the same portable tree.
+Locked checkout-local `npm ci` used a scratch copy of a cache verified against
+282 desktop and 123 extension Windows x64 lock entries (383 distinct tarballs).
+Dependency lifecycle scripts were disabled after reviewing download fallbacks
+in `esbuild` and `@vscode/vsce-sign`. The build did not need an Electron runtime.
+
+The artifact record SHA-256 is
+`6ff8e240ac261272472eabfe3e1f8561430b0204330f17f3158f351637c1e489`.
+Canonical VSIX SHA-256:
+`0edd3d7dc9f6ef0d2bf33b2f23e20225bcf0a6e1ef07b95ecd4f6a2223d0ff1d`;
+30-entry content digest:
+`6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6`;
+generated inventory **file** SHA-256:
+`4cdcd08e32fd9871b8a7d046f43d50ec5f8e560f74f38ae807020c8500577f22`.
+The genuine run used `-VerifyExistingArtifacts` and separately reviewed
+`Code.exe`, `code.cmd` and Microsoft-release `cli.js` identities. The
+reference comparison is in
+`D:\wp03-c1-tests\cli-reference-2616c2ac01174d63a8a2c246db9b9b86\review.json`
+(SHA-256 `8790ebc47767ed29bbd7cda6e098a27f733d16a945fef9742f8a49196e9208c3`).
+
+At the C1 freeze, operational installation and GUI launch remain closed.
+C2 (isolated installation and receipt), C3 (GUI and authenticated metadata),
+and C4 (graceful shutdown proof) require their own checkpoint. Native-04 remains
+unauthorized; Phase 4 acceptance remains open.
 
 ---
 

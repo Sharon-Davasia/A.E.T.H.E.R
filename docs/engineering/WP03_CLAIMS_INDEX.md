@@ -10,10 +10,10 @@ Two rules make the index honest rather than decorative:
 
 1. **A claim with no failing-capable test is not a claim.** It goes in
    [Not claimed](#not-claimed) instead.
-2. **Evidence is scoped to the interpreter that produced it.** Every row here
-   was produced on CPython 3.11.2 on Linux. Nothing in this file is a Windows
-   result, and nothing here establishes pinned-interpreter (3.12.10)
-   acceptance.
+2. **Evidence is scoped to the interpreter and host that produced it.** The
+   historical Python test rows are CPython 3.11.2 on Linux; a structural check
+   is not a Windows result. The separately dated Windows section records local
+   C1 runs. None establishes full acceptance on the pinned CPython 3.12.10.
 
 ---
 
@@ -413,7 +413,19 @@ The harness claims are the weakest kind of claim in this document: they say the
 scripts are *reviewable*, not that they *work*. In particular, no row above
 asserts that a listener appears when the owner pairs, that a WebSocket upgrade
 succeeds on Windows, or that an extension host completed a handshake — those are
-runtime facts that only an executed campaign can establish, and none is claimed.
+runtime facts for an independently authorized Native-04 campaign.
+
+---
+
+## C1 Windows preparation — 2026-12-07
+
+Tested candidate `4c9efb69ec19fd4ddfcaace9727b3a56addaf92f`, tree
+`65dbcfd929c957f60270cd5b2096099106966770`. See [C1 in the status ledger](WP03_STATUS.md#3f-phase-4-ledger--c1-local-freeze-2026-12-07).
+
+| Claim | Evidence |
+| --- | --- |
+| Windows PowerShell 5.1 exercised the synthetic `/2` contract, including workspace and campaign traversal, ordinary-state drift, and blocked operational requests. | `tools/windows/Test-C1PreparationContract.ps1`; 63/63; `D:\wp03-c1-tests\verification-8ad7ea29d33d4fbda2b65f8cca9aa279\run.json` (SHA-256 `9c29e9d99d69dbdf035a9d68115e466bbb2fb531981e1bb4c7ac8ef09f1ed830`) |
+| The real preparation producer and read-only preflight accepted the same pinned build and reviewed CLI, with both permitted-present and absent workspaces. Specific refusals preserved state; all seven source artifacts were unchanged. | `tools/windows/Test-PreparationIntegration.ps1`; 128/128; `D:\wp03-i-dfb5671e2095\run.json` (SHA-256 `a63268e3764603ec82e1a3c4cd40da3958197dee8a365e8fe1dccd115ba36284`) |
 
 ---
 
@@ -424,9 +436,9 @@ established by any evidence in this repository:
 
 | Not claimed | Why |
 | --- | --- |
-| Any Windows native pass | No Windows host or `pwsh` was available; no campaign run. |
+| Native-04 Windows native pass | The dated C1 runs cover Windows preparation only. Native-02 and Native-03 observations are historical and scoped in the status ledger. |
 | AppContainer isolation effectiveness | Native path untested; probe only checks exports. |
-| Pinned CPython 3.12.10 acceptance | Only 3.11.2 is installed here. |
+| Full pinned CPython 3.12.10 acceptance | C1 used 3.12.10 on Windows; it did not exercise the native Phase 4 product flow. |
 | Real model/provider behaviour or cancellation | Fixture gateway is synthetic. |
 | Qwen3.5-4B inference, prompt quality, offline operation | Not exercised. |
 | Native approval UX | Fixture confirmation callback, not a real dialog. |
@@ -435,7 +447,7 @@ established by any evidence in this repository:
 | Multi-resource grant/execution | Not implemented. |
 | Cloud/RSI fallback | Disabled by design. |
 | Phase 3 native effect | Not authorized. |
-| Electron GUI on Windows | Not launched natively. |
+| Electron GUI on Windows for Native-04 | No Native-04 execution or authorization. |
 | Network denial inside an AppContainer | Only planned, never observed. |
 
 Writing any of the above as achieved is a defect, and
