@@ -1265,6 +1265,26 @@ Those discrepancies are now corrected in executable paths:
 
 ---
 
+## 3f. Phase 4 Containment & Outstanding C1–C4 Ledger (`5da4a9ae`)
+
+Phase 4 native-04 remains **BLOCKED** and contained. Unfinished or unverified
+operational paths fail closed:
+
+- `Start-VSCodeCampaign.ps1` refuses `-InstallExtension` and `-LaunchGui`
+  when `nonOperationalTestFixture = $true`, when reviewed `Code.exe` / `code.cmd`
+  / `cli.js` SHA-256 expectations are omitted, when `launch-contract.json`
+  (`workspaceHashes`) is absent, or when combined stages are requested.
+- **Outstanding C1 items:** `Test-ArtifactIdentity` invocation in
+  `Start-VSCodeCampaign.ps1`, genuine producer-consumer integration in
+  `Test-PreparationIntegration.ps1`, and native Windows PowerShell 5.1
+  execution of `Test-C1PreparationContract.ps1`.
+- **Outstanding C2–C4 items:** C2 (VSIX installation & receipt verification),
+  C3 (isolated GUI & authenticated metadata exchange), and C4 (graceful-only
+  shutdown evidence & complete owner runbook) remain deferred.
+- **No Phase 4 acceptance is claimed.**
+
+---
+
 ## 4. Blocking limitations
 
 1. **No pinned-interpreter acceptance.** 3.12.10 is not installed here. All
