@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -95,6 +96,17 @@ class ReceiptStore:
 
     def __init__(self, database: Path) -> None:
         self._database = Path(database)
+        # One connection is shared by every execution thread
+        # (``check_same_thread=False``). A thread-local sqlite3 transaction is
+        # NOT isolated: two threads interleaving ``BEGIN IMMEDIATE`` on the
+        # same connection produce "cannot start a transaction within a
+        # transaction" and the losing edit is refused as
+        # ``receipt_unavailable`` *after* its grant was spent. Serialize the
+        # whole begin/insert/commit sequence exactly as MutationJournal and
+        # ConsumptionLedger already do, so a concurrent verified edit cannot
+        # be turned into a lost spend.
+        self._lock = threading.RLock()
+        self._closed = False
         connection = sqlite3.connect(
             self._database, timeout=5.0, isolation_level=None, check_same_thread=False
         )
@@ -118,7 +130,21 @@ class ReceiptStore:
             self._database.chmod(0o600)
 
     def close(self) -> None:
-        self._connection.close()
+        """Close the connection only once in-flight work has finished.
+
+        Taking the same re-entrant lock ``record``/query paths hold means
+        shutdown waits for any in-progress transaction to commit or roll back
+        instead of tearing the connection out from under it (which raises
+        ``ProgrammingError: Cannot operate on a closed database`` mid-edit and
+        loses the verified receipt after the grant was already spent).
+
+        ``RLock`` keeps this safe when shutdown is itself reached from a
+        thread that already holds the lock.
+        """
+
+        with self._lock:
+            self._closed = True
+            self._connection.close()
 
     def __enter__(self) -> ReceiptStore:
         return self
@@ -126,9 +152,25 @@ class ReceiptStore:
     def __exit__(self, *exc_info: object) -> None:
         self.close()
 
+    def _require_open(self) -> None:
+        """Refuse work after shutdown instead of using a closed connection.
+
+        Shutdown and every operation share the same lock, so this can only be
+        observed after ``close`` returned; raising the store's own error keeps
+        the failure diagnosable instead of leaking ``sqlite3.ProgrammingError``.
+        """
+
+        if self._closed:
+            raise ReceiptError("receipt_store_closed", "the receipt store was closed by shutdown")
+
     def record(self, receipt: ActionReceiptRecord) -> ActionReceiptRecord:
         """Append one receipt; refuses to rewrite an existing id."""
 
+        with self._lock:
+            self._require_open()
+            return self._record_locked(receipt)
+
+    def _record_locked(self, receipt: ActionReceiptRecord) -> ActionReceiptRecord:
         try:
             self._connection.execute("BEGIN IMMEDIATE")
             existing = self._connection.execute(
@@ -178,9 +220,11 @@ class ReceiptStore:
         return receipt
 
     def get(self, receipt_id: UUID) -> ActionReceiptRecord:
-        row = self._connection.execute(
-            "SELECT * FROM action_receipts WHERE receipt_id = ?", (str(receipt_id),)
-        ).fetchone()
+        with self._lock:
+            self._require_open()
+            row = self._connection.execute(
+                "SELECT * FROM action_receipts WHERE receipt_id = ?", (str(receipt_id),)
+            ).fetchone()
         if row is None:
             raise ReceiptError("receipt_not_found", "no such receipt")
         return _from_row(row)
@@ -208,13 +252,16 @@ class ReceiptStore:
             resource_id=record.resource_id,
             post_sha256=record.post_sha256,
             verified=record.verified_at is not None,
+            detail=record.detail,
         )
 
     def for_task(self, task_id: str) -> tuple[ActionReceiptRecord, ...]:
-        rows = self._connection.execute(
-            "SELECT * FROM action_receipts WHERE task_id = ? ORDER BY created_at, rowid",
-            (task_id,),
-        ).fetchall()
+        with self._lock:
+            self._require_open()
+            rows = self._connection.execute(
+                "SELECT * FROM action_receipts WHERE task_id = ? ORDER BY created_at, rowid",
+                (task_id,),
+            ).fetchall()
         return tuple(_from_row(row) for row in rows)
 
     def unresolved(self) -> tuple[ActionReceiptRecord, ...]:
@@ -225,10 +272,12 @@ class ReceiptStore:
         so recovery never assumes an unverified write completed.
         """
 
-        rows = self._connection.execute(
-            "SELECT * FROM action_receipts WHERE status IN ('UNVERIFIED','PARTIAL') "
-            "ORDER BY created_at, rowid"
-        ).fetchall()
+        with self._lock:
+            self._require_open()
+            rows = self._connection.execute(
+                "SELECT * FROM action_receipts WHERE status IN ('UNVERIFIED','PARTIAL') "
+                "ORDER BY created_at, rowid"
+            ).fetchall()
         return tuple(_from_row(row) for row in rows)
 
 

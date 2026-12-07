@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from aether.model_gateway.base import (
+    MAX_LOCAL_OUTPUT_TOKENS,
     GatewayHealth,
     ModelCapabilityUnsupported,
     ModelMalformedResponse,
@@ -111,8 +112,8 @@ class LlamaCppGateway:
         return GatewayHealth(True, self._model_id, "ready")
 
     async def generate_text(self, messages: list[dict[str, str]], *, max_tokens: int) -> str:
-        if not 1 <= max_tokens <= 512:
-            raise ValueError("max_tokens must be between 1 and 512")
+        if not 1 <= max_tokens <= MAX_LOCAL_OUTPUT_TOKENS:
+            raise ValueError(f"max_tokens must be between 1 and {MAX_LOCAL_OUTPUT_TOKENS}")
         payload = {
             "model": self._model_id,
             "messages": messages,
@@ -129,8 +130,8 @@ class LlamaCppGateway:
         schema: dict[str, object],
         max_tokens: int,
     ) -> str:
-        if not 1 <= max_tokens <= 512:
-            raise ValueError("max_tokens must be between 1 and 512")
+        if not 1 <= max_tokens <= MAX_LOCAL_OUTPUT_TOKENS:
+            raise ValueError(f"max_tokens must be between 1 and {MAX_LOCAL_OUTPUT_TOKENS}")
         runtime_schema = copy.deepcopy(schema)
         _remove_max_length(runtime_schema)
         payload = {

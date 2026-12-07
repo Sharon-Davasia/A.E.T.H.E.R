@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { ApprovalDecision, ApprovalViewModel } from '../shared/approval-modal';
+import type { ApprovalDecision, ApprovalWindowView } from '../shared/approval-modal';
 
 /**
  * Dedicated preload for the trusted approval window — and nothing else.
@@ -11,9 +11,9 @@ import type { ApprovalDecision, ApprovalViewModel } from '../shared/approval-mod
  * renderer preload is not loaded in the approval window.
  */
 const approvalApi = Object.freeze({
-  getSummary: (): Promise<ApprovalViewModel> => ipcRenderer.invoke('approval:get-summary'),
-  reportRendered: (stats: ApprovalViewModel['contentStats']): Promise<boolean> =>
-    ipcRenderer.invoke('approval:rendered', stats),
+  getSummary: (): Promise<ApprovalWindowView> => ipcRenderer.invoke('approval:get-summary'),
+  reportRendered: (stats: ApprovalWindowView['contentStats'], renderedReview?: string): Promise<boolean> =>
+    ipcRenderer.invoke('approval:rendered', stats, renderedReview),
   decide: (decision: ApprovalDecision): Promise<boolean> =>
     ipcRenderer.invoke('approval:decide', decision),
 });

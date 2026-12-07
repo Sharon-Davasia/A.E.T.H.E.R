@@ -17,7 +17,7 @@
     "start": "npm run build && electron .",
     "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc --noEmit -p tsconfig.renderer.json && tsc --noEmit -p tsconfig.electron.json",
-    "test": "npm run build:renderer && tsx --test tests/*.test.ts",
+    "test": "npm run build:renderer && tsx --test --test-concurrency=1 tests/*.test.ts",
     "test:python": "python -m unittest discover -s tests -p \"test_*.py\" -v",
     "check": "npm run lint && npm run typecheck && npm test && npm run test:python && npm run build:electron",
     "prestart": "node scripts/check-electron-runtime.mjs"
@@ -45,5 +45,8 @@
     "typescript": "5.9.3",
     "typescript-eslint": "8.73.0",
     "vite": "7.3.8"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.0"
   }
 }

@@ -56,9 +56,15 @@ function stub(options: StubOptions = {}) {
     status: () => ({ state: options.state ?? 'ready', message: 'test' }),
     async liveGetPlannedPreview(): Promise<unknown> {
       calls.push('preview');
-      if (options.previewResponse) return options.previewResponse();
+      if (options.previewResponse) {
+        const custom = options.previewResponse();
+        return custom && typeof custom === 'object'
+          ? { executionState: 'PREVIEW_READY', ...(custom as Record<string, unknown>) }
+          : custom;
+      }
       return {
         taskId: TASK_ID,
+        executionState: 'PREVIEW_READY',
         preview: goldenPreview(),
         affectedPaths: options.withPaths === false
           ? []
@@ -136,11 +142,11 @@ function stub(options: StubOptions = {}) {
   return { provider, calls, submitted, summaries, signs: () => signCount, contextState };
 }
 
-test('happy path: begin -> verify -> confirm -> sign -> submit -> execute', async () => {
+test('happy path: verify preview -> begin -> confirm -> sign -> submit -> execute', async () => {
   const { provider, calls, submitted, summaries } = stub();
   const result = await provider.approveAndExecute();
   assert.deepEqual(result, { status: 'executed', outcome: 'SUCCEEDED', receiptId: RECEIPT_ID });
-  assert.deepEqual(calls, ['begin', 'preview', 'confirm', 'sign', 'submit', 'execute']);
+  assert.deepEqual(calls, ['preview', 'begin', 'confirm', 'sign', 'submit', 'execute']);
   assert.equal(submitted.length, 1);
   assert.equal(submitted[0].nonce, NONCE);
   assert.equal(submitted[0].userIntent, 'APPROVE');
@@ -152,11 +158,11 @@ test('declining the native confirmation signs and sends nothing', async () => {
   const { provider, calls, signs } = stub({ confirmResult: false });
   const result = await provider.approveAndExecute();
   assert.deepEqual(result, { status: 'declined' });
-  assert.deepEqual(calls, ['begin', 'preview', 'confirm']);
+  assert.deepEqual(calls, ['preview', 'begin', 'confirm']);
   assert.equal(signs(), 0);
 });
 
-test('schema v1 refusal at begin: no preview fetch, no confirmation, no signing', async () => {
+test('schema v1 refusal at begin: preview is fetched, no confirmation or signing', async () => {
   const { provider, calls, signs } = stub({
     begin: () => ({ reason: 'schema_activation_pending' }),
   });
@@ -167,7 +173,7 @@ test('schema v1 refusal at begin: no preview fetch, no confirmation, no signing'
     assert.equal(result.gestureSigned, false);
     assert.equal(result.gestureSubmitted, false);
   }
-  assert.deepEqual(calls, ['begin']);
+  assert.deepEqual(calls, ['preview', 'begin']);
   assert.equal(signs(), 0);
 });
 
@@ -187,7 +193,7 @@ test('production issuance refusal at submit: signed once, never executed', async
     assert.equal(result.grantAuthorized, false);
     assert.equal(result.outcomeUncertain, false);
   }
-  assert.deepEqual(calls, ['begin', 'preview', 'confirm', 'sign', 'submit']);
+  assert.deepEqual(calls, ['preview', 'begin', 'confirm', 'sign', 'submit']);
 });
 
 test('binding that does not commit to the verified preview is refused before confirmation', async () => {
@@ -200,7 +206,7 @@ test('binding that does not commit to the verified preview is refused before con
     assert.equal(result.reason, 'binding_mismatch');
     assert.equal(result.gestureSigned, false);
   }
-  assert.deepEqual(calls, ['begin', 'preview']);
+  assert.deepEqual(calls, ['preview', 'begin']);
   assert.equal(signs(), 0);
 });
 
@@ -213,7 +219,7 @@ test('forged preview digest is refused before confirmation', async () => {
   const result = await provider.approveAndExecute();
   assert.equal(result.status, 'unavailable');
   if (result.status === 'unavailable') assert.equal(result.reason, 'digest_mismatch');
-  assert.deepEqual(calls, ['begin', 'preview']);
+  assert.deepEqual(calls, ['preview']);
   assert.equal(signs(), 0);
 });
 
@@ -228,7 +234,7 @@ test('a submit scope digest different from the binding stops execution', async (
     assert.equal(result.grantAuthorized, true);
     assert.equal(result.gestureSubmitted, true);
   }
-  assert.deepEqual(calls, ['begin', 'preview', 'confirm', 'sign', 'submit']);
+  assert.deepEqual(calls, ['preview', 'begin', 'confirm', 'sign', 'submit']);
 });
 
 test('backend not ready and unconfigured task fail closed without any channel call', async () => {
@@ -379,7 +385,7 @@ test('affirmation without the explicit review acknowledgement signs nothing', as
     assert.equal(result.stage, 'confirmation');
     assert.equal(result.gestureSigned, false);
   }
-  assert.deepEqual(calls, ['begin', 'preview', 'confirm']);
+  assert.deepEqual(calls, ['preview', 'begin', 'confirm']);
   assert.equal(signs(), 0);
 });
 

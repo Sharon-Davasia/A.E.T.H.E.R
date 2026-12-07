@@ -229,6 +229,13 @@ _TRANSITIONS: dict[PersistentTaskState, frozenset[PersistentTaskState]] = {
 # these rows, so they can never drive these states. On a schema-v1 database
 # the ledger tables do not exist and every edge fails closed.
 _EXECUTION_TRANSITIONS: dict[PersistentTaskState, dict[PersistentTaskState, str]] = {
+    PersistentTaskState.PAUSED: {
+        # Startup may only promote a crashed task when durable verified receipt
+        # evidence proves the exact completed step(s); unknown mutation states
+        # remain PAUSED/recovery-required.
+        PersistentTaskState.COMPLETED: "receipt",
+        PersistentTaskState.PARTIALLY_COMPLETED: "receipt",
+    },
     PersistentTaskState.AWAITING_APPROVAL: {
         PersistentTaskState.PRECHECK: "grant",
     },
@@ -237,14 +244,18 @@ _EXECUTION_TRANSITIONS: dict[PersistentTaskState, dict[PersistentTaskState, str]
         PersistentTaskState.CANCELLED: "grant",
         PersistentTaskState.FAILED: "grant",
         PersistentTaskState.RECOVERING: "grant",
+        PersistentTaskState.PARTIALLY_COMPLETED: "receipt",
     },
     PersistentTaskState.EXECUTING: {
         PersistentTaskState.POSTCHECK: "consumption",
+        PersistentTaskState.PARTIALLY_COMPLETED: "receipt",
         PersistentTaskState.RECOVERING: "consumption",
         PersistentTaskState.UNVERIFIED: "consumption",
     },
     PersistentTaskState.POSTCHECK: {
         PersistentTaskState.COMPLETED: "receipt",
+        PersistentTaskState.PARTIALLY_COMPLETED: "receipt",
+        PersistentTaskState.PRECHECK: "grant",
         PersistentTaskState.UNVERIFIED: "consumption",
         PersistentTaskState.RECOVERING: "consumption",
     },
@@ -775,6 +786,7 @@ class SQLiteTaskStore:
                     connection,
                     task_id=task_id,
                     plan_revision=plan_revision,
+                    plan_hash=str(plan_hash),
                     evidence=evidence,
                 )
             values: dict[str, str | int | float | bool | None] = {
@@ -1866,6 +1878,7 @@ class SQLiteTaskStore:
         *,
         task_id: UUID,
         plan_revision: int,
+        plan_hash: str,
         evidence: ExecutionEvidence,
     ) -> None:
         """Independently verify the durable receipt behind a COMPLETED claim.
@@ -1904,6 +1917,14 @@ class SQLiteTaskStore:
             raise IllegalPersistentTransition(
                 "the durable receipt does not record a successfully verified outcome"
             )
+        if (
+            facts.detail.get("plan_revision") != plan_revision
+            or facts.detail.get("plan_hash") != plan_hash
+            or facts.detail.get("approved_post_sha256") != facts.post_sha256
+        ):
+            raise IllegalPersistentTransition(
+                "the durable receipt does not bind the current plan and approved post-image"
+            )
         step = connection.execute(
             "SELECT capability_id, resources_json, effect_json FROM task_steps "
             "WHERE task_id = ? AND plan_revision = ? AND id = ?",
@@ -1926,15 +1947,33 @@ class SQLiteTaskStore:
             raise IllegalPersistentTransition(
                 "the durable receipt names a different resource than the plan step"
             )
+        recorded_consumption_id = facts.detail.get("consumption_id")
+        if not isinstance(recorded_consumption_id, str):
+            raise IllegalPersistentTransition(
+                "the durable receipt does not name its exact grant consumption attempt"
+            )
         consumed_step = connection.execute(
-            "SELECT 1 FROM exact_approval_grant_consumptions "
-            "WHERE approval_id = ? AND task_id = ? AND plan_revision = ? AND step_id = ? "
-            "LIMIT 1",
-            (str(evidence.approval_id), str(task_id), plan_revision, facts.step_id),
+            "SELECT consumption_id FROM exact_approval_grant_consumptions "
+            "WHERE consumption_id = ? AND approval_id = ? AND task_id = ? "
+            "AND plan_revision = ? AND plan_hash = ? AND step_id = ? "
+            "AND capability_id = ? LIMIT 1",
+            (
+                recorded_consumption_id,
+                str(evidence.approval_id),
+                str(task_id),
+                plan_revision,
+                plan_hash,
+                facts.step_id,
+                facts.capability_id,
+            ),
         ).fetchone()
         if consumed_step is None:
             raise IllegalPersistentTransition(
                 "no recorded grant consumption binds this receipt's step"
+            )
+        if facts.detail.get("consumption_id") != consumed_step["consumption_id"]:
+            raise IllegalPersistentTransition(
+                "the durable receipt names a different consumption attempt"
             )
         effect = json.loads(step["effect_json"])
         # The approved *resulting content* hash (the post-image the user
@@ -2885,6 +2924,26 @@ class SQLiteTaskStore:
             except (ValidationError, ValueError, TypeError) as exc:
                 raise PersistenceIntegrityError("stored audit event is invalid") from exc
         return tuple(result)
+
+    def recovered_task_origins(self) -> tuple[tuple[UUID, PersistentTaskState], ...]:
+        """Return paused tasks' exact pre-restart state from the durable event."""
+        with self._lock:
+            self._verify_database_location()
+            rows = self._connection.execute(
+                "SELECT e.task_id, e.data_json FROM task_events e "
+                "JOIN tasks t ON t.id = e.task_id "
+                "WHERE e.event_type = 'RESTART_RECOVERY_PAUSED' AND t.state = 'PAUSED' "
+                "AND e.seq = (SELECT MAX(e2.seq) FROM task_events e2 "
+                "WHERE e2.task_id = e.task_id AND e2.event_type = 'RESTART_RECOVERY_PAUSED')"
+            ).fetchall()
+        origins: list[tuple[UUID, PersistentTaskState]] = []
+        for row in rows:
+            try:
+                values = json.loads(row["data_json"])
+                origins.append((UUID(row["task_id"]), PersistentTaskState(values["from_state"])))
+            except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                raise PersistenceIntegrityError("restart recovery event is invalid") from exc
+        return tuple(origins)
 
     def recover_on_startup(self, *, now: datetime | None = None) -> int:
         """Pause every nonterminal in-flight task and force replanning/consent."""

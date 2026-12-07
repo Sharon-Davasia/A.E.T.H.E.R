@@ -14,6 +14,7 @@ const preview = parseExactPreview(
 );
 const ROOT_ID = '11111111-1111-4111-8111-111111111111'; // root ids are bare UUIDs
 const TASK_ID = '22222222-2222-4222-8222-222222222222';
+const CODING_TASK_ID = '33333333-3333-4333-8333-333333333333';
 // Authoritative backend resource identifiers are kind-prefixed.
 const DIR_ID = 'directory:44444444-4444-4444-8444-444444444444';
 const FILE_ID = 'file:33333333-3333-4333-8333-333333333333';
@@ -94,6 +95,18 @@ function stub(overrides: StubOverrides = {}) {
   // per test through a fresh workflow instead of sharing this stub.
   return { backend, calls };
 }
+
+test('a persisted coding proposal is preview-only and cannot be adopted as an executable workflow task', () => {
+  const { backend } = stub();
+  const workflow = new LiveWorkflow(backend);
+  workflow.adoptPlan(CODING_TASK_ID, preview);
+  assert.equal(workflow.isProposalOnly(), true);
+  assert.equal(workflow.state().proposalOnly, true);
+  assert.equal(workflow.plannedTaskId(), CODING_TASK_ID);
+  workflow.clearPlan();
+  assert.equal(workflow.isProposalOnly(), false);
+  assert.equal(workflow.state().proposalOnly, false);
+});
 
 test('FI-02B: search plans and executes over the existing channel kinds', async () => {
   const { backend, calls } = stub();

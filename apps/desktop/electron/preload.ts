@@ -17,8 +17,17 @@ import type { WorkflowState } from './workflow';
 import type { Phase3AppSearch, Phase3Lifecycle, Phase3Outcome, Phase3ProjectContext, Phase3ProjectContextArm, Phase3Prepared, Phase3ProjectRegistration, Phase3Snapshot, Phase3State, Phase3Window } from '../shared/phase3';
 
 const desktopApi = Object.freeze({
-  getBackendStatus: (): Promise<{ state: string; message: string }> => ipcRenderer.invoke('desktop:backend-status'),
+  getBackendStatus: (): Promise<{ state: string; message: string; metadataOnly?: boolean }> => ipcRenderer.invoke('desktop:backend-status'),
   demoPing: (): Promise<string> => ipcRenderer.invoke('desktop:demo-ping'),
+  pairVSCodeExtension: (): Promise<{ status: 'ready' | 'cancelled' | 'unavailable'; reason?: string; expiresSeconds?: number }> =>
+    ipcRenderer.invoke('desktop:vscode-pairing'),
+  cancelVSCodePairing: (): Promise<{ status: 'cancelled' }> => ipcRenderer.invoke('desktop:vscode-pairing', 'cancel'),
+  authorizeVSCodeContext: (): Promise<{ status: 'authorized' | 'cancelled' | 'unavailable'; reason?: string; metadataOnly?: boolean }> =>
+    ipcRenderer.invoke('desktop:vscode-context-authorize'),
+  proposeCodingGoal: (goal: string): Promise<{ status: 'ready'; taskId: string; explanation: string; modelId: string } | { status: 'cancelled' | 'unavailable'; reason?: string }> =>
+    ipcRenderer.invoke('desktop:coding-propose', goal),
+  cancelCodingProposal: (): Promise<{ status: 'cancellation_requested' | 'no_active_proposal' }> =>
+    ipcRenderer.invoke('desktop:coding-cancel-proposal'),
   getApprovalReview: (): Promise<ReviewPreviewState> => ipcRenderer.invoke('desktop:review-preview'),
   recordReviewOutcome: (request: ReviewOutcomeRequest): Promise<ReviewAcknowledgement> =>
     ipcRenderer.invoke('desktop:record-review-outcome', request),

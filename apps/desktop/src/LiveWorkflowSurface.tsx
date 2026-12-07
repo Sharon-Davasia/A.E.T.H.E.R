@@ -1,6 +1,6 @@
 import React from 'react';
 import type { ExactPreview } from '../shared/review';
-import type { LiveReceiptState, WorkflowStep } from '../shared/live';
+import type { LiveReceiptState, PerFileExecutionReceipt, WorkflowStep } from '../shared/live';
 
 /**
  * FI-02 user-operable workflow surface.
@@ -14,6 +14,7 @@ export interface WorkflowView {
   fileName: string | null;
   fileText: string | null;
   preview: ExactPreview | null;
+  proposalOnly: boolean;
   message: string | null;
   searchMatches: string[] | null;
   openMessage: string | null;
@@ -22,11 +23,15 @@ export interface WorkflowView {
 export function LiveWorkflowSurface(props: {
   view: WorkflowView;
   busy: boolean;
+  proposalBusy: boolean;
+  onCancelCodingProposal: () => void;
   receipt: LiveReceiptState | null;
+  codingReceipts: readonly PerFileExecutionReceipt[];
   onSelectProject: () => void;
   onOpenFile: (relativePath: string) => void;
   onSearch: (query: string) => void;
   onOpenFolder: () => void;
+  onProposeCodingGoal: (goal: string) => void;
   onPrepareEdit: (find: string, replace: string) => void;
   onApprove: () => void;
   onShowReceipt: (receiptId: string) => void;
@@ -34,6 +39,7 @@ export function LiveWorkflowSurface(props: {
 }): React.JSX.Element {
   const [relativePath, setRelativePath] = React.useState('');
   const [query, setQuery] = React.useState('');
+  const [goal, setGoal] = React.useState('');
   const [find, setFind] = React.useState('');
   const [replace, setReplace] = React.useState('');
   const [receiptId, setReceiptId] = React.useState('');
@@ -92,6 +98,20 @@ export function LiveWorkflowSurface(props: {
       {view.fileText !== null && (
         <pre aria-label="Opened file contents">{view.fileText}</pre>
       )}
+      <form onSubmit={(event) => { event.preventDefault(); props.onProposeCodingGoal(goal); }}>
+        <label>
+          Local coding goal{' '}
+          <input value={goal} onChange={(event) => setGoal(event.target.value)} maxLength={2000} />
+        </label>
+        <button type="submit" disabled={props.busy || !goal.trim()}>
+          Propose exact patch with local model…
+        </button>
+        {props.proposalBusy && (
+          <button type="button" onClick={props.onCancelCodingProposal}>
+            Cancel proposal and wait for backend settlement
+          </button>
+        )}
+      </form>
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -115,9 +135,26 @@ export function LiveWorkflowSurface(props: {
             Exact preview ready: plan {view.preview.planHash.slice(0, 16)}… revision{' '}
             {String(view.preview.planRevision)} · recovery {view.preview.recoveryClass}
           </p>
-          <button type="button" onClick={props.onApprove} disabled={props.busy}>
-            Approve &amp; execute in trusted approval window…
-          </button>
+          {view.proposalOnly ? (
+            <>
+              <p role="status">Coding proposal preview only. Production mutation is disabled; no file has been changed.</p>
+              <div aria-label="Exact coding proposal diff">
+                {view.preview.fullDiffAvailable ? view.preview.fullDiff.map((change) => {
+                  const resource = view.preview?.resources.find((item) => item.resourceId === change.resourceId);
+                  return (
+                    <section key={change.resourceId}>
+                      <h3>{resource?.displayName ?? change.resourceId}</h3>
+                      <pre aria-label={`Exact diff for ${resource?.displayName ?? change.resourceId}`}>{change.unifiedDiff}</pre>
+                    </section>
+                  );
+                }) : <p role="status">The complete exact diff is unavailable; this proposal cannot be reviewed.</p>}
+              </div>
+            </>
+          ) : (
+            <button type="button" onClick={props.onApprove} disabled={props.busy}>
+              Approve &amp; execute in trusted approval window…
+            </button>
+          )}
         </div>
       )}
       <form
@@ -150,6 +187,23 @@ export function LiveWorkflowSurface(props: {
       )}
       {props.receipt?.status === 'unavailable' && (
         <p role="status">Receipt unavailable ({props.receipt.message}).</p>
+      )}
+      {props.codingReceipts.length > 0 && (
+        <section aria-label="Per-file coding receipts">
+          <h3>Per-file outcomes</h3>
+          <ul>
+            {props.codingReceipts.map((item) => (
+              <li key={item.receiptId}>
+                {item.resourceId} · {item.status} · receipt {item.receiptId}{' '}
+                {item.status === 'SUCCEEDED' && (
+                  <button type="button" disabled={props.busy} onClick={() => props.onPrepareUndo(item.receiptId)}>
+                    Prepare separate Undo…
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
       {view.message && <p role="status">{view.message}</p>}
     </section>

@@ -1,0 +1,14 @@
+src/**
+test/**
+dist/test/**
+tsconfig.json
+package-lock.json
+**/*.map
+
+# WP03 Checkpoint 13: packaging/build-support files must never ship inside the
+# extension. `scripts/` is repository tooling, not extension code.
+scripts/**
+*.vsix
+*.canonical.vsix
+*.inventory.json
+*.canonical.sha256

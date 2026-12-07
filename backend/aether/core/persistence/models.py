@@ -91,6 +91,7 @@ class DurableReceiptFacts(BaseModel):
     resource_id: str
     post_sha256: str | None
     verified: bool
+    detail: dict[str, object] = Field(default_factory=dict)
 
 
 class ExecutionEvidence(BaseModel):
@@ -335,6 +336,7 @@ class EventMetadata(BaseModel):
             "to_state",
             "plan_revision",
             "plan_hash",
+            "operation_id",
             "approval_id",
             "decision",
             "authority",
@@ -379,6 +381,10 @@ class EventMetadata(BaseModel):
                 not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{64}", item)
             ):
                 raise ValueError("event plan hash must be a lowercase SHA-256 digest")
+            if key == "operation_id" and (
+                not isinstance(item, str) or not re.fullmatch(r"[a-f0-9]{32}", item)
+            ):
+                raise ValueError("event operation identity must be opaque lowercase hex")
             if key == "approval_id" and (
                 not isinstance(item, str)
                 or not re.fullmatch(

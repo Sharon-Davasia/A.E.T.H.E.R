@@ -58,3 +58,56 @@ The master spec states the upstream Qwen checkpoint is Apache-2.0. That is not t
 - Runtime receives a generated API key through its child environment, not command-line arguments; no proxy or HF credentials are inherited.
 - No real model, CUDA binary, cloud provider SDK or personal data is included in the sandbox tests.
 - Automated secret scanner remains pending; manual review only.
+
+## Dependency security (WP03 CP14)
+
+`npm audit` in `apps/desktop` reports **0 vulnerabilities** as of CP14.
+
+### What was fixed, and how
+
+`cross-spawn` 7.0.6 was the single critical finding (GHSA-ghv9-86vm-4v8m /
+CVE-2026-137199, GHSA-m6qr-m48x-3xhh / CVE-2026-137198: Windows command and
+argument injection when spawning batch files). The patched 7.x release is
+7.1.0.
+
+The update is a **package.json `overrides` entry**, not a dependency and not
+`npm audit fix --force`:
+
+```json
+"overrides": { "cross-spawn": "7.1.0" }
+```
+
+Why an override rather than something else:
+
+| Option | Rejected because |
+| --- | --- |
+| Add `cross-spawn` to `dependencies` | It is a build tool. Putting it in runtime dependencies would ship a linter transient in the packaged app to satisfy a lockfile. |
+| `npm audit fix --force` | Rewrites unrelated transitive ranges and can move major versions; explicitly out of scope for a reviewed supply-chain change. |
+| Bump `eslint` | `eslint@10.15.0` already declares `^7.0.6`, so 7.1.0 is compatible; a major lint upgrade would need its own review and is not needed to fix this. |
+| Leave it (dev-only) | The next campaign runs the development toolchain **on Windows**, which is precisely the platform the advisories target. "Dev-only" is not "unreachable" for this project. |
+
+### Verified identity
+
+| Item | Value |
+| --- | --- |
+| Installed version | `cross-spawn@7.1.0` |
+| Resolved | `https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.0.tgz` |
+| Integrity | `sha512-/PHUIV1x/hZLpJN8KmyV2aYkT8pll4RjQ59TmhwkL/9B4HdOtlBQ2pos6iB2cfVRzpGHk3HXlRa8sdVYrPjIYw==` |
+| Lockfile `dev` flag | `true` (unchanged: still only reachable through `eslint`) |
+| `npm audit` | **0 vulnerabilities** |
+| Dependency tree | `eslint@10.15.0 -> cross-spawn@7.1.0 overridden` |
+| Clean-install reproducibility | `npm ci` reproduces 7.1.0 from the lockfile |
+| Diff scope | one package (7.0.6 -> 7.1.0) in `package-lock.json`, one `overrides` key in `package.json` |
+
+### Shipped inventory
+
+`cross-spawn` does **not** appear in `dist-electron/` or `dist/`. The generated
+`dist-electron/package.json` declares no `dependencies`, so the packaged
+application carries no Node dependency tree at all. The override changes what
+developers install, not what users run.
+
+### Verification run
+
+`npm run check` after the change: lint, both TypeScript projects, 185 Node
+tests (184 pass, 1 skip - the pinned-3.12.10 prerequisite), 8 Python child
+tests, and the electron build all pass.

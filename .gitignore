@@ -65,6 +65,7 @@ reports/benchmarks/
 coverage/
 htmlcov/
 
-# Local export archives (do not commit)
+# Local export artifacts (do not commit)
+/exports/
 AETHER-OS-phase0.tar.gz
 *.tar.gz

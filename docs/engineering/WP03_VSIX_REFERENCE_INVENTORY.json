@@ -1,0 +1,161 @@
+{
+  "schema": "aether-vsix-reference-inventory/2",
+  "what": "The complete 30-entry content inventory of the accepted artifact identity. Preserved in the repository so the identity can be audited entry by entry after any sandbox reset: a digest alone cannot tell you which entry changed.",
+  "identity": "docs/engineering/WP03_VSIX_ARTIFACT_IDENTITY.json",
+  "candidate": "44dac93fb8756c236ffd4cec989fd13f11f36f06",
+  "candidateTree": "2ba383c1f3aa8aa67098cdc44a441cd9d1f163c2",
+  "inventorySha256": "6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6",
+  "entryCount": 30,
+  "entries": [
+    {
+      "path": "[Content_Types].xml",
+      "bytes": 423,
+      "sha256": "23111d521bb22537c2f90b4b9de0b03cbfb88cf5084d9efb6b707b53ee12a9d2"
+    },
+    {
+      "path": "extension.vsixmanifest",
+      "bytes": 2331,
+      "sha256": "6690893a2ab95a80ad20b5046a3e86e066f5da4c9f794440d8d92901a786834f"
+    },
+    {
+      "path": "extension/.gitignore",
+      "bytes": 162,
+      "sha256": "d10da9132966bd0681e34e5f665ff51b96eae7f7a0d78be9e7202b63a81875ae"
+    },
+    {
+      "path": "extension/dist/src/context.js",
+      "bytes": 14434,
+      "sha256": "1b591ccd17131706734f5667c988241f8413e209573b316aac9715d322121a95"
+    },
+    {
+      "path": "extension/dist/src/contextRequest.js",
+      "bytes": 1363,
+      "sha256": "186c4126f235c0aceaefce788044043f43b551bbbbbe9204fac4c7dd275705c1"
+    },
+    {
+      "path": "extension/dist/src/evidenceContract.js",
+      "bytes": 1457,
+      "sha256": "c3343cfc5478918d9ea464d3252af692ca79220206e85edb89c16284880c05c8"
+    },
+    {
+      "path": "extension/dist/src/extension.js",
+      "bytes": 13896,
+      "sha256": "d1ddcc698ec2285c0204f62049b2385395296a5b67831646a40154544e4e3351"
+    },
+    {
+      "path": "extension/dist/src/protocol.js",
+      "bytes": 9362,
+      "sha256": "159c3b5459661897d5214219e7560d041b6410c6039b7772309040a4d18278eb"
+    },
+    {
+      "path": "extension/dist/src/rpcClient.js",
+      "bytes": 8849,
+      "sha256": "90f0b6f9cab008e65d20c87e046afda9b5830d7c5373cd0835a0d3eda36fc1dd"
+    },
+    {
+      "path": "extension/node_modules/ws/LICENSE",
+      "bytes": 1183,
+      "sha256": "2b29dcfe0d6471f7e8c92c5fb38c9f93edee10330937055440192f1832b1ecef"
+    },
+    {
+      "path": "extension/node_modules/ws/README.md",
+      "bytes": 15322,
+      "sha256": "a20e3ef3800e3a9dc7ed9b666a93fb39f464fee2f48858967844801c8b3b9027"
+    },
+    {
+      "path": "extension/node_modules/ws/browser.js",
+      "bytes": 176,
+      "sha256": "010da44addea1d88b2b732540c3f1fd0cbcb28926b96623d4c64222e0ead2d0e"
+    },
+    {
+      "path": "extension/node_modules/ws/index.js",
+      "bytes": 796,
+      "sha256": "924564d5be26d59b9682c4263f68320e48dde7240bd2d1ad17ec305537429dd2"
+    },
+    {
+      "path": "extension/node_modules/ws/lib/buffer-util.js",
+      "bytes": 3555,
+      "sha256": "b5e59e83798d6668423ca20844ab9bc1c834896aaf660131351f95d664b358c0"
+    },
+    {
+      "path": "extension/node_modules/ws/lib/constants.js",
+      "bytes": 503,
+      "sha256": "391e823142b8b370e55a2fd32b022deaf03b8415c56000009674ebc86a0b4f86"
+    },
+    {
+      "path": "extension/node_modules/ws/lib/event-target.js",
+      "bytes": 7321,
+      "sha256": "c45d3c6e12d170c860c0c3f1a050aa0f864d9806632b609a1e607d675aba128c"
+    },
+    {
+      "path": "extension/node_modules/ws/lib/extension.js",
+      "bytes": 6183,
+      "sha256": "852564f0f6b460287043803eae732666fb5610f676874354fc89f06aa4e986ed"
+    },
+    {
+      "path": "extension/node_modules/ws/lib/limiter.js",
+      "bytes": 1034,
+      "sha256": "e0469d4b83f6ba764b15f80e1766b75c136fbff68f048f4c050f0b1c7f065f69"
+    },
+    {
+      "path": "extension/node_modules/ws/lib/permessage-deflate.js",
+      "bytes": 14626,
+      "sha256": "e9fa0aeadec0ea20d42d041126c6d37f0bd1f8bcb724ec126d7b10dbf97ac6eb"
+    },
+    {
+      "path": "extension/node_modules/ws/lib/receiver.js",
+      "bytes": 18201,
+      "sha256": "1e78866feb22c538077a30873fe0f527b84cc7a575fb0e1bcf16cdc3ab37709e"
+    },
+    {
+      "path": "extension/node_modules/ws/lib/sender.js",
+      "bytes": 16962,
+      "sha256": "b343e24310aeb924e713767fb7cd445bccf4f3cc3504ceb2c56ce76b89c1cf45"
+    },
+    {
+      "path": "extension/node_modules/ws/lib/stream.js",
+      "bytes": 4204,
+      "sha256": "a56fcb6e2b152097ee820b6f5410b1f71e59819b45d08d9f8bda588fe39070ec"
+    },
+    {
+      "path": "extension/node_modules/ws/lib/subprotocol.js",
+      "bytes": 1498,
+      "sha256": "be3f6323d6f549568577dcba9004c1479d95c65a7abb0fe0c582875b9fac0b7c"
+    },
+    {
+      "path": "extension/node_modules/ws/lib/validation.js",
+      "bytes": 3903,
+      "sha256": "41ce8e83d0d434132e1704895fedb91f6703a701b42d91c80954ab29b2845593"
+    },
+    {
+      "path": "extension/node_modules/ws/lib/websocket-server.js",
+      "bytes": 17167,
+      "sha256": "b2beb104dd570adbf6b93c5d927b6e7c0dd4726008ec4015280b2e0f407a0c1b"
+    },
+    {
+      "path": "extension/node_modules/ws/lib/websocket.js",
+      "bytes": 39737,
+      "sha256": "cf4c7fffcbd2d1301d02422deb4afcbdcfeeaa9d92b1c54aa5d8da19fffd8f16"
+    },
+    {
+      "path": "extension/node_modules/ws/package.json",
+      "bytes": 1829,
+      "sha256": "7e86832df7a87ed86b4359211597b5fc517eba99ea5a4105f87e6fac4b2ac335"
+    },
+    {
+      "path": "extension/node_modules/ws/wrapper.mjs",
+      "bytes": 554,
+      "sha256": "fe154662301fd558f935f9c217fccbe7a7dac02ff39e648a000589403ff27c7f"
+    },
+    {
+      "path": "extension/package.json",
+      "bytes": 1850,
+      "sha256": "8e65f39d22d48fb3708ee3da1d20839f48b4c2a079fc9fb99661cd35a7274225"
+    },
+    {
+      "path": "extension/readme.md",
+      "bytes": 5563,
+      "sha256": "8ca393fe3c8fe5d2eee9d51578ca58fc418b60e95b6e9cfb174dcf9975e5d4ee"
+    }
+  ]
+}

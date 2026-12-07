@@ -447,10 +447,17 @@ def test_cleanup_cannot_discard_a_snapshot_created_concurrently(vault_dir: Path)
 
     import threading
 
-    vault = UndoVault(vault_dir, retention_seconds=0).open()
+    # The injection clock makes the "already-expired" premise true by
+    # construction rather than by elapsed time. With the real clock this record
+    # can be created in the same millisecond the cleanup computes its cutoff, and
+    # then it never expires -- so the final assertion would hold only because the
+    # record was never old, not because cleanup preserved the concurrent write.
+    now = [1_000.0]
+    vault = UndoVault(vault_dir, retention_seconds=0, clock=lambda: now[0]).open()
     try:
         # One already-expired, unreferenced record, so cleanup has real work.
         first = vault.put(b"stale\n", original_display_name="a.txt", receipt_id=None)
+        now[0] = 1_001.0
         started = threading.Event()
         release = threading.Event()
 
@@ -604,21 +611,53 @@ def test_retention_does_not_expire_a_snapshot_a_receipt_references(vault_dir: Pa
 
     Expiring it would leave a durable receipt promising an undo that can no longer
     be performed -- silent loss of the only copy of the pre-image.
+
+    Time is injected rather than observed. With ``retention_seconds=0`` and the
+    real clock, ``created_at_ms`` and the cutoff are both ``int(clock() * 1000)``,
+    and expiration requires ``created_at_ms < cutoff_ms`` *strictly*. Records
+    written and swept inside the same millisecond therefore do not expire yet --
+    correct behaviour, but it made the original assertion depend on how long the
+    two ``put`` calls happened to take. It passed on a slower host and failed on a
+    faster one. A fixed synthetic clock states the boundary exactly instead of
+    hoping to cross it, so the test now asserts the same-millisecond semantics and
+    the post-boundary semantics separately.
     """
 
-    vault = UndoVault(vault_dir, retention_seconds=0).open()
+    now = [1_000.0]
+    vault = UndoVault(vault_dir, retention_seconds=0, clock=lambda: now[0]).open()
     try:
         referenced = vault.put(
             b"needed for undo\n", original_display_name="a.txt", receipt_id="step-1"
         )
         unreferenced = vault.put(b"scrap\n", original_display_name="b.txt", receipt_id=None)
 
+        # 1. Both snapshots exist before any cleanup.
+        assert {item.snapshot_id for item in vault.records()} == {
+            referenced.snapshot_id,
+            unreferenced.snapshot_id,
+        }
+
+        # 2. At the exact cutoff nothing expires: the comparison is strict, and
+        #    these records were created at the cutoff instant itself.
+        assert referenced.created_at_ms == unreferenced.created_at_ms
+        assert vault.cleanup_expired() == ()
+        assert {item.snapshot_id for item in vault.records()} == {
+            referenced.snapshot_id,
+            unreferenced.snapshot_id,
+        }
+
+        # 3-6. Advance strictly beyond the boundary.
+        now[0] = 1_001.0
         expired = vault.cleanup_expired()
 
         assert unreferenced.snapshot_id in expired
         assert referenced.snapshot_id not in expired
+        # The receipt-linked pre-image is still readable, byte for byte, and its
+        # record is still present -- recovery evidence survives the sweep.
         assert vault.get(referenced.snapshot_id) == b"needed for undo\n"
         assert referenced.snapshot_id in {item.snapshot_id for item in vault.records()}
+        # The unreferenced record is gone.
+        assert unreferenced.snapshot_id not in {item.snapshot_id for item in vault.records()}
     finally:
         vault.close()
 

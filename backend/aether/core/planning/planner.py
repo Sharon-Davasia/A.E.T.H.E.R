@@ -79,6 +79,7 @@ class PlanIntent:
     arguments: dict[str, Any]
     summary: str
     proposed_content: bytes | None = None
+    expected_state: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +216,15 @@ class Planner:
             # plan hash covers expected_effect, the approved post-image cannot be
             # changed by a later revision without a new hash and a new approval.
             expected_effect = {**expected_effect, **approved_edit.to_step_arguments()}
+        extra_expected_state = intent.expected_state or {}
+        if not isinstance(extra_expected_state, dict) or {
+            "resource_id",
+            "expected_version",
+        } & set(extra_expected_state):
+            raise PlannerError(
+                "PLAN_EXPECTED_STATE_INVALID",
+                "extra expected state cannot replace registry-bound identity fields",
+            )
         step = PlanStep(
             step_id=step_id,
             capability_id=capability_id,
@@ -224,6 +234,7 @@ class Planner:
             expected_state={
                 "resource_id": resource.resource_id,
                 "expected_version": resource.expected_version,
+                **(intent.expected_state or {}),
             },
             expected_effect=expected_effect,
             risk_tier=definition.risk_tier,

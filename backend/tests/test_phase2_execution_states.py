@@ -161,6 +161,15 @@ def test_happy_path_walks_the_narrow_execution_chain(world) -> None:
     # be independently loaded and validated, not merely named.
     receipt_id = uuid4()
     resource_id = next(iter(world["plan"].resource_versions()))
+    post_sha256 = "0" * 64
+    # The receipt must bind the *current* plan, the approved post-image and its
+    # exact consumption attempt; naming identities alone is not evidence.
+    consumption_row = store._connection.execute(
+        "SELECT consumption_id FROM exact_approval_grant_consumptions "
+        "WHERE approval_id = ? AND task_id = ? ORDER BY rowid DESC LIMIT 1",
+        (str(world["approval_id"]), str(task_id)),
+    ).fetchone()
+    assert consumption_row is not None
     store.set_receipt_evidence_source(
         lambda rid: (
             DurableReceiptFacts(
@@ -171,8 +180,14 @@ def test_happy_path_walks_the_narrow_execution_chain(world) -> None:
                 capability_id="fs.apply_approved_edit",
                 status="SUCCEEDED",
                 resource_id=resource_id,
-                post_sha256="0" * 64,
+                post_sha256=post_sha256,
                 verified=True,
+                detail={
+                    "plan_revision": world["plan"].revision,
+                    "plan_hash": world["plan_hash"],
+                    "approved_post_sha256": post_sha256,
+                    "consumption_id": str(consumption_row["consumption_id"]),
+                },
             )
             if rid == receipt_id
             else None

@@ -697,6 +697,16 @@ class ConsumptionLedger:
                 replayed=False,
             )
 
+    def get_consumption(self, consumption_id: UUID) -> Consumption | None:
+        """Read the local projection for one exact attempt, without authority."""
+
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM capability_grant_consumptions WHERE consumption_id = ?",
+                (str(consumption_id),),
+            ).fetchone()
+        return _consumption_from_row(row, replayed=False) if row is not None else None
+
     def pending(self) -> tuple[Consumption, ...]:
         """Consumptions whose effect is unknown: the crash-recovery work list."""
 

@@ -1,0 +1,4 @@
+from src.rate import adjusted
+
+def test_adjusted():
+    assert adjusted(3) == 3

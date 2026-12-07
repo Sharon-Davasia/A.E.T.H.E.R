@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.vsix
+
+# WP03 Checkpoint 13: build/identity artifacts are regenerated, never committed.
+*.canonical.vsix
+*.inventory.json
+*.canonical.sha256

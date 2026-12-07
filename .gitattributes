@@ -1,1 +1,31 @@
 backend/aether/core/persistence/migrations/*.sql text eol=lf
+# Byte-exact synthetic fixtures intentionally exercise CRLF and EOF variants.
+backend/tests/fixtures/coding/line_endings/*.py -text -diff
+# Every fixture in this tree is pinned by exact byte count AND sha256 in
+# backend/tests/fixtures/coding/manifest.json, which test_fixtures.py verifies by
+# reading raw bytes. With `core.autocrlf=true` on Windows, checkout rewrites LF
+# to CRLF in the seven LF fixtures and the manifest test fails for a reason that
+# has nothing to do with the code. -text disables that conversion for the whole
+# tree so the pinned bytes are the bytes that arrive.
+backend/tests/fixtures/coding/** -text -diff
+
+# --- VSIX packaging inputs: pin LF on checkout -------------------------------
+# The VS Code extension packages its working-tree files directly, so a Windows
+# checkout with `core.autocrlf=true` ships CRLF where a Linux checkout ships LF.
+# That changed three packaged entries (.gitignore, package.json, README.md) and
+# therefore both the canonical archive digest and the content inventory digest,
+# making the artifact identity platform-dependent.
+#
+# This is stated per path rather than as a blanket rule: the extension tree also
+# holds byte-exact fixtures and compiled output whose newlines are not packaging
+# inputs, and a directory-wide rule would quietly rewrite them too.
+apps/vscode-extension/.gitignore            text eol=lf
+apps/vscode-extension/.vscodeignore         text eol=lf
+apps/vscode-extension/README.md             text eol=lf
+apps/vscode-extension/package.json          text eol=lf
+apps/vscode-extension/package-lock.json     text eol=lf
+apps/vscode-extension/tsconfig.json         text eol=lf
+apps/vscode-extension/src/**/*.ts           text eol=lf
+apps/vscode-extension/test/**/*.ts          text eol=lf
+apps/vscode-extension/test/**/*.json        text eol=lf
+apps/vscode-extension/scripts/**/*.mjs      text eol=lf

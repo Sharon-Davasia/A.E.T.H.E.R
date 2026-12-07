@@ -13,7 +13,12 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from test_channel_child import encode, read_frame, sign, wait_and_close
+from desktop_child_support import (
+    ChildDiagnostics,
+    child_environment,
+    shutdown_child_preserving_failure,
+)
+from test_channel_child import encode, read_frame, sign
 
 BACKEND_ROOT = Path(__file__).resolve().parents[3] / "backend"
 
@@ -44,24 +49,33 @@ class Phase3ChannelTests(unittest.TestCase):
         key = secrets.token_bytes(32)
         challenge = secrets.token_bytes(32)
         gesture_key = secrets.token_bytes(32)
-        env = {
-            "PATH": os.environ.get("PATH", ""),
-            "AETHER_APP_DB": str(Path(self._tmp()) / "tasks.sqlite3"),
-        }
+        # The ordinary-mode database path is this test's explicit variable; the
+        # helper supplies only the platform minimum, so ambient AETHER state
+        # still cannot reach the child.
+        env = child_environment(
+            {"AETHER_APP_DB": str(Path(self._tmp()) / "tasks.sqlite3")},
+            interpreter=interpreter,
+        )
         process = subprocess.Popen(
             [interpreter, "-P", "-I", "-B", "-u", "-m", "aether.channel.service"],
             cwd=BACKEND_ROOT,
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
+        diagnostics = ChildDiagnostics(process)
         try:
             assert process.stdin is not None and process.stdout is not None
             bootstrap = b"AETHR1\x00\x01" + session + key + challenge + gesture_key
             process.stdin.write(bootstrap)
             process.stdin.flush()
-            hello = read_frame(process.stdout)
+            try:
+                hello = read_frame(process.stdout)
+            except AssertionError as error:
+                # Without this the child's startup exception is invisible and
+                # the failure reads as a protocol problem it never reached.
+                raise AssertionError(f"{error}; {diagnostics.describe(process)}") from error
             self.assertEqual(hello.get("kind"), "channel.hello")
             request = sign(
                 {
@@ -105,9 +119,10 @@ class Phase3ChannelTests(unittest.TestCase):
             response2 = read_frame(process.stdout)
             self.assertEqual(response2.get("kind"), "phase3.error")
         finally:
-            if process.stdin:
-                process.stdin.close()
-            wait_and_close(process)
+            # The child is stopped and reaped before stderr is closed: closing a
+            # buffered pipe while the reader thread is still blocked in read can
+            # block, and the previous order assumed an exit that had not happened.
+            shutdown_child_preserving_failure(process, diagnostics)
 
     def _tmp(self) -> str:
         import tempfile

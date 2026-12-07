@@ -137,6 +137,15 @@ def _consume(world) -> None:
 
 
 def _record_receipt(world, **overrides) -> ActionReceiptRecord:
+    # A durable receipt must bind the exact plan, approved post-image and
+    # consumption attempt it belongs to; a bare identity set proves nothing.
+    detail = {
+        "plan_revision": world["plan"].revision,
+        "plan_hash": world["plan"].plan_hash,
+        "approved_post_sha256": overrides.get("post_sha256", "b" * 64),
+        "consumption_id": _consumption_id(world),
+    }
+    detail.update(overrides.pop("detail", {}))
     fields = {
         "receipt_id": uuid4(),
         "task_id": str(world["task_id"]),
@@ -151,9 +160,25 @@ def _record_receipt(world, **overrides) -> ActionReceiptRecord:
         "post_sha256": "b" * 64,
         "snapshot_id": str(uuid4()),
         "verified_at": datetime.now(UTC),
+        "detail": detail,
     }
     fields.update(overrides)
     return world["receipts"].record(ActionReceiptRecord(**fields))
+
+
+def _consumption_id(world) -> str | None:
+    """The exact authoritative consumption attempt, once this world has spent one."""
+
+    row = (
+        world["store"]
+        ._connection.execute(
+            "SELECT consumption_id FROM exact_approval_grant_consumptions "
+            "WHERE approval_id = ? AND task_id = ? ORDER BY rowid DESC LIMIT 1",
+            (str(world["approval_id"]), str(world["task_id"])),
+        )
+        .fetchone()
+    )
+    return None if row is None else str(row["consumption_id"])
 
 
 def _to_postcheck(world) -> None:

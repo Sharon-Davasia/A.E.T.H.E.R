@@ -95,6 +95,17 @@ export interface ApprovalViewModel {
   };
 }
 
+export type ApprovalDecisionScope = Pick<ApprovalViewModel, 'approvalToken' | 'contentStats'>;
+
+export interface CodingDisclosureView extends ApprovalDecisionScope {
+  readonly purpose: 'git' | 'sources' | 'editor';
+  readonly paths: readonly string[];
+  readonly reviewText: string;
+  readonly reviewSha256?: string;
+}
+
+export type ApprovalWindowView = ApprovalViewModel | CodingDisclosureView;
+
 /**
  * Build the complete modal view model, or throw when the authoritative
  * content cannot be presented completely (missing diff, missing EOF
@@ -202,7 +213,7 @@ function boundedCount(value: unknown): number {
  * acknowledgement and rendered-stats identical to what main sent —
  * i.e. the renderer demonstrably received the complete content.
  */
-export function parseApprovalDecision(value: unknown, view: ApprovalViewModel): ApprovalDecision {
+export function parseApprovalDecision(value: unknown, view: ApprovalDecisionScope): ApprovalDecision {
   if (!isRecord(value)) throw new Error('approval decision is malformed');
   exactKeys(value, ['approvalToken', 'decision', 'reviewAcknowledged', 'renderedStats']);
   if (value.approvalToken !== view.approvalToken) {
@@ -266,7 +277,7 @@ export interface ApprovalConfirmationOutcome {
  * rendering was ever confirmed.
  */
 export function settleApprovalDecision(
-  view: ApprovalViewModel,
+  view: ApprovalDecisionScope,
   renderedConfirmed: boolean,
   rawDecision: unknown,
 ): ApprovalConfirmationOutcome {

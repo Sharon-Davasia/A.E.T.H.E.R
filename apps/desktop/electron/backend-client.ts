@@ -4,6 +4,7 @@ import {
   encodeFrame, FrameDecoder, parseEnvelope, PROTOCOL_VERSION, SessionGuard, signEnvelope,
   verifyEnvelopeMac,
 } from '../shared/channel';
+import { metadataOnlyRequested } from './launch-spec';
 import type { ReviewOutcomeRequest } from '../shared/review';
 import type { SignedGestureWire } from '../shared/live';
 import {
@@ -12,6 +13,8 @@ import {
 
 const MAX_PENDING = 32;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
+const CODING_CONTEXT_TIMEOUT_MS = 35_000;
+const MAX_ABANDONED_REQUESTS = 64;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 1_500;
 const BOOTSTRAP_MAGIC = Buffer.from([0x41, 0x45, 0x54, 0x48, 0x52, 0x31, 0x00, 0x01]);
@@ -54,16 +57,66 @@ interface Pending {
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
   expectedKinds: readonly string[];
+  abortSignal?: AbortSignal;
+  abortHandler?: () => void;
 }
+interface RequestOptions {
+  timeoutMs?: number;
+  /** Long coding operations can time out without retiring the authenticated session. */
+  failSessionOnTimeout?: boolean;
+  signal?: AbortSignal;
+}
+export type BackendTerminationMethod =
+  | 'normal_exit'
+  | 'internal_fallback_kill'
+  | 'external_forced_termination'
+  | 'unknown_termination'
+  | 'already_absent';
+
+export interface BackendExitObservation {
+  method: BackendTerminationMethod;
+  exitObserved: boolean;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  at: string | null;
+}
+
+export interface ObservedBackendSession {
+  backendInstance: string;
+  backendPid: number;
+  backendRuntimePid: number;
+  isReady(): boolean;
+  acknowledgeShutdown(): Promise<boolean>;
+  termination(): BackendExitObservation;
+}
+
+export class MetadataOnlyLaunchRefusedError extends Error {
+  readonly code = 'metadata_only_launch_refused';
+  constructor() {
+    super('backend operation refused in metadata-only launch mode');
+    this.name = 'MetadataOnlyLaunchRefusedError';
+  }
+}
+
+function isMetadataOnlyLaunchRefusedPayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  const keys = Object.keys(payload);
+  return keys.length === 1 && keys[0] === 'reason' && (payload as { reason?: unknown }).reason === 'metadata_only_launch_refused';
+}
+
 interface Session {
   readonly child: Child;
   readonly sessionId: string;
+  readonly instanceId: string;
   readonly key: Buffer;
   readonly gestureKey: Buffer;
   readonly challenge: Buffer;
+  readonly metadataOnly: boolean;
+  readonly native04: boolean;
   readonly hello: Deferred<void>;
   readonly exited: Deferred<void>;
   readonly pending: Map<string, Pending>;
+  readonly abandoned: Set<string>;
   phase: 'starting' | 'ready' | 'stopping' | 'failed' | 'closed';
   guard: SessionGuard | undefined;
   decoder: FrameDecoder | undefined;
@@ -72,6 +125,10 @@ interface Session {
   sendSequence: number;
   sendChain: Promise<void>;
   expectedPythonVersion: string;
+  terminationMethod: BackendTerminationMethod | undefined;
+  exitObservation?: BackendExitObservation;
+  runtimePid?: number;
+  shutdownRequested?: boolean;
 }
 
 function deferred<T>(): Deferred<T> {
@@ -96,8 +153,75 @@ function deferred<T>(): Deferred<T> {
 
 function backendError(message: string): Error { return new Error(message); }
 
+/**
+ * A bounded, source-defined set of startup rejection categories.
+ *
+ * The defect this replaces: `bindChildEvents` wrapped `FrameDecoder.push` and
+ * the frame callback it invokes in ONE catch, so every failure thrown from
+ * inside `handleFrame` -- bad MAC, wrong session, stale sequence, challenge
+ * mismatch, unsupported runtime -- was reported as "malformed backend protocol
+ * frame". That is a statement about framing made about authentication, and it
+ * hides the actual fault from the operator.
+ *
+ * The categories are a closed list on purpose. An envelope that fails for a
+ * reason not named here is `invalid-envelope`, never a raw exception message:
+ * exception text can carry frame content, and frame content carries keys, MACs
+ * and challenges.
+ */
+type StartupRejection =
+  | 'malformed-frame'
+  | 'truncated-frame'
+  | 'invalid-envelope'
+  | 'startup-authentication-failed'
+  | 'challenge-mismatch'
+  | 'protocol-version-mismatch'
+  | 'unsupported-python-runtime'
+  | 'invalid-response';
+
+/**
+ * Thrown from inside the frame path to name a rejection precisely.
+ *
+ * It carries a category and nothing else. No payload, no MAC, no challenge, no
+ * bootstrap material, and no message from an underlying exception ever reaches
+ * the string this produces.
+ */
+class StartupRejectionError extends Error {
+  constructor(readonly category: StartupRejection) {
+    super(startupRejectionMessage(category));
+    this.name = 'StartupRejectionError';
+  }
+}
+
+function startupRejectionMessage(category: StartupRejection): string {
+  switch (category) {
+    case 'malformed-frame': return 'malformed backend protocol frame';
+    case 'truncated-frame': return 'truncated backend protocol frame';
+    case 'invalid-envelope': return 'backend sent an invalid or non-canonical envelope';
+    case 'startup-authentication-failed': return 'backend startup authentication failed';
+    case 'challenge-mismatch': return 'backend startup challenge mismatch';
+    case 'protocol-version-mismatch': return 'backend protocol version mismatch';
+    case 'unsupported-python-runtime': return 'unsupported backend Python runtime';
+    case 'invalid-response': return 'unsolicited or invalid backend response';
+  }
+}
+
+/**
+ * Classify a `FrameDecoder` failure.
+ *
+ * Only these two are genuinely framing faults: the decoder throws for a frame
+ * whose declared length is outside the bound, for a buffer that grows past the
+ * limit, and (in `finish`) for a buffered remainder at end of stream. Anything
+ * else escaping `push` came from the frame callback.
+ */
+function classifyDecoderFailure(error: unknown): StartupRejection {
+  const message = error instanceof Error ? error.message : '';
+  if (message === 'truncated frame at end of stream') return 'truncated-frame';
+  return 'malformed-frame';
+}
+
 export class BackendClient {
   private active: Session | undefined;
+  private lastTermination: BackendTerminationMethod | undefined;
   private state: BackendStatus['state'] = 'stopped';
   private message = 'Backend not started';
   private startPromise: Promise<BackendStatus> | undefined;
@@ -126,6 +250,34 @@ export class BackendClient {
     return `${String(this.generation)}:${this.active?.sessionId ?? 'none'}`;
   }
 
+  /** Retains observations for exactly this child, even across a later start. */
+  observeReadySession(): ObservedBackendSession | undefined {
+    const session = this.active;
+    const backendPid = session?.child.pid;
+    if (!session || session.phase !== 'ready' || session.exitObservation || session.shutdownRequested || !backendPid || backendPid <= 0) return undefined;
+    return {
+      backendInstance: session.instanceId,
+      backendPid,
+      backendRuntimePid: session.runtimePid ?? backendPid,
+      isReady: () => this.active === session && session.phase === 'ready' && !session.exitObservation && !session.shutdownRequested,
+      acknowledgeShutdown: async () => {
+        if (!session.native04 || this.active !== session || session.phase !== 'ready' || session.exitObservation || session.shutdownRequested) return false;
+        session.shutdownRequested = true;
+        const payload = await this.request(session, 'channel.shutdown', {}, ['channel.shutdown.complete'], {
+          timeoutMs: 17_000, failSessionOnTimeout: false,
+        }) as { status?: unknown } | null;
+        return payload?.status === 'closed' && Object.keys(payload).length === 1;
+      },
+      termination: () => session.exitObservation ? { ...session.exitObservation } : {
+        method: session.terminationMethod ?? 'unknown_termination',
+        exitObserved: false,
+        exitCode: null,
+        signal: null,
+        at: null,
+      },
+    };
+  }
+
   /**
    * Sign one authorizing gesture with this session's ephemeral gesture key.
    *
@@ -147,6 +299,7 @@ export class BackendClient {
     if (this.active?.phase === 'ready') return Promise.resolve(this.status());
     if (this.startPromise) return this.startPromise;
     const generation = this.generation;
+    this.lastTermination = undefined;
     this.state = 'starting';
     this.message = 'Starting isolated backend child';
     const operation = this.startFresh(generation);
@@ -193,18 +346,23 @@ export class BackendClient {
     }
 
     const key = randomBytes(32);
+    const metadataOnly = metadataOnlyRequested(spec.env ?? {});
     const session: Session = {
       child,
       sessionId: randomBytes(16).toString('hex'),
+      instanceId: randomUUID(),
       key,
       // Decision A: an independent per-launch gesture secret, delivered to
       // the trusted backend child in the same private bootstrap and held
       // only in main-process memory for gesture signing.
       gestureKey: randomBytes(32),
       challenge: randomBytes(32),
+      metadataOnly,
+      native04: metadataOnly && /^[a-f0-9]{64}$/.test(spec.env?.AETHER_WP03_LAUNCH_SHA256 ?? ''),
       hello: deferred<void>(),
       exited: deferred<void>(),
       pending: new Map(),
+      abandoned: new Set(),
       phase: 'starting',
       guard: undefined,
       decoder: undefined,
@@ -213,6 +371,7 @@ export class BackendClient {
       sendSequence: 1,
       sendChain: Promise.resolve(),
       expectedPythonVersion: spec.expectedPythonVersion ?? this.expectedPythonVersion,
+      terminationMethod: undefined,
     };
     session.guard = new SessionGuard({
       key, session: session.sessionId, inboundDirection: 'child-to-parent', firstSequence: 1,
@@ -269,16 +428,44 @@ export class BackendClient {
     kind: string,
     payload: unknown,
     expectedKinds: readonly string[],
+    options: RequestOptions = {},
   ): Promise<unknown> {
     if (session.pending.size >= MAX_PENDING) throw backendError('backend request capacity reached');
+    if (options.signal?.aborted) throw backendError('backend request cancelled');
     const requestId = randomUUID();
+    const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
+    const failSessionOnTimeout = options.failSessionOnTimeout ?? true;
     return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const abandon = (reason: string, retireSession: boolean): void => {
+        const pending = session.pending.get(requestId);
+        if (!pending) return;
         session.pending.delete(requestId);
-        reject(backendError('backend request timed out'));
-        this.failSession(session, backendError('backend request timed out'));
-      }, this.requestTimeoutMs);
-      session.pending.set(requestId, { resolve, reject, timer, expectedKinds });
+        clearTimeout(pending.timer);
+        if (pending.abortSignal && pending.abortHandler) {
+          pending.abortSignal.removeEventListener('abort', pending.abortHandler);
+        }
+        session.abandoned.add(requestId);
+        while (session.abandoned.size > MAX_ABANDONED_REQUESTS) {
+          const oldest = session.abandoned.values().next().value as string | undefined;
+          if (oldest === undefined) break;
+          session.abandoned.delete(oldest);
+        }
+        reject(backendError(reason));
+        if (retireSession) this.failSession(session, backendError(reason));
+      };
+      const timer = setTimeout(
+        () => abandon(`${kind} request timed out`, failSessionOnTimeout),
+        timeoutMs,
+      );
+      const pending: Pending = {
+        resolve, reject, timer, expectedKinds,
+        abortSignal: options.signal,
+        abortHandler: () => abandon(`${kind} request cancelled`, false),
+      };
+      session.pending.set(requestId, pending);
+      if (options.signal && pending.abortHandler) {
+        options.signal.addEventListener('abort', pending.abortHandler, { once: true });
+      }
       this.send(session, kind, requestId, payload)
         .catch(() => this.failSession(session, backendError('backend channel write failed')));
     });
@@ -286,7 +473,9 @@ export class BackendClient {
 
   private reviewSession(): Session {
     const session = this.active;
-    if (!session || session.phase !== 'ready') throw backendError('backend channel is not ready');
+    if (!session || session.phase !== 'ready' || session.shutdownRequested || session.exitObservation) {
+      throw backendError('backend channel is not ready');
+    }
     return session;
   }
 
@@ -370,12 +559,15 @@ export class BackendClient {
    * recomputes the binding from persisted state; the returned payload is
    * strictly parsed by the trusted live-approval provider before use.
    */
-  async liveBeginGesture(taskId: string): Promise<unknown> {
+  async liveBeginGesture(taskId: string, stepId?: string): Promise<unknown> {
     if (typeof taskId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(taskId)) {
       throw backendError('malformed live task identity');
     }
+    if (stepId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(stepId)) {
+      throw backendError('malformed live step identity');
+    }
     const session = this.reviewSession();
-    return this.request(session, 'gesture.begin', { taskId }, ['gesture.challenge', 'live.error']);
+    return this.request(session, 'gesture.begin', { taskId, ...(stepId ? { stepId } : {}) }, ['gesture.challenge', 'live.error']);
   }
 
   /**
@@ -392,6 +584,7 @@ export class BackendClient {
       || !UUID.test(binding.taskId) || !UUID.test(binding.previewId)
       || !Number.isSafeInteger(binding.planRevision) || binding.planRevision < 1
       || !SHA256.test(binding.planHash) || !SHA256.test(binding.previewDigest) || !SHA256.test(binding.scopeDigest)
+      || (binding.stepId !== undefined && !UUID.test(binding.stepId))
       || typeof payload.assertedAt !== 'string' || payload.assertedAt.length > 40
       || payload.userIntent !== 'APPROVE'
       || typeof payload.signature !== 'string' || !SHA256.test(payload.signature)
@@ -411,10 +604,155 @@ export class BackendClient {
     return this.request(session, 'task.planned_preview', { taskId }, ['task.planned', 'live.error']);
   }
 
+  /** User-invoked short-lived bootstrap for the private VS Code companion. */
+  async codingCreatePairing(): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.pairing.create', {}, ['coding.pairing', 'live.error']);
+  }
+
+  async codingCancelPairing(pairingCode: string): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.pairing.cancel', { pairingCode }, ['coding.pairing.cancelled', 'live.error']);
+  }
+
+  async codingContextSessions(): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.context.sessions', {}, ['coding.context.sessions', 'live.error']);
+  }
+
+  async codingAuthorizeContext(scope: {
+    sessionId: string;
+    observationId: string;
+    observationRevision: number;
+    observationDigest: string;
+    includeSource: boolean;
+    includeDiagnostics: boolean;
+  }): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.context.authorize', scope, ['coding.context.authorized', 'live.error'], {
+      timeoutMs: CODING_CONTEXT_TIMEOUT_MS,
+      failSessionOnTimeout: false,
+    });
+  }
+
+  async codingAuthorizeSources(scope: {
+    sessionId: string;
+    observationId: string;
+    observationRevision: number;
+    observationDigest: string;
+    resourceIds: readonly string[];
+  }): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.sources.authorize', scope, ['coding.sources.authorized', 'live.error']);
+  }
+
+  async codingInspectRepository(sessionId: string, rootId: string): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.repository.inspect', { sessionId, rootId }, ['coding.repository.inspected', 'live.error'], {
+      timeoutMs: 30_000,
+      failSessionOnTimeout: false,
+    });
+  }
+
+  async codingAuthorizeRepository(sessionId: string, inspectionRef: string, reviewSha256: string): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.repository.authorize', { sessionId, inspectionRef, reviewSha256 }, ['coding.repository.authorized', 'live.error']);
+  }
+
+  async codingStartProposal(scope: {
+    goal: string;
+    sessionId: string;
+    observationId: string;
+    observationRevision: number;
+    observationDigest: string;
+    sourceRefs?: readonly string[];
+    repositoryRefs?: readonly string[];
+  }): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.goal.start', scope, ['coding.operation.started', 'live.error'], {
+      timeoutMs: 30_000,
+      failSessionOnTimeout: false,
+    });
+  }
+
+  async codingProposalOperationStatus(sessionId: string, operationId: string): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.operation.status', { sessionId, operationId }, ['coding.operation.status', 'live.error']);
+  }
+
+  async codingCancelProposalOperation(sessionId: string, operationId: string): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.operation.cancel', { sessionId, operationId }, ['coding.operation.cancelled', 'live.error']);
+  }
+
+  async codingProposalOperationResult(sessionId: string, operationId: string): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'coding.operation.result', { sessionId, operationId }, ['coding.operation.result', 'live.error']);
+  }
+
+  async codingPropose(
+    scope: {
+      goal: string;
+      sessionId: string;
+      observationId: string;
+      observationRevision: number;
+      observationDigest: string;
+      sourceRefs?: readonly string[];
+      repositoryRefs?: readonly string[];
+    },
+    options: { signal?: AbortSignal } = {},
+  ): Promise<unknown> {
+    if (options.signal?.aborted) return { status: 'cancelled', reason: 'proposal_cancelled' };
+    const started = await this.codingStartProposal(scope);
+    if (!started || typeof started !== 'object'
+      || (started as { status?: unknown }).status !== 'accepted'
+      || typeof (started as { operationId?: unknown }).operationId !== 'string') return started;
+    const operationId = (started as { operationId: string }).operationId;
+    const deadline = Date.now() + 240_000;
+    for (;;) {
+      if (options.signal?.aborted || Date.now() >= deadline) {
+        const cancelled = await this.codingCancelProposalOperation(scope.sessionId, operationId) as Record<string, unknown>;
+        return cancelled.status === 'cancelled' || cancelled.status === 'cancelled_after_delivery'
+          ? { status: 'cancelled', reason: 'proposal_cancelled', operationId }
+          : { status: 'unavailable', reason: 'proposal_cancellation_unconfirmed', operationId,
+            gatewayCancellationConfirmed: cancelled.gatewayCancellationConfirmed };
+      }
+      const status = await this.codingProposalOperationStatus(scope.sessionId, operationId);
+      if (!status || typeof status !== 'object') return { status: 'unavailable', reason: 'proposal_operation_status_invalid' };
+      const state = (status as { status?: unknown }).status;
+      if (state === 'completed') {
+        const result = await this.codingProposalOperationResult(scope.sessionId, operationId);
+        if (options.signal?.aborted) continue;
+        return result && typeof result === 'object' ? { ...result, operationId } : result;
+      }
+      if (state === 'cancelled') return { status: 'cancelled', reason: 'proposal_cancelled', operationId };
+      if (state === 'failed' || state === 'cancellation_unconfirmed' || state === 'unavailable') {
+        return { status: 'unavailable', reason: typeof (status as { reason?: unknown }).reason === 'string'
+          ? (status as { reason: string }).reason : state, operationId,
+          gatewayCancellationConfirmed: (status as { gatewayCancellationConfirmed?: unknown }).gatewayCancellationConfirmed };
+      }
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          clearTimeout(timer);
+          options.signal?.removeEventListener('abort', finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, 40);
+        options.signal?.addEventListener('abort', finish, { once: true });
+      });
+    }
+  }
+
   /** FI-02 workflow: register one user-authorized project directory. */
   async liveRegisterProject(path: string, alias: string): Promise<unknown> {
     const session = this.reviewSession();
     return this.request(session, 'project.register', { alias, path }, ['project.registered', 'live.error']);
+  }
+
+  /** Read metadata-only recovery gates; this never reads project targets. */
+  async liveRecoveryStatus(): Promise<unknown> {
+    const session = this.reviewSession();
+    return this.request(session, 'recovery.status', {}, ['recovery.status', 'live.error']);
   }
 
   /** FI-02 workflow: resolve one file inside a registered project. */
@@ -624,13 +962,29 @@ export class BackendClient {
     return this.request(session, 'phase3.pause_task', { taskId }, ['phase3.task', 'phase3.error']);
   }
 
-  /** Execute the approved edit for one task whose grant was just issued. */
-  async liveExecuteEdit(taskId: string): Promise<unknown> {
+  /** Cancel/revoke a multi-file approval round before or after partial work. */
+  async liveCancelApprovals(taskId: string): Promise<unknown> {
     if (typeof taskId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(taskId)) {
       throw backendError('malformed live task identity');
     }
     const session = this.reviewSession();
-    return this.request(session, 'edit.execute', { taskId }, ['edit.executed', 'live.error']);
+    return this.request(session, 'coding.approval.cancel', { taskId }, ['coding.approval.cancelled', 'live.error']);
+  }
+
+  /** Execute the approved edit for one task whose grant was just issued. */
+  async liveExecuteEdit(taskId: string, stepId?: string): Promise<unknown> {
+    if (typeof taskId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(taskId)) {
+      throw backendError('malformed live task identity');
+    }
+    if (stepId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(stepId)) {
+      throw backendError('malformed live step identity');
+    }
+    const session = this.reviewSession();
+    return this.request(session, 'edit.execute', { taskId, ...(stepId ? { stepId } : {}) }, ['edit.executed', 'live.error']);
+  }
+
+  lastTerminationMethod(): BackendTerminationMethod | undefined {
+    return this.lastTermination;
   }
 
   stop(): Promise<void> {
@@ -640,6 +994,9 @@ export class BackendClient {
     const pendingRetirements = [...this.retiring];
     if (session) this.beginStop(session);
     else if (!this.startPromise) {
+      if (pendingRetirements.length === 0 && this.lastTermination === undefined) {
+        this.lastTermination = 'already_absent';
+      }
       this.state = 'stopped';
       this.message = 'Backend stopped';
     }
@@ -663,13 +1020,26 @@ export class BackendClient {
     const child = session.child;
     child.stdout.on('data', (chunk: Buffer) => {
       if (!this.isCurrent(session, child)) return;
+      // A protocol rejection thrown inside handleFrame is NOT a framing fault.
+      // Re-throwing it out of push and catching it here keeps the two distinct,
+      // which is the whole correction: one catch for both reported every
+      // authentication failure as malformed framing.
       try { session.decoder?.push(Buffer.from(chunk)); }
-      catch { this.failSession(session, backendError('malformed backend protocol frame')); }
+      catch (error) {
+        const rejection = error instanceof StartupRejectionError
+          ? error.category
+          : classifyDecoderFailure(error);
+        this.failSession(session, backendError(startupRejectionMessage(rejection)));
+      }
     });
     child.stdout.on('end', () => {
       if (!this.isCurrent(session, child)) return;
       try { session.decoder?.finish(); }
-      catch { this.failSession(session, backendError('truncated backend protocol frame')); return; }
+      catch {
+        this.failSession(session, backendError(startupRejectionMessage('truncated-frame')));
+        return;
+      }
+      if (session.shutdownRequested) return;
       this.failSession(session, backendError('backend protocol pipe closed'));
     });
     child.stderr.on('data', () => { /* intentionally discard; child diagnostics may contain sensitive context */ });
@@ -677,43 +1047,109 @@ export class BackendClient {
       if (this.isCurrent(session, child)) this.failSession(session, backendError('backend process error'));
     });
     child.on('exit', (code, signal) => {
-      if (this.isCurrent(session, child)) {
+      if (session.terminationMethod === undefined) {
+        session.terminationMethod = ((session.phase === 'stopping' || session.shutdownRequested) && code === 0 && !signal)
+          ? 'normal_exit'
+          : 'unknown_termination';
+      }
+      session.exitObservation = {
+        method: session.terminationMethod, exitObserved: true,
+        exitCode: code, signal, at: new Date().toISOString(),
+      };
+      if (this.active === session) {
+        this.lastTermination = session.terminationMethod;
+      }
+      // The authenticated final response may still be buffered when Windows
+      // reports process exit. Retain the guard until stdout has delivered it.
+      if (this.isCurrent(session, child) && !session.shutdownRequested) {
         this.failSession(session, backendError(`backend exited (${code ?? 'no code'}, ${signal ?? 'no signal'})`));
       }
       this.markExited(session);
     });
     child.on('close', () => {
-      if (this.isCurrent(session, child)) this.failSession(session, backendError('backend process closed'));
+      if (this.isCurrent(session, child) && session.shutdownRequested) {
+        this.rejectPending(session, backendError('backend closed without a shutdown acknowledgement'));
+      } else if (this.isCurrent(session, child)) {
+        this.failSession(session, backendError('backend process closed'));
+      }
       this.markExited(session);
     });
   }
 
   private handleFrame(session: Session, body: Buffer): void {
     if (!this.isCurrent(session, session.child)) return;
-    const envelope = parseEnvelope(body);
+    // parseEnvelope enforces canonical JSON, the exact field set, the session /
+    // direction / sequence / nonce / timestamp / requestId / kind shape and the
+    // MAC format. A failure here means the bytes are not a conforming envelope.
+    let envelope: ReturnType<typeof parseEnvelope>;
+    try {
+      envelope = parseEnvelope(body);
+    } catch {
+      throw new StartupRejectionError('invalid-envelope');
+    }
     if (session.phase === 'starting') {
       if (envelope.session !== session.sessionId || envelope.direction !== 'child-to-parent' || envelope.seq !== 0
           || !/^[a-f0-9]{32}$/.test(envelope.nonce) || Math.abs(Date.now() - envelope.timestamp) > 30_000
           || envelope.kind !== 'channel.hello' || envelope.requestId !== '00000000-0000-4000-8000-000000000000'
-          || !verifyEnvelopeMac(envelope, session.key)) throw backendError('backend startup authentication failed');
-      const payload = envelope.payload as { challenge?: unknown; protocol?: unknown; pythonVersion?: unknown };
-      if (payload?.challenge !== session.challenge.toString('hex') || payload.protocol !== PROTOCOL_VERSION) {
-        throw backendError('backend startup challenge mismatch');
+          || !verifyEnvelopeMac(envelope, session.key)) {
+        throw new StartupRejectionError('startup-authentication-failed');
+      }
+      const payload = envelope.payload as { challenge?: unknown; protocol?: unknown; pythonVersion?: unknown; runtimePid?: unknown };
+      // The challenge and the protocol version are separate checks because they
+      // are separate faults: one says this hello answered a different session,
+      // the other says the two ends disagree about the wire format.
+      if (payload?.challenge !== session.challenge.toString('hex')) {
+        throw new StartupRejectionError('challenge-mismatch');
+      }
+      if (payload.protocol !== PROTOCOL_VERSION) {
+        throw new StartupRejectionError('protocol-version-mismatch');
       }
       if (payload.pythonVersion !== session.expectedPythonVersion) {
-        throw backendError(`unsupported backend Python runtime; expected ${session.expectedPythonVersion}`);
+        // Categories and messages are bounded. The message names the EXPECTED
+        // runtime only; the value the backend sent is never relayed.
+        throw new StartupRejectionError('unsupported-python-runtime');
+      }
+      if (typeof payload.runtimePid === 'number' && Number.isInteger(payload.runtimePid) && payload.runtimePid > 0 && payload.runtimePid <= 0x7fffffff) {
+        session.runtimePid = payload.runtimePid;
+      } else if (session.native04) {
+        throw new StartupRejectionError('invalid-response');
       }
       session.hello.resolve();
       return;
     }
     if (session.phase !== 'ready') return;
-    session.guard?.accept(envelope);
+    try {
+      session.guard?.accept(envelope);
+    } catch {
+      // Session binding, direction, sequence, nonce replay, freshness and MAC.
+      throw new StartupRejectionError('startup-authentication-failed');
+    }
     const pending = session.pending.get(envelope.requestId);
-    if (!pending || !pending.expectedKinds.includes(envelope.kind)) {
-      throw backendError('unsolicited or invalid backend response');
+    if (!pending && session.abandoned.delete(envelope.requestId)) return;
+    if (!pending) {
+      throw new StartupRejectionError('invalid-response');
+    }
+    if (envelope.kind === 'live.error'
+        && (envelope.payload as { reason?: unknown } | null | undefined)?.reason === 'metadata_only_launch_refused') {
+      if (!session.metadataOnly || !isMetadataOnlyLaunchRefusedPayload(envelope.payload)) {
+        throw new StartupRejectionError('invalid-response');
+      }
+      session.pending.delete(envelope.requestId);
+      clearTimeout(pending.timer);
+      if (pending.abortSignal && pending.abortHandler) {
+        pending.abortSignal.removeEventListener('abort', pending.abortHandler);
+      }
+      pending.reject(new MetadataOnlyLaunchRefusedError());
+      return;
+    }
+    if (!pending.expectedKinds.includes(envelope.kind)) {
+      throw new StartupRejectionError('invalid-response');
     }
     session.pending.delete(envelope.requestId);
     clearTimeout(pending.timer);
+    if (pending.abortSignal && pending.abortHandler) {
+      pending.abortSignal.removeEventListener('abort', pending.abortHandler);
+    }
     if (envelope.kind === 'review.error') {
       const reason = (envelope.payload as { reason?: unknown } | null | undefined)?.reason;
       pending.reject(new ReviewChannelError(
@@ -763,9 +1199,11 @@ export class BackendClient {
     session.bootstrap?.fill(0);
     session.bootstrap = undefined;
     this.zeroSecrets(session);
-    this.retiring.add(session);
+    if (!session.exited.settled) this.retiring.add(session);
     session.child.stdin.destroy();
-    session.child.kill();
+    if (!session.exitObservation && session.child.exitCode === null && session.child.signalCode === null && session.child.kill()) {
+      session.terminationMethod = 'internal_fallback_kill';
+    }
   }
 
   private beginStop(session: Session): void {
@@ -781,7 +1219,7 @@ export class BackendClient {
     session.bootstrap?.fill(0);
     session.bootstrap = undefined;
     this.zeroSecrets(session);
-    this.retiring.add(session);
+    if (!session.exited.settled) this.retiring.add(session);
     session.child.stdin.end();
   }
 
@@ -790,8 +1228,14 @@ export class BackendClient {
       const timer = setTimeout(() => resolve(false), this.shutdownGraceMs);
       session.exited.promise.then(() => { clearTimeout(timer); resolve(true); });
     });
-    if (!exitedDuringGrace && !session.exited.settled) session.child.kill();
+    if (!exitedDuringGrace && !session.exited.settled) {
+      if (session.child.kill()) {
+        session.terminationMethod = 'internal_fallback_kill';
+        this.lastTermination = 'internal_fallback_kill';
+      }
+    }
     await session.exited.promise;
+    this.lastTermination = session.terminationMethod;
     session.phase = 'closed';
   }
 
@@ -814,9 +1258,13 @@ export class BackendClient {
   private rejectPending(session: Session, error: Error): void {
     for (const pending of session.pending.values()) {
       clearTimeout(pending.timer);
+      if (pending.abortSignal && pending.abortHandler) {
+        pending.abortSignal.removeEventListener('abort', pending.abortHandler);
+      }
       pending.reject(error);
     }
     session.pending.clear();
+    session.abandoned.clear();
   }
 
   private zeroSecrets(session: Session): void {

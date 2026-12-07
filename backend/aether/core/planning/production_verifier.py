@@ -167,6 +167,11 @@ class ProductionAttestationVerifier(AttestationVerifier):
             preview_id=attestation.preview_id,
             preview_digest=attestation.preview_digest,
             scope_digest=attestation.scope_digest,
+            # The trusted composition has already recomputed and matched the
+            # complete per-step binding before creating this attestation. The
+            # scope digest independently binds the one-operation grant; carry
+            # the signed step identity through verification as well.
+            step_id=gesture.binding.step_id,
         )
         try:
             self._gestures.verify(gesture, expected=expected)

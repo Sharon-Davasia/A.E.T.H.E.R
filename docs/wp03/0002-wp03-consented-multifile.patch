@@ -1,0 +1,2710 @@
+From d7fa6005207fc27246c16619987f2c1d19bdea6e Mon Sep 17 00:00:00 2001
+From: Sharon-Davasia <193038402+Sharon-Davasia@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 16:23:04 +0000
+Subject: [PATCH] feat(wp03): enable consented dependency-ordered multi-file
+ edits
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+---
+ apps/desktop/electron/backend-client.ts       |    6 +
+ apps/desktop/electron/gesture.ts              |    2 +-
+ apps/desktop/electron/main.ts                 |   92 +-
+ .../coding-execution.integration.test.ts      |  168 +-
+ apps/vscode-extension/src/extension.ts        |    2 +-
+ backend/aether/channel/live_bridge.py         |   12 +-
+ backend/aether/channel/service.py             |   84 +-
+ backend/aether/coding/assistant.py            |    1 +
+ backend/aether/coding/contracts.py            |    1 +
+ backend/aether/coding/fixture_model.py        |   50 +-
+ backend/aether/coding/patch.py                |    2 +-
+ backend/aether/coding/workspace.py            |   39 +-
+ .../core/planning/production_verifier.py      |    5 +
+ .../wp03/0001-wp03-partial-preservation.patch | 1889 +++++++++++++++++
+ docs/wp03/native-prerequisites.md             |   10 +
+ 15 files changed, 2324 insertions(+), 39 deletions(-)
+ create mode 100644 docs/wp03/0001-wp03-partial-preservation.patch
+ create mode 100644 docs/wp03/native-prerequisites.md
+
+diff --git a/apps/desktop/electron/backend-client.ts b/apps/desktop/electron/backend-client.ts
+index 90e96a6..40a42c1 100644
+--- a/apps/desktop/electron/backend-client.ts
++++ b/apps/desktop/electron/backend-client.ts
+@@ -487,12 +487,18 @@ export class BackendClient {
+     });
+   }
+ 
++  async codingAuthorizeSources(sessionId: string, resourceIds: readonly string[]): Promise<unknown> {
++    const session = this.reviewSession();
++    return this.request(session, 'coding.sources.authorize', { sessionId, resourceIds }, ['coding.sources.authorized']);
++  }
++
+   async codingPropose(scope: {
+     goal: string;
+     sessionId: string;
+     observationId: string;
+     observationRevision: number;
+     observationDigest: string;
++    sourceRefs?: readonly string[];
+   }): Promise<unknown> {
+     const session = this.reviewSession();
+     return this.request(session, 'coding.goal.propose', scope, ['coding.proposal'], {
+diff --git a/apps/desktop/electron/gesture.ts b/apps/desktop/electron/gesture.ts
+index 2cdd831..ec13347 100644
+--- a/apps/desktop/electron/gesture.ts
++++ b/apps/desktop/electron/gesture.ts
+@@ -86,8 +86,8 @@ export function canonicalBindingJson(binding: GestureBindingInput): string {
+     preview_digest: binding.previewDigest,
+     preview_id: binding.previewId,
+     scope_digest: binding.scopeDigest,
+-    task_id: binding.taskId,
+     ...(binding.stepId ? { step_id: binding.stepId } : {}),
++    task_id: binding.taskId,
+   };
+   return JSON.stringify(canonical);
+ }
+diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
+index d96eba2..5dfa46b 100644
+--- a/apps/desktop/electron/main.ts
++++ b/apps/desktop/electron/main.ts
+@@ -1,5 +1,5 @@
+ import { app, BrowserWindow, clipboard, dialog, ipcMain, session, type IpcMainInvokeEvent } from 'electron';
+-import { dirname, isAbsolute, join, resolve } from 'node:path';
++import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+ import { pathToFileURL } from 'node:url';
+ import { BackendClient, type BackendLaunchSpec } from './backend-client';
+ import { isFocusedTrustedSender, isTrustedSender, requiresFocusedSender } from './security';
+@@ -35,6 +35,7 @@ const reviewProvider = createChannelReviewProvider({ backend, resolveTaskId: con
+ // FI-02: the production workflow is main-owned state — project, file,
+ // task and exact preview are chosen here, never by the renderer.
+ const workflow = new LiveWorkflow(backend);
++let workflowProjectPath: string | null = null;
+ let navigationEpoch = 0;
+ 
+ const APPROVAL_FILE = resolve(join(APP_ROOT, 'dist', 'approval.html'));
+@@ -404,10 +405,98 @@ function registerIpc(): void {
+       buttons: ['Cancel', 'Prepare proposal'], defaultId: 0, cancelId: 0, noLink: true,
+     });
+     if (confirmed.response !== 1) return { status: 'cancelled' };
++    let sourceRefs: string[] = [];
++    const registeredProject = workflow.state().project;
++    if (registeredProject && workflowProjectPath && !workflow.isProposalOnly()) {
++      const sourceChoice = await dialog.showMessageBox(mainWindow, {
++        type: 'question',
++        title: 'Additional local source files',
++        message: 'Should this proposal include additional files from the registered project?',
++        detail: 'Only files you select will be read. A separate confirmation will list each selected path before their contents are added to the local-only proposal context.',
++        buttons: ['Active editor only', 'Select additional files', 'Cancel'],
++        defaultId: 0,
++        cancelId: 2,
++        noLink: true,
++      });
++      if (sourceChoice.response === 2) return { status: 'cancelled' };
++      if (sourceChoice.response === 1) {
++        const selectedFiles = await dialog.showOpenDialog(mainWindow, {
++          title: 'Select additional source files',
++          defaultPath: workflowProjectPath,
++          properties: ['openFile', 'multiSelections'],
++        });
++        if (selectedFiles.canceled) return { status: 'cancelled' };
++        if (selectedFiles.filePaths.length < 1 || selectedFiles.filePaths.length > 16) {
++          return { status: 'unavailable', reason: 'source_selection_limit' };
++        }
++        const resolvedSources: { path: string; resourceId: string }[] = [];
++        const seenResourceIds = new Set<string>([target.resourceId]);
++        for (const selectedPath of selectedFiles.filePaths) {
++          const absolute = resolve(selectedPath);
++          const relativePath = relative(resolve(workflowProjectPath), absolute);
++          if (!relativePath || isAbsolute(relativePath) || relativePath === '..'
++            || relativePath.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`)) {
++            return { status: 'unavailable', reason: 'source_outside_registered_project' };
++          }
++          const resolvedRaw = await backend.liveResolveResource(registeredProject.rootId, relativePath);
++          if (!resolvedRaw || typeof resolvedRaw !== 'object') {
++            return { status: 'unavailable', reason: 'source_resolution_failed' };
++          }
++          const resolvedSource = resolvedRaw as { resourceId?: unknown; kind?: unknown };
++          if (typeof resolvedSource.resourceId !== 'string' || resolvedSource.kind !== 'file'
++            || !/^file:[0-9a-f-]{36}$/.test(resolvedSource.resourceId)
++            || seenResourceIds.has(resolvedSource.resourceId)) {
++            return { status: 'unavailable', reason: 'source_resolution_invalid' };
++          }
++          seenResourceIds.add(resolvedSource.resourceId);
++          resolvedSources.push({ path: absolute, resourceId: resolvedSource.resourceId });
++        }
++        const sourceConsent = await dialog.showMessageBox(mainWindow, {
++          type: 'warning',
++          title: 'Consent to include selected source',
++          message: 'Include the selected file contents in this local coding proposal?',
++          detail: [
++            ...resolvedSources.map((source) => `${source.path} · ${source.resourceId}`),
++            '',
++            'The backend will safely re-resolve each registered resource. Contents are sent only to the configured local model; no cloud or RSI fallback is used. This consent does not authorize file changes.',
++          ].join('\\n'),
++          buttons: ['Cancel', 'Include selected files'],
++          defaultId: 0,
++          cancelId: 0,
++          noLink: true,
++        });
++        if (sourceConsent.response !== 1) return { status: 'cancelled' };
++        const authorizedRaw = await backend.codingAuthorizeSources(
++          target.sessionId,
++          resolvedSources.map((source) => source.resourceId),
++        );
++        if (!authorizedRaw || typeof authorizedRaw !== 'object'
++          || (authorizedRaw as { status?: unknown }).status !== 'authorized'
++          || !Array.isArray((authorizedRaw as { sources?: unknown }).sources)) {
++          return { status: 'unavailable', reason: 'source_consent_refused' };
++        }
++        const authorizedSources = (authorizedRaw as { sources: unknown[] }).sources;
++        if (authorizedSources.length !== resolvedSources.length) {
++          return { status: 'unavailable', reason: 'source_consent_scope_mismatch' };
++        }
++        for (let index = 0; index < authorizedSources.length; index += 1) {
++          const item = authorizedSources[index];
++          if (!item || typeof item !== 'object') return { status: 'unavailable', reason: 'source_consent_scope_mismatch' };
++          const authorizedSource = item as { resourceRef?: unknown; resourceId?: unknown };
++          if (authorizedSource.resourceId !== resolvedSources[index]?.resourceId
++            || typeof authorizedSource.resourceRef !== 'string'
++            || !/^[a-f0-9]{32}$/.test(authorizedSource.resourceRef)) {
++            return { status: 'unavailable', reason: 'source_consent_scope_mismatch' };
++          }
++          sourceRefs.push(authorizedSource.resourceRef);
++        }
++      }
++    }
+     try {
+       const rawProposal = await backend.codingPropose({
+         goal: rawGoal.trim(), sessionId: target.sessionId, observationId: target.observationId,
+         observationRevision: target.observationRevision, observationDigest: target.observationDigest,
++        ...(sourceRefs.length ? { sourceRefs } : {}),
+       });
+       if (!rawProposal || typeof rawProposal !== 'object') return { status: 'unavailable', reason: 'coding_proposal_invalid' };
+       const proposal = rawProposal as { status?: unknown; reason?: unknown; taskId?: unknown; explanation?: unknown; modelId?: unknown };
+@@ -668,6 +757,7 @@ function registerIpc(): void {
+     if (granted.response !== 1) return { status: 'unavailable', reason: 'registration_declined' };
+     try {
+       const project = await workflow.registerProject(directory);
++      workflowProjectPath = directory;
+       return { status: 'ready', project };
+     } catch {
+       return { status: 'unavailable', reason: 'registration_failed' };
+diff --git a/apps/desktop/tests/coding-execution.integration.test.ts b/apps/desktop/tests/coding-execution.integration.test.ts
+index 94dfe15..3a5ca8b 100644
+--- a/apps/desktop/tests/coding-execution.integration.test.ts
++++ b/apps/desktop/tests/coding-execution.integration.test.ts
+@@ -35,7 +35,10 @@ const BACKEND_ROOT = resolve(ROOT, '..', '..', 'backend');
+ const SKIP_REASON = 'backend interpreter unavailable; set AETHER_DEV_PYTHON to backend/.venv/bin/python';
+ const ORIGINAL = 'def answer():\n    return 41\n';
+ const POST = 'def answer():\n    return 42\n';
++const SECONDARY_ORIGINAL = 'from answer import answer\n\ndef test_answer():\n    assert answer() == 41\n';
++const SECONDARY_POST = 'from answer import answer\n\ndef test_answer():\n    assert answer() == 42\n';
+ const GOAL = 'Change the fixture answer from 41 to 42.';
++const MULTI_GOAL = 'Update answer.py and its dependent test to expect 42.';
+ 
+ function probePython(): { executable: string; version: string } | undefined {
+   const candidates = [process.env.AETHER_DEV_PYTHON,
+@@ -83,7 +86,9 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
+   const storage = join(fixture, 'storage');
+   mkdirSync(project);
+   const file = join(project, 'answer.py');
++  const secondaryFile = join(project, 'test_answer.py');
+   writeFileSync(file, ORIGINAL, 'utf8');
++  writeFileSync(secondaryFile, SECONDARY_ORIGINAL, 'utf8');
+   const database = join(storage, 'tasks.sqlite3');
+   const client = new BackendClient({ launchSpec: () => launchSpec(PYTHON, {
+     AETHER_ACCEPTANCE_MODE: 'fixture',
+@@ -96,6 +101,7 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
+   let fileOpen = true;
+   let source = ORIGINAL;
+   const editorUri = pathToFileURL(file).href;
++  const secondaryEditorUri = pathToFileURL(secondaryFile).href;
+   const workspaceUri = pathToFileURL(`${project}/`).href;
+   const evidence = (withSource: boolean): Record<string, unknown> => ({
+     session_id: sessionId,
+@@ -131,15 +137,22 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
+         };
+       }
+       if (method === 'coding.editor.readback') {
+-        if (fileOpen) throw new Error('Close the approved fixture file before execution.');
+-        if (params.editorUri !== editorUri || params.documentVersion !== documentVersion) {
++        if (params.editorUri === editorUri) {
++          if (fileOpen || params.documentVersion !== documentVersion) {
++            throw new Error('Close the approved fixture file before execution.');
++          }
++        } else if (params.editorUri === secondaryEditorUri) {
++          // Additional sources were independently selected from the registered
++          // project; they have no live-buffer version contract to compare.
++        } else {
+           throw new Error('fixture_editor_binding_changed');
+         }
+-        const actual = createHash('sha256').update(readFileSync(file)).digest('hex');
++        const selectedPath = params.editorUri === editorUri ? file : secondaryFile;
++        const actual = createHash('sha256').update(readFileSync(selectedPath)).digest('hex');
+         return {
+           status: 'closed',
+           workspaceFolders: [workspaceUri],
+-          resourceUri: editorUri,
++          resourceUri: params.editorUri,
+           documentOpen: false,
+           diskSha256: actual,
+           observedAt: new Date().toISOString(),
+@@ -149,19 +162,20 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
+     },
+   });
+ 
++  const approvalContext = (workflow: LiveWorkflow, tamperPreview = false) => {
++    const taskId = workflow.plannedTaskId();
++    const plannedPreview = workflow.plannedPreview();
++    if (!taskId || !plannedPreview || workflow.isProposalOnly()) return null;
++    return {
++      taskId,
++      preview: tamperPreview ? { ...plannedPreview, previewDigest: '0'.repeat(64) } : plannedPreview,
++      sessionMarker: client.sessionMarker(),
++      backendAlive: () => client.status().state === 'ready',
++    };
++  };
+   const approve = (workflow: LiveWorkflow, affirmed: boolean, tamperPreview = false) => createLiveApprovalProvider({
+     backend: client,
+-    resolveApprovalContext: () => {
+-      const taskId = workflow.plannedTaskId();
+-      const preview = workflow.plannedPreview();
+-      if (!taskId || !preview || workflow.isProposalOnly()) return null;
+-      return {
+-        taskId,
+-        preview: tamperPreview ? { ...preview, previewDigest: '0'.repeat(64) } : preview,
+-        sessionMarker: client.sessionMarker(),
+-        backendAlive: () => client.status().state === 'ready',
+-      };
+-    },
++    resolveApprovalContext: () => approvalContext(workflow, tamperPreview),
+     confirm: async (summary) => {
+       assert.equal(summary.affectedPaths.length, 1);
+       assert.match(summary.affectedPaths[0]!, /answer\.py$/);
+@@ -169,6 +183,15 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
+       return { affirmed, displayedCompletely: true, reviewAcknowledged: true };
+     },
+   });
++  const approveAnyResource = (workflow: LiveWorkflow) => createLiveApprovalProvider({
++    backend: client,
++    resolveApprovalContext: () => approvalContext(workflow),
++    confirm: async (summary) => {
++      assert.equal(summary.affectedPaths.length, 1);
++      assert.ok(summary.renderedPreview.length > 0);
++      return { affirmed: true, displayedCompletely: true, reviewAcknowledged: true };
++    },
++  });
+ 
+   try {
+     const started = await client.start();
+@@ -311,6 +334,121 @@ test('coding proposal, trusted Electron approval, closed-file execution, receipt
+     const undoApproval = await approve(workflow, true).approveAndExecute();
+     assert.equal(undoApproval.status, 'executed', JSON.stringify(undoApproval));
+     assert.equal(readFileSync(file, 'utf8'), ORIGINAL);
++
++    // Exercise additional-source authorization and a true authenticated
++    // dependency-ordered two-resource proposal through Electron -> channel ->
++    // VS Code companion -> backend. The explicit test consent below represents
++    // the trusted main-process source-consent decision; source refs are issued
++    // only after that affirmative response and are one-use.
++    const projectState = workflow.state().project;
++    assert.ok(projectState);
++    await companion.request('coding.editor.notify', {
++      event: 'workspace_context', evidence: evidence(false),
++    });
++    const refreshRows = await client.codingContextSessions() as { sessions: Array<Record<string, unknown>> };
++    const refreshObservation = refreshRows.sessions[0]!;
++    const refreshGrant = await client.codingAuthorizeContext({
++      sessionId,
++      observationId: String(refreshObservation.observationId),
++      observationRevision: Number(refreshObservation.observationRevision),
++      observationDigest: String(refreshObservation.observationDigest),
++      includeSource: true,
++      includeDiagnostics: false,
++    }) as Record<string, unknown>;
++    assert.equal(refreshGrant.status, 'authorized');
++    const multiContextRows = await client.codingContextSessions() as { sessions: Array<Record<string, unknown>> };
++    const multiContext = multiContextRows.sessions[0]!;
++    const resolvedSecondary = await client.liveResolveResource(projectState.rootId, 'test_answer.py') as Record<string, unknown>;
++    assert.match(String(resolvedSecondary.resourceId), /^file:/);
++    const sourceConsent = await client.codingAuthorizeSources(sessionId, [String(resolvedSecondary.resourceId)]) as Record<string, unknown>;
++    assert.equal(sourceConsent.status, 'authorized', JSON.stringify(sourceConsent));
++    assert.ok(Array.isArray(sourceConsent.sources));
++    const authorizedSource = (sourceConsent.sources as Array<Record<string, unknown>>)[0]!;
++    assert.equal(authorizedSource.resourceId, resolvedSecondary.resourceId);
++    assert.match(String(authorizedSource.resourceRef), /^[a-f0-9]{32}$/);
++    const multiProposal = await client.codingPropose({
++      goal: MULTI_GOAL,
++      sessionId,
++      observationId: String(multiContext.observationId),
++      observationRevision: Number(multiContext.observationRevision),
++      observationDigest: String(multiContext.observationDigest),
++      sourceRefs: [String(authorizedSource.resourceRef)],
++    }) as Record<string, unknown>;
++    assert.equal(multiProposal.status, 'ready', JSON.stringify(multiProposal));
++    const multiTask = String(multiProposal.taskId);
++    const multiPreview = parsePlannedPreview(await client.liveGetPlannedPreview(multiTask));
++    assert.equal(multiPreview.status, 'ready');
++    if (multiPreview.status !== 'ready') throw new Error(multiPreview.reason);
++    assert.equal(multiPreview.value.resources.length, 2);
++    assert.deepEqual(
++      multiPreview.value.resources.map((item) => item.displayName).sort(),
++      ['answer.py', 'test_answer.py'],
++    );
++    assert.equal(multiPreview.value.steps.length, 2);
++    assert.deepEqual(multiPreview.value.steps[0]!.dependencies, []);
++    assert.deepEqual(multiPreview.value.steps[1]!.dependencies, [multiPreview.value.steps[0]!.stepId]);
++    workflow.adoptCodingFixturePlan(multiTask, multiPreview.value, true);
++
++    const reviewedPaths: string[] = [];
++    const multiProvider = createLiveApprovalProvider({
++      backend: client,
++      resolveApprovalContext: () => {
++        const taskId = workflow.plannedTaskId();
++        const plannedPreview = workflow.plannedPreview();
++        if (!taskId || !plannedPreview || workflow.isProposalOnly()) return null;
++        return {
++          taskId,
++          preview: plannedPreview,
++          sessionMarker: client.sessionMarker(),
++          backendAlive: () => client.status().state === 'ready',
++        };
++      },
++      confirm: async (summary) => {
++        assert.equal(summary.affectedPaths.length, 1);
++        const affectedPath = summary.affectedPaths[0]!;
++        assert.ok(affectedPath === file || affectedPath === secondaryFile, affectedPath);
++        reviewedPaths.push(affectedPath);
++        assert.ok(summary.renderedPreview.length > 0);
++        return { affirmed: true, displayedCompletely: true, reviewAcknowledged: true };
++      },
++    });
++    fileOpen = false;
++    const multiAccepted = await multiProvider.approveAndExecute();
++    assert.equal(multiAccepted.status, 'executed', JSON.stringify(multiAccepted));
++    if (multiAccepted.status !== 'executed') throw new Error('two-file fixture did not execute');
++    assert.equal(multiAccepted.outcome, 'SUCCEEDED');
++    assert.deepEqual(reviewedPaths, [file, secondaryFile]);
++    assert.equal(readFileSync(file, 'utf8'), POST);
++    assert.equal(readFileSync(secondaryFile, 'utf8'), SECONDARY_POST);
++    assert.equal(multiAccepted.receipts?.length, 2);
++    const multiReceipts = multiAccepted.receipts ?? [];
++    assert.deepEqual(multiReceipts.map((item) => item.resourceId), [
++      String((await client.liveResolveResource(projectState.rootId, 'answer.py') as Record<string, unknown>).resourceId),
++      String(resolvedSecondary.resourceId),
++    ]);
++    for (const item of multiReceipts) {
++      assert.equal(item.status, 'SUCCEEDED');
++      const durable = parseEditReceipt(await client.liveGetReceipt(item.receiptId));
++      assert.equal(durable.status, 'ready');
++      if (durable.status !== 'ready') throw new Error('per-file receipt unavailable');
++      assert.equal(durable.receipt.status, 'SUCCEEDED');
++      assert.equal(durable.receipt.verified, true);
++    }
++    const multiReplay = await multiProvider.approveAndExecute();
++    assert.notEqual(multiReplay.status, 'executed');
++    assert.equal(readFileSync(file, 'utf8'), POST);
++    assert.equal(readFileSync(secondaryFile, 'utf8'), SECONDARY_POST);
++
++    // Each per-file Undo is prepared and approved as a separate one-resource
++    // plan; no multi-file rollback or atomicity is implied.
++    for (const receipt of multiReceipts) {
++      const undoPrepared = await workflow.prepareUndo(receipt.receiptId);
++      assert.equal(undoPrepared.status, 'ready', JSON.stringify(undoPrepared));
++      const perFileUndo = await approveAnyResource(workflow).approveAndExecute();
++      assert.equal(perFileUndo.status, 'executed', JSON.stringify(perFileUndo));
++    }
++    assert.equal(readFileSync(file, 'utf8'), ORIGINAL);
++    assert.equal(readFileSync(secondaryFile, 'utf8'), SECONDARY_ORIGINAL);
+   } finally {
+     await companion.disconnect().catch(() => undefined);
+     await client.stop();
+diff --git a/apps/vscode-extension/src/extension.ts b/apps/vscode-extension/src/extension.ts
+index 097919c..2e08f60 100644
+--- a/apps/vscode-extension/src/extension.ts
++++ b/apps/vscode-extension/src/extension.ts
+@@ -43,7 +43,7 @@ export function activate(context: vscode.ExtensionContext): void {
+         if (Object.keys(expected).length !== 6 ||
+             typeof expected.editorUri !== 'string' || typeof expected.resourceId !== 'string' ||
+             typeof expected.workspaceId !== 'string' ||
+-            !Number.isSafeInteger(expected.documentVersion) ||
++            (expected.documentVersion !== null && !Number.isSafeInteger(expected.documentVersion)) ||
+             typeof expected.bufferSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(expected.bufferSha256) ||
+             typeof expected.diskSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(expected.diskSha256)) {
+           throw new Error('The editor readback request is malformed.');
+diff --git a/backend/aether/channel/live_bridge.py b/backend/aether/channel/live_bridge.py
+index 8d183a7..73e018e 100644
+--- a/backend/aether/channel/live_bridge.py
++++ b/backend/aether/channel/live_bridge.py
+@@ -232,6 +232,7 @@ class LiveBridge:
+                         "fs.open_folder",
+                         "fs.apply_approved_edit",
+                         "fs.undo_edit",
++                        "coding.inspect.repository",
+                     }
+                 ),
+             )
+@@ -488,11 +489,19 @@ class LiveBridge:
+     def invalidate_coding_execution(self, payload: object, *, reason: str) -> dict[str, object]:
+         """Revoke approval and abandon a stale coding proposal without replay."""
+         try:
+-            if not isinstance(payload, dict) or set(payload) != {"taskId"}:
++            if not isinstance(payload, dict) or set(payload) not in (
++                {"taskId"},
++                {"taskId", "stepId"},
++            ):
+                 raise _Refused("invalid_request")
+             task_id = _uuid_field(payload["taskId"])
+             task = self._composition.store.get_task(task_id)
+             plan = self._composition.store.get_plan(task_id, int(task.plan_revision))
++            raw_step_id = payload.get("stepId")
++            if raw_step_id is not None and not any(
++                str(step.step_id) == raw_step_id for step in plan.steps
++            ):
++                raise _Refused("coding_step_unavailable")
+             if not plan.steps or any(
+                 "extension_session_id" not in step.expected_state for step in plan.steps
+             ):
+@@ -1007,7 +1016,6 @@ class LiveBridge:
+                 }
+                 if (
+                     original_step.capability_id != "fs.apply_approved_edit"
+-                    or len(original_plan.steps) != 1
+                     or len(original_step.resources) != 1
+                     or original_step.resources[0].resource_id != record.resource_id
+                     or not required <= set(expected)
+diff --git a/backend/aether/channel/service.py b/backend/aether/channel/service.py
+index 733ea9f..0b4e6c6 100644
+--- a/backend/aether/channel/service.py
++++ b/backend/aether/channel/service.py
+@@ -560,6 +560,33 @@ class _CodingTransportHost:
+                 self._bridge.revoke_context(session_id, consent_token_ref[0])
+             return {"status": "unavailable", "reason": "context_collection_refused"}
+ 
++    def authorize_source_resources(
++        self, session_id: str, resource_ids: tuple[str, ...]
++    ) -> dict[str, object]:
++        loop = self._loop
++        if loop is None or not loop.is_running():
++            return {"status": "unavailable", "reason": "coding_transport_unavailable"}
++
++        async def authorize() -> dict[str, object]:
++            if self._transport is None:
++                return {"status": "unavailable", "reason": "coding_transport_unavailable"}
++            session = self._transport.session(session_id)
++            sources = self._bridge.issue_source_contexts(session, resource_ids)
++            return {
++                "status": "authorized",
++                "sources": [
++                    {"resourceRef": item.resource_ref, "resourceId": item.resource_id}
++                    for item in sources
++                ],
++            }
++
++        future = asyncio.run_coroutine_threadsafe(authorize(), loop)
++        try:
++            return future.result(timeout=10)
++        except Exception:
++            future.cancel()
++            return {"status": "unavailable", "reason": "source_consent_refused"}
++
+     def propose_coding_goal(
+         self,
+         *,
+@@ -568,6 +595,7 @@ class _CodingTransportHost:
+         observation_id: str,
+         observation_revision: int,
+         observation_digest: str,
++        source_refs: tuple[str, ...] = (),
+     ) -> tuple[dict[str, object], dict[str, bytes]] | dict[str, object]:
+         loop = self._loop
+         if loop is None or self._startup_error is not None or not loop.is_running():
+@@ -608,11 +636,15 @@ class _CodingTransportHost:
+                 narratives=self._composition.narratives,
+                 clock=self._composition.clock,
+             )
++            additional_sources = (
++                self._bridge.consume_source_contexts(session, source_refs) if source_refs else ()
++            )
+             task_id, _preview, explanation, model_id = await assistant.propose(
+                 goal=goal,
+                 session_id=session_id,
+                 evidence_raw=evidence,
+                 include_source=True,
++                additional_sources=additional_sources,
+                 context_is_current=context_is_current,
+             )
+             if not context_is_current():
+@@ -639,8 +671,9 @@ class _CodingTransportHost:
+             return {"status": "unavailable", "reason": "coding_proposal_timeout"}
+         except CodingAssistantError as exc:
+             return {"status": "unavailable", "reason": exc.reason_code}
+-        except Exception:
+-            return {"status": "unavailable", "reason": "coding_proposal_failed"}
++        except Exception as exc:
++            reason = getattr(exc, "reason_code", "coding_proposal_failed")
++            return {"status": "unavailable", "reason": str(reason)[:64]}
+ 
+     def verify_execution_editor(self, payload: object) -> dict[str, object]:
+         """Perform authenticated metadata-only live readback for coding plans."""
+@@ -1003,21 +1036,53 @@ def main(env_override: dict[str, str] | None = None) -> int:
+                     if coding_host
+                     else {"status": "unavailable", "reason": "composition_unavailable"}
+                 )
++            elif kind == "coding.sources.authorize":
++                session_id = payload.get("sessionId")
++                resource_ids = payload.get("resourceIds")
++                if (
++                    set(payload) != {"sessionId", "resourceIds"}
++                    or not isinstance(session_id, str)
++                    or not re.fullmatch(r"[a-f0-9]{32}", session_id)
++                    or not isinstance(resource_ids, list)
++                    or not 1 <= len(resource_ids) <= 16
++                    or any(
++                        not isinstance(resource_id, str)
++                        or not re.fullmatch(r"file:[0-9a-f-]{36}", resource_id)
++                        for resource_id in resource_ids
++                    )
++                    or len(set(resource_ids)) != len(resource_ids)
++                ):
++                    raise ValueError("source authorization request is invalid")
++                response_kind = "coding.sources.authorized"
++                response_payload = (
++                    coding_host.authorize_source_resources(session_id, tuple(resource_ids))
++                    if coding_host
++                    else {"status": "unavailable", "reason": "composition_unavailable"}
++                )
+             elif kind == "coding.goal.propose":
+                 goal = payload.get("goal")
+                 session_id = payload.get("sessionId")
+                 observation_id = payload.get("observationId")
+                 observation_revision = payload.get("observationRevision")
+                 observation_digest = payload.get("observationDigest")
++                source_refs = payload.get("sourceRefs", [])
++                expected_proposal_keys = {
++                    "goal",
++                    "sessionId",
++                    "observationId",
++                    "observationRevision",
++                    "observationDigest",
++                }
+                 if (
+                     set(payload)
+-                    != {
+-                        "goal",
+-                        "sessionId",
+-                        "observationId",
+-                        "observationRevision",
+-                        "observationDigest",
+-                    }
++                    not in (expected_proposal_keys, expected_proposal_keys | {"sourceRefs"})
++                    or not isinstance(source_refs, list)
++                    or len(source_refs) > 16
++                    or any(
++                        not isinstance(ref, str) or not re.fullmatch(r"[a-f0-9]{32}", ref)
++                        for ref in source_refs
++                    )
++                    or len(set(source_refs)) != len(source_refs)
+                     or not isinstance(goal, str)
+                     or not goal.strip()
+                     or len(goal) > 2_000
+@@ -1044,6 +1109,7 @@ def main(env_override: dict[str, str] | None = None) -> int:
+                         observation_id=observation_id,
+                         observation_revision=observation_revision,
+                         observation_digest=observation_digest,
++                        source_refs=tuple(source_refs),
+                     )
+                     if isinstance(proposed, tuple):
+                         proposal_payload, post_images = proposed
+diff --git a/backend/aether/coding/assistant.py b/backend/aether/coding/assistant.py
+index 4ca89be..ac763cf 100644
+--- a/backend/aether/coding/assistant.py
++++ b/backend/aether/coding/assistant.py
+@@ -494,6 +494,7 @@ class CodingAssistantService:
+                     pre_bytes=rendered.pre_bytes,
+                     post_bytes=rendered.post_bytes,
+                     document_version=source.document_version,
++                    editor_uri=source.uri,
+                     buffer_sha256=source.buffer_sha256,
+                     disk_sha256=source.disk_sha256,
+                     dirty=False,
+diff --git a/backend/aether/coding/contracts.py b/backend/aether/coding/contracts.py
+index f518730..12e413b 100644
+--- a/backend/aether/coding/contracts.py
++++ b/backend/aether/coding/contracts.py
+@@ -145,6 +145,7 @@ class FilePatch(BaseModel):
+     pre_bytes: int = Field(ge=0, le=4_194_304)
+     post_bytes: int = Field(ge=0, le=4_194_304)
+     document_version: int | None = Field(default=None, ge=0)
++    editor_uri: str | None = Field(default=None, max_length=1_000)
+     buffer_sha256: str | None = Field(default=None, pattern=_HEX_SHA256)
+     disk_sha256: str | None = Field(default=None, pattern=_HEX_SHA256)
+     dirty: bool = False
+diff --git a/backend/aether/coding/fixture_model.py b/backend/aether/coding/fixture_model.py
+index 3dff90c..3c5e768 100644
+--- a/backend/aether/coding/fixture_model.py
++++ b/backend/aether/coding/fixture_model.py
+@@ -16,6 +16,9 @@ from aether.model_gateway.base import GatewayHealth
+ _GOAL = "Change the fixture answer from 41 to 42."
+ _SOURCE = "def answer():\n    return 41\n"
+ _POST = "def answer():\n    return 42\n"
++_MULTI_GOAL = "Update answer.py and its dependent test to expect 42."
++_MULTI_TEST_SOURCE = "from answer import answer\n\ndef test_answer():\n    assert answer() == 41\n"
++_MULTI_TEST_POST = "from answer import answer\n\ndef test_answer():\n    assert answer() == 42\n"
+ 
+ 
+ class FixedAnswerFixtureGateway:
+@@ -32,18 +35,51 @@ class FixedAnswerFixtureGateway:
+             request = json.loads(messages[-1]["content"])
+         except (IndexError, KeyError, json.JSONDecodeError) as exc:
+             raise ValueError("fixture_model_request_invalid") from exc
+-        if request.get("goal") != _GOAL or request.get("source_text_untrusted") != _SOURCE:
+-            raise ValueError("fixture_model_case_not_supported")
+-        return json.dumps(
+-            {
++        if request.get("goal") == _GOAL and request.get("source_text_untrusted") == _SOURCE:
++            decision: dict[str, object] = {
+                 "explanation": "Synthetic fixture proposal; no model inference occurred.",
+                 "changes": [
+                     {"post_image_base64": base64.b64encode(_POST.encode("utf-8")).decode("ascii")}
+                 ],
+                 "abstain_reason": None,
+-            },
+-            separators=(",", ":"),
+-        )
++            }
++        elif request.get("goal") == _MULTI_GOAL:
++            resources = request.get("source_resources_untrusted")
++            if not isinstance(resources, list) or len(resources) != 2:
++                raise ValueError("fixture_model_case_not_supported")
++            by_text = {
++                item.get("source_text"): item for item in resources if isinstance(item, dict)
++            }
++            source = by_text.get(_SOURCE)
++            test_source = by_text.get(_MULTI_TEST_SOURCE)
++            if source is None or test_source is None:
++                raise ValueError("fixture_model_case_not_supported")
++            source_ref = source.get("resource_ref")
++            test_ref = test_source.get("resource_ref")
++            if not isinstance(source_ref, str) or not isinstance(test_ref, str):
++                raise ValueError("fixture_model_case_not_supported")
++            decision = {
++                "explanation": "Synthetic two-file dependency fixture; no model inference occurred.",
++                "changes": [
++                    {
++                        "resource_ref": source_ref,
++                        "post_image_base64": base64.b64encode(_POST.encode("utf-8")).decode(
++                            "ascii"
++                        ),
++                    },
++                    {
++                        "resource_ref": test_ref,
++                        "post_image_base64": base64.b64encode(
++                            _MULTI_TEST_POST.encode("utf-8")
++                        ).decode("ascii"),
++                    },
++                ],
++                "dependencies": [{"resource_ref": test_ref, "depends_on_refs": [source_ref]}],
++                "abstain_reason": None,
++            }
++        else:
++            raise ValueError("fixture_model_case_not_supported")
++        return json.dumps(decision, separators=(",", ":"))
+ 
+     async def generate_text(self, messages: list[dict[str, str]], *, max_tokens: int) -> str:
+         del messages, max_tokens
+diff --git a/backend/aether/coding/patch.py b/backend/aether/coding/patch.py
+index 2ff4d7e..4ced80a 100644
+--- a/backend/aether/coding/patch.py
++++ b/backend/aether/coding/patch.py
+@@ -325,7 +325,7 @@ def build_coding_plan(
+                 "disk_sha256": patch.disk_sha256 or patch.pre_sha256,
+                 "extension_session_id": proposal.session_id,
+                 "workspace_id": proposal.workspace_id,
+-                "editor_uri": proposal.active_editor_uri,
++                "editor_uri": patch.editor_uri or proposal.active_editor_uri,
+                 "dirty": patch.dirty,
+             },
+             expected_effect=expected_effect,
+diff --git a/backend/aether/coding/workspace.py b/backend/aether/coding/workspace.py
+index 0a496f9..c11d54d 100644
+--- a/backend/aether/coding/workspace.py
++++ b/backend/aether/coding/workspace.py
+@@ -295,11 +295,46 @@ class RepositoryInspector:
+             raise EvidenceError(
+                 exc.reason_code, "the Git root is not currently authorized"
+             ) from exc
+-        if not authorized.canonical_path.is_dir():
++        # Verify the executable before any repository-dependent subprocess.
++        self._verify_identity()
++        repo = cast(Path, authorized.canonical_path)
++        if not repo.is_dir():
+             raise EvidenceError(
+                 "repository_unavailable", "the registered Git root is not a directory"
+             )
+-        return cast(Path, authorized.canonical_path)
++        try:
++            reject_reparse_components(repo / ".git")
++        except PathSafetyError as exc:
++            raise EvidenceError(
++                "repository_identity_unavailable", "Git metadata is unsafe"
++            ) from exc
++        git_metadata = repo / ".git"
++        if not git_metadata.is_dir() or git_metadata.is_symlink():
++            # Worktrees, submodules, gitdir files, bare repositories and
++            # reparse-backed metadata are deliberately unsupported here.
++            raise EvidenceError(
++                "repository_layout_unsupported", "the registered root is not a plain Git worktree"
++            )
++        identity, _stderr, _digest, code, _duration = self._run_raw(
++            repo, ["rev-parse", "--show-toplevel", "--absolute-git-dir"]
++        )
++        try:
++            top_text, git_dir_text = identity.decode("utf-8", errors="strict").splitlines()
++            top = Path(top_text).resolve(strict=True)
++            git_dir = Path(git_dir_text).resolve(strict=True)
++        except (UnicodeDecodeError, ValueError, OSError) as exc:
++            raise EvidenceError(
++                "repository_identity_unavailable", "Git returned invalid repository identity"
++            ) from exc
++        if (
++            code != 0
++            or top != repo.resolve(strict=True)
++            or git_dir != git_metadata.resolve(strict=True)
++        ):
++            raise EvidenceError(
++                "repository_identity_mismatch", "Git resolved outside the selected repository root"
++            )
++        return repo
+ 
+     def _verify_identity(self) -> str:
+         path = Path(self._executable)
+diff --git a/backend/aether/core/planning/production_verifier.py b/backend/aether/core/planning/production_verifier.py
+index 7cba828..a33aa03 100644
+--- a/backend/aether/core/planning/production_verifier.py
++++ b/backend/aether/core/planning/production_verifier.py
+@@ -167,6 +167,11 @@ class ProductionAttestationVerifier(AttestationVerifier):
+             preview_id=attestation.preview_id,
+             preview_digest=attestation.preview_digest,
+             scope_digest=attestation.scope_digest,
++            # The trusted composition has already recomputed and matched the
++            # complete per-step binding before creating this attestation. The
++            # scope digest independently binds the one-operation grant; carry
++            # the signed step identity through verification as well.
++            step_id=gesture.binding.step_id,
+         )
+         try:
+             self._gestures.verify(gesture, expected=expected)
+diff --git a/docs/wp03/0001-wp03-partial-preservation.patch b/docs/wp03/0001-wp03-partial-preservation.patch
+new file mode 100644
+index 0000000..300fac7
+--- /dev/null
++++ b/docs/wp03/0001-wp03-partial-preservation.patch
+@@ -0,0 +1,1889 @@
++From a27b2611ed6e4c9c6663ca1cf97a035c852ff4bf Mon Sep 17 00:00:00 2001
++From: Sharon-Davasia <193038402+Sharon-Davasia@users.noreply.github.com>
++Date: Thu, 3 Dec 2026 16:09:03 +0000
++Subject: [PATCH] feat(wp03): checkpoint partial multi-file execution and
++ runner hardening
++
++Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
++---
++ apps/desktop/electron/backend-client.ts       |  24 +-
++ apps/desktop/electron/gesture.ts              |   9 +-
++ .../electron/live-approval-provider.ts        | 235 ++++++++++-
++ apps/desktop/shared/live.ts                   |  63 ++-
++ apps/desktop/src/LiveWorkflowSurface.tsx      |  20 +-
++ apps/desktop/src/renderer.tsx                 |   4 +
++ apps/desktop/tests/live-approval.test.ts      |  28 +-
++ backend/aether/channel/live_bridge.py         | 365 ++++++++++++++----
++ backend/aether/channel/service.py             |  15 +-
++ backend/aether/coding/patch.py                |  15 +-
++ backend/aether/coding/windows_appcontainer.py |  73 ++--
++ backend/aether/core/composition.py            |  88 +++--
++ .../aether/core/persistence/sqlite_store.py   |   4 +
++ .../core/planning/authorizing_gesture.py      |  20 +-
++ .../test_windows_appcontainer_candidate.py    |  73 ++++
++ .../python-3.12.10-embed-amd64-provenance.md  |  34 ++
++ .../windows/appcontainer_capability_probe.py  |   2 +-
++ 17 files changed, 889 insertions(+), 183 deletions(-)
++ create mode 100644 docs/wp03/python-3.12.10-embed-amd64-provenance.md
++
++diff --git a/apps/desktop/electron/backend-client.ts b/apps/desktop/electron/backend-client.ts
++index 5d81021..90e96a6 100644
++--- a/apps/desktop/electron/backend-client.ts
+++++ b/apps/desktop/electron/backend-client.ts
++@@ -411,12 +411,15 @@ export class BackendClient {
++    * recomputes the binding from persisted state; the returned payload is
++    * strictly parsed by the trusted live-approval provider before use.
++    */
++-  async liveBeginGesture(taskId: string): Promise<unknown> {
+++  async liveBeginGesture(taskId: string, stepId?: string): Promise<unknown> {
++     if (typeof taskId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(taskId)) {
++       throw backendError('malformed live task identity');
++     }
+++    if (stepId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(stepId)) {
+++      throw backendError('malformed live step identity');
+++    }
++     const session = this.reviewSession();
++-    return this.request(session, 'gesture.begin', { taskId }, ['gesture.challenge', 'live.error']);
+++    return this.request(session, 'gesture.begin', { taskId, ...(stepId ? { stepId } : {}) }, ['gesture.challenge', 'live.error']);
++   }
++ 
++   /**
++@@ -433,6 +436,7 @@ export class BackendClient {
++       || !UUID.test(binding.taskId) || !UUID.test(binding.previewId)
++       || !Number.isSafeInteger(binding.planRevision) || binding.planRevision < 1
++       || !SHA256.test(binding.planHash) || !SHA256.test(binding.previewDigest) || !SHA256.test(binding.scopeDigest)
+++      || (binding.stepId !== undefined && !UUID.test(binding.stepId))
++       || typeof payload.assertedAt !== 'string' || payload.assertedAt.length > 40
++       || payload.userIntent !== 'APPROVE'
++       || typeof payload.signature !== 'string' || !SHA256.test(payload.signature)
++@@ -710,13 +714,25 @@ export class BackendClient {
++     return this.request(session, 'phase3.pause_task', { taskId }, ['phase3.task', 'phase3.error']);
++   }
++ 
+++  /** Cancel/revoke a multi-file approval round before or after partial work. */
+++  async liveCancelApprovals(taskId: string): Promise<unknown> {
+++    if (typeof taskId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(taskId)) {
+++      throw backendError('malformed live task identity');
+++    }
+++    const session = this.reviewSession();
+++    return this.request(session, 'coding.approval.cancel', { taskId }, ['coding.approval.cancelled', 'live.error']);
+++  }
+++
++   /** Execute the approved edit for one task whose grant was just issued. */
++-  async liveExecuteEdit(taskId: string): Promise<unknown> {
+++  async liveExecuteEdit(taskId: string, stepId?: string): Promise<unknown> {
++     if (typeof taskId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(taskId)) {
++       throw backendError('malformed live task identity');
++     }
+++    if (stepId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(stepId)) {
+++      throw backendError('malformed live step identity');
+++    }
++     const session = this.reviewSession();
++-    return this.request(session, 'edit.execute', { taskId }, ['edit.executed', 'live.error']);
+++    return this.request(session, 'edit.execute', { taskId, ...(stepId ? { stepId } : {}) }, ['edit.executed', 'live.error']);
++   }
++ 
++   stop(): Promise<void> {
++diff --git a/apps/desktop/electron/gesture.ts b/apps/desktop/electron/gesture.ts
++index e3c2740..2cdd831 100644
++--- a/apps/desktop/electron/gesture.ts
+++++ b/apps/desktop/electron/gesture.ts
++@@ -27,6 +27,8 @@ export interface GestureBindingInput {
++   previewId: string;
++   previewDigest: string;
++   scopeDigest: string;
+++  /** Present only when approving one step of an immutable multi-step plan. */
+++  stepId?: string;
++ }
++ 
++ export interface SignedGesturePayload {
++@@ -49,7 +51,10 @@ const UUID_SHAPE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}
++ const NONCE_SHAPE = /^[0-9a-f]{64}$/;
++ 
++ function assertBinding(binding: GestureBindingInput): void {
++-  if (!UUID_SHAPE.test(binding.taskId) || !UUID_SHAPE.test(binding.previewId)) {
+++  if (
+++    !UUID_SHAPE.test(binding.taskId) || !UUID_SHAPE.test(binding.previewId)
+++    || (binding.stepId !== undefined && !UUID_SHAPE.test(binding.stepId))
+++  ) {
++     throw new Error('gesture binding identity is malformed');
++   }
++   if (!Number.isSafeInteger(binding.planRevision) || binding.planRevision < 1) {
++@@ -82,6 +87,7 @@ export function canonicalBindingJson(binding: GestureBindingInput): string {
++     preview_id: binding.previewId,
++     scope_digest: binding.scopeDigest,
++     task_id: binding.taskId,
+++    ...(binding.stepId ? { step_id: binding.stepId } : {}),
++   };
++   return JSON.stringify(canonical);
++ }
++@@ -127,6 +133,7 @@ export function signAuthorizingGesture(
++       preview_id: binding.previewId,
++       preview_digest: binding.previewDigest,
++       scope_digest: binding.scopeDigest,
+++      ...(binding.stepId ? { step_id: binding.stepId } : {}),
++     },
++     asserted_at: pythonIsoformatUtc(assertedAt),
++     user_intent: userIntent,
++diff --git a/apps/desktop/electron/live-approval-provider.ts b/apps/desktop/electron/live-approval-provider.ts
++index 463db2b..2afe07d 100644
++--- a/apps/desktop/electron/live-approval-provider.ts
+++++ b/apps/desktop/electron/live-approval-provider.ts
++@@ -50,6 +50,7 @@ import {
++   type SignedGestureWire,
++ } from '../shared/live';
++ import { parseExactPreview } from '../shared/review';
+++import type { PerFileExecutionReceipt } from '../shared/live';
++ import type { ExactPreview } from '../shared/review';
++ import {
++   previewIdForDigest,
++@@ -60,9 +61,10 @@ import type { GestureBindingInput, SignedGesturePayload } from './gesture';
++ export interface LiveApprovalBackend {
++   status(): { state: string; message: string };
++   liveGetPlannedPreview(taskId: string): Promise<unknown>;
++-  liveBeginGesture(taskId: string): Promise<unknown>;
+++  liveBeginGesture(taskId: string, stepId?: string): Promise<unknown>;
++   liveSubmitGesture(payload: SignedGestureWire): Promise<unknown>;
++-  liveExecuteEdit(taskId: string): Promise<unknown>;
+++  liveExecuteEdit(taskId: string, stepId?: string): Promise<unknown>;
+++  liveCancelApprovals(taskId: string): Promise<unknown>;
++   signGesture(nonce: string, binding: GestureBindingInput, userIntent: string): SignedGesturePayload;
++ }
++ 
++@@ -119,13 +121,18 @@ export interface LiveApprovalProviderOptions {
++ function parseAffectedPaths(fetched: unknown, preview: ExactPreview): string[] | null {
++   if (typeof fetched !== 'object' || fetched === null) return null;
++   const raw = (fetched as { affectedPaths?: unknown }).affectedPaths;
++-  if (!Array.isArray(raw)) return null;
+++  if (!Array.isArray(raw) || raw.length !== preview.resources.length) return null;
++   const byId = new Map<string, string>();
++   for (const entry of raw) {
++     if (typeof entry !== 'object' || entry === null) return null;
++     const { resourceId, canonicalPath } = entry as { resourceId?: unknown; canonicalPath?: unknown };
++     if (typeof resourceId !== 'string' || typeof canonicalPath !== 'string') return null;
++-    if (!canonicalPath.includes('/') && !canonicalPath.includes('\\')) return null;
+++    if (
+++      !canonicalPath.startsWith('/')
+++      && !/^[A-Za-z]:\\/.test(canonicalPath)
+++      && !canonicalPath.startsWith('\\\\')
+++    ) return null;
+++    if (byId.has(resourceId)) return null;
++     byId.set(resourceId, canonicalPath);
++   }
++   const paths: string[] = [];
++@@ -137,6 +144,40 @@ function parseAffectedPaths(fetched: unknown, preview: ExactPreview): string[] |
++   return paths;
++ }
++ 
+++interface ApprovalStep {
+++  readonly stepId: string;
+++  readonly resourceId: string;
+++  readonly dependencies: readonly string[];
+++}
+++
+++function parseApprovalSteps(fetched: unknown, preview: ExactPreview): ApprovalStep[] | null {
+++  if (!fetched || typeof fetched !== 'object') return null;
+++  const raw = (fetched as { approvalSteps?: unknown }).approvalSteps;
+++  if (!Array.isArray(raw) || raw.length !== preview.resources.length || raw.length < 1 || raw.length > 64) return null;
+++  const resourceIds = new Set(preview.resources.map((resource) => resource.resourceId));
+++  if (resourceIds.size !== preview.resources.length) return null;
+++  const seen = new Set<string>();
+++  const seenResources = new Set<string>();
+++  const steps: ApprovalStep[] = [];
+++  for (const value of raw) {
+++    if (!value || typeof value !== 'object') return null;
+++    const item = value as Record<string, unknown>;
+++    if (
+++      Object.keys(item).sort().join(',') !== 'dependencies,resourceId,stepId'
+++      || typeof item.stepId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(item.stepId)
+++      || typeof item.resourceId !== 'string' || !resourceIds.has(item.resourceId)
+++      || !Array.isArray(item.dependencies)
+++      || item.dependencies.some((dependency) => typeof dependency !== 'string' || !seen.has(dependency))
+++      || seen.has(item.stepId)
+++      || seenResources.has(item.resourceId)
+++    ) return null;
+++    seen.add(item.stepId);
+++    seenResources.add(item.resourceId);
+++    steps.push({ stepId: item.stepId, resourceId: item.resourceId, dependencies: item.dependencies as string[] });
+++  }
+++  return steps;
+++}
+++
++ interface ApprovalProgress {
++   stage: 'before_confirmation' | 'confirmation' | 'signing' | 'submission' | 'execution';
++   gestureSigned: boolean;
++@@ -189,24 +230,15 @@ export function createLiveApprovalProvider(options: LiveApprovalProviderOptions)
++       resolveApprovalContext()!.sessionMarker !== context.sessionMarker;
++     try {
++       const { taskId, preview } = context;
++-      // 1–2. Server-computed challenge; never derived from renderer input.
++-      let challenge;
++-      try {
++-        challenge = parseGestureChallenge(await backend.liveBeginGesture(taskId));
++-      } catch {
++-        return unavailable('live_unavailable', progress);
++-      }
++-      if (challenge.status === 'unavailable') return unavailable(challenge.reason, progress);
++-      const binding: GestureBindingWire = challenge.binding;
++-      if (binding.taskId !== taskId) return unavailable('binding_mismatch', progress);
++-
++       // 3. The binding must commit to the verified authoritative preview,
++       //    which must be exactly the preview the main-owned workflow
++       //    planned and displayed (FI-01: shown == signed).
++       let authoritative: ExactPreview;
++       let affectedPaths: string[] | null;
+++      let fetchedForSteps: unknown = null;
++       try {
++         const fetched = await backend.liveGetPlannedPreview(taskId);
+++        fetchedForSteps = fetched;
++         authoritative = parseExactPreview(
++           (fetched as { preview?: unknown } | null)?.preview ?? fetched,
++         );
++@@ -214,6 +246,10 @@ export function createLiveApprovalProvider(options: LiveApprovalProviderOptions)
++       } catch {
++         return unavailable('live_unavailable', progress);
++       }
+++      const executionState = (fetchedForSteps as { executionState?: unknown } | null)?.executionState;
+++      if (executionState !== 'PREVIEW_READY' && executionState !== 'AWAITING_APPROVAL') {
+++        return unavailable('coding_reconciliation_required', progress);
+++      }
++       if (!verifyExactPreviewDigest(authoritative)) return unavailable('digest_mismatch', progress);
++       if (previewIdForDigest(authoritative.previewDigest) !== authoritative.previewId) {
++         return unavailable('identity_mismatch', progress);
++@@ -222,10 +258,6 @@ export function createLiveApprovalProvider(options: LiveApprovalProviderOptions)
++         authoritative.taskId !== taskId
++         || authoritative.previewId !== preview.previewId
++         || authoritative.previewDigest !== preview.previewDigest
++-        || authoritative.previewId !== binding.previewId
++-        || authoritative.previewDigest !== binding.previewDigest
++-        || authoritative.planRevision !== binding.planRevision
++-        || authoritative.planHash.toLowerCase() !== binding.planHash.toLowerCase()
++       ) {
++         return unavailable('binding_mismatch', progress);
++       }
++@@ -234,6 +266,171 @@ export function createLiveApprovalProvider(options: LiveApprovalProviderOptions)
++         return unavailable('preview_path_unavailable', progress);
++       }
++ 
+++      const approvalSteps = parseApprovalSteps(fetchedForSteps, authoritative);
+++      if (authoritative.resources.length > 1 && !approvalSteps) {
+++        return unavailable('approval_steps_invalid', progress);
+++      }
+++      const operationSteps = approvalSteps ?? [];
+++      if (operationSteps.length > 1) {
+++        const pending: { step: ApprovalStep; binding: GestureBindingWire; nonce: string }[] = [];
+++        for (let index = 0; index < operationSteps.length; index += 1) {
+++          const step = operationSteps[index]!;
+++          const resource = authoritative.resources.find((item) => item.resourceId === step.resourceId);
+++          const diff = authoritative.fullDiff.find((item) => item.resourceId === step.resourceId);
+++          const path = affectedPaths?.[authoritative.resources.findIndex((item) => item.resourceId === step.resourceId)];
+++          if (!resource || !diff || !path) return unavailable('preview_incomplete', progress);
+++          let challenge;
+++          try {
+++            challenge = parseGestureChallenge(await backend.liveBeginGesture(taskId, step.stepId));
+++          } catch {
+++            return unavailable('live_unavailable', progress);
+++          }
+++          if (challenge.status === 'unavailable') return unavailable(challenge.reason, progress);
+++          const binding = challenge.binding;
+++          if (
+++            binding.taskId !== taskId || binding.stepId !== step.stepId
+++            || binding.previewId !== authoritative.previewId
+++            || binding.previewDigest !== authoritative.previewDigest
+++            || binding.planRevision !== authoritative.planRevision
+++            || binding.planHash.toLowerCase() !== authoritative.planHash.toLowerCase()
+++          ) return unavailable('binding_mismatch', progress);
+++          const scopedPreview: ExactPreview = {
+++            ...authoritative,
+++            resources: [resource],
+++            fullDiff: [diff],
+++            proposedEffect: resource.displayName,
+++            actionIntent: `Review operation ${index + 1} of ${operationSteps.length}: ${resource.displayName}`,
+++          };
+++          let renderedPreview: string;
+++          try { renderedPreview = renderFullPreview(scopedPreview); }
+++          catch { return unavailable('preview_render_failed', progress); }
+++          if (!renderedPreview.trim()) return unavailable('preview_incomplete', progress);
+++          if (staleWithGeneration()) {
+++            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+++            return unavailable('approval_invalidated', progress);
+++          }
+++          progress.stage = 'confirmation';
+++          let outcome: ConfirmationOutcome;
+++          try {
+++            outcome = await confirm({
+++              taskId, planRevision: binding.planRevision, planHash: binding.planHash,
+++              previewDigest: binding.previewDigest, actionIntent: scopedPreview.actionIntent,
+++              proposedEffect: resource.displayName, renderedPreview, preview: scopedPreview,
+++              affectedPaths: [path], approvalToken: `${context.sessionMarker}:${String(attemptId)}:${step.stepId}`,
+++            });
+++          } catch { return unavailable('confirmation_unavailable', progress); }
+++          if (staleWithGeneration()) {
+++            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+++            return unavailable('approval_invalidated', progress);
+++          }
+++          if (!outcome.displayedCompletely) return unavailable('preview_not_displayable_completely', progress);
+++          if (!outcome.affirmed) {
+++            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+++            return { status: 'declined' };
+++          }
+++          if (!outcome.reviewAcknowledged) return unavailable('review_acknowledgement_required', progress);
+++          pending.push({ step, binding, nonce: challenge.nonce });
+++        }
+++
+++        const signedPending: { step: ApprovalStep; binding: GestureBindingWire; wire: SignedGestureWire }[] = [];
+++        try {
+++          for (const item of pending) {
+++            const signed: SignedGesturePayload = backend.signGesture(item.nonce, item.binding, 'APPROVE');
+++            signedPending.push({
+++              step: item.step,
+++              binding: item.binding,
+++              wire: { nonce: signed.nonce, binding: item.binding, assertedAt: signed.asserted_at, userIntent: signed.user_intent, signature: signed.signature },
+++            });
+++          }
+++          progress.gestureSigned = signedPending.length > 0;
+++        } catch {
+++          await backend.liveCancelApprovals(taskId).catch(() => undefined);
+++          return unavailable('signing_unavailable', progress);
+++        }
+++
+++        const authorizedSteps: ApprovalStep[] = [];
+++        for (const item of signedPending) {
+++          progress.stage = 'submission';
+++          progress.gestureSubmitted = true;
+++          let authorized;
+++          try { authorized = parseGestureAuthorized(await backend.liveSubmitGesture(item.wire)); }
+++          catch {
+++            progress.outcomeUncertain = true;
+++            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+++            return unavailable('submission_outcome_uncertain', progress);
+++          }
+++          if (authorized.status === 'unavailable') {
+++            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+++            return unavailable(authorized.reason, progress);
+++          }
+++          progress.grantAuthorized = true;
+++          if (authorized.scopeDigest.toLowerCase() !== item.binding.scopeDigest.toLowerCase()) {
+++            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+++            return unavailable('binding_mismatch', progress);
+++          }
+++          authorizedSteps.push(item.step);
+++        }
+++
+++        const receipts: PerFileExecutionReceipt[] = [];
+++        for (const step of authorizedSteps) {
+++          if (staleWithGeneration()) {
+++            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+++            return receipts.length
+++              ? { status: 'executed', outcome: 'PARTIALLY_COMPLETED', receiptId: receipts.at(-1)?.receiptId ?? null, receipts }
+++              : unavailable('approval_invalidated', progress);
+++          }
+++          progress.stage = 'execution';
+++          let executed;
+++          try { executed = parseEditExecuted(await backend.liveExecuteEdit(taskId, step.stepId)); }
+++          catch {
+++            progress.outcomeUncertain = true;
+++            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+++            return {
+++              ...unavailable('execution_outcome_uncertain', progress),
+++              ...(receipts.length ? { receipts: [...receipts] } : {}),
+++            };
+++          }
+++          if (executed.status === 'unavailable') {
+++            progress.outcomeUncertain = true;
+++            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+++            return {
+++              ...unavailable(executed.reason, progress),
+++              ...(receipts.length ? { receipts: [...receipts] } : {}),
+++            };
+++          }
+++          if (executed.receipts) {
+++            for (const receipt of executed.receipts) {
+++              if (!receipts.some((item) => item.receiptId === receipt.receiptId)) receipts.push(receipt);
+++            }
+++          } else if (executed.receiptId) {
+++            receipts.push({ stepId: step.stepId, resourceId: step.resourceId, receiptId: executed.receiptId, preSha256: executed.preSha256, postSha256: executed.postSha256, status: executed.outcome });
+++          }
+++          if (executed.outcome !== 'SUCCEEDED') {
+++            await backend.liveCancelApprovals(taskId).catch(() => undefined);
+++            return {
+++              status: 'executed', outcome: executed.outcome,
+++              receiptId: receipts.at(-1)?.receiptId ?? null, receipts,
+++            };
+++          }
+++        }
+++        return {
+++          status: 'executed', outcome: 'SUCCEEDED', receiptId: receipts.at(-1)?.receiptId ?? null, receipts,
+++        };
+++      }
+++
+++      // Single-step plans retain the existing one-operation flow.
+++      let challenge;
+++      try { challenge = parseGestureChallenge(await backend.liveBeginGesture(taskId)); }
+++      catch { return unavailable('live_unavailable', progress); }
+++      if (challenge.status === 'unavailable') return unavailable(challenge.reason, progress);
+++      const binding: GestureBindingWire = challenge.binding;
+++      if (
+++        binding.taskId !== taskId || binding.previewId !== authoritative.previewId
+++        || binding.previewDigest !== authoritative.previewDigest
+++        || binding.planRevision !== authoritative.planRevision
+++        || binding.planHash.toLowerCase() !== authoritative.planHash.toLowerCase()
+++      ) return unavailable('binding_mismatch', progress);
+++
++       // 4. Native confirmation over the COMPLETE rendered preview.
++       let renderedPreview: string;
++       try {
++diff --git a/apps/desktop/shared/live.ts b/apps/desktop/shared/live.ts
++index 936f52d..2c2d827 100644
++--- a/apps/desktop/shared/live.ts
+++++ b/apps/desktop/shared/live.ts
++@@ -23,6 +23,7 @@ export interface GestureBindingWire {
++   previewId: string;
++   previewDigest: string;
++   scopeDigest: string;
+++  stepId?: string;
++ }
++ 
++ export type GestureChallenge =
++@@ -33,6 +34,15 @@ export type GestureAuthorized =
++   | { status: 'ready'; approvalId: string; scopeDigest: string }
++   | { status: 'unavailable'; reason: string };
++ 
+++export interface PerFileExecutionReceipt {
+++  stepId: string;
+++  resourceId: string;
+++  receiptId: string;
+++  preSha256: string | null;
+++  postSha256: string | null;
+++  status: string;
+++}
+++
++ export type EditExecuted =
++   | {
++       status: 'ready';
++@@ -42,12 +52,13 @@ export type EditExecuted =
++       preSha256: string | null;
++       postSha256: string | null;
++       snapshotId: string | null;
+++      receipts?: PerFileExecutionReceipt[];
++     }
++   | { status: 'unavailable'; reason: string };
++ 
++ /** What the renderer may see after a live approval attempt. */
++ export type LiveApprovalState =
++-  | { status: 'executed'; outcome: string; receiptId: string | null }
+++  | { status: 'executed'; outcome: string; receiptId: string | null; receipts?: PerFileExecutionReceipt[] }
++   | { status: 'declined' }
++   | {
++       status: 'unavailable';
++@@ -62,6 +73,8 @@ export type LiveApprovalState =
++       grantAuthorized: boolean;
++       /** The attempt may have had an effect that cannot be ruled out. */
++       outcomeUncertain: boolean;
+++      /** Verified earlier file outcomes, retained if a later operation becomes uncertain. */
+++      receipts?: PerFileExecutionReceipt[];
++     };
++ 
++ /**
++@@ -74,13 +87,17 @@ export type LiveApprovalState =
++  */
++ export function describeLiveApprovalOutcome(state: LiveApprovalState): string {
++   if (state.status === 'executed') {
++-    return `Live action executed (${state.outcome})${state.receiptId ? ` · receipt ${state.receiptId}` : ''}.`;
+++    const receiptText = state.receipts?.length ? ` · ${state.receipts.length} per-file receipt(s): ${state.receipts.map((item) => `${item.resourceId}=${item.receiptId}`).join(', ')}` : state.receiptId ? ` · receipt ${state.receiptId}` : '';
+++    return `Live action ${state.outcome === 'PARTIALLY_COMPLETED' ? 'partially completed' : 'executed'} (${state.outcome})${receiptText}.`;
++   }
++   if (state.status === 'declined') {
++     return 'Approval declined or cancelled in the trusted confirmation. Nothing was signed, submitted or executed.';
++   }
++   if (state.outcomeUncertain) {
++-    return `Live approval interrupted (${state.reason}) after a gesture was signed. Its outcome is uncertain: do not assume nothing happened — check the task and receipt state before retrying.`;
+++    const verified = state.receipts?.length
+++      ? ` ${state.receipts.length} earlier per-file outcome(s) have verified receipts and are preserved below.`
+++      : '';
+++    return `Live approval interrupted (${state.reason}) after a gesture was signed. Its outcome is uncertain: do not assume nothing happened — check the task and receipt state before retrying.${verified}`;
++   }
++   if (state.grantAuthorized) {
++     return `Live approval unavailable (${state.reason}). A gesture was signed, submitted and authorized, but execution did not complete. Check the task and receipt state before retrying.`;
++@@ -131,8 +148,14 @@ function errorReason(item: Record<string, unknown>): string | undefined {
++ 
++ function parseBinding(value: unknown): GestureBindingWire {
++   const item = record(value);
++-  keys(item, ['taskId', 'planRevision', 'planHash', 'previewId', 'previewDigest', 'scopeDigest']);
++-  const { taskId, planRevision, planHash, previewId, previewDigest, scopeDigest } = item;
+++  const bindingKeys = ['taskId', 'planRevision', 'planHash', 'previewId', 'previewDigest', 'scopeDigest'];
+++  const actual = Object.keys(item).sort();
+++  const base = [...bindingKeys].sort();
+++  const withStep = [...base, 'stepId'].sort();
+++  if (![base, withStep].some((wanted) => wanted.length === actual.length && wanted.every((key, index) => key === actual[index]))) {
+++    throw new Error('gesture binding fields are malformed');
+++  }
+++  const { taskId, planRevision, planHash, previewId, previewDigest, scopeDigest, stepId } = item;
++   if (
++     typeof taskId !== 'string' || !UUID.test(taskId)
++     || typeof previewId !== 'string' || !UUID.test(previewId)
++@@ -140,6 +163,7 @@ function parseBinding(value: unknown): GestureBindingWire {
++     || typeof planHash !== 'string' || !SHA256.test(planHash)
++     || typeof previewDigest !== 'string' || !SHA256.test(previewDigest)
++     || typeof scopeDigest !== 'string' || !SHA256.test(scopeDigest)
+++    || (stepId !== undefined && (typeof stepId !== 'string' || !UUID.test(stepId)))
++   ) {
++     throw new Error('gesture binding is malformed');
++   }
++@@ -150,6 +174,7 @@ function parseBinding(value: unknown): GestureBindingWire {
++     previewId,
++     previewDigest,
++     scopeDigest,
+++    ...(typeof stepId === 'string' ? { stepId } : {}),
++   };
++ }
++ 
++@@ -198,8 +223,14 @@ export function parseEditExecuted(value: unknown): EditExecuted {
++   }
++   // Authoritative execution shape (live_bridge._execution_result):
++   // the outcome plus the verified pre/post hashes and snapshot id.
++-  keys(item, ['taskId', 'status', 'reasonCode', 'receiptId', 'preSha256', 'postSha256', 'snapshotId']);
++-  const { taskId, status, reasonCode, receiptId, preSha256, postSha256, snapshotId } = item;
+++  const baseKeys = ['taskId', 'status', 'reasonCode', 'receiptId', 'preSha256', 'postSha256', 'snapshotId'];
+++  const actual = Object.keys(item).sort();
+++  const base = [...baseKeys].sort();
+++  const withReceipts = [...base, 'receipts'].sort();
+++  if (![base, withReceipts].some((wanted) => wanted.length === actual.length && wanted.every((key, index) => key === actual[index]))) {
+++    throw new Error('edit execution fields are malformed');
+++  }
+++  const { taskId, status, reasonCode, receiptId, preSha256, postSha256, snapshotId, receipts: rawReceipts } = item;
++   if (typeof taskId !== 'string' || !UUID.test(taskId)) {
++     throw new Error('edit execution identity is malformed');
++   }
++@@ -220,6 +251,23 @@ export function parseEditExecuted(value: unknown): EditExecuted {
++       throw new Error('edit execution digest is malformed');
++     }
++   }
+++  let receipts: PerFileExecutionReceipt[] | undefined;
+++  if (rawReceipts !== undefined) {
+++    if (!Array.isArray(rawReceipts) || rawReceipts.length > 64) throw new Error('edit receipts are malformed');
+++    receipts = rawReceipts.map((value) => {
+++      const receipt = record(value);
+++      keys(receipt, ['stepId', 'resourceId', 'receiptId', 'preSha256', 'postSha256', 'status']);
+++      if (
+++        typeof receipt.stepId !== 'string' || !UUID.test(receipt.stepId)
+++        || typeof receipt.resourceId !== 'string' || receipt.resourceId.length > 256
+++        || typeof receipt.receiptId !== 'string' || !UUID.test(receipt.receiptId)
+++        || typeof receipt.status !== 'string' || !/^[A-Z_]{1,32}$/.test(receipt.status)
+++        || (receipt.preSha256 !== null && (typeof receipt.preSha256 !== 'string' || !SHA256.test(receipt.preSha256)))
+++        || (receipt.postSha256 !== null && (typeof receipt.postSha256 !== 'string' || !SHA256.test(receipt.postSha256)))
+++      ) throw new Error('edit receipt entry is malformed');
+++      return receipt as unknown as PerFileExecutionReceipt;
+++    });
+++  }
++   return {
++     status: 'ready',
++     outcome: status,
++@@ -228,6 +276,7 @@ export function parseEditExecuted(value: unknown): EditExecuted {
++     preSha256: preSha256 as string | null,
++     postSha256: postSha256 as string | null,
++     snapshotId: snapshotId as string | null,
+++    ...(receipts ? { receipts } : {}),
++   };
++ }
++ 
++diff --git a/apps/desktop/src/LiveWorkflowSurface.tsx b/apps/desktop/src/LiveWorkflowSurface.tsx
++index fb65ffd..0e5dea9 100644
++--- a/apps/desktop/src/LiveWorkflowSurface.tsx
+++++ b/apps/desktop/src/LiveWorkflowSurface.tsx
++@@ -1,6 +1,6 @@
++ import React from 'react';
++ import type { ExactPreview } from '../shared/review';
++-import type { LiveReceiptState, WorkflowStep } from '../shared/live';
+++import type { LiveReceiptState, PerFileExecutionReceipt, WorkflowStep } from '../shared/live';
++ 
++ /**
++  * FI-02 user-operable workflow surface.
++@@ -24,6 +24,7 @@ export function LiveWorkflowSurface(props: {
++   view: WorkflowView;
++   busy: boolean;
++   receipt: LiveReceiptState | null;
+++  codingReceipts: readonly PerFileExecutionReceipt[];
++   onSelectProject: () => void;
++   onOpenFile: (relativePath: string) => void;
++   onSearch: (query: string) => void;
++@@ -180,6 +181,23 @@ export function LiveWorkflowSurface(props: {
++       {props.receipt?.status === 'unavailable' && (
++         <p role="status">Receipt unavailable ({props.receipt.message}).</p>
++       )}
+++      {props.codingReceipts.length > 0 && (
+++        <section aria-label="Per-file coding receipts">
+++          <h3>Per-file outcomes</h3>
+++          <ul>
+++            {props.codingReceipts.map((item) => (
+++              <li key={item.receiptId}>
+++                {item.resourceId} · {item.status} · receipt {item.receiptId}{' '}
+++                {item.status === 'SUCCEEDED' && (
+++                  <button type="button" disabled={props.busy} onClick={() => props.onPrepareUndo(item.receiptId)}>
+++                    Prepare separate Undo…
+++                  </button>
+++                )}
+++              </li>
+++            ))}
+++          </ul>
+++        </section>
+++      )}
++       {view.message && <p role="status">{view.message}</p>}
++     </section>
++   );
++diff --git a/apps/desktop/src/renderer.tsx b/apps/desktop/src/renderer.tsx
++index 508a133..687c946 100644
++--- a/apps/desktop/src/renderer.tsx
+++++ b/apps/desktop/src/renderer.tsx
++@@ -10,6 +10,7 @@ import { describeLiveApprovalOutcome } from '../shared/live';
++ import type {
++   LiveApprovalState,
++   LiveReceiptState,
+++  PerFileExecutionReceipt,
++   OpenOutcome,
++   RegisteredProject,
++   SearchOutcome,
++@@ -90,6 +91,7 @@ function App(): React.JSX.Element {
++     searchMatches: null, openMessage: null,
++   });
++   const [receipt, setReceipt] = React.useState<LiveReceiptState | null>(null);
+++  const [codingReceipts, setCodingReceipts] = React.useState<PerFileExecutionReceipt[]>([]);
++   const [phase3State, setPhase3State] = React.useState<Phase3State | null>(null);
++   const [phase3Snapshot, setPhase3Snapshot] = React.useState<Phase3Snapshot | null>(null);
++   const [phase3Outcome, setPhase3Outcome] = React.useState<Phase3Outcome | null>(null);
++@@ -376,6 +378,7 @@ function App(): React.JSX.Element {
++       // blanket "nothing was signed" when a gesture was in fact signed
++       // and submitted (e.g. refused at production issuance).
++       setLiveResult(describeLiveApprovalOutcome(outcome));
+++      setCodingReceipts(outcome.status === 'declined' ? [] : outcome.receipts ?? []);
++     } catch {
++       setLiveResult('Live approval outcome unknown: the attempt was interrupted before a result was reported. Do not assume nothing was signed — check the task and receipt state before retrying.');
++     } finally {
++@@ -512,6 +515,7 @@ function App(): React.JSX.Element {
++       view={workflow}
++       busy={liveBusy}
++       receipt={receipt}
+++      codingReceipts={codingReceipts}
++       onSelectProject={() => void selectProject()}
++       onOpenFile={(path) => void openFile(path)}
++       onSearch={(query) => void searchProject(query)}
++diff --git a/apps/desktop/tests/live-approval.test.ts b/apps/desktop/tests/live-approval.test.ts
++index 99d5cba..b04dbc5 100644
++--- a/apps/desktop/tests/live-approval.test.ts
+++++ b/apps/desktop/tests/live-approval.test.ts
++@@ -56,9 +56,15 @@ function stub(options: StubOptions = {}) {
++     status: () => ({ state: options.state ?? 'ready', message: 'test' }),
++     async liveGetPlannedPreview(): Promise<unknown> {
++       calls.push('preview');
++-      if (options.previewResponse) return options.previewResponse();
+++      if (options.previewResponse) {
+++        const custom = options.previewResponse();
+++        return custom && typeof custom === 'object'
+++          ? { executionState: 'PREVIEW_READY', ...(custom as Record<string, unknown>) }
+++          : custom;
+++      }
++       return {
++         taskId: TASK_ID,
+++        executionState: 'PREVIEW_READY',
++         preview: goldenPreview(),
++         affectedPaths: options.withPaths === false
++           ? []
++@@ -136,11 +142,11 @@ function stub(options: StubOptions = {}) {
++   return { provider, calls, submitted, summaries, signs: () => signCount, contextState };
++ }
++ 
++-test('happy path: begin -> verify -> confirm -> sign -> submit -> execute', async () => {
+++test('happy path: verify preview -> begin -> confirm -> sign -> submit -> execute', async () => {
++   const { provider, calls, submitted, summaries } = stub();
++   const result = await provider.approveAndExecute();
++   assert.deepEqual(result, { status: 'executed', outcome: 'SUCCEEDED', receiptId: RECEIPT_ID });
++-  assert.deepEqual(calls, ['begin', 'preview', 'confirm', 'sign', 'submit', 'execute']);
+++  assert.deepEqual(calls, ['preview', 'begin', 'confirm', 'sign', 'submit', 'execute']);
++   assert.equal(submitted.length, 1);
++   assert.equal(submitted[0].nonce, NONCE);
++   assert.equal(submitted[0].userIntent, 'APPROVE');
++@@ -152,11 +158,11 @@ test('declining the native confirmation signs and sends nothing', async () => {
++   const { provider, calls, signs } = stub({ confirmResult: false });
++   const result = await provider.approveAndExecute();
++   assert.deepEqual(result, { status: 'declined' });
++-  assert.deepEqual(calls, ['begin', 'preview', 'confirm']);
+++  assert.deepEqual(calls, ['preview', 'begin', 'confirm']);
++   assert.equal(signs(), 0);
++ });
++ 
++-test('schema v1 refusal at begin: no preview fetch, no confirmation, no signing', async () => {
+++test('schema v1 refusal at begin: preview is fetched, no confirmation or signing', async () => {
++   const { provider, calls, signs } = stub({
++     begin: () => ({ reason: 'schema_activation_pending' }),
++   });
++@@ -167,7 +173,7 @@ test('schema v1 refusal at begin: no preview fetch, no confirmation, no signing'
++     assert.equal(result.gestureSigned, false);
++     assert.equal(result.gestureSubmitted, false);
++   }
++-  assert.deepEqual(calls, ['begin']);
+++  assert.deepEqual(calls, ['preview', 'begin']);
++   assert.equal(signs(), 0);
++ });
++ 
++@@ -187,7 +193,7 @@ test('production issuance refusal at submit: signed once, never executed', async
++     assert.equal(result.grantAuthorized, false);
++     assert.equal(result.outcomeUncertain, false);
++   }
++-  assert.deepEqual(calls, ['begin', 'preview', 'confirm', 'sign', 'submit']);
+++  assert.deepEqual(calls, ['preview', 'begin', 'confirm', 'sign', 'submit']);
++ });
++ 
++ test('binding that does not commit to the verified preview is refused before confirmation', async () => {
++@@ -200,7 +206,7 @@ test('binding that does not commit to the verified preview is refused before con
++     assert.equal(result.reason, 'binding_mismatch');
++     assert.equal(result.gestureSigned, false);
++   }
++-  assert.deepEqual(calls, ['begin', 'preview']);
+++  assert.deepEqual(calls, ['preview', 'begin']);
++   assert.equal(signs(), 0);
++ });
++ 
++@@ -213,7 +219,7 @@ test('forged preview digest is refused before confirmation', async () => {
++   const result = await provider.approveAndExecute();
++   assert.equal(result.status, 'unavailable');
++   if (result.status === 'unavailable') assert.equal(result.reason, 'digest_mismatch');
++-  assert.deepEqual(calls, ['begin', 'preview']);
+++  assert.deepEqual(calls, ['preview']);
++   assert.equal(signs(), 0);
++ });
++ 
++@@ -228,7 +234,7 @@ test('a submit scope digest different from the binding stops execution', async (
++     assert.equal(result.grantAuthorized, true);
++     assert.equal(result.gestureSubmitted, true);
++   }
++-  assert.deepEqual(calls, ['begin', 'preview', 'confirm', 'sign', 'submit']);
+++  assert.deepEqual(calls, ['preview', 'begin', 'confirm', 'sign', 'submit']);
++ });
++ 
++ test('backend not ready and unconfigured task fail closed without any channel call', async () => {
++@@ -379,7 +385,7 @@ test('affirmation without the explicit review acknowledgement signs nothing', as
++     assert.equal(result.stage, 'confirmation');
++     assert.equal(result.gestureSigned, false);
++   }
++-  assert.deepEqual(calls, ['begin', 'preview', 'confirm']);
+++  assert.deepEqual(calls, ['preview', 'begin', 'confirm']);
++   assert.equal(signs(), 0);
++ });
++ 
++diff --git a/backend/aether/channel/live_bridge.py b/backend/aether/channel/live_bridge.py
++index f45a98d..8d183a7 100644
++--- a/backend/aether/channel/live_bridge.py
+++++ b/backend/aether/channel/live_bridge.py
++@@ -40,7 +40,7 @@ from uuid import UUID, uuid4
++ 
++ from aether.core.composition import CompositionUnavailable, TrustedComposition
++ from aether.core.edits.executor import EditDenied, EditOutcome, EditRequest
++-from aether.core.edits.receipts import ReceiptError
+++from aether.core.edits.receipts import ActionReceiptRecord, ReceiptError
++ from aether.core.fs.session import CapabilityOutcome
++ from aether.core.grants.errors import GrantDeniedError, GrantIssuanceDenied
++ from aether.core.persistence import (
++@@ -112,7 +112,7 @@ class LiveBridge:
++         self._composition = composition
++         # Exact proposed bytes, held process-locally like preview narratives:
++         # losing them on restart forces a safe re-plan, never a guess.
++-        self._proposed: dict[tuple[str, int], bytes] = {}
+++        self._proposed: dict[tuple[str, int], bytes | dict[str, bytes]] = {}
++ 
++     def attach_coding_post_image(
++         self, *, task_id: UUID, session_id: str, proposed_content: bytes
++@@ -206,9 +206,10 @@ class LiveBridge:
++         if len(verified) == 1:
++             self._proposed[key] = next(iter(verified.values()))
++         else:
++-            # Validate every file for exact review, then discard the bytes:
++-            # only the existing one-resource executor retains a payload.
++-            self._proposed.pop(key, None)
+++            # Keep the exact, independently verified images in process memory
+++            # for ordered one-resource broker calls. Restart loses them and
+++            # therefore refuses replay; the durable plan and receipts remain.
+++            self._proposed[key] = verified
++ 
++     # ------------------------------------------------------------------
++     # Project registration (user-authorized; path chosen in main's dialog)
++@@ -449,18 +450,20 @@ class LiveBridge:
++     # ------------------------------------------------------------------
++     def begin_gesture(self, payload: object) -> dict[str, object]:
++         def run() -> dict[str, object]:
++-            if not isinstance(payload, dict) or set(payload) != {"taskId"}:
+++            if not isinstance(payload, dict) or set(payload) not in (
+++                {"taskId"},
+++                {"taskId", "stepId"},
+++            ):
++                 raise _Refused("invalid_request")
++             task_id = _uuid_field(payload["taskId"])
++             store = self._composition.store
++             task = store.get_task(task_id)
++             plan = store.get_plan(task_id, int(task.plan_revision))
++-            if (
++-                any("extension_session_id" in step.expected_state for step in plan.steps)
++-                and len(plan.steps) != 1
++-            ):
++-                raise _Refused("coding_multi_resource_execution_unavailable")
++-            binding = self._composition.gesture_binding(task_id)
+++            requested_step = payload.get("stepId")
+++            step_id = _uuid_field(requested_step) if requested_step is not None else None
+++            if len(plan.steps) > 1 and step_id is None:
+++                raise _Refused("coding_step_required")
+++            binding = self._composition.gesture_binding(task_id, step_id)
++             state = PersistentTaskState(task.state)
++             if state is PersistentTaskState.PREVIEW_READY:
++                 store.transition_task(task_id, PersistentTaskState.AWAITING_APPROVAL)
++@@ -519,14 +522,75 @@ class LiveBridge:
++         except Exception:
++             return {"status": "unavailable", "reason": "coding_proposal_invalidation_failed"}
++ 
+++    def cancel_coding_approvals(self, payload: object) -> dict[str, object]:
+++        """Cancel an unexecuted multi-file approval round or settle partial work."""
+++
+++        def run() -> dict[str, object]:
+++            if not isinstance(payload, dict) or set(payload) != {"taskId"}:
+++                raise _Refused("invalid_request")
+++            task_id = _uuid_field(payload["taskId"])
+++            task = self._composition.store.get_task(task_id)
+++            plan = self._composition.store.get_plan(task_id, int(task.plan_revision))
+++            if len(plan.steps) < 2 or any(
+++                "extension_session_id" not in step.expected_state for step in plan.steps
+++            ):
+++                raise _Refused("not_a_multi_file_coding_plan")
+++            self._revoke_unconsumed_plan_grants(plan)
+++            state = PersistentTaskState(task.state)
+++            if state in {PersistentTaskState.PREVIEW_READY, PersistentTaskState.AWAITING_APPROVAL}:
+++                self._composition.store.transition_task(task_id, PersistentTaskState.CANCELLED)
+++                return {"taskId": str(task_id), "status": "CANCELLED", "receipts": []}
+++            if state is PersistentTaskState.POSTCHECK:
+++                prior = self._successful_operation_receipts(task_id)
+++                if prior:
+++                    receipt = prior[-1]
+++                    if receipt.approval_id is None:
+++                        raise _Refused("partial_receipt_scope_missing")
+++                    self._composition.store.advance_execution_state(
+++                        task_id,
+++                        PersistentTaskState.PARTIALLY_COMPLETED,
+++                        evidence=ExecutionEvidence(
+++                            approval_id=UUID(receipt.approval_id), receipt_id=receipt.receipt_id
+++                        ),
+++                    )
+++                    return self._partial_result(task_id, prior)
+++            if state in {
+++                PersistentTaskState.COMPLETED,
+++                PersistentTaskState.PARTIALLY_COMPLETED,
+++                PersistentTaskState.UNVERIFIED,
+++                PersistentTaskState.CANCELLED,
+++                PersistentTaskState.FAILED,
+++            }:
+++                return {
+++                    "taskId": str(task_id),
+++                    "status": state.value,
+++                    "receipts": [
+++                        {
+++                            "receiptId": str(item.receipt_id),
+++                            "stepId": item.step_id,
+++                            "resourceId": item.resource_id,
+++                            "status": item.status,
+++                        }
+++                        for item in self._successful_operation_receipts(task_id)
+++                    ],
+++                }
+++            raise _Refused("coding_operation_state_requires_reconciliation")
+++
+++        return self._guarded(run)
+++
++     # ------------------------------------------------------------------
++     # Approved-edit execution + receipt + undo
++     # ------------------------------------------------------------------
++     def execute_edit(self, payload: object) -> dict[str, object]:
++         def run() -> dict[str, object]:
++-            if not isinstance(payload, dict) or set(payload) != {"taskId"}:
+++            if not isinstance(payload, dict) or set(payload) not in (
+++                {"taskId"},
+++                {"taskId", "stepId"},
+++            ):
++                 raise _Refused("invalid_request")
++             task_id = _uuid_field(payload["taskId"])
+++            requested_step = payload.get("stepId")
+++            step_id = _uuid_field(requested_step) if requested_step is not None else None
++             composition = self._composition
++             if composition.executor is None:
++                 raise _Refused("schema_activation_pending")
++@@ -541,25 +605,41 @@ class LiveBridge:
++             store = composition.store
++             task = store.get_task(task_id)
++             plan = store.get_plan(task_id, int(task.plan_revision))
++-            if (
++-                any("extension_session_id" in item.expected_state for item in plan.steps)
++-                and len(plan.steps) != 1
++-            ):
++-                raise _Refused("coding_multi_resource_execution_unavailable")
++             if not plan.steps:
++                 raise _Refused("plan_empty")
++-            step = plan.steps[0]
++-            if step.capability_id not in _EDIT_CAPABILITIES:
+++            if len(plan.steps) > 1 and step_id is None:
+++                raise _Refused("coding_step_required")
+++            step = (
+++                next((item for item in plan.steps if item.step_id == step_id), None)
+++                if step_id is not None
+++                else plan.steps[0]
+++            )
+++            if step is None or step.capability_id not in _EDIT_CAPABILITIES:
++                 raise _Refused("not_an_edit_plan")
+++            if len(step.resources) != 1:
+++                raise _Refused("single_resource_operation_required")
++             approval_id = UUID(str(step.arguments["approval_id"]))
++             evidence = ExecutionEvidence(approval_id=approval_id)
++-            # Build the request before any state transition: a missing
++-            # process-local proposal (e.g. after a restart) refuses cleanly
++-            # without touching execution states.
++-            proposed = self._proposed.get((str(task_id), int(task.plan_revision)))
++-            receipt_id: UUID | None = None
++-            snapshot_id: UUID | None = None
+++            # Dependencies must have independent durable success receipts;
+++            # request order or renderer claims cannot satisfy the DAG.
+++            if step.dependencies:
+++                if composition.receipts is None:
+++                    raise _Refused("schema_activation_pending")
+++                succeeded_steps = {
+++                    UUID(item.step_id)
+++                    for item in composition.receipts.for_task(str(task_id))
+++                    if item.status == "SUCCEEDED" and item.verified_at is not None
+++                }
+++                if not set(step.dependencies) <= succeeded_steps:
+++                    raise _Refused("coding_dependency_not_satisfied")
+++            # Build the request before state transition: process restart loses
+++            # proposal bytes and must refuse rather than reconstruct/replay.
+++            proposed_entry = self._proposed.get((str(task_id), int(task.plan_revision)))
++             if step.capability_id == "fs.apply_approved_edit":
+++                if isinstance(proposed_entry, dict):
+++                    proposed = proposed_entry.get(step.resources[0].resource_id)
+++                else:
+++                    proposed = proposed_entry
++                 if proposed is None:
++                     raise _Refused("proposed_content_unavailable")
++                 request = self._edit_request(task, plan, step, proposed_content=proposed)
++@@ -604,53 +684,131 @@ class LiveBridge:
++                         receipt_id=receipt_id,
++                         checkpoint=checkpoint,
++                     )
++-            except EditDenied:
++-                self._settle_denied(task_id, evidence, progress)
++-                raise
+++            except EditDenied as exc:
+++                partial = self._settle_denied(task_id, evidence, progress, plan=plan)
+++                if partial is not None:
+++                    return partial
+++                raise exc
++             except (Exception, KeyboardInterrupt):
++-                self._settle_interrupted(task_id, evidence, progress)
+++                partial = self._settle_interrupted(task_id, evidence, progress, plan=plan)
+++                if partial is not None:
+++                    return partial
++                 return {"status": "unavailable", "reason": "execution_interrupted"}
++-            return self._execution_result(task_id, approval_id, outcome, progress)
+++            return self._execution_result(
+++                task_id, approval_id, outcome, progress, plan=plan, step=step
+++            )
++ 
++         return self._guarded(run)
++ 
++-    def _settle_denied(
++-        self, task_id: UUID, evidence: ExecutionEvidence, progress: dict[str, bool]
++-    ) -> None:
++-        """Record a truthful terminal state for an executor denial (FI-04).
+++    def _successful_operation_receipts(self, task_id: UUID) -> tuple[ActionReceiptRecord, ...]:
+++        receipts = self._composition.receipts
+++        if receipts is None:
+++            return ()
+++        return tuple(
+++            item
+++            for item in receipts.for_task(str(task_id))
+++            if item.status == "SUCCEEDED" and item.verified_at is not None
+++        )
++ 
++-        Pre-consumption denials mutate nothing: PRECHECK -> FAILED. A denial
++-        after the durable spend but before verification also proves no
++-        verified effect; the spent use routes through RECOVERING so the
++-        consumption is reconciled, never silently dropped.
++-        """
+++    def _partial_result(
+++        self, task_id: UUID, receipts: tuple[ActionReceiptRecord, ...]
+++    ) -> dict[str, object]:
+++        ordered = sorted(receipts, key=lambda item: (item.created_at, item.receipt_id.hex))
+++        return {
+++            "taskId": str(task_id),
+++            "status": "PARTIALLY_COMPLETED",
+++            "reasonCode": "coding_operation_failed_after_prior_success",
+++            "receiptId": str(ordered[-1].receipt_id) if ordered else None,
+++            "preSha256": None,
+++            "postSha256": None,
+++            "snapshotId": None,
+++            "receipts": [
+++                {
+++                    "stepId": item.step_id,
+++                    "resourceId": item.resource_id,
+++                    "receiptId": str(item.receipt_id),
+++                    "preSha256": item.pre_sha256,
+++                    "postSha256": item.post_sha256,
+++                    "status": item.status,
+++                }
+++                for item in ordered
+++            ],
+++        }
++ 
+++    def _settle_denied(
+++        self,
+++        task_id: UUID,
+++        evidence: ExecutionEvidence,
+++        progress: dict[str, bool],
+++        *,
+++        plan: TaskPlan,
+++    ) -> dict[str, object] | None:
+++        """Settle a proved denial, preserving earlier per-file successes."""
++         store = self._composition.store
++-        if not progress["consumed"]:
++-            store.advance_execution_state(task_id, PersistentTaskState.FAILED, evidence=evidence)
++-        elif not progress["verified"]:
+++        prior = self._successful_operation_receipts(task_id)
+++        if len(plan.steps) > 1 and prior:
+++            receipt = prior[-1]
+++            store.advance_execution_state(
+++                task_id,
+++                PersistentTaskState.PARTIALLY_COMPLETED,
+++                evidence=ExecutionEvidence(
+++                    approval_id=UUID(receipt.approval_id), receipt_id=receipt.receipt_id
+++                ),
+++            )
+++            self._revoke_unconsumed_plan_grants(plan)
+++            return self._partial_result(task_id, prior)
+++        if progress["consumed"]:
++             store.advance_execution_state(
++                 task_id, PersistentTaskState.RECOVERING, evidence=evidence
++             )
++             store.advance_execution_state(task_id, PersistentTaskState.FAILED, evidence=evidence)
+++            return None
+++        store.advance_execution_state(task_id, PersistentTaskState.FAILED, evidence=evidence)
+++        return None
++ 
++     def _settle_interrupted(
++-        self, task_id: UUID, evidence: ExecutionEvidence, progress: dict[str, bool]
++-    ) -> None:
++-        """Record an interruption truthfully; never retry it here (FI-04)."""
++-
+++        self,
+++        task_id: UUID,
+++        evidence: ExecutionEvidence,
+++        progress: dict[str, bool],
+++        *,
+++        plan: TaskPlan,
+++    ) -> dict[str, object] | None:
+++        """Interruption is uncertain after spend; never replay automatically."""
++         store = self._composition.store
++-        uncertain = ExecutionEvidence(
++-            approval_id=evidence.approval_id, mutation_may_have_happened=True
++-        )
++         if progress["consumed"]:
++-            # The spend is durable and the mutation may have happened:
++-            # UNVERIFIED is the only honest state.
++             store.advance_execution_state(
++-                task_id, PersistentTaskState.UNVERIFIED, evidence=uncertain
+++                task_id,
+++                PersistentTaskState.UNVERIFIED,
+++                evidence=ExecutionEvidence(
+++                    approval_id=evidence.approval_id, mutation_may_have_happened=True
+++                ),
++             )
++-        else:
++-            store.advance_execution_state(task_id, PersistentTaskState.CANCELLED, evidence=evidence)
+++            return None
+++        prior = self._successful_operation_receipts(task_id)
+++        if len(plan.steps) > 1 and prior:
+++            receipt = prior[-1]
+++            store.advance_execution_state(
+++                task_id,
+++                PersistentTaskState.PARTIALLY_COMPLETED,
+++                evidence=ExecutionEvidence(
+++                    approval_id=UUID(receipt.approval_id), receipt_id=receipt.receipt_id
+++                ),
+++            )
+++            self._revoke_unconsumed_plan_grants(plan)
+++            return self._partial_result(task_id, prior)
+++        store.advance_execution_state(task_id, PersistentTaskState.CANCELLED, evidence=evidence)
+++        return None
+++
+++    def _revoke_unconsumed_plan_grants(self, plan: TaskPlan) -> None:
+++        ledger = self._composition.ledger
+++        if ledger is None:
+++            return
+++        for step in plan.steps:
+++            raw = step.arguments.get("approval_id")
+++            if isinstance(raw, str):
+++                with contextlib.suppress(Exception):
+++                    ledger.revoke(UUID(raw), reason_code="MULTI_OPERATION_STOPPED")
++ 
++     def get_planned_preview(self, payload: object) -> dict[str, object]:
++         """Recompute the authoritative exact preview for the current plan.
++@@ -667,6 +825,7 @@ class LiveBridge:
++             task = store.get_task(task_id)
++             if task.plan_hash is None:
++                 raise _Refused("planned_preview_unavailable")
+++            plan = store.get_plan(task_id, int(task.plan_revision))
++             preview = self._composition.previews.preview_for(
++                 task_id, plan_revision=int(task.plan_revision), plan_hash=str(task.plan_hash)
++             )
++@@ -690,8 +849,33 @@ class LiveBridge:
++             return {
++                 "taskId": str(task_id),
++                 "planRevision": int(task.plan_revision),
+++                "executionState": str(task.state),
+++                "executionReceipts": [
+++                    {
+++                        "stepId": item.step_id,
+++                        "resourceId": item.resource_id,
+++                        "receiptId": str(item.receipt_id),
+++                        "status": item.status,
+++                        "preSha256": item.pre_sha256,
+++                        "postSha256": item.post_sha256,
+++                    }
+++                    for item in (
+++                        self._composition.receipts.for_task(str(task_id))
+++                        if self._composition.receipts is not None
+++                        else ()
+++                    )[:64]
+++                ],
++                 "preview": electron_preview_payload(preview),
++                 "affectedPaths": affected_paths,
+++                "approvalSteps": [
+++                    {
+++                        "stepId": str(step.step_id),
+++                        "resourceId": step.resources[0].resource_id,
+++                        "dependencies": [str(item) for item in step.dependencies],
+++                    }
+++                    for step in plan.steps
+++                    if len(step.resources) == 1
+++                ],
++             }
++ 
++         return self._guarded(run)
++@@ -877,14 +1061,18 @@ class LiveBridge:
++         }:
++             raise _Refused("invalid_gesture")
++         binding_raw = payload["binding"]
++-        if not isinstance(binding_raw, dict) or set(binding_raw) != {
+++        binding_keys = {
++             "taskId",
++             "planRevision",
++             "planHash",
++             "previewId",
++             "previewDigest",
++             "scopeDigest",
++-        }:
+++        }
+++        if not isinstance(binding_raw, dict) or set(binding_raw) not in (
+++            binding_keys,
+++            binding_keys | {"stepId"},
+++        ):
++             raise _Refused("invalid_gesture")
++         try:
++             asserted_at = datetime.fromisoformat(str(payload["assertedAt"]))
++@@ -901,6 +1089,11 @@ class LiveBridge:
++                 preview_id=_uuid_field(binding_raw["previewId"], "invalid_gesture"),
++                 preview_digest=str(binding_raw["previewDigest"]),
++                 scope_digest=str(binding_raw["scopeDigest"]),
+++                step_id=(
+++                    _uuid_field(binding_raw["stepId"], "invalid_gesture")
+++                    if "stepId" in binding_raw
+++                    else None
+++                ),
++             ),
++             asserted_at=asserted_at,
++             user_intent=str(payload["userIntent"]),
++@@ -916,6 +1109,7 @@ class LiveBridge:
++             "previewId": str(binding.preview_id),
++             "previewDigest": binding.preview_digest,
++             "scopeDigest": binding.scope_digest,
+++            **({"stepId": str(binding.step_id)} if binding.step_id is not None else {}),
++         }
++ 
++     def _edit_request(
++@@ -939,28 +1133,35 @@ class LiveBridge:
++         approval_id: UUID,
++         outcome: EditOutcome,
++         progress: dict[str, bool],
+++        *,
+++        plan: TaskPlan,
+++        step: PlanStep,
++     ) -> dict[str, object]:
++-        """Record the terminal state for a returned outcome (FI-04).
++-
++-        PRECHECK/EXECUTING/POSTCHECK were already recorded at the real
++-        checkpoints while the executor ran; this records only the terminal
++-        transition the outcome proves. A SUCCEEDED outcome whose verified
++-        checkpoint never fired is not promoted — the task stays EXECUTING
++-        for reconciliation rather than being marked complete.
++-        """
++-
+++        """Persist one per-resource result and a truthful task terminal state."""
++         store = self._composition.store
++         evidence = ExecutionEvidence(approval_id=approval_id)
++         if outcome.status == "SUCCEEDED":
++             if not progress["verified"]:
++                 return {"status": "unavailable", "reason": "execution_checkpoint_missing"}
++             receipt_id = outcome.receipt.receipt_id if outcome.receipt else None
++-            store.advance_execution_state(
++-                task_id,
++-                PersistentTaskState.COMPLETED,
++-                evidence=ExecutionEvidence(approval_id=approval_id, receipt_id=receipt_id),
++-            )
++-        elif outcome.status in ("UNVERIFIED", "PARTIAL"):
+++            succeeded_ids = {item.step_id for item in self._successful_operation_receipts(task_id)}
+++            plan_complete = all(str(item.step_id) in succeeded_ids for item in plan.steps)
+++            if len(plan.steps) == 1 or plan_complete:
+++                store.advance_execution_state(
+++                    task_id,
+++                    PersistentTaskState.COMPLETED,
+++                    evidence=ExecutionEvidence(approval_id=approval_id, receipt_id=receipt_id),
+++                )
+++            return {
+++                "taskId": str(task_id),
+++                "status": "SUCCEEDED",
+++                "reasonCode": None,
+++                "receiptId": str(receipt_id) if receipt_id else None,
+++                "preSha256": outcome.pre_sha256,
+++                "postSha256": outcome.post_sha256,
+++                "snapshotId": outcome.snapshot_id,
+++            }
+++        if outcome.status in ("UNVERIFIED", "PARTIAL"):
++             store.advance_execution_state(
++                 task_id,
++                 PersistentTaskState.UNVERIFIED,
++@@ -969,8 +1170,24 @@ class LiveBridge:
++                 ),
++             )
++         elif outcome.status == "FAILED":
++-            # The executor proved the replacement did not happen; route the
++-            # spent use through RECOVERING like a post-consumption denial.
+++            prior = tuple(
+++                item
+++                for item in self._successful_operation_receipts(task_id)
+++                if item.step_id != str(step.step_id)
+++            )
+++            if len(plan.steps) > 1 and prior:
+++                receipt = prior[-1]
+++                if receipt.approval_id is None:
+++                    raise _Refused("partial_receipt_scope_missing")
+++                store.advance_execution_state(
+++                    task_id,
+++                    PersistentTaskState.PARTIALLY_COMPLETED,
+++                    evidence=ExecutionEvidence(
+++                        approval_id=UUID(receipt.approval_id), receipt_id=receipt.receipt_id
+++                    ),
+++                )
+++                self._revoke_unconsumed_plan_grants(plan)
+++                return self._partial_result(task_id, prior)
++             if progress["consumed"] and not progress["verified"]:
++                 store.advance_execution_state(
++                     task_id, PersistentTaskState.RECOVERING, evidence=evidence
++diff --git a/backend/aether/channel/service.py b/backend/aether/channel/service.py
++index 280d2e1..733ea9f 100644
++--- a/backend/aether/channel/service.py
+++++ b/backend/aether/channel/service.py
++@@ -122,6 +122,7 @@ _LIVE_KINDS = {
++     "gesture.begin": ("begin_gesture", "gesture.challenge"),
++     "gesture.submit": ("submit_gesture", "gesture.authorized"),
++     "edit.execute": ("execute_edit", "edit.executed"),
+++    "coding.approval.cancel": ("cancel_coding_approvals", "coding.approval.cancelled"),
++     "edit.receipt": ("get_receipt", "edit.receipt"),
++ }
++ 
++@@ -643,15 +644,21 @@ class _CodingTransportHost:
++ 
++     def verify_execution_editor(self, payload: object) -> dict[str, object]:
++         """Perform authenticated metadata-only live readback for coding plans."""
++-        if not isinstance(payload, dict) or set(payload) != {"taskId"}:
+++        if not isinstance(payload, dict) or set(payload) not in ({"taskId"}, {"taskId", "stepId"}):
++             return {"status": "unavailable", "reason": "invalid_request"}
++         try:
++             task_id = UUID(str(payload["taskId"]))
++             task = self._composition.store.get_task(task_id)
++             plan = self._composition.store.get_plan(task_id, int(task.plan_revision))
++-            if len(plan.steps) != 1:
++-                return {"status": "unavailable", "reason": "coding_single_resource_required"}
++-            step = plan.steps[0]
+++            raw_step_id = payload.get("stepId")
+++            if len(plan.steps) > 1 and not isinstance(raw_step_id, str):
+++                return {"status": "unavailable", "reason": "coding_step_required"}
+++            step = next(
+++                (item for item in plan.steps if str(item.step_id) == raw_step_id),
+++                plan.steps[0] if raw_step_id is None and len(plan.steps) == 1 else None,
+++            )
+++            if step is None:
+++                return {"status": "unavailable", "reason": "coding_step_unavailable"}
++             state = step.expected_state
++             if "extension_session_id" not in state:
++                 return {"status": "not_coding"}
++diff --git a/backend/aether/coding/patch.py b/backend/aether/coding/patch.py
++index a47ea2b..2ff4d7e 100644
++--- a/backend/aether/coding/patch.py
+++++ b/backend/aether/coding/patch.py
++@@ -253,6 +253,7 @@ def build_coding_plan(
++     bindings = ordered
++     approval = approval_id or uuid4()
++     step_ids: list[UUID] = []
+++    approval_ids: list[UUID] = []
++     steps: list[PlanStep] = []
++     dependencies_by_index: dict[int, tuple[UUID, ...]] = {}
++     step_id_by_resource: dict[str, UUID] = {}
++@@ -263,6 +264,15 @@ def build_coding_plan(
++         )
++         step_ids.append(step_id)
++         step_id_by_resource[patch.resource_id] = step_id
+++        operation_approval = (
+++            approval
+++            if len(bindings) == 1
+++            else uuid5(
+++                _PLAN_NAMESPACE,
+++                f"{proposal.task_id}:{proposal.plan_revision}:{patch.resource_id}:approval",
+++            )
+++        )
+++        approval_ids.append(operation_approval)
++     for index, (patch, _binding) in enumerate(bindings):
++         declared = next(
++             (item for item in proposal.dependencies if item.resource_id == patch.resource_id), None
++@@ -281,6 +291,7 @@ def build_coding_plan(
++         dependencies_by_index[index] = tuple(dict.fromkeys(resolved_steps))
++     for index, (patch, binding) in enumerate(bindings):
++         step_id = step_ids[index]
+++        operation_approval = approval_ids[index]
++         resolved_resource = registry.resource_by_id(patch.resource_id)
++         resource = TaskPlanResource(
++             resource_id=resolved_resource.ref.resource_id,
++@@ -290,7 +301,7 @@ def build_coding_plan(
++         arguments: dict[str, object] = {
++             "resource_id": patch.resource_id,
++             "step_id": str(step_id),
++-            "approval_id": str(approval),
+++            "approval_id": str(operation_approval),
++             "expected_sha256": patch.pre_sha256,
++         }
++         expected_effect: dict[str, object] = {
++@@ -372,7 +383,7 @@ def build_coding_plan(
++         plan_hash=plan_hash,
++         narrative=narrative,
++         proposal_id=proposal.proposal_id,
++-        approval_id=approval,
+++        approval_id=approval_ids[0],
++         step_ids=tuple(step_ids),
++     )
++ 
++diff --git a/backend/aether/coding/windows_appcontainer.py b/backend/aether/coding/windows_appcontainer.py
++index c543019..08ecd81 100644
++--- a/backend/aether/coding/windows_appcontainer.py
+++++ b/backend/aether/coding/windows_appcontainer.py
++@@ -487,8 +487,8 @@ class _WindowsApi:
++             wintypes.LPVOID,
++         ]
++         a.SetNamedSecurityInfoW.restype = wintypes.DWORD
++-        a.LocalFree.argtypes = [wintypes.HANDLE]
++-        a.LocalFree.restype = wintypes.HANDLE
+++        k.LocalFree.argtypes = [wintypes.HANDLE]
+++        k.LocalFree.restype = wintypes.HANDLE
++         k.GetCurrentProcess.restype = wintypes.HANDLE
++         k.CreatePipe.argtypes = [
++             ctypes.POINTER(wintypes.HANDLE),
++@@ -642,7 +642,7 @@ class _WindowsApi:
++                     if group.Sid and self.advapi.EqualSid(group.Sid, admins):
++                         raise NativeCandidateError("administrator_membership_denied")
++             finally:
++-                if self.advapi.LocalFree(admins):
+++                if self.kernel.LocalFree(admins):
++                     raise NativeCandidateError("free_administrators_sid_failed", _last_error())
++         finally:
++             self.close(token)
++@@ -671,7 +671,7 @@ class _WindowsApi:
++         try:
++             return str(text.value)
++         finally:
++-            if self.advapi.LocalFree(text):
+++            if self.kernel.LocalFree(text):
++                 raise NativeCandidateError("free_appcontainer_sid_text_failed", _last_error())
++ 
++     def _free_profile_sid(self, sid: object) -> None:
++@@ -718,7 +718,7 @@ class _WindowsApi:
++                 )
++                 return sid_copy, sid_text
++             except BaseException:
++-                self.advapi.LocalFree(sid_text)
+++                self.kernel.LocalFree(sid_text)
++                 raise
++         finally:
++             self.kernel.CloseHandle(token)
++@@ -763,11 +763,11 @@ class _WindowsApi:
++                 if error != 0:
++                     raise NativeCandidateError("secure_scratch_root_failed", int(error))
++             finally:
++-                self.advapi.LocalFree(acl)
+++                self.kernel.LocalFree(acl)
++         finally:
++-            self.advapi.LocalFree(user_sid)
++-            self.advapi.LocalFree(user_text)
++-            self.advapi.LocalFree(system_sid)
+++            self.kernel.LocalFree(user_sid)
+++            self.kernel.LocalFree(user_text)
+++            self.kernel.LocalFree(system_sid)
++ 
++     def apply_acl(self, path: Path, sid: object, permissions: int, *, recursive: bool) -> None:
++         _reject_reparse(path)
++@@ -829,11 +829,11 @@ class _WindowsApi:
++                 if error != 0:
++                     raise NativeCandidateError("apply_explicit_acl_failed", int(error))
++             finally:
++-                self.advapi.LocalFree(acl)
+++                self.kernel.LocalFree(acl)
++         finally:
++-            self.advapi.LocalFree(user_sid)
++-            self.advapi.LocalFree(user_text)
++-            self.advapi.LocalFree(system_sid)
+++            self.kernel.LocalFree(user_sid)
+++            self.kernel.LocalFree(user_text)
+++            self.kernel.LocalFree(system_sid)
++ 
++     def _create_attribute_list(
++         self, sid: object, inherit_handles: tuple[object, ...], job: object
++@@ -1457,18 +1457,29 @@ class DedicatedHarnessEvidence:
++         )
++ 
++     def begin(self, *, started_at: datetime, **event: object) -> None:
++-        if self.unresolved():
++-            raise NativeCandidateError("prior_native_cleanup_unresolved")
++-        self._append(
++-            stage="started",
++-            outcome="RUNNING",
++-            recorded_at=started_at,
++-            profile_sid=None,
++-            output_sha256=None,
++-            cleanup_verified=False,
++-            detail="planned_native_resources_recorded",
++-            **event,
++-        )
+++        # The unresolved check and owner reservation are one cross-process
+++        # SQLite write transaction. A competing harness can neither pass the
+++        # stale check nor write a second started row before this reservation is
+++        # visible. The started row remains the reservation until a terminal
+++        # cleanup-verified event is appended.
+++        self._connection.execute("BEGIN IMMEDIATE")
+++        try:
+++            if self.unresolved():
+++                raise NativeCandidateError("prior_native_cleanup_unresolved")
+++            self._append(
+++                stage="started",
+++                outcome="RUNNING",
+++                recorded_at=started_at,
+++                profile_sid=None,
+++                output_sha256=None,
+++                cleanup_verified=False,
+++                detail="planned_native_resources_recorded",
+++                **event,
+++            )
+++            self._connection.execute("COMMIT")
+++        except BaseException:
+++            self._connection.execute("ROLLBACK")
+++            raise
++ 
++     def record_profile_identity(
++         self, *, profile_sid: str, recorded_at: datetime, **event: object
++@@ -1684,13 +1695,23 @@ class AppContainerSyntheticHarness:
++             }:
++                 native_cleanup_verified = False
++         finally:
+++            cleanup_error: str | None = None
++             try:
++                 if scratch_owned:
++                     _safe_remove_tree(scratch)
++                 cleanup_verified = native_cleanup_verified and not _path_exists_lstat(scratch)
++-            except OSError:
+++            except Exception as cleanup_exc:
+++                # Path-security exceptions are evidence too: do not skip the
+++                # terminal append and lose the pre-recorded recovery identities.
++                 cleanup_verified = False
+++                cleanup_error = (
+++                    cleanup_exc.reason
+++                    if isinstance(cleanup_exc, NativeCandidateError)
+++                    else "cleanup_path_security_or_io_error"
+++                )
++             finished = datetime.now(UTC)
+++            if cleanup_error is not None:
+++                reason = cleanup_error
++             digest = (
++                 hashlib.sha256(stdout + b"\0" + stderr).hexdigest() if stdout or stderr else None
++             )
++diff --git a/backend/aether/core/composition.py b/backend/aether/core/composition.py
++index 1f54633..a8b5dc0 100644
++--- a/backend/aether/core/composition.py
+++++ b/backend/aether/core/composition.py
++@@ -61,7 +61,7 @@ from aether.core.grants.consumption import ConsumptionLedger, GrantAuthoritySour
++ from aether.core.grants.issuance import GrantIssuer
++ from aether.core.grants.ledger import GrantLedger
++ from aether.core.grants.models import GrantIssuanceOutcome
++-from aether.core.persistence.models import TaskPlan
+++from aether.core.persistence.models import PlanStep, TaskPlan
++ from aether.core.persistence.sqlite_store import SQLiteTaskStore
++ from aether.core.planning.authorizing_gesture import (
++     GestureBinding,
++@@ -144,7 +144,7 @@ class _RegistryResourceResolver:
++         self._registry = registry
++ 
++     def path_for(self, resource_id: str) -> Path:
++-        return self._registry.resource_by_id(resource_id).canonical_path
+++        return cast(Path, self._registry.resource_by_id(resource_id).canonical_path)
++ 
++ 
++ class TrustedComposition:
++@@ -505,23 +505,35 @@ class TrustedComposition:
++     # ------------------------------------------------------------------
++     # Authorizing gesture: server-computed binding + verified issuance
++     # ------------------------------------------------------------------
++-    def gesture_binding(self, task_id: UUID) -> GestureBinding:
++-        """Recompute the exact gesture binding from persisted state.
+++    def gesture_binding(self, task_id: UUID, step_id: UUID | None = None) -> GestureBinding:
+++        """Bind one exact broker operation to a signed user gesture.
++ 
++-        Never derived from client input: the current plan, the authoritative
++-        preview and the scope digest recomputed from the plan's operations.
+++        Multi-step coding plans require a caller-selected persisted step. The
+++        resulting grant contains exactly that one operation/resource; the
+++        renderer cannot supply scope fields or widen the broker request.
++         """
++         store = self.store
++         task = store.get_task(task_id)
++         plan = store.get_plan(task_id, int(task.plan_revision))
++-        if len(plan.steps) != 1 or plan.steps[0].capability_id not in _EDIT_CAPABILITIES:
++-            raise CompositionUnavailable(
++-                "not_an_edit_plan", "the task's current plan is not an editable action"
++-            )
+++        if not plan.steps or any(
+++            step.capability_id not in _EDIT_CAPABILITIES for step in plan.steps
+++        ):
+++            raise CompositionUnavailable("not_an_edit_plan", "the current plan is not editable")
+++        selected: PlanStep | None
+++        if step_id is None:
+++            if len(plan.steps) != 1:
+++                raise CompositionUnavailable("coding_step_required", "choose one plan operation")
+++            selected = plan.steps[0]
+++        else:
+++            selected = next((step for step in plan.steps if step.step_id == step_id), None)
+++            if selected is None:
+++                raise CompositionUnavailable(
+++                    "plan_step_unavailable", "the operation is not in this plan"
+++                )
++         preview = self.previews.preview_for(
++             task_id, plan_revision=int(task.plan_revision), plan_hash=str(task.plan_hash)
++         )
++-        operations, approval_id = self._operations_for(plan)
+++        operations, approval_id = self._operations_for(plan, step_ids=(selected.step_id,))
++         scope_digest = exact_approval_scope_digest(self._grant_shape(plan, operations, approval_id))
++         return GestureBinding(
++             task_id=task_id,
++@@ -530,6 +542,7 @@ class TrustedComposition:
++             preview_id=preview.preview_id,
++             preview_digest=preview.preview_digest,
++             scope_digest=scope_digest,
+++            step_id=selected.step_id if len(plan.steps) > 1 else None,
++         )
++ 
++     def issue_from_gesture(self, gesture: SignedGesture) -> GrantIssuanceOutcome:
++@@ -541,7 +554,7 @@ class TrustedComposition:
++         anything. On the production-configured ledger the issuer still
++         refuses with ``GRANT_ISSUANCE_DISABLED`` (Decision F).
++         """
++-        expected = self.gesture_binding(gesture.binding.task_id)
+++        expected = self.gesture_binding(gesture.binding.task_id, gesture.binding.step_id)
++         if gesture.binding != expected:
++             raise CompositionUnavailable(
++                 "gesture_binding_mismatch",
++@@ -553,7 +566,19 @@ class TrustedComposition:
++                 "grant issuance requires the schema version 2 ledger",
++             )
++         plan = self.store.get_plan(gesture.binding.task_id, gesture.binding.plan_revision)
++-        operations, approval_id = self._operations_for(plan)
+++        selected_step_id = gesture.binding.step_id
+++        if selected_step_id is None:
+++            if len(plan.steps) != 1:
+++                raise CompositionUnavailable(
+++                    "coding_step_required", "one operation must be approved at a time"
+++                )
+++            selected_step_id = plan.steps[0].step_id
+++        selected = next((step for step in plan.steps if step.step_id == selected_step_id), None)
+++        if selected is None:
+++            raise CompositionUnavailable(
+++                "plan_step_unavailable", "the operation is not in this plan"
+++            )
+++        operations, approval_id = self._operations_for(plan, step_ids=(selected_step_id,))
++         self.note_gesture(gesture)
++         now = self.clock()
++         attestation = AuthorizationAttestation(
++@@ -575,17 +600,26 @@ class TrustedComposition:
++             plan_revision=gesture.binding.plan_revision,
++             plan_hash=gesture.binding.plan_hash,
++             operations=operations,
++-            max_tier=max(step.risk_tier for step in plan.steps),
+++            max_tier=selected.risk_tier,
++             issued_at=now,
++             expires_at=now + _GRANT_WINDOW,
++             uses_remaining=1,
++             approval_id=approval_id,
++         )
++ 
++-    def _operations_for(self, plan: TaskPlan) -> tuple[tuple[ApprovedOperation, ...], UUID]:
++-        operations = []
++-        approval_id: UUID | None = None
++-        for step in plan.steps:
+++    def _operations_for(
+++        self, plan: TaskPlan, *, step_ids: tuple[UUID, ...] | None = None
+++    ) -> tuple[tuple[ApprovedOperation, ...], UUID]:
+++        selected = tuple(
+++            step for step in plan.steps if step_ids is None or step.step_id in step_ids
+++        )
+++        if not selected or (step_ids is not None and len(selected) != len(step_ids)):
+++            raise CompositionUnavailable(
+++                "plan_step_unavailable", "the selected operation is unavailable"
+++            )
+++        operations: list[ApprovedOperation] = []
+++        approval_ids: set[UUID] = set()
+++        for step in selected:
++             arguments_sha256, effect_sha256 = operation_hashes(step)
++             operations.append(
++                 ApprovedOperation(
++@@ -605,14 +639,18 @@ class TrustedComposition:
++                 )
++             )
++             raw_approval = step.arguments.get("approval_id")
++-            if isinstance(raw_approval, str):
++-                approval_id = UUID(raw_approval)
++-        if approval_id is None:
+++            if not isinstance(raw_approval, str):
+++                raise CompositionUnavailable(
+++                    "plan_has_no_approval_identity",
+++                    "the persisted operation names no approval identity",
+++                )
+++            approval_ids.add(UUID(raw_approval))
+++        if len(approval_ids) != 1:
++             raise CompositionUnavailable(
++-                "plan_has_no_approval_identity",
++-                "the persisted plan names no approval identity to bind a grant to",
+++                "operation_approval_scope_ambiguous",
+++                "each grant must map to exactly one approval identity",
++             )
++-        return tuple(operations), approval_id
+++        return tuple(operations), next(iter(approval_ids))
++ 
++     def _grant_shape(
++         self, plan: TaskPlan, operations: tuple[ApprovedOperation, ...], approval_id: UUID
++@@ -624,7 +662,7 @@ class TrustedComposition:
++             plan_revision=plan.revision,
++             plan_hash=plan.plan_hash,
++             operations=operations,
++-            max_tier=max(step.risk_tier for step in plan.steps),
+++            max_tier=max(operation.risk_tier for operation in operations),
++             issued_at=now,
++             expires_at=now + _GRANT_WINDOW,
++             uses_remaining=1,
++diff --git a/backend/aether/core/persistence/sqlite_store.py b/backend/aether/core/persistence/sqlite_store.py
++index 760774c..cc0e2e5 100644
++--- a/backend/aether/core/persistence/sqlite_store.py
+++++ b/backend/aether/core/persistence/sqlite_store.py
++@@ -237,14 +237,18 @@ _EXECUTION_TRANSITIONS: dict[PersistentTaskState, dict[PersistentTaskState, str]
++         PersistentTaskState.CANCELLED: "grant",
++         PersistentTaskState.FAILED: "grant",
++         PersistentTaskState.RECOVERING: "grant",
+++        PersistentTaskState.PARTIALLY_COMPLETED: "receipt",
++     },
++     PersistentTaskState.EXECUTING: {
++         PersistentTaskState.POSTCHECK: "consumption",
+++        PersistentTaskState.PARTIALLY_COMPLETED: "receipt",
++         PersistentTaskState.RECOVERING: "consumption",
++         PersistentTaskState.UNVERIFIED: "consumption",
++     },
++     PersistentTaskState.POSTCHECK: {
++         PersistentTaskState.COMPLETED: "receipt",
+++        PersistentTaskState.PARTIALLY_COMPLETED: "receipt",
+++        PersistentTaskState.PRECHECK: "grant",
++         PersistentTaskState.UNVERIFIED: "consumption",
++         PersistentTaskState.RECOVERING: "consumption",
++     },
++diff --git a/backend/aether/core/planning/authorizing_gesture.py b/backend/aether/core/planning/authorizing_gesture.py
++index 45e67e8..66f6a8c 100644
++--- a/backend/aether/core/planning/authorizing_gesture.py
+++++ b/backend/aether/core/planning/authorizing_gesture.py
++@@ -67,17 +67,21 @@ class GestureBinding:
++     preview_id: UUID
++     preview_digest: str
++     scope_digest: str
+++    step_id: UUID | None = None
++ 
++     def canonical(self) -> str:
+++        payload = {
+++            "task_id": str(self.task_id),
+++            "plan_revision": self.plan_revision,
+++            "plan_hash": self.plan_hash.casefold(),
+++            "preview_id": str(self.preview_id),
+++            "preview_digest": self.preview_digest,
+++            "scope_digest": self.scope_digest,
+++        }
+++        if self.step_id is not None:
+++            payload["step_id"] = str(self.step_id)
++         return json.dumps(
++-            {
++-                "task_id": str(self.task_id),
++-                "plan_revision": self.plan_revision,
++-                "plan_hash": self.plan_hash.casefold(),
++-                "preview_id": str(self.preview_id),
++-                "preview_digest": self.preview_digest,
++-                "scope_digest": self.scope_digest,
++-            },
+++            payload,
++             sort_keys=True,
++             separators=(",", ":"),
++         )
++diff --git a/backend/tests/coding/test_windows_appcontainer_candidate.py b/backend/tests/coding/test_windows_appcontainer_candidate.py
++index 16b4986..c287dde 100644
++--- a/backend/tests/coding/test_windows_appcontainer_candidate.py
+++++ b/backend/tests/coding/test_windows_appcontainer_candidate.py
++@@ -456,6 +456,79 @@ def test_job_cpu_limit_uses_process_time_flag_separate_from_wall_clock() -> None
++     assert limits.BasicLimitInformation.ActiveProcessLimit == 8
++ 
++ 
+++def test_cleanup_path_security_error_preserves_terminal_uncertain_evidence(
+++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+++) -> None:
+++    evidence = FakeEvidence()
+++    api = FakeNativeApi(
+++        (
+++            0,
+++            b"AETHER_APPContainer_SYNTHETIC_OK\\n",
+++            b"AETHER_APPContainer_SYNTHETIC_DIAGNOSTIC\\n",
+++            False,
+++            False,
+++        )
+++    )
+++    candidate = _candidate(tmp_path, api, evidence)
+++
+++    def deny_cleanup(_path: Path) -> None:
+++        raise NativeCandidateError("cleanup_reparse_point_detected")
+++
+++    monkeypatch.setattr(candidate_module, "_safe_remove_tree", deny_cleanup)
+++    result = candidate.run()
+++
+++    assert result.outcome == "CLEANUP_UNCERTAIN"
+++    assert not result.cleanup_verified
+++    assert evidence.events[-1][0] == "terminal"
+++    assert evidence.events[-1][1]["outcome"] == "CLEANUP_UNCERTAIN"
+++    assert evidence.events[-1][1]["detail"] == "cleanup_reparse_point_detected"
+++    assert evidence.is_unresolved
+++
+++
+++def test_candidate_evidence_started_event_is_atomic_single_owner_reservation(
+++    tmp_path: Path,
+++) -> None:
+++    from datetime import UTC, datetime
+++
+++    from aether.coding.windows_appcontainer import DedicatedHarnessEvidence
+++
+++    database = tmp_path / "candidate" / "evidence.sqlite3"
+++    database.parent.mkdir()
+++    first = DedicatedHarnessEvidence(database)
+++    second = DedicatedHarnessEvidence(database)
+++    event = {
+++        "run_id": "a" * 32,
+++        "candidate_id": "candidate",
+++        "python_sha256": "b" * 64,
+++        "runtime_root": tmp_path / "runtime",
+++        "runtime_manifest_sha256": "c" * 64,
+++        "profile_name": "profile-a",
+++        "job_name": "job-a",
+++        "scratch_path": tmp_path / "scratch-a",
+++    }
+++    first.begin(started_at=datetime.now(UTC), **event)
+++    with pytest.raises(NativeCandidateError, match="prior_native_cleanup_unresolved"):
+++        second.begin(
+++            started_at=datetime.now(UTC),
+++            **{**event, "run_id": "d" * 32, "profile_name": "profile-b", "job_name": "job-b"},
+++        )
+++    first.finish(
+++        finished_at=datetime.now(UTC),
+++        outcome="CLEANUP_UNCERTAIN",
+++        output_sha256=None,
+++        cleanup_verified=False,
+++        detail="synthetic uncertain cleanup",
+++        **event,
+++    )
+++    with pytest.raises(NativeCandidateError, match="prior_native_cleanup_unresolved"):
+++        second.begin(
+++            started_at=datetime.now(UTC),
+++            **{**event, "run_id": "e" * 32, "profile_name": "profile-c", "job_name": "job-c"},
+++        )
+++    first.close()
+++    second.close()
+++
+++
++ def test_native_manifest_launch_remains_unavailable_until_candidate_pin_is_reviewed(
++     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++ ) -> None:
++diff --git a/docs/wp03/python-3.12.10-embed-amd64-provenance.md b/docs/wp03/python-3.12.10-embed-amd64-provenance.md
++new file mode 100644
++index 0000000..fa35154
++--- /dev/null
+++++ b/docs/wp03/python-3.12.10-embed-amd64-provenance.md
++@@ -0,0 +1,34 @@
+++# WP03 candidate runtime provenance — CPython 3.12.10 Windows AMD64
+++
+++**Status: candidate investigated, not activated.** The trusted runtime pin remains unset. This note records provenance facts available from official Python.org release artifacts and the outstanding independent review. It does not authorize runtime execution, project execution, package installation, or a native harness run.
+++
+++## Official artifact identity
+++
+++- Release: CPython 3.12.10, released 2025-04-08.
+++- Artifact: [Windows embeddable package (64-bit)](https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip)
+++- Archive SHA-256 published in Python.org's [SPDX SBOM](https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip.spdx.json) and bound in the official Sigstore hashedrekord: `4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3`.
+++- The Python.org release table lists MD5 `fe8ef205f2e9c3ba44d0cf9954e1abd3` and publishes a [Sigstore bundle](https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip.sigstore), [SPDX SBOM](https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip.spdx.json), and [detached PGP signature](https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip.asc). The fetched Sigstore bundle's certificate SAN identifies `thomas@python.org`; its Rekor entry records the same artifact digest. The SBOM's CPython package entry independently records the same SHA-256 and `PSF-2.0` concluded license. These are provenance materials; this workspace has not independently verified the Sigstore certificate chain, Rekor inclusion proof, or detached PGP signature.
+++- Official listing size: 10.6 MB (the directory listing reports 11,133,606 bytes).
+++- Python 3.12.10 is the last full-maintenance Python 3.12 release; the official release page says later 3.12 releases are security-fixes-only. That age/security status is an explicit review consideration, not a recommendation to upgrade or substitute a non-official runtime.
+++
+++## License obligations
+++
+++The official SBOM identifies CPython under PSF-2.0 and lists bundled third-party components. Python.org's licensing FAQ says a redistributed bundled Python must retain code copyright notices and include the PSF License and the other licenses in Python's license stack. Before any redistribution, review the complete archive/SBOM license inventory and preserve all required notices and license texts; this note is not legal advice.
+++
+++## Runtime inventory and manifest status
+++
+++The archive itself could not be downloaded into this workspace: the tool environment allows outbound host access only to GitHub, npm, and PyPI domains, while the official ZIP is hosted at `python.org`. Fetching the binary ZIP through the page reader returned HTTP 500. Consequently, **no extracted file inventory, per-file sizes/hashes, deterministic AETHER manifest, or manifest digest is asserted here**. The SBOM is package-level (`files` is empty) and cannot substitute for the required complete extracted-tree inventory. No third-party mirror or arbitrary development interpreter was used.
+++
+++The expected Windows embeddable startup components to verify from the official archive are `python.exe`, `python312.dll`, and `python312._pth`; the manifest entrypoint candidate is `python.exe`. These names are preparation leads only, not a verified archive inventory or approved startup configuration. Check the `python312._pth` configuration exactly as extracted and document every modification; do not enable site loading or add packages. The harness manifest schema is `aether.candidate-runtime.v1`, candidate ID `wp03-appcontainer-fixed-synthetic-v1`, with exact keys `schema`, `candidate_id`, `entrypoint`, and `files`; each file row requires `path`, `sha256`, `size`, and a supported role. The complete file set must include interpreter, DLL, library, and startup_config roles and pass `TrustedRuntimeManifest.verify_tree`.
+++
+++## Reproducible, non-executing preparation procedure
+++
+++Run this only on a trusted preparation machine after independently reviewing the Python.org provenance bundle and deciding how to transfer the official archive into an isolated staging directory. Do not execute anything from the archive.
+++
+++1. Download the exact official ZIP URL above; verify its SHA-256 equals `4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3`. Also validate the official Sigstore bundle and Rekor proof (and/or detached signature against an independently obtained PSF release key). Record verifier versions, trust roots, and complete output.
+++2. Extract with a ZIP library in a non-executing preparation script into a new empty directory. Reject absolute paths, `..`, alternate separators, case/Unicode path collisions, symlinks/reparse points, non-regular entries, duplicate names, and any entry exceeding explicit per-file/total-size limits. Do not invoke `python.exe`, import modules, install packages, or run project code.
+++3. Enumerate every extracted regular file in normalized UTF-8 slash-relative-path order. Record byte size and SHA-256. Assign `interpreter` to the verified entrypoint, `startup_config` to the verified `python312._pth` file, `dll` to PE DLLs, and `library` to remaining runtime files. Review/resolve ambiguous PE or data-file roles manually, retaining the full inventory.
+++4. Emit canonical UTF-8 JSON with LF and a final LF, fixed key order `schema`, `candidate_id`, `entrypoint`, `files`; file rows use key order `path`, `sha256`, `size`, `role` and the sorted inventory. Use `python.exe` only after confirming it is the archive's intended interpreter entry. Hash the exact manifest bytes with SHA-256 and record the result.
+++5. Independently reproduce the extraction and manifest on a second machine/toolchain, compare archive hash, inventory, manifest bytes, and manifest digest. Have a reviewer inspect provenance, licenses, startup config, all entries, and the reproducibility evidence. Only after explicit review may the pin be configured; a download/hash match alone is insufficient.
+++
+++**Current decision:** no manifest digest is pinned, no archive extracted, no runtime executed, no Python package installed, and no Windows harness run. The owner-provided Windows export probe remains API-availability preflight only (`isolationVerified=false`).
++diff --git a/tools/windows/appcontainer_capability_probe.py b/tools/windows/appcontainer_capability_probe.py
++index b4cc255..b25506e 100644
++--- a/tools/windows/appcontainer_capability_probe.py
+++++ b/tools/windows/appcontainer_capability_probe.py
++@@ -32,8 +32,8 @@ REQUIRED_EXPORTS: tuple[tuple[str, str], ...] = (
++     ("advapi32.dll", "CheckTokenMembership"),
++     ("advapi32.dll", "SetEntriesInAclW"),
++     ("advapi32.dll", "SetNamedSecurityInfoW"),
++-    ("advapi32.dll", "LocalFree"),
++     ("kernel32.dll", "GetSystemDirectoryW"),
+++    ("kernel32.dll", "LocalFree"),
++     ("kernel32.dll", "GetCurrentProcess"),
++     ("kernel32.dll", "CreatePipe"),
++     ("kernel32.dll", "SetHandleInformation"),
+diff --git a/docs/wp03/native-prerequisites.md b/docs/wp03/native-prerequisites.md
+new file mode 100644
+index 0000000..48c6802
+--- /dev/null
++++ b/docs/wp03/native-prerequisites.md
+@@ -0,0 +1,10 @@
++# WP03 owner-provided native prerequisites
++
++Recorded from owner-provided Windows evidence; this is not a native harness run or proof of isolation.
++
++- Windows 11 Home Single Language x64, build 26300.
++- Python 3.12.10 AMD64.
++- Export probe: 34/34 expected exports available; no DLL load errors; exit code 0; `isolationVerified=false`.
++- Account preflight: `ElevatedAdministrator=False`, `AdministratorGroupPresent=False`, `PowerShellVersion=5.1.26100.9818`, `Process64Bit=True`.
++- Owner passes the preliminary account eligibility check. Native token verification and all independent ACL/process containment checks remain required.
++- No effectful native campaign is authorized; none was run.
+-- 
+2.39.5
+

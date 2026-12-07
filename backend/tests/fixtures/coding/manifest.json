@@ -1,0 +1,42 @@
+{
+  "classification": "synthetic",
+  "purpose": "deterministic planning and refusal tests only",
+  "fixtures": {
+    "dependency_change/pyproject.toml": {
+      "sha256": "2225ea91d3654a0436658b1152f672ff6b251f05eab65928696c2448e2d3f717",
+      "bytes": 93
+    },
+    "line_endings/crlf_final_newline.py": {
+      "sha256": "81c39670c4b19842f26b519fe197fe5406ed038ecfb8d605297076ef3dbda9ba",
+      "bytes": 28
+    },
+    "line_endings/crlf_no_final_newline.py": {
+      "sha256": "8a9294a311aa6391a4469a89d024b5656eff378c0d8eab285504f5008950fbf3",
+      "bytes": 26
+    },
+    "multi_file/src/rate.py": {
+      "sha256": "b80e2176e41872906594b9ba672f4f1de6b02f4b9afc206bd57a2ee57e04f46c",
+      "bytes": 54
+    },
+    "single_file/before.py": {
+      "sha256": "bb90d2b315ed538549cd708303971dd03d30dd733928b845504fab3a42eeb914",
+      "bytes": 28
+    },
+    "stale_editor/disk_after_observation.py": {
+      "sha256": "3da6c4b355804b265ecef19dfe5945fe2790a8cc38dc9d0547fb1634c94cbbe7",
+      "bytes": 10
+    },
+    "stale_editor/observed.py": {
+      "sha256": "e13df8c44af5dea1e412403910b99cc5a48f2ccbf68a66b3374d6ab9cef9fc65",
+      "bytes": 10
+    },
+    "multi_file/tests/test_rate.py.fixture": {
+      "sha256": "2104be9a3d63d884342859154b05a57065903e775ab6e1405805ca59219dadde",
+      "bytes": 80
+    },
+    "single_file/test_answer.py.fixture": {
+      "sha256": "c93c39d59b63ca011165b4057b4ff627c352799330b7a7ecbe495b9694c76bda",
+      "bytes": 72
+    }
+  }
+}

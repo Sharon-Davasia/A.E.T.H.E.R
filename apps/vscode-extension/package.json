@@ -1,0 +1,60 @@
+{
+  "name": "aether-private-companion",
+  "displayName": "AETHER Private Companion",
+  "description": "Private, opt-in workspace evidence companion for AETHER OS.",
+  "version": "0.1.0",
+  "publisher": "aether-private",
+  "license": "UNLICENSED",
+  "private": true,
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onCommand:aether.connect",
+    "onCommand:aether.disconnect",
+    "onCommand:aether.inspectContext"
+  ],
+  "main": "./dist/src/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "aether.connect",
+        "title": "AETHER: Connect Companion"
+      },
+      {
+        "command": "aether.disconnect",
+        "title": "AETHER: Disconnect Companion"
+      },
+      {
+        "command": "aether.inspectContext",
+        "title": "AETHER: Inspect Workspace Context"
+      }
+    ]
+  },
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "compile": "tsc -p .",
+    "build": "npm run clean && npm run compile",
+    "test": "npm run compile && node --test dist/test/*.test.js",
+    "package:vsix": "npm run build && vsce package --allow-missing-repository",
+    "artifact:canonicalize": "node scripts/canonicalize-vsix.mjs aether-private-companion-0.1.0.vsix",
+    "artifact:verify": "node scripts/canonicalize-vsix.mjs --verify aether-private-companion-0.1.0.canonical.vsix --inventory aether-private-companion-0.1.0.inventory.json"
+  },
+  "dependencies": {
+    "ws": "8.23.1"
+  },
+  "overrides": {
+    "minimatch": "11.0.10"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.1",
+    "@types/vscode": "1.95.0",
+    "@types/ws": "8.18.1",
+    "@vscode/vsce": "4.1.1",
+    "typescript": "5.9.3"
+  },
+  "repository": "{\"type\":\"git\",\"url\":\"https://github.com/Sharon-Davasia/A.E.T.H.E.R\"}"
+}

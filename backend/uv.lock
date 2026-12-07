@@ -20,6 +20,7 @@ dependencies = [
     { name = "rapidfuzz" },
     { name = "structlog" },
     { name = "uvicorn", extra = ["standard"] },
+    { name = "websockets" },
 ]
 
 [package.optional-dependencies]
@@ -49,6 +50,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6,<1.0" },
     { name = "structlog", specifier = ">=24.2,<26.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30,<1.0" },
+    { name = "websockets", specifier = ">=14,<18" },
 ]
 provides-extras = ["dev", "benchmark"]
 

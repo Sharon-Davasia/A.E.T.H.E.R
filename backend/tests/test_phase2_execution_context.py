@@ -25,7 +25,7 @@ import pytest
 
 from aether.core.edits.executor import EditDenied, EditExecutor, EditRequest
 from aether.core.edits.journal import MutationJournal
-from aether.core.edits.receipts import ReceiptStore
+from aether.core.edits.receipts import ActionReceiptRecord, ReceiptStore
 from aether.core.persistence.sqlite_store import PersistentTaskState, SQLiteTaskStore
 from aether.core.planning.planner import PlanGoal, PlanIntent, Planner
 from aether.core.policy.capabilities import CapabilityRegistry
@@ -484,3 +484,67 @@ def test_no_operation_may_begin_an_intent_for_another_operations_step(world) -> 
             now=NOW,
         )
     assert refused.value.reason_code == "journal_intent_already_recorded"
+
+
+# ---------------------------------------------------------------------------
+# C. The receipt store serializes its shared connection
+# ---------------------------------------------------------------------------
+
+
+def test_concurrent_receipts_are_not_lost_to_transaction_interleaving(tmp_path) -> None:
+    """A verified edit must never fail because another thread is recording.
+
+    ``ReceiptStore`` shares one connection across execution threads
+    (``check_same_thread=False``). Without serialization, two threads
+    interleaving ``BEGIN IMMEDIATE`` on that one connection produced
+    "cannot start a transaction within a transaction", and the losing edit was
+    refused as ``receipt_unavailable`` *after* its grant had already been
+    spent. The journal and consumption projection have always serialized this;
+    the receipt store must too.
+    """
+
+    store = ReceiptStore(tmp_path / "receipts.sqlite3")
+    try:
+        barrier = threading.Barrier(8)
+
+        def write(index: int) -> None:
+            barrier.wait(timeout=20)
+            store.record(
+                ActionReceiptRecord(
+                    receipt_id=uuid4(),
+                    task_id=str(uuid4()),
+                    step_id=str(uuid4()),
+                    approval_id=str(uuid4()),
+                    capability_id="fs.apply_approved_edit",
+                    status="SUCCEEDED",
+                    recovery_class="SNAPSHOT_RESTORABLE",
+                    resource_id=f"file:{uuid4()}",
+                    attempted_path="sample.txt",
+                    pre_sha256="a" * 64,
+                    post_sha256="b" * 64,
+                    snapshot_id=str(uuid4()),
+                    warnings=(),
+                    verified_at=NOW,
+                )
+            )
+
+        errors: list[BaseException] = []
+
+        def run(index: int) -> None:
+            try:
+                write(index)
+            except BaseException as exc:  # asserted below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+        assert not [thread for thread in threads if thread.is_alive()]
+        assert errors == [], [f"{type(e).__name__}: {e}" for e in errors]
+        rows = store._connection.execute("SELECT COUNT(*) FROM action_receipts").fetchone()[0]
+        assert rows == 8, "every concurrent verified receipt was recorded exactly once"
+    finally:
+        store.close()

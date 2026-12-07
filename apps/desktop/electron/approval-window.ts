@@ -23,11 +23,13 @@
  */
 
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from 'electron';
+import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
   buildApprovalViewModel,
   settleApprovalDecision,
-  type ApprovalViewModel,
+  type ApprovalWindowView,
+  type CodingDisclosureView,
 } from '../shared/approval-modal';
 import type { ApprovalSummary, ConfirmationOutcome } from './live-approval-provider';
 
@@ -40,7 +42,7 @@ export interface ApprovalWindowHostOptions {
 const RENDER_TIMEOUT_MS = 30_000;
 
 interface PendingApproval {
-  readonly view: ApprovalViewModel;
+  readonly view: ApprovalWindowView;
   readonly resolve: (outcome: ConfirmationOutcome) => void;
   renderedConfirmed: boolean;
   settled: boolean;
@@ -51,7 +53,7 @@ export function createApprovalWindowConfirmer(options: ApprovalWindowHostOptions
   let approvalWindow: BrowserWindow | undefined;
   let pending: PendingApproval | null = null;
 
-  function statsMatch(view: ApprovalViewModel, stats: unknown): boolean {
+  function statsMatch(view: ApprovalWindowView, stats: unknown): boolean {
     if (typeof stats !== 'object' || stats === null) return false;
     const candidate = stats as Record<string, unknown>;
     return candidate.diffLineCount === view.contentStats.diffLineCount
@@ -94,9 +96,11 @@ export function createApprovalWindowConfirmer(options: ApprovalWindowHostOptions
       if (!isApprovalSender(event)) throw new Error('untrusted approval sender');
       return pending!.view;
     });
-    ipcMain.handle('approval:rendered', (event, stats: unknown) => {
+    ipcMain.handle('approval:rendered', (event, stats: unknown, renderedReview: unknown) => {
       if (!isApprovalSender(event)) throw new Error('untrusted approval sender');
-      if (pending && statsMatch(pending.view, stats)) {
+      if (pending && statsMatch(pending.view, stats) && (
+        'reviewText' in pending.view ? pending.view.reviewText === renderedReview : renderedReview === undefined
+      )) {
         pending.renderedConfirmed = true;
         if (pending.renderTimer) {
           clearTimeout(pending.renderTimer);
@@ -117,17 +121,41 @@ export function createApprovalWindowConfirmer(options: ApprovalWindowHostOptions
 
   /** The provider's `confirm`: present the modal, await one decision. */
   async function confirmApproval(summary: ApprovalSummary): Promise<ConfirmationOutcome> {
-    const parent = options.getParent();
-    if (!parent || parent.isDestroyed() || pending) {
-      return { affirmed: false, displayedCompletely: false, reviewAcknowledged: false };
-    }
-    let view: ApprovalViewModel;
     try {
-      view = buildApprovalViewModel(summary, summary.approvalToken);
+      return await present(buildApprovalViewModel(summary, summary.approvalToken));
     } catch {
       // The complete authoritative content cannot be presented:
       // approval is unavailable, never truncated.
       return { affirmed: false, displayedCompletely: false, reviewAcknowledged: false };
+    }
+  }
+
+  async function confirmCodingDisclosure(
+    disclosure: Omit<CodingDisclosureView, keyof import('../shared/approval-modal').ApprovalDecisionScope>,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const bytes = Buffer.byteLength(disclosure.reviewText, 'utf8');
+    if (bytes < 1 || bytes > 24_576 || disclosure.paths.length < 1 || disclosure.paths.length > 16) {
+      return false;
+    }
+    if (disclosure.purpose === 'git' &&
+        createHash('sha256').update(disclosure.reviewText).digest('hex') !== disclosure.reviewSha256) return false;
+    const result = await present({
+      ...disclosure,
+      approvalToken: randomUUID(),
+      contentStats: {
+        diffLineCount: 0,
+        diffTextCharCount: disclosure.reviewText.length,
+        affectedPathCount: disclosure.paths.length,
+      },
+    }, signal);
+    return result.affirmed && result.displayedCompletely && result.reviewAcknowledged;
+  }
+
+  function present(view: ApprovalWindowView, signal?: AbortSignal): Promise<ConfirmationOutcome> {
+    const parent = options.getParent();
+    if (!parent || parent.isDestroyed() || pending || signal?.aborted) {
+      return Promise.resolve({ affirmed: false, displayedCompletely: false, reviewAcknowledged: false });
     }
     return new Promise<ConfirmationOutcome>((resolve) => {
       const window = new BrowserWindow({
@@ -138,7 +166,7 @@ export function createApprovalWindowConfirmer(options: ApprovalWindowHostOptions
         minWidth: 640,
         minHeight: 520,
         show: false,
-        title: 'Approve exact action',
+        title: 'reviewText' in view ? 'Review coding disclosure' : 'Approve exact action',
         webPreferences: {
           preload: options.preloadFile,
           sandbox: true,
@@ -150,35 +178,33 @@ export function createApprovalWindowConfirmer(options: ApprovalWindowHostOptions
           spellcheck: false,
         },
       });
+      const cancel = () => { if (approvalWindow === window) cancelOutstanding(); };
       approvalWindow = window;
       pending = {
         view,
-        resolve,
+        resolve: (outcome) => {
+          signal?.removeEventListener('abort', cancel);
+          resolve(outcome);
+        },
         renderedConfirmed: false,
         settled: false,
         renderTimer: setTimeout(() => {
-          // No evidence the complete content was rendered reviewably.
           settle({ affirmed: false, displayedCompletely: false, reviewAcknowledged: false });
         }, RENDER_TIMEOUT_MS),
       };
+      signal?.addEventListener('abort', cancel, { once: true });
       window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
       window.webContents.on('will-navigate', (event) => event.preventDefault());
       window.webContents.on('render-process-gone', () => {
-        settle({ affirmed: false, displayedCompletely: false, reviewAcknowledged: false });
+        cancel();
       });
       window.on('closed', () => {
         // Closed without a decision (e.g. window chrome): a cancel if
         // — and only if — the complete content demonstrably rendered.
-        settle({
-          affirmed: false,
-          displayedCompletely: pending?.renderedConfirmed ?? false,
-          reviewAcknowledged: false,
-        });
+        cancel();
       });
       window.once('ready-to-show', () => window.show());
-      void window.loadFile(options.approvalFile).catch(() => {
-        settle({ affirmed: false, displayedCompletely: false, reviewAcknowledged: false });
-      });
+      void window.loadFile(options.approvalFile).catch(cancel);
     });
   }
 
@@ -191,5 +217,5 @@ export function createApprovalWindowConfirmer(options: ApprovalWindowHostOptions
     });
   }
 
-  return { confirmApproval, cancelOutstanding, registerIpc };
+  return { confirmApproval, confirmCodingDisclosure, cancelOutstanding, registerIpc };
 }
