@@ -876,68 +876,6 @@ function Test-VSCodeIsolationSupport {
     return $true
 }
 
-function Get-OrdinaryVSCodeStateFingerprint {
-    [CmdletBinding()]
-    param()
-    $targets = @(
-        @{ Name = 'appdata_code'; Path = (Join-Path $env:APPDATA 'Code') },
-        @{ Name = 'user_vscode'; Path = (Join-Path $env:USERPROFILE '.vscode') },
-        @{ Name = 'user_vscode_shared'; Path = (Join-Path $env:USERPROFILE '.vscode-shared') }
-    )
-    $result = [ordered]@{}
-    foreach ($t in $targets) {
-        if (-not (Test-Path -LiteralPath $t.Path)) {
-            $result[$t.Name] = [ordered]@{ status = 'absent'; members = @() }
-            continue
-        }
-        try {
-            if ((Get-Item -LiteralPath $t.Path -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Reparse point refused: $t.Path" }
-            $rootFull = [System.IO.Path]::GetFullPath($t.Path).TrimEnd('\') + '\'
-            $files = @(Get-ChildItem -LiteralPath $t.Path -Recurse -Force -File -ErrorAction Stop | Sort-Object FullName)
-            $members = @()
-            foreach ($f in $files) {
-                if ((Get-Item -LiteralPath $f.FullName -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Reparse point refused: $f.FullName" }
-                $rel = $f.FullName.Substring($rootFull.Length)
-                $members += [ordered]@{
-                    relativePath = $rel
-                    length = [int64]$f.Length
-                    sha256 = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
-                }
-            }
-            $result[$t.Name] = [ordered]@{
-                status = 'present'
-                members = $members
-            }
-        } catch {
-            $result[$t.Name] = [ordered]@{ status = 'unverifiable'; members = @() }
-        }
-    }
-    return $result
-}
-
-function Compare-OrdinaryVSCodeStateFingerprint {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)]$Baseline,
-        [Parameter(Mandatory)]$Current
-    )
-    $outcomes = [ordered]@{}
-    foreach ($key in $Baseline.Keys) {
-        $b = $Baseline[$key]
-        $c = $Current[$key]
-        if ($b.status -eq 'unverifiable' -or $c.status -eq 'unverifiable') {
-            $outcomes[$key] = 'unverifiable'
-        } elseif ($b.status -eq 'absent' -and $c.status -eq 'absent') {
-            $outcomes[$key] = 'absent'
-        } elseif (($b | ConvertTo-Json -Depth 6 -Compress) -eq ($c | ConvertTo-Json -Depth 6 -Compress)) {
-            $outcomes[$key] = 'unchanged'
-        } else {
-            $outcomes[$key] = 'modified'
-        }
-    }
-    return $outcomes
-}
-
 function Write-CampaignVSCodeSettings {
     [CmdletBinding()]
     param(
@@ -981,6 +919,7 @@ $campaignSettingsSha256 = (Get-FileHash -LiteralPath $campaignSettingsPath -Algo
 Write-Step "verified VS Code CLI entry point: $($cliInfo.CliJs)"
 Write-Step "wrote campaign VS Code settings: $campaignSettingsPath"
 
+$record['schema'] = 'wp03-vscode-prep/1'
 $record['cliEntryPoint'] = $cliInfo
 $record['ordinaryStateBaseline'] = $ordinaryStateBaseline
 $record['settingsPath'] = $campaignSettingsPath

@@ -5,6 +5,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$PreparationRecordPath,
+    [Parameter(Mandatory)][string]$ExpectedPreparationRecordSha256,
+    [Parameter(Mandatory)][string]$ExpectedCandidateCommit,
     [switch]$InstallExtension,
     [switch]$LaunchGui,
     [switch]$AuthorizeGuiLaunch,
@@ -14,7 +16,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-. (Join-Path $PSScriptRoot 'Wp03AcceptanceCommon.ps1')
+. "$PSScriptRoot\Wp03AcceptanceCommon.ps1"
 
 if (-not $InstallExtension -and -not $LaunchGui) {
     throw 'Specify -InstallExtension or -LaunchGui.'
@@ -33,14 +35,29 @@ if (Test-ReparsePointOnPath -Path $PreparationRecordPath) {
     throw "Reparse point refused on preparation record: $PreparationRecordPath"
 }
 
+$actualRecordHash = (Get-FileHash -LiteralPath $PreparationRecordPath -Algorithm SHA256).Hash
+if ($actualRecordHash -ne $ExpectedPreparationRecordSha256) {
+    throw "Preparation record SHA-256 mismatch: expected $ExpectedPreparationRecordSha256, got $actualRecordHash"
+}
+
 $record = Get-Content -LiteralPath $PreparationRecordPath -Raw -Encoding UTF8 | ConvertFrom-Json
-foreach ($required in @('root', 'vscode', 'vsix', 'workspace', 'cliEntryPoint', 'ordinaryStateBaseline', 'settingsPath', 'settingsSha256')) {
+foreach ($required in @('schema', 'root', 'preparedRecord', 'vscode', 'vsix', 'workspace', 'cliEntryPoint', 'ordinaryStateBaseline', 'settingsPath', 'settingsSha256')) {
     if (-not ($record.PSObject.Properties.Name -contains $required) -or $null -eq $record.$required) {
         throw "Preparation record missing required field: $required"
     }
 }
+if ([string]$record.schema -ne 'wp03-vscode-prep/1') {
+    throw "Unsupported preparation schema: $($record.schema)"
+}
+if ([string]$record.preparedRecord.candidateCommit -ne $ExpectedCandidateCommit) {
+    throw "Candidate commit mismatch: expected $ExpectedCandidateCommit, got $($record.preparedRecord.candidateCommit)"
+}
 
 $campaignRoot = [string]$record.root
+if (Test-Path -LiteralPath (Join-Path $campaignRoot 'campaign-retired.json')) {
+    throw "Refusing reuse of retired campaign: $campaignRoot"
+}
+$null = Assert-OrdinaryVSCodeStatePreserved -Baseline $record.ordinaryStateBaseline
 $layout = Get-CampaignLayout -CampaignRoot $campaignRoot
 $userDataDir = [string]$record.vscode.userDataDir
 $extensionsDir = [string]$record.vscode.extensionsDir

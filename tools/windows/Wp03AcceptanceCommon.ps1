@@ -2005,3 +2005,94 @@ function Get-InventoryDigest {
     }
     return $digest
 }
+
+function Get-OrdinaryVSCodeStateFingerprint {
+    [CmdletBinding()]
+    param(
+        [hashtable[]]$Targets
+    )
+    if (-not $Targets -or $Targets.Count -eq 0) {
+        $Targets = @(
+            @{ Name = 'appdata_code'; Path = (Join-Path $env:APPDATA 'Code') },
+            @{ Name = 'user_vscode'; Path = (Join-Path $env:USERPROFILE '.vscode') },
+            @{ Name = 'user_vscode_shared'; Path = (Join-Path $env:USERPROFILE '.vscode-shared') }
+        )
+    }
+    $result = [ordered]@{}
+    foreach ($t in $Targets) {
+        if (-not (Test-Path -LiteralPath $t.Path)) {
+            $result[$t.Name] = [ordered]@{ status = 'absent'; members = @() }
+            continue
+        }
+        try {
+            if (Test-ReparsePointOnPath -Path $t.Path) {
+                $result[$t.Name] = [ordered]@{ status = 'unverifiable'; members = @() }
+                continue
+            }
+            $rootFull = [System.IO.Path]::GetFullPath($t.Path).TrimEnd('\') + '\'
+            $files = @(Get-ChildItem -LiteralPath $t.Path -Recurse -Force -File -ErrorAction Stop | Sort-Object FullName)
+            $members = @()
+            foreach ($f in $files) {
+                if (Test-ReparsePointOnPath -Path $f.FullName) {
+                    throw "Reparse point refused: $($f.FullName)"
+                }
+                $rel = $f.FullName.Substring($rootFull.Length)
+                $members += [ordered]@{
+                    relativePath = $rel
+                    length = [int64]$f.Length
+                    sha256 = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
+                }
+            }
+            $result[$t.Name] = [ordered]@{
+                status = 'present'
+                members = $members
+            }
+        } catch {
+            $result[$t.Name] = [ordered]@{ status = 'unverifiable'; members = @() }
+        }
+    }
+    return $result
+}
+
+function Compare-OrdinaryVSCodeStateFingerprint {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Baseline,
+        [Parameter(Mandatory)]$Current
+    )
+    $outcomes = [ordered]@{}
+    foreach ($key in @('appdata_code', 'user_vscode', 'user_vscode_shared')) {
+        if (-not ($Baseline.PSObject.Properties.Name -contains $key) -and -not ($Baseline -is [System.Collections.IDictionary] -and $Baseline.Contains($key))) {
+            $outcomes[$key] = 'unverifiable'
+            continue
+        }
+        $b = $Baseline.$key
+        $c = $Current.$key
+        if ($null -eq $b -or $null -eq $c -or $b.status -eq 'unverifiable' -or $c.status -eq 'unverifiable') {
+            $outcomes[$key] = 'unverifiable'
+        } elseif ($b.status -eq 'absent' -and $c.status -eq 'absent') {
+            $outcomes[$key] = 'absent'
+        } elseif (($b | ConvertTo-Json -Depth 6 -Compress) -eq ($c | ConvertTo-Json -Depth 6 -Compress)) {
+            $outcomes[$key] = 'unchanged'
+        } else {
+            $outcomes[$key] = 'modified'
+        }
+    }
+    return $outcomes
+}
+
+function Assert-OrdinaryVSCodeStatePreserved {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Baseline,
+        [hashtable[]]$Targets
+    )
+    $current = Get-OrdinaryVSCodeStateFingerprint -Targets $Targets
+    $outcomes = Compare-OrdinaryVSCodeStateFingerprint -Baseline $Baseline -Current $current
+    foreach ($k in $outcomes.Keys) {
+        if ($outcomes[$k] -eq 'modified' -or $outcomes[$k] -eq 'unverifiable') {
+            throw "Ordinary VS Code state check failed for $($k): $($outcomes[$k])"
+        }
+    }
+    return $outcomes
+}
