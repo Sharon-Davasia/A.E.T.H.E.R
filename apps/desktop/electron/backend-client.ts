@@ -73,6 +73,23 @@ export type BackendTerminationMethod =
   | 'unknown_termination'
   | 'already_absent';
 
+export interface BackendExitObservation {
+  method: BackendTerminationMethod;
+  exitObserved: boolean;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  at: string | null;
+}
+
+export interface ObservedBackendSession {
+  backendInstance: string;
+  backendPid: number;
+  backendRuntimePid: number;
+  isReady(): boolean;
+  acknowledgeShutdown(): Promise<boolean>;
+  termination(): BackendExitObservation;
+}
+
 export class MetadataOnlyLaunchRefusedError extends Error {
   readonly code = 'metadata_only_launch_refused';
   constructor() {
@@ -90,10 +107,12 @@ function isMetadataOnlyLaunchRefusedPayload(payload: unknown): boolean {
 interface Session {
   readonly child: Child;
   readonly sessionId: string;
+  readonly instanceId: string;
   readonly key: Buffer;
   readonly gestureKey: Buffer;
   readonly challenge: Buffer;
   readonly metadataOnly: boolean;
+  readonly native04: boolean;
   readonly hello: Deferred<void>;
   readonly exited: Deferred<void>;
   readonly pending: Map<string, Pending>;
@@ -107,6 +126,9 @@ interface Session {
   sendChain: Promise<void>;
   expectedPythonVersion: string;
   terminationMethod: BackendTerminationMethod | undefined;
+  exitObservation?: BackendExitObservation;
+  runtimePid?: number;
+  shutdownRequested?: boolean;
 }
 
 function deferred<T>(): Deferred<T> {
@@ -228,6 +250,34 @@ export class BackendClient {
     return `${String(this.generation)}:${this.active?.sessionId ?? 'none'}`;
   }
 
+  /** Retains observations for exactly this child, even across a later start. */
+  observeReadySession(): ObservedBackendSession | undefined {
+    const session = this.active;
+    const backendPid = session?.child.pid;
+    if (!session || session.phase !== 'ready' || session.exitObservation || session.shutdownRequested || !backendPid || backendPid <= 0) return undefined;
+    return {
+      backendInstance: session.instanceId,
+      backendPid,
+      backendRuntimePid: session.runtimePid ?? backendPid,
+      isReady: () => this.active === session && session.phase === 'ready' && !session.exitObservation && !session.shutdownRequested,
+      acknowledgeShutdown: async () => {
+        if (!session.native04 || this.active !== session || session.phase !== 'ready' || session.exitObservation || session.shutdownRequested) return false;
+        session.shutdownRequested = true;
+        const payload = await this.request(session, 'channel.shutdown', {}, ['channel.shutdown.complete'], {
+          timeoutMs: 17_000, failSessionOnTimeout: false,
+        }) as { status?: unknown } | null;
+        return payload?.status === 'closed' && Object.keys(payload).length === 1;
+      },
+      termination: () => session.exitObservation ? { ...session.exitObservation } : {
+        method: session.terminationMethod ?? 'unknown_termination',
+        exitObserved: false,
+        exitCode: null,
+        signal: null,
+        at: null,
+      },
+    };
+  }
+
   /**
    * Sign one authorizing gesture with this session's ephemeral gesture key.
    *
@@ -300,6 +350,7 @@ export class BackendClient {
     const session: Session = {
       child,
       sessionId: randomBytes(16).toString('hex'),
+      instanceId: randomUUID(),
       key,
       // Decision A: an independent per-launch gesture secret, delivered to
       // the trusted backend child in the same private bootstrap and held
@@ -307,6 +358,7 @@ export class BackendClient {
       gestureKey: randomBytes(32),
       challenge: randomBytes(32),
       metadataOnly,
+      native04: metadataOnly && /^[a-f0-9]{64}$/.test(spec.env?.AETHER_WP03_LAUNCH_SHA256 ?? ''),
       hello: deferred<void>(),
       exited: deferred<void>(),
       pending: new Map(),
@@ -421,7 +473,9 @@ export class BackendClient {
 
   private reviewSession(): Session {
     const session = this.active;
-    if (!session || session.phase !== 'ready') throw backendError('backend channel is not ready');
+    if (!session || session.phase !== 'ready' || session.shutdownRequested || session.exitObservation) {
+      throw backendError('backend channel is not ready');
+    }
     return session;
   }
 
@@ -973,6 +1027,7 @@ export class BackendClient {
         this.failSession(session, backendError(startupRejectionMessage('truncated-frame')));
         return;
       }
+      if (session.shutdownRequested) return;
       this.failSession(session, backendError('backend protocol pipe closed'));
     });
     child.stderr.on('data', () => { /* intentionally discard; child diagnostics may contain sensitive context */ });
@@ -981,20 +1036,30 @@ export class BackendClient {
     });
     child.on('exit', (code, signal) => {
       if (session.terminationMethod === undefined) {
-        session.terminationMethod = (session.phase === 'stopping' && code === 0 && !signal)
+        session.terminationMethod = ((session.phase === 'stopping' || session.shutdownRequested) && code === 0 && !signal)
           ? 'normal_exit'
           : 'unknown_termination';
       }
+      session.exitObservation = {
+        method: session.terminationMethod, exitObserved: true,
+        exitCode: code, signal, at: new Date().toISOString(),
+      };
       if (this.active === session) {
         this.lastTermination = session.terminationMethod;
       }
-      if (this.isCurrent(session, child)) {
+      // The authenticated final response may still be buffered when Windows
+      // reports process exit. Retain the guard until stdout has delivered it.
+      if (this.isCurrent(session, child) && !session.shutdownRequested) {
         this.failSession(session, backendError(`backend exited (${code ?? 'no code'}, ${signal ?? 'no signal'})`));
       }
       this.markExited(session);
     });
     child.on('close', () => {
-      if (this.isCurrent(session, child)) this.failSession(session, backendError('backend process closed'));
+      if (this.isCurrent(session, child) && session.shutdownRequested) {
+        this.rejectPending(session, backendError('backend closed without a shutdown acknowledgement'));
+      } else if (this.isCurrent(session, child)) {
+        this.failSession(session, backendError('backend process closed'));
+      }
       this.markExited(session);
     });
   }
@@ -1017,7 +1082,7 @@ export class BackendClient {
           || !verifyEnvelopeMac(envelope, session.key)) {
         throw new StartupRejectionError('startup-authentication-failed');
       }
-      const payload = envelope.payload as { challenge?: unknown; protocol?: unknown; pythonVersion?: unknown };
+      const payload = envelope.payload as { challenge?: unknown; protocol?: unknown; pythonVersion?: unknown; runtimePid?: unknown };
       // The challenge and the protocol version are separate checks because they
       // are separate faults: one says this hello answered a different session,
       // the other says the two ends disagree about the wire format.
@@ -1031,6 +1096,11 @@ export class BackendClient {
         // Categories and messages are bounded. The message names the EXPECTED
         // runtime only; the value the backend sent is never relayed.
         throw new StartupRejectionError('unsupported-python-runtime');
+      }
+      if (typeof payload.runtimePid === 'number' && Number.isInteger(payload.runtimePid) && payload.runtimePid > 0 && payload.runtimePid <= 0x7fffffff) {
+        session.runtimePid = payload.runtimePid;
+      } else if (session.native04) {
+        throw new StartupRejectionError('invalid-response');
       }
       session.hello.resolve();
       return;
@@ -1117,9 +1187,11 @@ export class BackendClient {
     session.bootstrap?.fill(0);
     session.bootstrap = undefined;
     this.zeroSecrets(session);
-    this.retiring.add(session);
+    if (!session.exited.settled) this.retiring.add(session);
     session.child.stdin.destroy();
-    session.child.kill();
+    if (!session.exitObservation && session.child.exitCode === null && session.child.signalCode === null && session.child.kill()) {
+      session.terminationMethod = 'internal_fallback_kill';
+    }
   }
 
   private beginStop(session: Session): void {
@@ -1135,7 +1207,7 @@ export class BackendClient {
     session.bootstrap?.fill(0);
     session.bootstrap = undefined;
     this.zeroSecrets(session);
-    this.retiring.add(session);
+    if (!session.exited.settled) this.retiring.add(session);
     session.child.stdin.end();
   }
 
@@ -1145,9 +1217,10 @@ export class BackendClient {
       session.exited.promise.then(() => { clearTimeout(timer); resolve(true); });
     });
     if (!exitedDuringGrace && !session.exited.settled) {
-      session.terminationMethod = 'internal_fallback_kill';
-      this.lastTermination = 'internal_fallback_kill';
-      session.child.kill();
+      if (session.child.kill()) {
+        session.terminationMethod = 'internal_fallback_kill';
+        this.lastTermination = 'internal_fallback_kill';
+      }
     }
     await session.exited.promise;
     this.lastTermination = session.terminationMethod;

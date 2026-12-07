@@ -1158,7 +1158,7 @@ function Get-ProcessIdentity {
     param([Parameter(Mandatory = $true)][int]$ProcessId)
 
     $row = Get-CimInstance -ClassName Win32_Process `
-        -Filter "ProcessId = $ProcessId" -ErrorAction SilentlyContinue
+        -Filter "ProcessId = $ProcessId" -OperationTimeoutSec 5 -ErrorAction SilentlyContinue
     if ($null -eq $row) { return $null }
 
     $path = [string]$row.ExecutablePath
@@ -1393,8 +1393,10 @@ function Get-OwnedProcessSet {
     Returns descendant process ids of a root process (own children only).
 #>
 function Get-ProcessTree {
-    param([Parameter(Mandatory = $true)][int]$RootId)
-    $all = Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue
+    param([Parameter(Mandatory = $true)][int]$RootId, [switch]$RequireObservation)
+    $action = if ($RequireObservation) { 'Stop' } else { 'SilentlyContinue' }
+    $all = Get-CimInstance -ClassName Win32_Process -OperationTimeoutSec 5 -ErrorAction $action
+    if ($RequireObservation -and $null -eq $all) { throw 'Windows process tree observation was unavailable.' }
     if ($null -eq $all) { return @() }
     $children = @{}
     foreach ($process in $all) {
@@ -1409,7 +1411,7 @@ function Get-ProcessTree {
         $current = $queue.Dequeue()
         if ($children.ContainsKey($current)) {
             foreach ($child in $children[$current]) {
-                if (-not $result.Contains($child)) {
+                if ($child -ne $RootId -and -not $result.Contains($child)) {
                     $result.Add($child)
                     $queue.Enqueue($child)
                 }
@@ -2583,7 +2585,8 @@ function Resolve-VSCodeCliEntryPoint {
 function Get-VSCodeCampaignSettings {
     return [ordered]@{
         'update.mode' = 'none'
-        'extensions.autoUpdate' = $false
+        # VS Code 1.146.0 migrates the legacy boolean and rewrites settings.json.
+        'extensions.autoUpdate' = 'off'
         'extensions.autoCheckUpdates' = $false
         'telemetry.telemetryLevel' = 'off'
         'settingsSync.enable' = $false

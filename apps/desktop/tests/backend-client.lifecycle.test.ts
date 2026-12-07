@@ -23,6 +23,7 @@ type HelloMode = 'valid' | 'silent' | 'bad-mac' | 'reason-only'
   | 'oversized-header';
 
 class FakeChild extends EventEmitter {
+  readonly pid = 12000;
   readonly stdin = new PassThrough();
   readonly stdout = new PassThrough();
   readonly stderr = new PassThrough();
@@ -64,12 +65,13 @@ class FakeChild extends EventEmitter {
     return true;
   }
 
-  finish(code: number | null, signal: NodeJS.Signals | null): void {
+  finish(code: number | null, signal: NodeJS.Signals | null, drain?: () => void): void {
     if (this.finished) return;
     this.finished = true;
     this.exitCode = code;
     this.signalCode = signal;
     this.emit('exit', code, signal);
+    drain?.();
     this.stdout.end();
     this.stderr.end();
     this.emit('close', code, signal);
@@ -128,6 +130,7 @@ class FakeChild extends EventEmitter {
         challenge: mode === 'wrong-challenge' ? randomBytes(32).toString('hex') : this.challenge.toString('hex'),
         protocol: mode === 'wrong-protocol' ? PROTOCOL_VERSION + 1 : PROTOCOL_VERSION,
         pythonVersion: mode === 'wrong-runtime' ? '9.9.9' : '3.12.10',
+        runtimePid: this.pid + 1,
       },
     }, this.key);
     if (mode === 'bad-mac') hello.mac = '0'.repeat(64);
@@ -145,6 +148,10 @@ class FakeChild extends EventEmitter {
 
   private onRequest(envelope: ReturnType<typeof parseEnvelope>): void {
     this.inbound.push(envelope);
+    if (envelope.kind === 'channel.shutdown') {
+      this.emit('shutdown-request', envelope.requestId);
+      return;
+    }
     const codingResponse = envelope.kind === 'coding.context.authorize'
       ? 'coding.context.authorized'
       : envelope.kind === 'coding.goal.start' ? 'coding.operation.started'
@@ -195,13 +202,14 @@ function createTestClient(
   answerPing = false,
   gracefulExit = true,
   codingResponseDelayMs = 0,
+  native04 = false,
 ): { client: BackendClient; children: FakeChild[] } {
   const children: FakeChild[] = [];
   const launchSpec: BackendLaunchSpec = {
     executable: '/test/python',
     args: ['-I', '-S', '-B', '-u', '/test/channel_child.py'],
     cwd: '/test',
-    env: { PATH: '/test' },
+    env: { PATH: '/test', ...(native04 ? { AETHER_METADATA_ONLY_LAUNCH: '1', AETHER_WP03_LAUNCH_SHA256: 'a'.repeat(64) } : {}) },
   };
   const spawnFactory: SpawnFactory = () => {
     const mode = modes[children.length] ?? 'valid';
@@ -219,6 +227,41 @@ function createTestClient(
     }),
     children,
   };
+}
+
+for (const reply of ['before-exit', 'after-exit', 'wrong-session', 'missing'] as const) {
+  test(`Native-04 requires its authenticated shutdown response: ${reply}`, async () => {
+    const { client, children } = createTestClient(['valid'], false, true, 0, true);
+    await client.start();
+    const observed = client.observeReadySession();
+    assert.ok(observed);
+    const child = children[0]!;
+    assert.equal(observed.backendPid, child.pid);
+    assert.equal(observed.backendRuntimePid, child.pid + 1);
+    child.once('shutdown-request', (requestId: string) => {
+      const respond = () => {
+        assert.equal(observed.isReady(), false);
+        if (reply === 'missing') return;
+        child.stdout.write(encodeFrame(signEnvelope({
+          v: PROTOCOL_VERSION,
+          session: reply === 'wrong-session' ? 'f'.repeat(32) : child.sessionId,
+          direction: 'child-to-parent', seq: 1, nonce: randomBytes(16).toString('hex'),
+          timestamp: Date.now(), requestId, kind: 'channel.shutdown.complete', payload: { status: 'closed' },
+        }, child.key)));
+      };
+      if (reply === 'before-exit') respond();
+      else child.finish(0, null, respond);
+    });
+
+    const acknowledgement = observed.acknowledgeShutdown().catch(() => false);
+    await assert.rejects(client.ping(), /not ready/);
+    assert.equal(await acknowledgement, reply === 'before-exit' || reply === 'after-exit');
+    assert.equal(observed.termination().exitObserved, reply !== 'before-exit');
+    await client.stop();
+    assert.equal(child.killed, false);
+    assert.equal(observed.termination().exitCode, 0);
+    assert.deepEqual(child.inbound.map((message) => message.kind), ['channel.shutdown']);
+  });
 }
 
 test('stop during handshake rejects startup, settles repeated shutdown, and permits a fresh session', async () => {

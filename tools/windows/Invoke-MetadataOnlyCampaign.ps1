@@ -44,11 +44,9 @@
 
 .NOTES
     This script PREPARES AND STOPS. It does not launch, does not observe and does
-    not shut down. Those are three separate owner invocations:
-
-        Start-IsolatedSession.ps1   launches and stops at checkpoint 1
-        Test-IsolatedPairing.ps1    observes the running session
-        Stop-IsolatedSession.ps1    shuts down and verifies cleanup
+    not shut down. The Native-04 owner runbook gives Start-IsolatedSession.ps1,
+    the intervening VS Code stages, and Stop-IsolatedSession.ps1 separate
+    review and authorization checkpoints.
 
     An earlier revision kept the session alive for a fixed ObservationSeconds and
     then shut it down, and offered a countdown into an automatic launch. Both were
@@ -214,16 +212,8 @@ $decision | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $decisionPath -En
 # the owner runs after reviewing, and this script cannot reach it at all.
 Write-Host ''
 Write-Host '  Nothing has been launched, and this invocation cannot launch.' -ForegroundColor Yellow
-Write-Host '  Review the digests above, then run the launch stage yourself:' -ForegroundColor Yellow
-Write-Host ''
-# One formatted line per command. Building a copyable command out of backtick
-# continuation strings is fragile: inside a double-quoted string a backtick is an
-# escape character, so `" emits a literal quote instead of continuing the line.
-# The operator copied a command that could not run.
-Write-Host ("    Start-IsolatedSession.ps1 -CampaignRoot {0} -CandidateCommit {1} -AcknowledgeNotAuthorized" -f $root, $CandidateCommit) -ForegroundColor White
-Write-Host ''
-Write-Host '  That stage launches the isolated session and stops at checkpoint 1,' -ForegroundColor Gray
-Write-Host '  waiting for you to pair. It does not resume, so do not run it twice.' -ForegroundColor Gray
+Write-Host '  Review the digests against the Native-04 owner runbook before seeking separate launch authorization.' -ForegroundColor Yellow
+Write-Host '  docs/engineering/WP03_NATIVE04_OWNER_RUNBOOK.md' -ForegroundColor White
 Write-Host ''
 
 Write-Pass "owner decision recorded at $decisionPath"

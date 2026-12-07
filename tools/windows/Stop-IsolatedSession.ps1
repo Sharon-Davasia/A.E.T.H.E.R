@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    WP03 stage 12-13: normal shutdown and verified process/listener cleanup.
+    Native-04 shutdown and legacy cleanup evidence.
 
 .DESCRIPTION
     Closes the isolated session started by Start-IsolatedSession.ps1 and
@@ -15,9 +15,11 @@
                                 not modified, and no process from the tree
                                 survives.
 
-    Only if graceful shutdown does not complete within the deadline does the
-    script fall back to terminating the tree - and it records that as a
-    FAILED cleanup, because a hung application is itself the finding.
+    Native-04 requires -GracefulOnly and the reviewed evidence pins from the
+    owner runbook. It only requests normal window closes. A normal result needs
+    the authenticated shutdown acknowledgement, matching process exits and
+    preservation evidence. The older session path is retained for its original
+    schema and has a different verdict contract.
 
 .PARAMETER CampaignRoot
     The campaign root whose session is being closed.
@@ -25,13 +27,10 @@
 .PARAMETER GracefulTimeoutSeconds
     How long to wait for the application to exit on its own.
 
-.EXAMPLE
-    .\Stop-IsolatedSession.ps1 -CampaignRoot D:\...\AETHER-Phase2-Fixture-cp13-...
-
 .NOTES
     Exit codes
       0   shutdown, listener cleanup and containment all verified
-      30  graceful shutdown did not complete; the tree was terminated
+      30  normal graceful shutdown is not established; see the receipt
       31  a listener survived cleanup
       32  the real application database changed
       33  no session record (nothing to stop)
@@ -41,15 +40,95 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$CampaignRoot,
+    [ValidateRange(1, 120)]
     [int]$GracefulTimeoutSeconds = 60,
 
-    [switch]$GracefulOnly
+    [switch]$GracefulOnly,
+    [string]$ExpectedCandidateCommit,
+    [string]$ExpectedPreparationRecordSha256,
+    [string]$ExpectedLaunchContractSha256,
+    [string]$ExpectedDesktopVerificationSha256,
+    [string]$ExpectedInstallReceiptSha256,
+    [string]$ExpectedGuiReceiptSha256,
+    [string]$ExpectedGuiProcessSha256,
+    [string]$ExpectedMetadataReceiptSha256,
+    [switch]$IncompleteAttempt
 )
 
 . "$PSScriptRoot\Wp03AcceptanceCommon.ps1"
 
+function Get-ShutdownVerdict {
+    param(
+        [bool]$GracefulRequested,
+        [bool]$GracefulSucceeded,
+        [bool]$ForcedTermination,
+        [bool]$ObservedAbsent = $false,
+        [int]$OwnerCount,
+        [bool]$ContainmentOk,
+        [int]$UnverifiedCount,
+        [int]$IdentityRefusalCount,
+        [string]$Native04Termination
+    )
+
+    # Later evidence can make the verdict more restrictive. The legacy path
+    # reports absence independently; Native-04 also needs proof of normal exit.
+    $status = 'clean'
+    $code = 0
+    if ($Native04Termination -and ($Native04Termination -ne 'normal-exit' -or -not ($GracefulRequested -and $GracefulSucceeded))) {
+        $status = $Native04Termination
+        if ($status -eq 'normal-exit') { $status = 'graceful-incomplete' }
+        $code = 30
+    } elseif ($GracefulRequested -and -not $GracefulSucceeded -and -not $ForcedTermination) {
+        $status = 'graceful-incomplete'
+        $code = 30
+    }
+    if ($ForcedTermination) {
+        $status = 'forced-termination'
+        $code = 30
+    }
+    if ($OwnerCount -gt 0) {
+        $status = 'listener-survived'
+        $code = 31
+    }
+    if (-not $ContainmentOk) {
+        $status = 'containment-breach'
+        $code = 32
+    }
+    if ($UnverifiedCount -gt 0) {
+        $status = 'cleanup-uncertain'
+        $code = 34
+    }
+    if ($IdentityRefusalCount -gt 0 -and $status -eq 'clean') {
+        $status = 'ownership-unverified'
+        $code = 35
+    }
+    if (-not $ObservedAbsent -and $status -eq 'clean') {
+        $status = 'absence-unobserved'
+        $code = 36
+    }
+    return [pscustomobject]@{
+        Status = $status; ExitCode = $code
+        Graceful = ($GracefulRequested -and $GracefulSucceeded -and (-not $Native04Termination -or $code -eq 0))
+    }
+}
+
 $layout = Get-CampaignLayout -CampaignRoot $CampaignRoot
 $sessionPath = Join-Path $layout.Evidence 'session.json'
+
+if ((Get-Wp03PathKind (Join-Path $layout.Evidence 'desktop-attempt.json')) -ne 'absent' -or
+    $ExpectedDesktopVerificationSha256 -or $ExpectedLaunchContractSha256 -or $ExpectedCandidateCommit -or
+    $ExpectedPreparationRecordSha256 -or $ExpectedInstallReceiptSha256 -or $ExpectedGuiReceiptSha256 -or
+    $ExpectedMetadataReceiptSha256 -or $ExpectedGuiProcessSha256 -or $IncompleteAttempt) {
+    if (-not $GracefulOnly) { throw 'Native-04 requires explicit -GracefulOnly; forced termination is disabled.' }
+    . "$PSScriptRoot\Wp03Native04.ps1"
+    . "$PSScriptRoot\Wp03Native04Shutdown.ps1"
+    $native04Code = Invoke-Native04Stop -Layout $layout -Repo (Get-RepoRoot -ScriptRoot $PSScriptRoot) `
+        -Candidate $ExpectedCandidateCommit -PreparationSha $ExpectedPreparationRecordSha256 -LaunchSha $ExpectedLaunchContractSha256 `
+        -DesktopSha $ExpectedDesktopVerificationSha256 -InstallSha $ExpectedInstallReceiptSha256 -GuiSha $ExpectedGuiReceiptSha256 `
+        -GuiProcessSha $ExpectedGuiProcessSha256 -MetadataSha $ExpectedMetadataReceiptSha256 `
+        -TimeoutSeconds $GracefulTimeoutSeconds -IncompleteAttempt:$IncompleteAttempt
+    exit $native04Code
+}
 
 Write-Banner 'WP03 acceptance stage 12-13: shutdown and verified cleanup'
 
@@ -57,6 +136,7 @@ if (-not (Test-Path -LiteralPath $sessionPath -PathType Leaf)) {
     Stop-Campaign -Message "no session record at $sessionPath; nothing to stop" -Code 33
 }
 $session = Read-JsonFile $sessionPath
+if ($session.PSObject.Properties['launchContractSha256']) { throw 'A Native-04 session cannot use legacy cleanup.' }
 
 # Read every field this script depends on through an explicit presence check.
 #
@@ -654,89 +734,6 @@ Write-Banner '5. Verdict'
 #
 # Identity refusal never lands in "clean": it is ownership-unverified, and
 # $graceful stays false because no close was ever accepted.
-function Get-ShutdownVerdict {
-    <#
-    .SYNOPSIS
-        The shutdown verdict as a pure function of the observed facts.
-
-    .DESCRIPTION
-        Extracted so it can be called directly by a native regression test
-        with constructed inputs. A verdict computed inline can only be
-        exercised by running a real shutdown, which is exactly the expensive,
-        destructive thing a test should not need to do. The precedence order is
-        part of the contract: a later condition overrides an earlier one, so the
-        most serious observed fact wins.
-    #>
-    param(
-        [bool]$GracefulRequested,
-        [bool]$GracefulSucceeded,
-        [bool]$ForcedTermination,
-        # Required for a clean verdict, not merely recorded alongside it.
-        #
-        # This used to be an unused parameter that documented itself as "reported
-        # alongside the verdict, not used to derive it". That made a clean verdict
-        # mean "no failure was detected", which is not the same claim as "nothing
-        # survived". A shutdown that could not observe that the process was gone
-        # -- because it had no authority to look, or the wait was never reached --
-        # reported clean while nothing had been established at all.
-        [bool]$ObservedAbsent = $false,
-        [int]$OwnerCount,
-        [bool]$ContainmentOk,
-        [int]$UnverifiedCount,
-        [int]$IdentityRefusalCount
-    )
-
-    $status = 'clean'
-    $code = 0
-
-    if ($GracefulRequested -and -not $GracefulSucceeded -and -not $ForcedTermination) {
-        # A request that did not complete, with no force used, is incomplete --
-        # not forced. Saying "forced-termination" here claims force that never
-        # happened.
-        $status = 'graceful-incomplete'
-        $code = 30
-    }
-    if ($ForcedTermination) {
-        $status = 'forced-termination'
-        $code = 30
-    }
-    if ($OwnerCount -gt 0) {
-        $status = 'listener-survived'
-        $code = 31
-    }
-    if (-not $ContainmentOk) {
-        $status = 'containment-breach'
-        $code = 32
-    }
-    if ($UnverifiedCount -gt 0) {
-        $status = 'cleanup-uncertain'
-        $code = 34
-    }
-    if ($IdentityRefusalCount -gt 0 -and $status -eq 'clean') {
-        # Nothing needed terminating, but identity could not be asserted.
-        $status = 'ownership-unverified'
-        $code = 35
-    }
-    if (-not $ObservedAbsent -and $status -eq 'clean') {
-        # The strongest claim this script can make is that nothing from the
-        # campaign survives. That claim is only available if absence was
-        # actually observed. Without it the honest verdict is that cleanup is
-        # unproven, not that it succeeded -- the same "absence of failure is not
-        # success" error that produced the original graceful-verdict defect.
-        #
-        # Evaluated last so it can only downgrade a verdict that would otherwise
-        # be clean, never override a more serious finding above it.
-        $status = 'absence-unobserved'
-        $code = 36
-    }
-
-    return [pscustomobject]@{
-        Status    = $status
-        ExitCode  = $code
-        Graceful  = ($GracefulRequested -and $GracefulSucceeded)
-    }
-}
-
 $verdict = Get-ShutdownVerdict -GracefulRequested $gracefulRequested `
     -GracefulSucceeded $gracefulSucceeded `
     -ForcedTermination $forcedTermination `

@@ -21,6 +21,7 @@ test and fail these.
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import re
 import secrets
@@ -29,7 +30,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -449,6 +453,237 @@ def test_clean_exit_after_observation(process: MetadataOnlyProcess) -> None:
     process.request("demo.ping", {"text": "synthetic-only"})
     code = process.close()
     assert code == 0, f"metadata-only service exited {code}"
+
+
+def _run_native04_pipe(
+    monkeypatch, database: Path, requests, *, wrong_session: bool = False, failed_close: bool = False
+):
+    """Drive real framing and dispatch in memory; use a fresh synthetic store."""
+    from aether.channel import protocol, service
+
+    session = secrets.token_hex(16)
+    key = secrets.token_bytes(32)
+    bootstrap = MAGIC + bytes.fromhex(session) + key + secrets.token_bytes(32) + bytes(32)
+    output = io.BytesIO()
+    request_ids: list[str] = []
+
+    def read_last_reply():
+        frames = io.BytesIO(output.getvalue())
+        for _ in range(len(request_ids) + 1):
+            reply = _read_frame(frames)
+        return reply["payload"]
+
+    script = requests(read_last_reply)
+
+    class Input:
+        buffer = io.BytesIO(bootstrap)
+
+        def read(self, count: int) -> bytes:
+            chunk = self.buffer.read(count)
+            if chunk:
+                return chunk
+            request = next(script, None)
+            if request is None:
+                return b""
+            kind, payload = request
+            seq = len(request_ids) + 1
+            request_id = f"00000000-0000-4000-8000-{seq:012x}"
+            request_ids.append(request_id)
+            body = _canonical(_sign({
+                "v": 1, "session": "0" * 32 if wrong_session else session,
+                "seq": seq, "direction": "parent-to-child", "requestId": request_id,
+                "nonce": secrets.token_hex(16), "timestamp": int(time.time() * 1000),
+                "kind": kind, "payload": payload,
+            }, key))
+            self.buffer = io.BytesIO(struct.pack(">I", len(body)) + body)
+            return self.buffer.read(count)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(sys, "stdin", SimpleNamespace(buffer=Input()))
+        scoped.setattr(sys, "stdout", SimpleNamespace(buffer=output))
+        env = _metadata_only_env(str(database), {"AETHER_WP03_LAUNCH_SHA256": "c" * 64})
+        if wrong_session:
+            with pytest.raises(ValueError):
+                service.main(env_override=env)
+        elif failed_close:
+            with pytest.raises(RuntimeError, match="coding transport shutdown failed"):
+                service.main(env_override=env)
+        else:
+            assert service.main(env_override=env) == 0
+
+    output.seek(0)
+    seen: set[str] = set()
+    responses = []
+    while (frame := protocol.read_frame(output)) is not None:
+        responses.append(protocol.validate(
+            frame, key=key, session=session, seq=len(responses),
+            direction="child-to-parent", seen_nonces=seen,
+        ))
+    assert responses[0]["kind"] == "channel.hello"
+    assert responses[0]["payload"]["runtimePid"] == os.getpid()
+    assert [response["requestId"] for response in responses[1:]] == (
+        [] if wrong_session else request_ids[:-1] if failed_close else request_ids
+    )
+    return responses[1:]
+
+
+@pytest.mark.parametrize("outcome", ["acknowledged", "cancelled", "failed-close"])
+def test_native04_metadata_dispatch_and_shutdown(monkeypatch, isolated_db: Path, outcome: str) -> None:
+    from aether.channel import service
+    from aether.coding.transport import ExtensionSession
+
+    workspace = isolated_db.parent.parent / "project" / METADATA_ONLY_WORKSPACE_NAME
+    workspace.mkdir(parents=True)
+    editor = workspace / "metadata.txt"
+    contents = b"AETHER synthetic non-disclosure canary\n"
+    editor.write_bytes(contents)
+    disk_sha = hashlib.sha256(contents).hexdigest()
+    transport_calls: list[str] = []
+    dummy_code = "a" * 32
+    disclosing_reply = False
+
+    class MetadataTransport:
+        def __init__(self, bridge):
+            self.bridge = bridge
+            now = datetime.now(UTC)
+            self.peer = ExtensionSession(
+                session_id="b" * 32, key=bytes(32), instance_id="d" * 32, workspace_id="",
+                created_at=now, expires_at=now + timedelta(minutes=5), loopback_client_port=50001,
+                connected=False,
+            )
+
+        def metadata(self):
+            return {
+                "session_id": self.peer.session_id, "workspace_folders": [workspace.as_uri()],
+                "active_editor_uri": editor.as_uri(), "document_version": 1, "dirty": False,
+                "line_ending": "lf", "encoding": "utf-8", "user_invoked": True,
+                "source_consent": False, "include_diagnostics": False, "diagnostics": [],
+                "buffer_sha256": disk_sha, "disk_sha256": disk_sha,
+                "observed_at": datetime.now(UTC).isoformat(),
+            }
+
+        async def start(self):
+            transport_calls.append("start")
+
+        def create_pairing_code(self):
+            transport_calls.append("issue")
+            return dummy_code
+
+        def pairing_expires_at(self, code):
+            assert code == dummy_code
+            return datetime.now(UTC) + timedelta(seconds=30)
+
+        def cancel_pairing_code(self, code):
+            assert code == dummy_code
+            transport_calls.append("cancel")
+            return True
+
+        def sessions(self):
+            if outcome != "acknowledged":
+                return ()
+            if not self.peer.connected:
+                self.peer.connected = True
+                self.bridge.handle(self.peer, "coding.editor.notify", {
+                    "event": "workspace_context", "evidence": self.metadata(),
+                })
+            return (self.peer,)
+
+        def session(self, session_id):
+            assert session_id == self.peer.session_id
+            assert self.peer.connected
+            return self.peer
+
+        async def call(self, session_id, kind, request, *, timeout):
+            assert kind == "coding.editor.context" and session_id == self.peer.session_id
+            assert request["includeSource"] is False and request["includeDiagnostics"] is False
+            transport_calls.append("collect")
+            evidence = self.metadata()
+            if disclosing_reply:
+                evidence["git_status"] = [{"path": "metadata.txt", "status": "modified"}]
+            return {"consentToken": request["consentToken"], "evidence": evidence}
+
+        async def stop(self):
+            assert b"channel.shutdown.complete" not in sys.stdout.buffer.getvalue()
+            transport_calls.append("close")
+            if outcome == "failed-close":
+                raise OSError("synthetic transport close failure")
+
+    monkeypatch.setattr(service, "CodingTransport", MetadataTransport)
+    denied = {"reason": "metadata_only_launch_refused"}
+
+    def requests(last):
+        nonlocal disclosing_reply
+        yield "coding.pairing.create", {}
+        assert last() == {"status": "unavailable", "reason": "synthetic_registration_required"}
+        yield "project.register", {"alias": "synthetic-workspace", "path": str(workspace.parent)}
+        assert last() == denied
+        yield "project.register", {"alias": "synthetic-workspace", "path": str(workspace)}
+        assert last()["deferredRecovery"]["status"] == "observation_only"
+        assert last()["deferredRecovery"]["fresh"] is True
+        yield "coding.pairing.create", {}
+        assert last()["pairingCode"] == dummy_code
+        assert datetime.now(UTC) < datetime.fromisoformat(last()["expiresAt"]) <= datetime.now(UTC) + timedelta(seconds=30)
+        if outcome == "cancelled":
+            yield "coding.pairing.cancel", {"pairingCode": dummy_code}
+            assert last() == {"status": "cancelled"}
+        yield "coding.pairing.create", {}
+        assert last() == {"status": "unavailable", "reason": "pairing_already_issued"}
+        yield "coding.context.sessions", {}
+        if outcome != "acknowledged":
+            assert last() == {"status": "ready", "sessions": []}
+            yield "channel.shutdown", {}
+            return
+        [observation] = last()["sessions"]
+        scope = {name: observation[name] for name in (
+            "sessionId", "observationId", "observationRevision", "observationDigest",
+        )}
+        scope.update(includeSource=False, includeDiagnostics=False)
+        for field in ("includeSource", "includeDiagnostics"):
+            yield "coding.context.authorize", {**scope, field: True}
+            assert last() == denied
+        for operation in ("edit.execute", "coding.sources.authorize", "coding.repository.inspect",
+                          "coding.goal.start", "phase3.prepare_launch"):
+            yield operation, {}
+            assert last() == denied
+        disclosing_reply = True
+        yield "coding.context.authorize", scope
+        assert last() == {"status": "unavailable", "reason": "metadata_disclosure_refused"}
+        disclosing_reply = False
+        yield "coding.context.authorize", scope
+        ack = last()
+        assert ack["status"] == "authorized", ack
+        assert set(ack) == set(scope) - {"sessionId"} | {
+            "status", "activeEditorUri", "documentVersion", "diskSha256", "clientPort", "expiresAt",
+        }
+        assert ack["clientPort"] == 50001
+        assert ack["includeSource"] is False and ack["includeDiagnostics"] is False
+        assert ack["activeEditorUri"] == editor.as_uri() and ack["diskSha256"] == disk_sha
+        assert ack["documentVersion"] == 1 and ack["observationId"] != scope["observationId"]
+        assert ack["observationRevision"] == scope["observationRevision"] + 1
+        assert datetime.now(UTC) < datetime.fromisoformat(ack["expiresAt"]) <= datetime.fromisoformat(observation["expiresAt"])
+        yield "coding.context.authorize", scope
+        assert last() == {"status": "unavailable", "reason": "context_collection_refused"}
+        yield "demo.ping", {"text": "synthetic-only"}
+        assert last() == {"text": "synthetic-only"}
+        yield "channel.shutdown", {}
+
+    replies = _run_native04_pipe(monkeypatch, isolated_db, requests, failed_close=outcome == "failed-close")
+    if outcome == "failed-close":
+        assert all(reply["kind"] != "channel.shutdown.complete" for reply in replies)
+        assert transport_calls == ["start", "issue", "close"]
+    else:
+        assert replies[-1]["kind"] == "channel.shutdown.complete"
+        assert replies[-1]["payload"] == {"status": "closed"}
+        calls = ["cancel"] if outcome == "cancelled" else ["collect", "collect"]
+        assert transport_calls == ["start", "issue", *calls, "close"]
+    assert editor.read_bytes() == contents
+
+
+def test_native04_shutdown_refuses_a_different_signed_session(monkeypatch, isolated_db: Path) -> None:
+    def requests(_last):
+        yield "channel.shutdown", {}
+
+    assert _run_native04_pipe(monkeypatch, isolated_db, requests, wrong_session=True) == []
 
 
 # ---------------------------------------------------------------------------

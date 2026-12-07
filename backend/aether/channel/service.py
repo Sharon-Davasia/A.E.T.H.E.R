@@ -59,6 +59,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -212,6 +213,7 @@ def _hello(session: str, challenge: str, key: bytes) -> dict[str, object]:
             "challenge": challenge,
             "protocol": protocol.PROTOCOL,
             "pythonVersion": platform.python_version(),
+            "runtimePid": os.getpid(),
         },
     }
     return protocol.signed(envelope, key)
@@ -491,6 +493,7 @@ class _CodingTransportHost:
         self._git_inspections_in_flight: set[asyncio.Future[tuple[Any, Any]]] = set()
         self._bridge.add_session_clear_listener(self._cancel_session_proposals)
         self._bridge.add_observation_change_listener(self._cancel_stale_observation_proposals)
+        self._transport_shutdown_error: Exception | None = None
         self._thread.start()
         if not self._ready.wait(5):
             self._startup_error = "coding_transport_start_timeout"
@@ -503,10 +506,14 @@ class _CodingTransportHost:
         self._ready.set()
         loop.run_forever()
         maintenance.cancel()
-        if self._transport is not None:
-            loop.run_until_complete(self._transport.stop())
-        loop.run_until_complete(asyncio.gather(maintenance, return_exceptions=True))
-        loop.close()
+        try:
+            if self._transport is not None:
+                loop.run_until_complete(self._transport.stop())
+        except Exception as exc:
+            self._transport_shutdown_error = exc
+        finally:
+            loop.run_until_complete(asyncio.gather(maintenance, return_exceptions=True))
+            loop.close()
 
     async def _eviction_loop(self) -> None:
         while True:
@@ -622,6 +629,8 @@ class _CodingTransportHost:
         observation_digest: str,
         include_source: bool,
         include_diagnostics: bool,
+        *,
+        attest_metadata: bool = False,
     ) -> dict[str, object]:
         loop = self._loop
         if loop is None or not loop.is_running():
@@ -633,6 +642,8 @@ class _CodingTransportHost:
             if self._transport is None:
                 return {"status": "unavailable", "reason": "coding_transport_unavailable"}
             session = self._transport.session(session_id)
+            if attest_metadata and (include_source or include_diagnostics or not session.loopback_client_port):
+                return {"status": "unavailable", "reason": "metadata_peer_unverified"}
             grant = self._bridge.authorize_context(
                 session,
                 observation_id=observation_id,
@@ -656,12 +667,23 @@ class _CodingTransportHost:
                 response = await self._transport.call(
                     session_id, "coding.editor.context", request, timeout=20.0
                 )
+                if attest_metadata:
+                    evidence = response.get("evidence") if isinstance(response, dict) else None
+                    if (
+                        not isinstance(evidence, dict)
+                        or "source_text" in evidence
+                        or "selected_text" in evidence
+                        or evidence.get("diagnostics")
+                        or evidence.get("git_status")
+                    ):
+                        return {"status": "unavailable", "reason": "metadata_disclosure_refused"}
                 self._bridge.accept_server_context(session, response, consent_token=consent_token)
-            except BaseException:
+            finally:
                 self._bridge.revoke_context(session_id, consent_token)
-                raise
             current = self._bridge.context_sessions((session,))
             fresh = current[0] if current else {}
+            if attest_metadata and not fresh:
+                return {"status": "unavailable", "reason": "metadata_observation_unavailable"}
             return {
                 "status": "authorized",
                 "observationId": fresh.get("observationId"),
@@ -669,6 +691,13 @@ class _CodingTransportHost:
                 "observationDigest": fresh.get("observationDigest"),
                 "includeSource": include_source,
                 "includeDiagnostics": include_diagnostics,
+                **({
+                    "clientPort": session.loopback_client_port,
+                    "activeEditorUri": fresh["activeEditorUri"],
+                    "documentVersion": fresh["documentVersion"],
+                    "diskSha256": fresh["diskSha256"],
+                    "expiresAt": min(session.expires_at, datetime.fromisoformat(str(grant["expiresAt"]))).isoformat(),
+                } if attest_metadata else {}),
             }
 
         future = asyncio.run_coroutine_threadsafe(authorize_and_collect(), loop)
@@ -1597,15 +1626,25 @@ class _CodingTransportHost:
                 "reason": getattr(exc, "reason_code", "coding_editor_precondition_changed"),
             }
 
-    def close(self) -> None:
+    def close(self, *, require_closed: bool = False) -> None:
         loop = self._loop
         if loop is not None and loop.is_running():
-            with contextlib.suppress(Exception):
+            try:
                 asyncio.run_coroutine_threadsafe(self._model_runtime.close(), loop).result(
                     timeout=10
                 )
-            loop.call_soon_threadsafe(loop.stop)
-        self._thread.join(timeout=5)
+            except Exception:
+                if require_closed:
+                    raise
+            finally:
+                loop.call_soon_threadsafe(loop.stop)
+                self._thread.join(timeout=5)
+        else:
+            self._thread.join(timeout=5)
+        if require_closed and (loop is None or self._thread.is_alive() or not loop.is_closed()):
+            raise RuntimeError("coding transport shutdown did not complete")
+        if require_closed and self._transport_shutdown_error is not None:
+            raise RuntimeError("coding transport shutdown failed") from self._transport_shutdown_error
 
 
 def main(env_override: dict[str, str] | None = None) -> int:
@@ -1635,6 +1674,11 @@ def main(env_override: dict[str, str] | None = None) -> int:
     # So the contract is validated first and refuses any configuration that
     # could grant authority, before storage is opened or a composition built.
     metadata_only = metadata_only_requested(env)
+    native04 = "AETHER_WP03_LAUNCH_SHA256" in env
+    if native04 and (
+        not metadata_only or not re.fullmatch(r"[a-f0-9]{64}", env["AETHER_WP03_LAUNCH_SHA256"])
+    ):
+        return 4
     metadata_only_root: Path | None = None
     if metadata_only:
         try:
@@ -1859,6 +1903,9 @@ def main(env_override: dict[str, str] | None = None) -> int:
     # post-construction check is not a substitute for it.
     _emit_bounded(_hello(session, challenge, key))
 
+    shutdown_request_id: str | None = None
+    synthetic_registered = False
+    pairing_issued = False
     try:
         inbound_seen: set[str] = set()
         inbound_seq = 1
@@ -1886,6 +1933,9 @@ def main(env_override: dict[str, str] | None = None) -> int:
             kind = str(request["kind"])
             payload: Any = request["payload"]
 
+            if native04 and kind == "channel.shutdown" and payload == {}:
+                shutdown_request_id = request_id
+                break
             if metadata_only and kind not in METADATA_ONLY_ALLOWED_KINDS:
                 # Backend-side refusal, not an operator instruction. The
                 # campaign's whole claim is that it *cannot* mutate; that has
@@ -1972,10 +2022,24 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     else:
                         response_kind = success_kind
                         response_payload = result
+                        if native04 and kind == "project.register":
+                            recovery = result.get("deferredRecovery", {})
+                            synthetic_registered = (
+                                result.get("alias") == "synthetic-workspace"
+                                and isinstance(recovery, dict)
+                                and recovery.get("status") == "observation_only"
+                                and recovery.get("fresh") is True
+                            )
             elif kind == "coding.pairing.create":
                 if payload != {}:
                     raise ValueError("coding pairing request must be empty")
-                if coding_host is None:
+                if native04 and (not synthetic_registered or pairing_issued):
+                    response_kind = "coding.pairing"
+                    response_payload = {
+                        "status": "unavailable",
+                        "reason": "pairing_already_issued" if pairing_issued else "synthetic_registration_required",
+                    }
+                elif coding_host is None:
                     response_kind = "coding.pairing"
                     response_payload = {
                         "status": "unavailable",
@@ -1984,6 +2048,7 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 else:
                     response_kind = "coding.pairing"
                     response_payload = coding_host.create_pairing_code()
+                    pairing_issued = response_payload.get("status") == "ready"
             elif kind == "coding.pairing.cancel":
                 code = payload.get("pairingCode")
                 if (
@@ -2043,6 +2108,7 @@ def main(env_override: dict[str, str] | None = None) -> int:
                         observation_digest,
                         include_source,
                         include_diagnostics,
+                        attest_metadata=native04,
                     )
                     if coding_host
                     else {"status": "unavailable", "reason": "composition_unavailable"}
@@ -2242,16 +2308,29 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 _emit_bounded(envelope)
             outbound_seq += 1
     finally:
-        if coding_host is not None:
-            coding_host.close()
-        if phase3_composition is not None:
-            phase3_composition.shutdown()
-        if composition is not None:
-            composition.close()
-        if bridge is not None:
-            bridge.close()
-        if app_store is not None:
-            app_store.close()
+        with contextlib.ExitStack() as cleanup:
+            if app_store is not None:
+                cleanup.callback(app_store.close)
+            if bridge is not None:
+                cleanup.callback(bridge.close)
+            if composition is not None:
+                cleanup.callback(composition.close)
+            if phase3_composition is not None:
+                cleanup.callback(phase3_composition.shutdown)
+            if coding_host is not None:
+                if shutdown_request_id is None:
+                    cleanup.callback(coding_host.close)
+                else:
+                    cleanup.callback(coding_host.close, require_closed=True)
+    if shutdown_request_id is not None:
+        _emit_bounded(_response(
+            "channel.shutdown.complete",
+            session=session,
+            seq=outbound_seq,
+            request_id=shutdown_request_id,
+            payload={"status": "closed"},
+            key=key,
+        ))
     return 0
 
 

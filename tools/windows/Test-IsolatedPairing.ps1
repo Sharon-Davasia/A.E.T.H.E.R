@@ -106,6 +106,9 @@ $CandidateCommit = $CandidateCommit.ToLowerInvariant()
 # caller left it in scope.
 $repo = Get-RepoRoot -ScriptRoot $PSScriptRoot
 $layout = Get-CampaignLayout -CampaignRoot $CampaignRoot
+if ((Get-Wp03PathKind (Join-Path $layout.Evidence 'desktop-attempt.json')) -ne 'absent') {
+    throw 'This historical transport probe is suspended for Native-04. Use Start-VSCodeCampaign.ps1 -VerifyMetadata.'
+}
 Write-Observed "repository  $repo"
 Write-Observed "campaign    $($layout.Root)"
 

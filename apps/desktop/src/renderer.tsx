@@ -29,10 +29,11 @@ import {
 declare global {
   interface Window {
     aetherDesktop: {
-      getBackendStatus: () => Promise<{ state: string; message: string }>;
+      getBackendStatus: () => Promise<{ state: string; message: string; metadataOnly?: boolean }>;
       demoPing: () => Promise<string>;
       pairVSCodeExtension: () => Promise<{ status: 'ready' | 'cancelled' | 'unavailable'; reason?: string; expiresSeconds?: number }>;
-      authorizeVSCodeContext: () => Promise<{ status: 'authorized' | 'cancelled' | 'unavailable'; reason?: string }>;
+      cancelVSCodePairing: () => Promise<{ status: 'cancelled' | 'unavailable' }>;
+      authorizeVSCodeContext: () => Promise<{ status: 'authorized' | 'cancelled' | 'unavailable'; reason?: string; metadataOnly?: boolean }>;
       proposeCodingGoal: (goal: string) => Promise<{ status: 'ready'; taskId: string; explanation: string; modelId: string } | { status: 'cancelled' | 'unavailable'; reason?: string }>;
       cancelCodingProposal: () => Promise<{ status: 'cancellation_requested' | 'no_active_proposal' }>;
       getApprovalReview: () => Promise<ReviewPreviewState>;
@@ -78,6 +79,8 @@ declare global {
 
 function App(): React.JSX.Element {
   const [status, setStatus] = React.useState('Checking local backend…');
+  const [metadataOnly, setMetadataOnly] = React.useState(false);
+  const [syntheticRegistered, setSyntheticRegistered] = React.useState(false);
   const [result, setResult] = React.useState('');
   const [busy, setBusy] = React.useState(false);
   const [reviewState, setReviewState] = React.useState<ReviewPreviewState>({ status: 'loading' });
@@ -278,7 +281,12 @@ function App(): React.JSX.Element {
     let active = true;
     const refresh = (): void => {
       void window.aetherDesktop.getBackendStatus()
-        .then((value) => { if (active) setStatus(`${value.state}: ${value.message}`); })
+        .then((value) => {
+          if (!active) return;
+          setStatus(`${value.state}: ${value.message}`);
+          setMetadataOnly(value.metadataOnly === true);
+          if (value.state !== 'ready') setSyntheticRegistered(false);
+        })
         .catch(() => { if (active) setStatus('offline: trusted desktop bridge unavailable'); });
     };
     refresh();
@@ -298,7 +306,7 @@ function App(): React.JSX.Element {
   // unbounded retry loop; privileged flows are unaffected.
   const phase3StartupAttempts = React.useRef(0);
   React.useEffect(() => {
-    if (!status.startsWith('ready')) return;
+    if (metadataOnly || !status.startsWith('ready')) return;
     const phase3Pending = phase3State === null || phase3State.status !== 'ready';
     const reviewPending = reviewState.status === 'unavailable'
       && reviewState.message.startsWith('Trusted exact-preview review is unavailable');
@@ -316,7 +324,7 @@ function App(): React.JSX.Element {
       }
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [status, phase3State, reviewState, refreshPhase3]);
+  }, [status, phase3State, reviewState, refreshPhase3, metadataOnly]);
 
   async function ping(): Promise<void> {
     setBusy(true);
@@ -347,11 +355,33 @@ function App(): React.JSX.Element {
     try {
       const result = await window.aetherDesktop.authorizeVSCodeContext();
       setCodingPairingStatus(result.status === 'authorized'
-        ? 'A trusted one-use context authorization was issued for the selected companion session.'
+        ? result.metadataOnly ? 'Authenticated VS Code metadata acknowledged. No source text or diagnostics were collected.'
+          : 'A trusted one-use context authorization was issued for the selected companion session.'
         : result.status === 'cancelled' ? 'Context authorization cancelled.' : `Context authorization unavailable (${result.reason ?? 'unknown'}).`);
     } catch {
       setCodingPairingStatus('Context authorization failed. Source and diagnostics were not authorized.');
     } finally { setLiveBusy(false); }
+  }
+
+  async function registerSyntheticWorkspace(): Promise<void> {
+    setLiveBusy(true);
+    try {
+      const registration = await window.aetherDesktop.selectProject();
+      setSyntheticRegistered(registration.status === 'ready');
+      setCodingPairingStatus(registration.status === 'ready'
+        ? 'Synthetic workspace registered. Pair the isolated companion with a fresh code.'
+        : `Metadata workspace registration unavailable (${registration.reason}).`);
+    } catch { setCodingPairingStatus('Synthetic workspace registration failed.'); }
+    finally { setLiveBusy(false); }
+  }
+
+  async function cancelPairing(): Promise<void> {
+    setLiveBusy(true);
+    try {
+      const cancellation = await window.aetherDesktop.cancelVSCodePairing();
+      setCodingPairingStatus(cancellation.status === 'cancelled' ? 'Unused pairing code cancelled.' : 'No pending cancellation could be confirmed.');
+    } catch { setCodingPairingStatus('Cancellation could not be confirmed.'); }
+    finally { setLiveBusy(false); }
   }
 
   async function recordOutcome(outcome: ReviewOutcome, fullDiffAcknowledged: boolean): Promise<void> {
@@ -495,6 +525,29 @@ function App(): React.JSX.Element {
     setReceipt({ status: 'loading' });
     try { setReceipt(await window.aetherDesktop.getEditReceipt(receiptId)); }
     catch { setReceipt({ status: 'unavailable', message: 'receipt_unavailable' }); }
+  }
+
+  if (metadataOnly) {
+    const ready = status.startsWith('ready');
+    return <main className="shell min-h-screen">
+      <div className="eyebrow">AETHER OS · NATIVE-04</div>
+      <h1>Metadata-only VS Code campaign</h1>
+      <p className="lede">Only the campaign's synthetic workspace can be registered. Source text, diagnostics, Git, edits, models and project execution are disabled.</p>
+      <p className="status" aria-live="polite">{status}</p>
+      <button type="button" className="ping-button" onClick={() => void registerSyntheticWorkspace()} disabled={liveBusy || !ready || syntheticRegistered}>
+        Register synthetic workspace…
+      </button>
+      <button type="button" className="ping-button" onClick={() => void pairVSCode()} disabled={liveBusy || !ready || !syntheticRegistered}>
+        Create one-time VS Code pairing code…
+      </button>
+      <button type="button" className="ping-button" onClick={() => void cancelPairing()} disabled={liveBusy || !syntheticRegistered}>
+        Cancel unused pairing code
+      </button>
+      <button type="button" className="ping-button" onClick={() => void authorizeVSCodeContext()} disabled={liveBusy || !ready || !syntheticRegistered}>
+        Acknowledge authenticated metadata…
+      </button>
+      {codingPairingStatus && <p className="result" role="status">{codingPairingStatus}</p>}
+    </main>;
   }
 
   return <main className="shell min-h-screen">

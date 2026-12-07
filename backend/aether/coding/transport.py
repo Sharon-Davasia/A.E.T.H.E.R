@@ -87,6 +87,7 @@ class ExtensionSession:
     documents: dict[str, DocumentState] = field(default_factory=dict)
     connected: bool = True
     invalidated_reason: str | None = None
+    loopback_client_port: int | None = None
 
     def touch(self, now: datetime) -> None:
         if now >= self.expires_at:
@@ -589,6 +590,7 @@ class CodingTransport:
             workspace_id="",
             created_at=now,
             expires_at=now + self._session_ttl,
+            loopback_client_port=peer[1] if peer and peer[0] == "127.0.0.1" else None,
         )
         connection = _Connection(self, websocket, session)
         async with self._lock:

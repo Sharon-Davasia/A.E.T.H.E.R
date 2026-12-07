@@ -11,6 +11,7 @@ export interface CodingContextSession {
   observationId: string;
   observationRevision: number;
   observationDigest: string;
+  expiresAt?: string;
 }
 
 export function isCodingObservationId(value: unknown): value is string {
@@ -32,5 +33,6 @@ export function isCodingContextSession(value: unknown): value is CodingContextSe
     typeof candidate.diskSha256 === 'string' && /^[a-f0-9]{64}$/.test(candidate.diskSha256) &&
     isCodingObservationId(candidate.observationId) &&
     Number.isSafeInteger(candidate.observationRevision) &&
-    typeof candidate.observationDigest === 'string' && /^[a-f0-9]{64}$/.test(candidate.observationDigest);
+    typeof candidate.observationDigest === 'string' && /^[a-f0-9]{64}$/.test(candidate.observationDigest) &&
+    (candidate.expiresAt === undefined || typeof candidate.expiresAt === 'string');
 }

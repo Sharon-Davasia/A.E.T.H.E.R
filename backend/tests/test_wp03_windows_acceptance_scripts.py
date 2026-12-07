@@ -36,6 +36,8 @@ REPO = Path(__file__).parents[2]
 TOOLS = REPO / "tools" / "windows"
 
 COMMON = TOOLS / "Wp03AcceptanceCommon.ps1"
+NATIVE04 = TOOLS / "Wp03Native04.ps1"
+NATIVE04_SHUTDOWN = TOOLS / "Wp03Native04Shutdown.ps1"
 PREPARE = TOOLS / "Prepare-Candidate.ps1"
 LAUNCH = TOOLS / "Start-IsolatedSession.ps1"
 STOP = TOOLS / "Stop-IsolatedSession.ps1"
@@ -126,6 +128,27 @@ def _function_names(text: str) -> set[str]:
 ALL_WINDOWS_SCRIPTS = tuple(sorted(TOOLS.glob("*.ps1")))
 
 
+def _helper_sources(script: Path) -> set[Path]:
+    source = read_code(script)
+    libraries = set()
+    for library in (COMMON, NATIVE04, NATIVE04_SHUTDOWN):
+        imported = re.search(
+            rf"(?mi)^[ \t]*(?:(\$\w+)\s*=\s*Join-Path |\.\s+)[^\n]*\b{re.escape(library.name)}\b",
+            source,
+        )
+        if imported and (
+            imported[1] is None
+            or re.search(rf"(?mi)^[ \t]*\.\s+{re.escape(imported[1])}\b", source)
+        ):
+            libraries.add(library)
+    # These two dot-sourced libraries also inherit functions from the caller.
+    if script in (NATIVE04, NATIVE04_SHUTDOWN):
+        libraries.add(COMMON)
+    if script == NATIVE04_SHUTDOWN:
+        libraries.add(NATIVE04)
+    return libraries
+
+
 @pytest.mark.parametrize("script", ALL_WINDOWS_SCRIPTS, ids=lambda p: p.name)
 def test_every_custom_command_resolves(script: Path) -> None:
     """No acceptance script may call a helper that does not exist.
@@ -138,16 +161,10 @@ def test_every_custom_command_resolves(script: Path) -> None:
 
     text = read(script)
     available = set(BUILTIN_CMDLETS) | _function_names(text)
-    source = read_code(script)
-    common_import = re.search(
-        r"(?mi)^[ \t]*(?:(\$\w+)\s*=\s*Join-Path |\.\s+)[^\n]*\bWp03AcceptanceCommon\.ps1\b",
-        source,
-    )
-    if common_import and (
-        common_import[1] is None
-        or re.search(rf"(?mi)^[ \t]*\.\s+{re.escape(common_import[1])}\b", source)
-    ):
-        available |= _function_names(read_code(COMMON))
+    for library in _helper_sources(script):
+        available |= _function_names(read_code(library))
+    if script == NATIVE04_SHUTDOWN:
+        available |= _function_names(ps_function_body(read_code(STOP), "Get-ShutdownVerdict"))
     # Functions extracted from another script and dot-sourced via a scriptblock
     # are legitimately called without a local definition.
     available |= set(re.findall(r"Get-FunctionText\b[\s\S]{0,80}?Name\s+'([A-Za-z][\w-]*)'", text))
@@ -201,9 +218,6 @@ def _helper_parameters(text: str) -> dict[str, set[str]]:
     return found
 
 
-COMMON_PARAMETERS = _helper_parameters(read(COMMON))
-
-
 @pytest.mark.parametrize("script", ALL_WINDOWS_SCRIPTS, ids=lambda p: p.name)
 def test_every_helper_call_passes_declared_parameters(script: Path) -> None:
     """A named parameter the helper does not accept is a run-time failure.
@@ -221,21 +235,24 @@ def test_every_helper_call_passes_declared_parameters(script: Path) -> None:
     code = re.sub(r"'(?:''|[^'])*'", "''", code)
     code = re.sub(r'"(?:`.|[^"`])*"', '""', code)
 
+    parameters = _helper_parameters(read(COMMON))
+    for library in _helper_sources(script) - {COMMON}:
+        parameters.update(_helper_parameters(read(library)))
     problems = []
     for match in re.finditer(
-        r"(?<![\w-])((?:Test|Get|Write|New|Wait|Stop|Invoke|Assert|Format|Compare|Read)-[A-Za-z]+)"
+        r"(?<![\w-])((?:Test|Get|Write|New|Wait|Stop|Invoke|Assert|Format|Compare|Read)-[A-Za-z][\w-]*)"
         r"([ \t]+[^\n|;]*)",
         code,
     ):
         name, argument_text = match.group(1), match.group(2)
-        if name not in COMMON_PARAMETERS:
+        if name not in parameters:
             continue
         # A command call ends at the pipeline, a subexpression boundary, or the
         # start of the next statement; the parameters are only what follows within
         # the same simple command.
-        argument_text = re.split(r"[|{}(]|\$\(", argument_text, maxsplit=1)[0]
-        declared = COMMON_PARAMETERS[name]
-        for named in re.findall(r"(?:^|\s)-([A-Za-z_][\w]*)(?=[\s]|$)", argument_text):
+        argument_text = re.split(r"[|{}()]", argument_text, maxsplit=1)[0]
+        declared = parameters[name]
+        for named in re.findall(r"(?:^|\s)-([A-Za-z_]\w*)(?=[\s:]|$)", argument_text):
             if named not in declared:
                 problems.append(f"{name} -{named}")
     assert not problems, f"{script.name} passes undeclared parameter(s): {sorted(set(problems))}"
@@ -884,7 +901,8 @@ def test_ownership_evidence_is_recorded_immediately_after_launch() -> None:
 
     launch = read(LAUNCH)
     # The session record write must come before the verification banner.
-    session_index = launch.index("$sessionRecord | ConvertTo-Json")
+    launch = read_code(LAUNCH)
+    session_index = launch.index("Write-Native04Record $sessionPath $sessionRecord")
     verify_index = launch.index("Write-Banner '6. Isolation verification'")
     assert session_index < verify_index, (
         "ownership evidence must be persisted before any startup verification "
@@ -1319,9 +1337,10 @@ def test_the_launch_stage_has_no_resume_path() -> None:
         "the launch stage reads the session record once (single-use guard) "
         "and writes it once"
     )
-    assert code.count("Set-Content -LiteralPath $sessionPath") == 1, (
+    assert code.count("Write-Native04Record $sessionPath $sessionRecord") == 1, (
         "the launch stage must write the session record exactly once"
     )
+    assert "'CreateNew'" in ps_function_body(read_code(NATIVE04), "Write-Native04Record")
 
     # And it must not tell the operator to run itself again.
     assert "Start-IsolatedSession.ps1 -CampaignRoot" not in code, (
@@ -1514,12 +1533,14 @@ def test_the_launch_stage_verifies_isolation_before_reporting_awaiting_pairing()
 
     code = read_code(LAUNCH)
 
-    announce_at = _statement_index(read(LAUNCH), "Checkpoint 1 complete")
+    announce_at = _statement_index(read(LAUNCH), "Write-Native04Record $nativeEvidence['desktop-verified']")
     for check in (
         "Test-CanonicalContainment -Parent $layout.Root -Child $campaignProfile",
         "Test-CanonicalContainment -Parent $layout.Root -Child $fixtureDb",
         "ordinary storage and campaign storage are not separated",
         "synthetic workspace hashes are unchanged",
+        "Assert-Native04NoListener",
+        "Authenticated backend is not the pinned child",
     ):
         position = _statement_index(read(LAUNCH), check)
         assert position < announce_at, (
@@ -1828,7 +1849,7 @@ def test_a_launched_campaign_root_cannot_be_relaunched() -> None:
     assert guard < text.index("Start-Process -FilePath $electronExe"), (
         "the single-use guard must precede the launch"
     )
-    assert guard < text.index("$contract | ConvertTo-Json"), (
+    assert guard < text.index("Write-Native04Record $contractPath $contract"), (
         "the single-use guard must precede writing the launch contract"
     )
     assert "-Code 27" in text
@@ -2301,7 +2322,7 @@ def test_c1_strict_evidence_validators_read_the_same_bytes_they_hash() -> None:
     assert text_reader.index("Get-FileHash -InputStream $stream") < text_reader.index("$reader.ReadToEnd()")
 
 
-def test_c1_operational_modes_remain_closed_even_with_valid_evidence() -> None:
+def test_c1_preflight_is_read_only_and_cannot_authorize_operational_modes() -> None:
     preflight = read_code(VSCODE_PREFLIGHT)
     for parameter, measurement in (
         ("ExpectedVSCodeSha256", "VSCodeExeSha256"),
@@ -2312,9 +2333,15 @@ def test_c1_operational_modes_remain_closed_even_with_valid_evidence() -> None:
     assert "-not (Test-Wp03HexDigest $PSBoundParameters[$parameter])" in preflight
     assert "$cli[$reviewedPins[$parameter]] -ne $PSBoundParameters[$parameter]" in preflight
     assert "$record.nonOperationalTestFixture -and -not $PreflightOnly" in preflight
-    assert re.search(r"if \(-not \$PreflightOnly\) \{\s+throw 'WP03-C1 blocks VSIX installation and GUI launch", preflight)
-    for effect in ("Start-Process", "[System.Diagnostics.Process]", "--install-extension", "CreateNew", "Write-Evidence"):
-        assert effect not in preflight
+    operational_at = preflight.index("$mutex = Enter-Native04Operation")
+    before_operations = preflight[:operational_at]
+    assert re.search(r"(?s)if \(\$PreflightOnly\) \{.*?\breturn\s+\}\s*$", before_operations)
+    for effect in ("Start-Process", "[System.Diagnostics.Process]", "--install-extension", "CreateNew", "Write-Evidence",
+                   "Write-Native04Record", "Invoke-Native04Install", "Start-Native04Gui"):
+        assert effect not in before_operations
+    assert preflight.index("$InstallExtension -and -not $AuthorizeInstall") < operational_at
+    assert preflight.index("$LaunchGui -and -not $AuthorizeGuiLaunch") < operational_at
+    assert preflight.index("$record.nonOperationalTestFixture -and -not $PreflightOnly") < operational_at
 
 
 def test_c1_requires_the_original_independently_pinned_launch_contract() -> None:

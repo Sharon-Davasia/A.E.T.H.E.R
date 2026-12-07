@@ -149,7 +149,10 @@ def test_graceful_requires_a_request_and_a_completion() -> None:
     # cannot disagree.
     assert "function Get-ShutdownVerdict" in stop
     assert "$gracefulVerdict = [bool]$verdict.Graceful" in stop
-    assert "Graceful  = ($GracefulRequested -and $GracefulSucceeded)" in stop
+    assert (
+        "Graceful = ($GracefulRequested -and $GracefulSucceeded "
+        "-and (-not $Native04Termination -or $code -eq 0))" in stop
+    )
     # The old rule is gone, and so is the flag that only existed to be negated.
     assert "graceful        = (-not $gracefulFailed)" not in stop
     assert "$gracefulFailed = " not in stop, "the write-only flag must be removed, not kept"

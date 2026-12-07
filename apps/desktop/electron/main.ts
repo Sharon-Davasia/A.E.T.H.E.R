@@ -1,8 +1,8 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, session, type IpcMainInvokeEvent } from 'electron';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { BackendClient, type BackendLaunchSpec } from './backend-client';
-import { resolveBackendLaunchSpec as resolveLaunchSpec } from './launch-spec';
+import { BackendClient, type BackendLaunchSpec, type ObservedBackendSession } from './backend-client';
+import { metadataOnlyRequested, resolveBackendLaunchSpec as resolveLaunchSpec } from './launch-spec';
 import { isFocusedTrustedSender, isTrustedSender, requiresFocusedSender } from './security';
 import { createChannelReviewProvider } from './channel-review-provider';
 import { createLiveApprovalProvider } from './live-approval-provider';
@@ -15,23 +15,37 @@ import { parseEditReceipt, parsePlannedPreview } from '../shared/live';
 import { parseReviewOutcomeRequest } from '../shared/review';
 import { clearIfMatching, schedulePairingClipboardClear } from './pairing-clipboard';
 import { isCodingContextSession } from './coding-context';
+import { metadataAcknowledgement, metadataRegistration, Native04Campaign, observeBackendShutdown } from './native04';
 
 const APP_ROOT = app.getAppPath();
 const RENDERER_FILE = resolve(join(APP_ROOT, 'dist', 'index.html'));
 const PRELOAD_FILE = resolve(join(APP_ROOT, 'dist-electron', 'electron', 'preload.js'));
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'";
-const backend = new BackendClient({ launchSpec: resolveBackendLaunchSpec });
+const metadataOnly = metadataOnlyRequested(process.env);
+const backend = new BackendClient({
+  launchSpec: resolveBackendLaunchSpec,
+  shutdownGraceMs: process.env.AETHER_WP03_LAUNCH_SHA256 ? 8_000 : undefined,
+});
+let native04: Native04Campaign | undefined;
+let observedBackend: ObservedBackendSession | undefined;
+let registeredBackend: { observed: ObservedBackendSession; authorizationSha256: string } | undefined;
+let pairingDialogOpen = false;
+let pairingCancellation = 0;
+let issuedNative04Pairing = false;
 const pairingClipboardTimers = new Map<string, NodeJS.Timeout>();
 const activeCodingProposals = new Map<number, AbortController>();
 
-async function revokePairingCode(code: string): Promise<void> {
+async function revokePairingCode(code: string): Promise<boolean> {
   const timer = pairingClipboardTimers.get(code);
   if (timer) clearTimeout(timer);
   pairingClipboardTimers.delete(code);
   // Clipboard APIs are synchronous. Never clear a newer, unrelated clipboard
   // value when a code expires or the dialog is cancelled.
   await clearIfMatching(clipboard, code);
-  try { await backend.codingCancelPairing(code); } catch { /* server-side expiry remains authoritative */ }
+  try {
+    const result = await backend.codingCancelPairing(code) as { status?: unknown } | null;
+    return result?.status === 'cancelled' || result?.status === 'expired';
+  } catch { return false; }
 }
 const reviewProvider = createChannelReviewProvider({ backend, resolveTaskId: configuredReviewTaskId });
 // FI-02: the production workflow is main-owned state — project, file,
@@ -164,20 +178,129 @@ function validateInvoke(event: IpcMainInvokeEvent): void {
 function validateInvokeFor(event: IpcMainInvokeEvent, channel: string): void {
   if (requiresFocusedSender(channel)) validateInvoke(event);
   else validateReadOnlyInvoke(event);
+  if (metadataOnly && shuttingDown) throw new Error('metadata_only_launch_refused');
+  if (metadataOnly && !['desktop:backend-status', 'desktop:demo-ping', 'desktop:workflow-select-project',
+    'desktop:vscode-pairing', 'desktop:vscode-context-authorize'].includes(channel)) {
+    throw new Error('metadata_only_launch_refused');
+  }
+}
+
+async function registerSyntheticWorkspace() {
+  const campaign = native04;
+  const observed = observedBackend;
+  const parent = mainWindow;
+  const gate = observed && campaign?.pairingGate(observed);
+  if (!campaign || !observed || !parent || !gate || shuttingDown) {
+    return { status: 'unavailable', reason: 'verified_isolated_gui_required' };
+  }
+  const consent = await dialog.showMessageBox(parent, {
+    type: 'question', title: 'Register synthetic workspace', message: 'Allow metadata observation of this campaign workspace?',
+    detail: `${campaign.workspace}\n\nSource text, diagnostics, Git, edits, models and project execution are disabled.`,
+    buttons: ['Cancel', 'Register metadata-only workspace'], defaultId: 0, cancelId: 0, noLink: true,
+  });
+  if (consent.response !== 1 || shuttingDown || parent.isDestroyed() ||
+      campaign.pairingGate(observed)?.authorizationSha256 !== gate.authorizationSha256) {
+    return { status: 'unavailable', reason: 'registration_declined_or_stale' };
+  }
+  try {
+    const project = metadataRegistration(await backend.liveRegisterProject(campaign.workspace, 'synthetic-workspace'));
+    if (!project || shuttingDown || campaign.pairingGate(observed)?.authorizationSha256 !== gate.authorizationSha256) {
+      return { status: 'unavailable', reason: 'metadata_registration_unverified' };
+    }
+    registeredBackend = { observed, authorizationSha256: gate.authorizationSha256 };
+    return { status: 'ready', project };
+  } catch {
+    return { status: 'unavailable', reason: 'metadata_registration_failed' };
+  }
+}
+
+async function authorizeMetadataObservation() {
+  const campaign = native04;
+  const registration = registeredBackend;
+  const parent = mainWindow;
+  const gate = registration && campaign?.pairingGate(registration.observed);
+  if (!campaign || !registration || !parent || !gate || !issuedNative04Pairing ||
+      gate.authorizationSha256 !== registration.authorizationSha256 || shuttingDown) {
+    return { status: 'unavailable', reason: 'registered_isolated_workspace_required' };
+  }
+  const { observed } = registration;
+  const raw = await backend.codingContextSessions() as { status?: unknown; sessions?: unknown } | null;
+  if (raw?.status !== 'ready' || !Array.isArray(raw.sessions) || raw.sessions.length !== 1) {
+    return { status: 'unavailable', reason: 'one_authenticated_metadata_session_required' };
+  }
+  const [target] = raw.sessions;
+  if (!isCodingContextSession(target) || !campaign.matchesObservation(target) || !observed.isReady() || parent.isDestroyed()) {
+    return { status: 'unavailable', reason: 'exact_synthetic_editor_required' };
+  }
+  const consent = await dialog.showMessageBox(parent, {
+    type: 'question', title: 'Acknowledge authenticated VS Code metadata', message: 'Confirm this exact synthetic editor observation?',
+    detail: `${target.activeEditorUri}\nDocument version: ${target.documentVersion}\nSHA-256: ${target.diskSha256}\n\nMetadata only. No source text or diagnostics are requested.`,
+    buttons: ['Cancel', 'Acknowledge metadata only'], defaultId: 0, cancelId: 0, noLink: true,
+  });
+  if (consent.response !== 1) return { status: 'cancelled' };
+  if (shuttingDown || parent.isDestroyed() || campaign.pairingGate(observed)?.authorizationSha256 !== gate.authorizationSha256 ||
+      !campaign.matchesObservation(target)) {
+    return { status: 'unavailable', reason: 'metadata_observation_stale' };
+  }
+  const scope = {
+    sessionId: target.sessionId,
+    observationId: target.observationId,
+    observationRevision: target.observationRevision,
+    observationDigest: target.observationDigest,
+    includeSource: false,
+    includeDiagnostics: false,
+  };
+  const ack = metadataAcknowledgement(await backend.codingAuthorizeContext(scope), target);
+  if (!ack || campaign.pairingGate(observed)?.authorizationSha256 !== gate.authorizationSha256 ||
+      !campaign.matchesObservation(target) || shuttingDown) {
+    return { status: 'unavailable', reason: 'authenticated_metadata_acknowledgement_missing' };
+  }
+  campaign.writeEvidence('metadata-ack', {
+    schema: 'wp03-metadata-ack/1', ...campaign.sessionBinding(observed), workspace: campaign.workspace,
+    guiReceiptSha256: gate.guiReceiptSha256, authorizationSha256: gate.authorizationSha256,
+    activeEditorUri: target.activeEditorUri, diskSha256: target.diskSha256, ...ack,
+    includeSource: false, includeDiagnostics: false, at: new Date().toISOString(),
+  });
+  for (const code of pairingClipboardTimers.keys()) await revokePairingCode(code);
+  return { status: 'authorized', metadataOnly: true };
 }
 
 function registerIpc(): void {
-  approvalConfirmer.registerIpc();
+  if (!metadataOnly) approvalConfirmer.registerIpc();
   ipcMain.handle('desktop:backend-status', (event) => {
     validateInvokeFor(event, 'desktop:backend-status');
-    return backend.status();
+    return { ...backend.status(), metadataOnly };
   });
   ipcMain.handle('desktop:demo-ping', async (event) => {
     validateInvokeFor(event, 'desktop:demo-ping');
     return backend.ping();
   });
-  ipcMain.handle('desktop:vscode-pairing', async (event) => {
+  ipcMain.handle('desktop:vscode-pairing', async (event, action?: unknown) => {
     validateInvokeFor(event, 'desktop:vscode-pairing');
+    if (action === 'cancel' && metadataOnly) {
+      pairingCancellation += 1;
+      const outstanding = [...pairingClipboardTimers.keys()];
+      const confirmed = await Promise.all(outstanding.map(revokePairingCode));
+      return { status: outstanding.length > 0 && confirmed.every(Boolean) ? 'cancelled' : 'unavailable' };
+    }
+    const registration = registeredBackend;
+    if (action !== undefined || shuttingDown || pairingDialogOpen || (metadataOnly &&
+        (!registration || native04?.pairingGate(registration.observed)?.authorizationSha256 !== registration.authorizationSha256 ||
+          issuedNative04Pairing))) {
+      return { status: 'unavailable', reason: 'pairing_not_available' };
+    }
+    pairingDialogOpen = true;
+    try { return await createPairing(registration, pairingCancellation); }
+    finally { pairingDialogOpen = false; }
+  });
+
+  async function createPairing(registration: typeof registeredBackend, cancellation: number) {
+    const isCurrent = (expiry: number) => {
+      if (!metadataOnly) return true;
+      if (!registration || cancellation !== pairingCancellation) return false;
+      const gate = native04?.pairingGate(registration.observed);
+      return gate?.authorizationSha256 === registration.authorizationSha256 && expiry <= gate.expiresAtMs;
+    };
     const raw = await backend.codingCreatePairing();
     if (!raw || typeof raw !== 'object') return { status: 'unavailable', reason: 'invalid_backend_response' };
     const result = raw as { status?: unknown; reason?: unknown; pairingCode?: unknown; expiresAt?: unknown };
@@ -185,8 +308,9 @@ function registerIpc(): void {
       return { status: 'unavailable', reason: typeof result.reason === 'string' ? result.reason : 'coding_companion_unavailable' };
     }
     const code = result.pairingCode;
+    if (metadataOnly) issuedNative04Pairing = true;
     const expiry = Date.parse(result.expiresAt);
-    if (!Number.isFinite(expiry) || expiry <= Date.now() || !mainWindow || mainWindow.isDestroyed()) {
+    if (!Number.isFinite(expiry) || expiry <= Date.now() || !mainWindow || mainWindow.isDestroyed() || shuttingDown || !isCurrent(expiry)) {
       await revokePairingCode(code);
       return { status: 'unavailable', reason: 'pairing_expired_before_display' };
     }
@@ -194,13 +318,15 @@ function registerIpc(): void {
       type: 'info',
       title: 'Pair VS Code with AETHER',
       message: 'One-time VS Code companion pairing code',
-      detail: `This code expires at ${new Date(expiry).toLocaleTimeString()} and authorizes evidence exchange only. It does not approve edits or test execution.\n\n${code}\n\nCopy it, then enter it in the VS Code extension's AETHER: Connect Companion command.`,
+      detail: `This code expires at ${new Date(expiry).toLocaleTimeString()}. ${metadataOnly
+        ? 'Use it only in the isolated VS Code window. This campaign exchanges metadata only; source and diagnostics are disabled.'
+        : 'It authorizes evidence exchange only. It does not approve edits or test execution.'}\n\n${code}\n\nCopy it, then enter it in the VS Code extension's AETHER: Connect Companion command.`,
       buttons: ['Copy pairing code', 'Cancel'],
       defaultId: 1,
       cancelId: 1,
       noLink: true,
-    });
-    if (confirmation.response !== 0 || !mainWindow || mainWindow.isDestroyed()) {
+    }).catch(() => ({ response: 1 }));
+    if (confirmation.response !== 0 || !mainWindow || mainWindow.isDestroyed() || shuttingDown || !isCurrent(expiry)) {
       await revokePairingCode(code);
       return { status: 'cancelled' };
     }
@@ -209,7 +335,8 @@ function registerIpc(): void {
       await revokePairingCode(code);
       return { status: 'unavailable', reason: 'pairing_expired_before_copy' };
     }
-    clipboard.writeText(code);
+    try { clipboard.writeText(code); }
+    catch { await revokePairingCode(code); return { status: 'unavailable', reason: 'pairing_clipboard_unavailable' }; }
     const clearTimer = schedulePairingClipboardClear(clipboard, code, expiry, Date.now(), () => { pairingClipboardTimers.delete(code); });
     if (!clearTimer) {
       await revokePairingCode(code);
@@ -217,9 +344,10 @@ function registerIpc(): void {
     }
     pairingClipboardTimers.set(code, clearTimer);
     return { status: 'ready', expiresSeconds: Math.ceil(remainingMs / 1000), clipboardClearedAfterExpiry: true };
-  });
+  }
   ipcMain.handle('desktop:vscode-context-authorize', async (event) => {
     validateInvokeFor(event, 'desktop:vscode-context-authorize');
+    if (metadataOnly) return authorizeMetadataObservation();
     if (!mainWindow || mainWindow.isDestroyed()) return { status: 'unavailable', reason: 'trusted_window_unavailable' };
     const raw = await backend.codingContextSessions();
     if (!raw || typeof raw !== 'object') return { status: 'unavailable', reason: 'session_list_invalid' };
@@ -685,6 +813,7 @@ function registerIpc(): void {
   // user authorization for the bounded capability scope.
   ipcMain.handle('desktop:workflow-select-project', async (event) => {
     validateInvokeFor(event, 'desktop:workflow-select-project');
+    if (metadataOnly) return registerSyntheticWorkspace();
     if (!mainWindow) return { status: 'unavailable', reason: 'window_unavailable' };
     const picked = await dialog.showOpenDialog(mainWindow, {
       title: 'Choose a project directory',
@@ -828,9 +957,33 @@ async function shutdown(): Promise<void> {
     await clearIfMatching(clipboard, code);
   }
   pairingClipboardTimers.clear();
+  if (native04 && observedBackend) {
+    const outcome = await observeBackendShutdown(observedBackend, () => backend.stop(), 30_000);
+    try {
+      native04.writeEvidence('backend-exit', {
+        schema: 'wp03-backend-exit/1', ...native04.sessionBinding(observedBackend), ...outcome,
+      });
+    } catch {
+      if (outcome.stopCompleted) app.exit(1);
+      return;
+    }
+    if (outcome.stopCompleted) app.exit(outcome.method === 'normal_exit' && outcome.shutdownAcknowledged ? 0 : 1);
+    return;
+  }
   await backend.stop();
   app.exit(0);
 }
+
+// Set paths before Chromium creates its default session or renderer storage.
+try {
+  native04 = Native04Campaign.fromEnvironment(process.env);
+  if (native04) {
+    if (app.commandLine.getSwitchValue('user-data-dir') !== native04.desktopProfile) throw new Error('Invalid isolated desktop profile');
+    app.setPath('userData', native04.desktopProfile);
+    app.setPath('sessionData', native04.desktopProfile);
+    app.disableHardwareAcceleration();
+  }
+} catch { app.exit(1); }
 
 app.whenReady().then(() => {
   session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
@@ -840,13 +993,24 @@ app.whenReady().then(() => {
   });
   registerIpc();
   createWindow();
-  void backend.start().catch(() => { /* status remains fail-closed; no secret-bearing logs */ });
+  void (async () => {
+    await backend.start();
+    if (!native04 || shuttingDown) return;
+    const observed = backend.observeReadySession();
+    await backend.ping();
+    if (!observed?.isReady() || shuttingDown) return;
+    native04.writeEvidence('desktop-startup', {
+      schema: 'wp03-desktop-startup/1', ...native04.sessionBinding(observed),
+      authenticated: true, syntheticPing: true, profile: app.getPath('userData'), at: new Date().toISOString(),
+    });
+    observedBackend = observed;
+  })().catch(() => { /* no Native-04 startup evidence or authorization on failure */ });
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
 app.on('before-quit', (event) => {
-  if (shuttingDown) return;
   event.preventDefault();
+  if (shuttingDown) return;
   shuttingDown = true;
   void shutdown();
 });

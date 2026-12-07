@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-    Read-only WP03-C1 preflight for the VS Code metadata-only campaign.
+    Preflight, isolated VSIX installation, isolated GUI startup and metadata proof.
 
 .DESCRIPTION
     -PreflightOnly checks the prepared state before a session exists, or binds
     the original Start-IsolatedSession.ps1 launch contract when its independently
-    reviewed SHA-256 is supplied. Install and GUI requests are blocked in C1
-    even when all evidence and identity checks pass.
+    reviewed SHA-256 is supplied. Installation and GUI startup are separate,
+    single-use actions and each requires its own owner authorization.
 #>
 [CmdletBinding()]
 param(
@@ -16,13 +16,23 @@ param(
     [string]$ExpectedVSCodeSha256,
     [string]$ExpectedCodeCmdSha256,
     [string]$ExpectedCliJsSha256,
+    [string]$ExpectedCliProcessSha256,
+    [string]$ExpectedGuiSourcesSha256,
     [string]$ExpectedLaunchContractSha256,
+    [string]$ExpectedDesktopVerificationSha256,
+    [string]$ExpectedInstallReceiptSha256,
+    [string]$ExpectedGuiReceiptSha256,
     [switch]$PreflightOnly,
     [switch]$InstallExtension,
+    [switch]$AuthorizeInstall,
     [switch]$LaunchGui,
     [switch]$AuthorizeGuiLaunch,
+    [string]$ExpectedDisposableWindowsUserSid,
+    [switch]$AuthorizePairing,
+    [string]$ExpectedPairingAuthorizationSha256,
+    [switch]$VerifyMetadata,
     [hashtable[]]$OrdinaryStateTargets,
-    # Retain parameter binding for existing callers while installation is closed.
+    [ValidateRange(1, 120)]
     [int]$InstallTimeoutSeconds = 90
 )
 
@@ -30,12 +40,17 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 . "$PSScriptRoot\Wp03AcceptanceCommon.ps1"
+. "$PSScriptRoot\Wp03Native04.ps1"
 
-$modeCount = @(@($PreflightOnly, $InstallExtension, $LaunchGui) | Where-Object { $_ }).Count
-if ($modeCount -ne 1) { throw 'Specify exactly one of -PreflightOnly, -InstallExtension, or -LaunchGui.' }
+$modeCount = @(@($PreflightOnly, $InstallExtension, $LaunchGui, $AuthorizePairing, $VerifyMetadata) | Where-Object { $_ }).Count
+if ($modeCount -ne 1) { throw 'Specify exactly one of -PreflightOnly, -InstallExtension, -LaunchGui, -AuthorizePairing, or -VerifyMetadata.' }
 $hasTestTargets = $PSBoundParameters.ContainsKey('OrdinaryStateTargets')
 if (-not $PreflightOnly -and $hasTestTargets) { throw 'OrdinaryStateTargets is permitted only with -PreflightOnly.' }
 if ($LaunchGui -and -not $AuthorizeGuiLaunch) { throw 'GUI launch requires explicit -AuthorizeGuiLaunch.' }
+if (($AuthorizeInstall -and -not $InstallExtension) -or
+    (($AuthorizeGuiLaunch -or $PSBoundParameters.ContainsKey('ExpectedDisposableWindowsUserSid')) -and -not $LaunchGui)) {
+    throw 'Authorization applies only to its matching operational mode.'
+}
 if (-not (Test-Wp03HexDigest $ExpectedPreparationRecordSha256) -or -not (Test-Wp03HexDigest $ExpectedCandidateCommit -Length 40)) {
     throw 'A full expected preparation record SHA-256 and candidate commit are required.'
 }
@@ -71,6 +86,7 @@ if (-not [DateTime]::TryParseExact($record.preparedAtUtc, 'o', [Globalization.Cu
 if ($record.nonOperationalTestFixture -and -not $PreflightOnly) {
     throw 'Non-operational test fixture cannot be used for operational installation or GUI launch.'
 }
+if ($InstallExtension -and -not $AuthorizeInstall) { throw 'Installation requires explicit -AuthorizeInstall.' }
 if ($record.nonOperationalTestFixture -ne $hasTestTargets) {
     throw 'Only a marked non-operational test fixture may be checked with explicit OrdinaryStateTargets, and it requires them.'
 }
@@ -214,11 +230,108 @@ $verification = Test-ArtifactIdentity -ArchivePath $paths.StagedVsix -InventoryP
     -ExpectedEntryCount $script:ApprovedEntryCount -RepositoryRoot $repo -ExpectedInventoryFileSha256 $identity.inventoryFileSha256
 if (-not $verification.Ok) { throw "Staged VSIX failed approved artifact identity: $($verification.Failure)" }
 
-if (-not $PreflightOnly) {
-    throw 'WP03-C1 blocks VSIX installation and GUI launch pending separate review and owner authorization.'
+if ($PreflightOnly) {
+    if ($record.nonOperationalTestFixture) {
+        Write-Output "Synthetic C1 preflight passed (non-operational fixture): $campaignRoot"
+    } else {
+        Write-Output "C1 preflight passed (preparation evidence only): $campaignRoot"
+    }
+    return
 }
-if ($record.nonOperationalTestFixture) {
-    Write-Output "Synthetic C1 preflight passed (non-operational fixture): $campaignRoot"
-} else {
-    Write-Output "C1 preflight passed (preparation evidence only; install and GUI remain blocked): $campaignRoot"
+
+$mutex = Enter-Native04Operation $layout.Root
+try {
+    $evidence = Get-Native04EvidencePaths $layout
+    if ((Get-Wp03PathKind $evidence['native04-stop-attempt']) -ne 'absent' -or (Get-Wp03PathKind $evidence['backend-exit']) -ne 'absent') {
+        throw 'This Native-04 session is closing or has exited.'
+    }
+    if (-not $record.vscode.hashWasVerified) { throw 'Preparation must have used the independently reviewed Code.exe SHA-256.' }
+    $code = Get-Native04CodeIdentity $cli $ExpectedCliProcessSha256 $ExpectedGuiSourcesSha256
+    $desktop = Read-Native04Startup $layout $evidence $ExpectedCandidateCommit $ExpectedPreparationRecordSha256 `
+        $ExpectedLaunchContractSha256 $ExpectedDesktopVerificationSha256
+    $binding = Get-Native04Binding $record $ExpectedCandidateCommit $ExpectedPreparationRecordSha256 `
+        $ExpectedDesktopVerificationSha256 $desktop.Startup $layout $paths $code
+    $null = Assert-Native04Preserved $layout $paths $record $binding $repo $desktop.Verification
+    $inventoryRecord = Read-Wp03GeneratedInventory -Path $inventory -ExpectedSha256 $identity.inventoryFileSha256
+
+    if ($InstallExtension) {
+        Invoke-Native04Install $layout $paths $evidence $record $binding $cli $inventoryRecord $repo $InstallTimeoutSeconds $desktop.Verification
+        Write-Output "WP03-INSTALL-RECEIPT-SHA256=$(Get-Sha256 $evidence['vscode-install'])"
+        return
+    }
+    $null = Read-Native04InstallReceipt $layout $paths $evidence $binding $inventoryRecord $ExpectedInstallReceiptSha256
+    if ($LaunchGui) {
+        Start-Native04Gui $layout $paths $evidence $record $binding $cli $repo $ExpectedInstallReceiptSha256 $inventoryRecord `
+            $desktop.Verification $ExpectedDisposableWindowsUserSid
+        Write-Output "WP03-GUI-RECEIPT-SHA256=$(Get-Sha256 $evidence['vscode-gui'])"
+        return
+    }
+
+    $gui = Read-Native04GuiReceipt $layout $paths $evidence $binding $cli $ExpectedGuiReceiptSha256 $ExpectedInstallReceiptSha256
+    Assert-Native04SessionBinding $gui $desktop.Startup $ExpectedLaunchContractSha256
+    Assert-Native04Offline
+    if ($AuthorizePairing) {
+        Assert-Native04NoListener
+        Write-Native04Record $evidence['vscode-pairing-authorized'] ([ordered]@{
+            schema = 'wp03-vscode-pairing-authorized/1'; launchContractSha256 = $ExpectedLaunchContractSha256
+            desktopPid = $gui.desktopPid; backendPid = $gui.backendPid; backendRuntimePid = $gui.backendRuntimePid
+            backendInstance = $gui.backendInstance; workspace = $paths.Workspace; processId = $gui.processId
+            guiReceiptSha256 = $ExpectedGuiReceiptSha256; at = [DateTime]::UtcNow.ToString('o')
+        })
+        Write-Output "WP03-PAIRING-AUTHORIZATION-SHA256=$(Get-Sha256 $evidence['vscode-pairing-authorized'])"
+        return
+    }
+
+    Assert-Native04Digest $evidence['vscode-pairing-authorized'] $ExpectedPairingAuthorizationSha256
+    $gate = Read-Wp03JsonEvidence -Path $evidence['vscode-pairing-authorized'] -Label 'Pairing authorization' -ExpectedSha256 $ExpectedPairingAuthorizationSha256
+    Assert-Native04SessionBinding $gate $desktop.Startup $ExpectedLaunchContractSha256
+    $gateAt = ConvertFrom-Native04Utc $gate.at
+    if ($gate.schema -cne 'wp03-vscode-pairing-authorized/1' -or $gate.guiReceiptSha256 -ne $ExpectedGuiReceiptSha256 -or
+        $gate.workspace -cne $paths.Workspace -or $gate.processId -ne $gui.processId -or $gateAt -lt (ConvertFrom-Native04Utc $gui.at) -or
+        [DateTimeOffset]::UtcNow -ge $gateAt.AddMinutes(10)) { throw 'Invalid or stale pairing authorization.' }
+    $ackSha = Get-Sha256 $evidence['metadata-ack']
+    $ack = Read-Wp03JsonEvidence -Path $evidence['metadata-ack'] -Label 'Authenticated metadata acknowledgement' -ExpectedSha256 $ackSha
+    Assert-Wp03ObjectFields $ack 'Metadata acknowledgement' @('schema', 'launchContractSha256', 'desktopPid', 'backendPid', 'backendRuntimePid',
+        'backendInstance', 'workspace', 'guiReceiptSha256', 'authorizationSha256', 'activeEditorUri', 'diskSha256', 'observationId',
+        'observationRevision', 'observationDigest', 'clientPort', 'documentVersion', 'expiresAt', 'includeSource', 'includeDiagnostics', 'at')
+    Assert-Native04SessionBinding $ack $desktop.Startup $ExpectedLaunchContractSha256
+    $ackAt = ConvertFrom-Native04Utc $ack.at
+    $expires = ConvertFrom-Native04Utc $ack.expiresAt
+    if ($ack.schema -cne 'wp03-metadata-ack/1' -or $ack.guiReceiptSha256 -ne $ExpectedGuiReceiptSha256 -or
+        $ack.authorizationSha256 -ne $ExpectedPairingAuthorizationSha256 -or
+        $ack.workspace -ne $paths.Workspace -or $ack.includeSource -isnot [bool] -or $ack.includeSource -or
+        $ack.includeDiagnostics -isnot [bool] -or $ack.includeDiagnostics -or -not (Test-Wp03HexDigest $ack.observationId -Length 32) -or
+        -not (Test-Wp03HexDigest $ack.observationDigest) -or -not (Test-Native04Pid $ack.observationRevision) -or
+        -not (Test-Native04Pid $ack.documentVersion) -or -not (Test-Native04Pid $ack.clientPort) -or $ack.clientPort -gt 65535 -or
+        $ackAt -lt $gateAt -or $ackAt -gt [DateTimeOffset]::UtcNow -or $expires -le [DateTimeOffset]::UtcNow -or
+        $ack.activeEditorUri -isnot [string]) { throw 'Invalid, stale or disclosing metadata acknowledgement.' }
+    $editorPath = Get-Native04EditorPath $ack.activeEditorUri
+    $match = @($workspace.files | Where-Object { (Join-Path $paths.Workspace $_.name) -eq $editorPath -and $_.sha256 -eq $ack.diskSha256 })
+    if ($match.Count -ne 1) { throw 'Metadata acknowledgement does not identify an exact synthetic file.' }
+    $descendants = @(Get-ProcessTree $gui.processId -RequireObservation)
+    $peerPid = Assert-Native04MetadataPeer -Connections (Get-Native04TcpConnections $script:ChannelPort) `
+        -ClientPort $ack.clientPort -BackendPid $ack.backendRuntimePid -CodeDescendants $descendants
+    $peer = Get-ProcessIdentity $peerPid
+    if ($null -eq $peer -or $peer.executablePath -ne $cli.VSCodeExe -or $peer.executableSha256 -ne $binding.executableSha256 -or
+        -not (Test-ProcessIdentity $peer $peerPid)) { throw 'Could not verify the VS Code extension host identity.' }
+    $null = Read-Native04Startup $layout $evidence $ExpectedCandidateCommit $ExpectedPreparationRecordSha256 `
+        $ExpectedLaunchContractSha256 $ExpectedDesktopVerificationSha256
+    $null = Read-Native04GuiReceipt $layout $paths $evidence $binding $cli $ExpectedGuiReceiptSha256 $ExpectedInstallReceiptSha256
+    $null = Assert-Native04Preserved $layout $paths $record $binding $repo $desktop.Verification
+    Assert-Native04Digest $evidence['vscode-pairing-authorized'] $ExpectedPairingAuthorizationSha256
+    Assert-Native04Digest $evidence['metadata-ack'] $ackSha
+    Assert-Native04Offline
+    if ($expires -le [DateTimeOffset]::UtcNow -or $gateAt.AddMinutes(10) -le [DateTimeOffset]::UtcNow) {
+        throw 'The authenticated observation or pairing authorization expired during verification.'
+    }
+    Write-Native04Record $evidence['vscode-metadata'] ([ordered]@{
+        schema = 'wp03-vscode-metadata/1'; status = 'authenticated-metadata'; binding = $binding
+        guiReceiptSha256 = $ExpectedGuiReceiptSha256; authorizationSha256 = $ExpectedPairingAuthorizationSha256
+        acknowledgementSha256 = $ackSha; peer = $peer; listenerPid = $ack.backendRuntimePid; source = $false; diagnostics = $false
+        at = [DateTime]::UtcNow.ToString('o')
+    })
+    Write-Output "WP03-METADATA-RECEIPT-SHA256=$(Get-Sha256 $evidence['vscode-metadata'])"
+} finally {
+    $mutex.ReleaseMutex()
+    $mutex.Dispose()
 }

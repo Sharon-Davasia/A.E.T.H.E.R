@@ -62,9 +62,17 @@ param(
 )
 
 . "$PSScriptRoot\Wp03AcceptanceCommon.ps1"
+. "$PSScriptRoot\Wp03Native04.ps1"
 
 $repo = Get-RepoRoot -ScriptRoot $PSScriptRoot
 $layout = Get-CampaignLayout -CampaignRoot $CampaignRoot
+$identityPath = Join-Path $layout.Evidence 'artifacts.json'
+$desktopOutputsPath = Join-Path $layout.Evidence 'desktop-outputs.json'
+foreach ($path in @($identityPath, $desktopOutputsPath)) {
+    if ((Get-Wp03PathKind $path) -ne 'absent') {
+        Stop-Campaign -Message "Preparation evidence already exists; use a fresh campaign root: $path" -Code 15
+    }
+}
 
 Write-Banner 'WP03 acceptance stage 1-5: candidate preparation'
 Write-Observed "repository     $repo"
@@ -522,9 +530,11 @@ foreach ($key in $artifactFiles.Keys) {
 
 # The canonical VSIX digest is the only value an operator needs to write down.
 # Recording the raw archive digest too is honest about vsce's packaging clock.
-$identityPath = Join-Path $layout.Evidence 'artifacts.json'
-$identity | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $identityPath -Encoding UTF8
+$desktopOutputs = Get-Native04DesktopOutputs $repo $CandidateCommit
+Write-Native04Record $identityPath $identity
 Write-Pass "artifact identities written to $identityPath"
+Write-Native04Record $desktopOutputsPath $desktopOutputs
+Write-Observed "desktop output inventory SHA-256  $(Get-Sha256 $desktopOutputsPath)"
 
 Write-Evidence -CampaignRoot $layout.Root -Stage 'prepare' -Status 'complete' -Data @{
     candidateCommit = $CandidateCommit
@@ -541,6 +551,6 @@ Write-Host ''
 Write-Host '  Record this digest before authorizing the launch stage:' -ForegroundColor Yellow
 Write-Host "    canonical VSIX  $($identity.artifacts['extension/vsix/canonical'])" -ForegroundColor White
 Write-Host ''
-Write-Host '  Next: Start-IsolatedSession.ps1 -CampaignRoot <same root> -CandidateCommit <same sha>' -ForegroundColor Gray
+Write-Host '  Review docs/engineering/WP03_NATIVE04_OWNER_RUNBOOK.md before any separate Native-04 authorization.' -ForegroundColor Gray
 Write-Host ''
 exit 0

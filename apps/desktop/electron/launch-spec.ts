@@ -199,6 +199,10 @@ export function resolveBackendLaunchSpec(context: LaunchSpecContext): BackendLau
 
   if (metadataOnly) {
     spec.env = metadataOnlyEnvironment(base, env);
+    if (env.AETHER_WP03_LAUNCH_SHA256 !== undefined) {
+      if (!/^[a-f0-9]{64}$/.test(env.AETHER_WP03_LAUNCH_SHA256)) throw new Error('Invalid Native-04 launch pin');
+      spec.env.AETHER_WP03_LAUNCH_SHA256 = env.AETHER_WP03_LAUNCH_SHA256;
+    }
     // No expectedPythonVersion forwarding in this mode: the identity record is
     // produced by the campaign harness from the interpreter it verified, and a
     // value inherited from a shell would be a claim, not a measurement.
