@@ -4,6 +4,7 @@ import {
   encodeFrame, FrameDecoder, parseEnvelope, PROTOCOL_VERSION, SessionGuard, signEnvelope,
   verifyEnvelopeMac,
 } from '../shared/channel';
+import { metadataOnlyRequested } from './launch-spec';
 import type { ReviewOutcomeRequest } from '../shared/review';
 import type { SignedGestureWire } from '../shared/live';
 import {
@@ -285,7 +286,7 @@ export class BackendClient {
     }
 
     const key = randomBytes(32);
-    const metadataOnly = Boolean(spec.env?.AETHER_METADATA_ONLY_LAUNCH?.trim());
+    const metadataOnly = metadataOnlyRequested(spec.env ?? {});
     const session: Session = {
       child,
       sessionId: randomBytes(16).toString('hex'),
@@ -1020,7 +1021,11 @@ export class BackendClient {
     if (!pending) {
       throw new StartupRejectionError('invalid-response');
     }
-    if (session.metadataOnly && envelope.kind === 'live.error' && isMetadataOnlyLaunchRefusedPayload(envelope.payload)) {
+    if (envelope.kind === 'live.error'
+        && (envelope.payload as { reason?: unknown } | null | undefined)?.reason === 'metadata_only_launch_refused') {
+      if (!session.metadataOnly || !isMetadataOnlyLaunchRefusedPayload(envelope.payload)) {
+        throw new StartupRejectionError('invalid-response');
+      }
       session.pending.delete(envelope.requestId);
       clearTimeout(pending.timer);
       if (pending.abortSignal && pending.abortHandler) {

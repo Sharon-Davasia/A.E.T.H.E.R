@@ -315,6 +315,8 @@ async function runRealClient(options: {
     AETHER_APP_DB: path.join(root, 'storage', 'tasks.sqlite3'),
   };
 
+  let spawnedChild: ReturnType<typeof spawn> | undefined;
+  let childExited = false;
   const client = new BackendClient({
     launchSpec: () => {
       // Exercise the REAL production resolver where the platform allows it.
@@ -348,20 +350,47 @@ async function runRealClient(options: {
       }
       return spec;
     },
-    spawnFactory: (executable, args, spawnOptions) => spawn(executable, args, spawnOptions) as never,
+    spawnFactory: (executable, args, spawnOptions) => {
+      const child = spawn(executable, args, spawnOptions);
+      spawnedChild = child;
+      child.once('exit', () => {
+        childExited = true;
+      });
+      return child as never;
+    },
     handshakeTimeoutMs: 20_000,
   });
 
   let verdict: string;
+  let status: string;
+  let cleanupError: unknown;
   try {
-    const status = await client.start();
-    verdict = `started:${status.state}`;
-  } catch (error) {
-    verdict = `failed:${(error as Error).message}`;
+    try {
+      const startStatus = await client.start();
+      verdict = `started:${startStatus.state}`;
+    } catch (error) {
+      verdict = `failed:${(error as Error).message}`;
+    }
+    status = client.status().state;
+  } finally {
+    try {
+      await client.stop();
+      if (!childExited && spawnedChild) {
+        await new Promise<void>((resolve) => {
+          spawnedChild!.once('exit', () => resolve());
+          setTimeout(resolve, 2000);
+        });
+      }
+    } catch (err) {
+      cleanupError = err;
+    }
+    if (!cleanupError && (!spawnedChild || childExited)) {
+      rmSync(path.dirname(root), { recursive: true, force: true });
+    }
   }
-  const status = client.status().state;
-  await client.stop().catch(() => undefined);
-  rmSync(path.dirname(root), { recursive: true, force: true });
+  if (cleanupError) {
+    throw cleanupError;
+  }
   return { verdict, status };
 }
 
@@ -512,6 +541,13 @@ test("real client + real Python service: metadata-only phase3GetState refusal", 
     const ping2 = await client.ping();
     assert.equal(typeof ping2, "string");
 
+    // 7b. A method already expecting live.error is also denied as an operation-level refusal.
+    await assert.rejects(
+      () => client.liveCreateTask("metadata-only-refused-goal"),
+      (err: unknown) => err instanceof MetadataOnlyLaunchRefusedError,
+    );
+    assert.equal(client.status().state, "ready");
+
     // 8. Normal client shutdown completes with observed owned-child exit.
     await client.stop();
     if (!childExited && spawnedChild) {
@@ -525,13 +561,17 @@ test("real client + real Python service: metadata-only phase3GetState refusal", 
     assert.equal(childExited, true, "expected owned child exit to be observed");
   } finally {
     try {
-      if (client.status().state !== "offline") {
-        await client.stop();
+      await client.stop();
+      if (!childExited && spawnedChild) {
+        await new Promise<void>((resolve) => {
+          spawnedChild!.once("exit", () => resolve());
+          setTimeout(resolve, 2000);
+        });
       }
     } catch (err) {
       cleanupError = err;
     }
-    if (!cleanupError && childExited) {
+    if (!cleanupError && (!spawnedChild || childExited)) {
       rmSync(path.dirname(root), { recursive: true, force: true });
     }
   }

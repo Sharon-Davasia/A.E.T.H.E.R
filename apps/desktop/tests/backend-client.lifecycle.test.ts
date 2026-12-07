@@ -543,13 +543,27 @@ test("metadata-only refusal: wrong MAC fails closed", async () => {
   assert.equal(client.status().state, "offline");
 });
 
-test("metadata-only refusal: wrong session or sequence fails closed", async () => {
+test("metadata-only refusal: wrong session fails closed", async () => {
   const { client, child } = await startReadyTestClient(true);
   const req = client.phase3GetState();
   const frame = await waitForInbound(child, 0);
   sendSignedResponse(child, {
-    sessionId: "wrong-session",
+    sessionId: "a".repeat(32),
     seq: 1,
+    requestId: frame.requestId,
+    kind: "live.error",
+    payload: { reason: "metadata_only_launch_refused" },
+  });
+  await assert.rejects(req, (e: Error) => !(e instanceof MetadataOnlyLaunchRefusedError));
+  assert.equal(client.status().state, "offline");
+});
+
+test("metadata-only refusal: wrong sequence fails closed", async () => {
+  const { client, child } = await startReadyTestClient(true);
+  const req = client.phase3GetState();
+  const frame = await waitForInbound(child, 0);
+  sendSignedResponse(child, {
+    seq: 99,
     requestId: frame.requestId,
     kind: "live.error",
     payload: { reason: "metadata_only_launch_refused" },
@@ -652,6 +666,74 @@ test("metadata-only refusal: multiple outstanding requests, denial affects only 
   });
   const pong = await req2;
   assert.equal(typeof pong, "string");
+  assert.equal(client.status().state, "ready");
+  await client.stop();
+});
+
+test("metadata-only mode detection follows presence semantics", async () => {
+  const { metadataOnlyRequested } = await import("../electron/launch-spec");
+  assert.equal(metadataOnlyRequested({}), false);
+  assert.equal(metadataOnlyRequested({ AETHER_METADATA_ONLY_LAUNCH: "1" }), true);
+  assert.equal(metadataOnlyRequested({ AETHER_METADATA_ONLY_LAUNCH: "0" }), true);
+  assert.equal(metadataOnlyRequested({ AETHER_METADATA_ONLY_LAUNCH: "   " }), true);
+  assert.equal(metadataOnlyRequested({ AETHER_METADATA_ONLY_LAUNCH: "" }), true);
+});
+
+test("live.error-expecting method: valid metadata-only refusal rejects operation and preserves ready", async () => {
+  const { client, child } = await startReadyTestClient(true);
+  const req = client.liveCreateTask("test goal");
+  const frame = await waitForInbound(child, 0);
+  sendSignedResponse(child, {
+    seq: 1,
+    requestId: frame.requestId,
+    kind: "live.error",
+    payload: { reason: "metadata_only_launch_refused" },
+  });
+  await assert.rejects(req, (e: unknown) => e instanceof MetadataOnlyLaunchRefusedError);
+  assert.equal(client.status().state, "ready");
+  await client.stop();
+});
+
+test("live.error-expecting method: malformed reserved refusal fails closed", async () => {
+  const { client, child } = await startReadyTestClient(true);
+  const req = client.liveCreateTask("test goal");
+  const frame = await waitForInbound(child, 0);
+  sendSignedResponse(child, {
+    seq: 1,
+    requestId: frame.requestId,
+    kind: "live.error",
+    payload: { reason: "metadata_only_launch_refused", extra: true },
+  });
+  await assert.rejects(req, (e: Error) => !(e instanceof MetadataOnlyLaunchRefusedError));
+  assert.equal(client.status().state, "offline");
+});
+
+test("live.error-expecting method: reserved refusal outside metadata-only mode fails closed", async () => {
+  const { client, child } = await startReadyTestClient(false);
+  const req = client.liveCreateTask("test goal");
+  const frame = await waitForInbound(child, 0);
+  sendSignedResponse(child, {
+    seq: 1,
+    requestId: frame.requestId,
+    kind: "live.error",
+    payload: { reason: "metadata_only_launch_refused" },
+  });
+  await assert.rejects(req, (e: Error) => !(e instanceof MetadataOnlyLaunchRefusedError));
+  assert.equal(client.status().state, "offline");
+});
+
+test("live.error-expecting method: ordinary domain-specific live.error retains pre-existing behavior", async () => {
+  const { client, child } = await startReadyTestClient(true);
+  const req = client.liveCreateTask("test goal");
+  const frame = await waitForInbound(child, 0);
+  sendSignedResponse(child, {
+    seq: 1,
+    requestId: frame.requestId,
+    kind: "live.error",
+    payload: { reason: "some_domain_error" },
+  });
+  const res = await req;
+  assert.deepEqual(res, { reason: "some_domain_error" });
   assert.equal(client.status().state, "ready");
   await client.stop();
 });
