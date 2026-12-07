@@ -827,3 +827,28 @@ test("termination telemetry: records unknown_termination on non-zero exit", asyn
   await client.stop();
   assert.equal(client.lastTerminationMethod(), "unknown_termination");
 });
+
+test("termination telemetry: unexpected zero-code exit while ready is unknown_termination", async () => {
+  const children: FakeChild[] = [];
+  const client = new BackendClient({
+    launchSpec: () => ({
+      executable: "python",
+      args: [],
+      cwd: ".",
+      env: {},
+      expectedPythonVersion: "3.12.10",
+    }),
+    spawnFactory: () => {
+      const child = new FakeChild("normal");
+      children.push(child);
+      return child as unknown as ChildProcessWithoutNullStreams;
+    },
+    handshakeTimeoutMs: 5000,
+    requestTimeoutMs: 5000,
+  });
+
+  await client.start();
+  const child = children[0]!;
+  child.emit("exit", 0, null);
+  assert.equal(client.lastTerminationMethod(), "unknown_termination");
+});

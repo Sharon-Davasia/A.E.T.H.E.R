@@ -17,7 +17,10 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Wp03AcceptanceCommon.ps1')
 
 if (-not $InstallExtension -and -not $LaunchGui) {
-    throw 'Specify -InstallExtension and/or -LaunchGui.'
+    throw 'Specify -InstallExtension or -LaunchGui.'
+}
+if ($InstallExtension -and $LaunchGui) {
+    throw 'Refusing combined -InstallExtension and -LaunchGui; run as separate authorized stages.'
 }
 if ($LaunchGui -and -not $AuthorizeGuiLaunch) {
     throw 'GUI launch requires explicit -AuthorizeGuiLaunch.'
@@ -31,16 +34,24 @@ if (Test-ReparsePointOnPath -Path $PreparationRecordPath) {
 }
 
 $record = Get-Content -LiteralPath $PreparationRecordPath -Raw -Encoding UTF8 | ConvertFrom-Json
-foreach ($required in @('campaignRoot', 'vsixPath', 'vsixSha256', 'vscodeExe', 'vscodeSha256', 'cliEntryPoint', 'ordinaryStateBaseline', 'settingsPath', 'settingsSha256', 'syntheticWorkspace')) {
+foreach ($required in @('root', 'vscode', 'vsix', 'workspace', 'cliEntryPoint', 'ordinaryStateBaseline', 'settingsPath', 'settingsSha256')) {
     if (-not ($record.PSObject.Properties.Name -contains $required) -or $null -eq $record.$required) {
         throw "Preparation record missing required field: $required"
     }
 }
 
-$campaignRoot = [string]$record.campaignRoot
-$userDataDir = Join-Path $campaignRoot 'vscode-data'
-$extensionsDir = Join-Path $campaignRoot 'vscode-ext'
-$sharedDataDir = Join-Path $campaignRoot 'vscode-shared'
+$campaignRoot = [string]$record.root
+$layout = Get-CampaignLayout -CampaignRoot $campaignRoot
+$userDataDir = [string]$record.vscode.userDataDir
+$extensionsDir = [string]$record.vscode.extensionsDir
+$sharedDataDir = [string]$layout.VSCodeSharedData
+
+if ($userDataDir -ne $layout.VSCodeData) {
+    throw "Profile mismatch: prepared userDataDir ($userDataDir) != layout.VSCodeData ($($layout.VSCodeData))"
+}
+if ($extensionsDir -ne $layout.VSCodeExt) {
+    throw "Profile mismatch: prepared extensionsDir ($extensionsDir) != layout.VSCodeExt ($($layout.VSCodeExt))"
+}
 
 foreach ($dir in @($userDataDir, $extensionsDir, $sharedDataDir)) {
     if (-not (Test-Path -LiteralPath $dir)) {
@@ -54,22 +65,32 @@ foreach ($dir in @($userDataDir, $extensionsDir, $sharedDataDir)) {
     }
 }
 
+$expectedSettingsPath = Join-Path (Join-Path $userDataDir 'User') 'settings.json'
+if ([string]$record.settingsPath -ne $expectedSettingsPath) {
+    throw "Settings path mismatch: $($record.settingsPath) != $expectedSettingsPath"
+}
 $actualSettingsHash = (Get-FileHash -LiteralPath ([string]$record.settingsPath) -Algorithm SHA256).Hash
 if ($actualSettingsHash -ne [string]$record.settingsSha256) {
     throw 'Campaign settings.json SHA-256 mismatch; refusing to proceed.'
 }
-$actualVsixHash = (Get-FileHash -LiteralPath ([string]$record.vsixPath) -Algorithm SHA256).Hash
-if ($actualVsixHash -ne [string]$record.vsixSha256) {
+$actualVsixHash = (Get-FileHash -LiteralPath ([string]$record.vsix.staged) -Algorithm SHA256).Hash
+if ($actualVsixHash -ne [string]$record.vsix.sha256) {
     throw 'VSIX SHA-256 mismatch; refusing to proceed.'
 }
-$actualCodeHash = (Get-FileHash -LiteralPath ([string]$record.vscodeExe) -Algorithm SHA256).Hash
-if ($actualCodeHash -ne [string]$record.vscodeSha256) {
+$actualCodeHash = (Get-FileHash -LiteralPath ([string]$record.vscode.executable) -Algorithm SHA256).Hash
+if ($actualCodeHash -ne [string]$record.vscode.sha256) {
     throw 'Code.exe SHA-256 mismatch; refusing to proceed.'
+}
+$actualCmdHash = (Get-FileHash -LiteralPath ([string]$record.cliEntryPoint.CodeCmd) -Algorithm SHA256).Hash
+if ($actualCmdHash -ne [string]$record.cliEntryPoint.CodeCmdSha256) {
+    throw 'code.cmd SHA-256 mismatch; refusing to proceed.'
 }
 $actualCliHash = (Get-FileHash -LiteralPath ([string]$record.cliEntryPoint.CliJs) -Algorithm SHA256).Hash
 if ($actualCliHash -ne [string]$record.cliEntryPoint.CliJsSha256) {
     throw 'cli.js SHA-256 mismatch; refusing to proceed.'
 }
+
+$receiptPath = Join-Path $campaignRoot 'install-receipt.json'
 
 if ($InstallExtension) {
     $codeCmd = [string]$record.cliEntryPoint.CodeCmd
@@ -77,7 +98,7 @@ if ($InstallExtension) {
         '--user-data-dir', $userDataDir,
         '--extensions-dir', $extensionsDir,
         '--shared-data-dir', $sharedDataDir,
-        '--install-extension', [string]$record.vsixPath
+        '--install-extension', [string]$record.vsix.staged
     )
     $proc = Start-Process -FilePath $codeCmd -ArgumentList $args -NoNewWindow -PassThru
     if (-not $proc.WaitForExit($InstallTimeoutSeconds * 1000)) {
@@ -90,17 +111,31 @@ if ($InstallExtension) {
     if ($installed.Count -eq 0) {
         throw 'VSIX installation completed with zero installed extension directories.'
     }
-    Write-Output "VSIX installed into isolated extensions dir: $($extensionsDir)"
+    $pkgMatches = @(Get-ChildItem -LiteralPath $extensionsDir -Filter 'package.json' -Recurse -ErrorAction Stop)
+    if ($pkgMatches.Count -eq 0) {
+        throw 'VSIX installation completed without any extension package.json.'
+    }
+    $receipt = [ordered]@{
+        installedAtUtc = [DateTime]::UtcNow.ToString('o')
+        vsixSha256     = $actualVsixHash
+        extensionsDir  = $extensionsDir
+        packageCount   = $pkgMatches.Count
+    }
+    $receipt | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receiptPath -Encoding UTF8
+    Write-Output "VSIX installed into isolated extensions dir: $extensionsDir (receipt: $receiptPath)"
 }
 
 if ($LaunchGui) {
+    if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) {
+        throw "Refusing GUI launch without verified installation receipt: $receiptPath"
+    }
     $guiArgs = @(
         '--user-data-dir', $userDataDir,
         '--extensions-dir', $extensionsDir,
         '--shared-data-dir', $sharedDataDir,
         '--new-window',
-        [string]$record.syntheticWorkspace
+        [string]$record.workspace.path
     )
-    $guiProc = Start-Process -FilePath ([string]$record.vscodeExe) -ArgumentList $guiArgs -PassThru
-    Write-Output "Isolated VS Code GUI launched (PID $($guiProc.Id)) into $($record.syntheticWorkspace)"
+    $guiProc = Start-Process -FilePath ([string]$record.vscode.executable) -ArgumentList $guiArgs -PassThru
+    Write-Output "Isolated VS Code GUI launched (PID $($guiProc.Id)) into $($record.workspace.path)"
 }

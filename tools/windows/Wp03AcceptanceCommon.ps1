@@ -457,8 +457,9 @@ function Get-CampaignLayout {
         Database   = Join-Path $storage 'tasks.sqlite3'
         Evidence   = Join-Path $root 'evidence'
         Electron   = Join-Path $root 'electron-user-data'
-        VSCodeData = Join-Path $root 'vscode-user-data'
-        VSCodeExt  = Join-Path $root 'vscode-extensions'
+        VSCodeData       = Join-Path $root 'vscode-user-data'
+        VSCodeExt        = Join-Path $root 'vscode-extensions'
+        VSCodeSharedData = Join-Path $root 'vscode-shared'
     }
 }
 

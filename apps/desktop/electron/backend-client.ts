@@ -981,9 +981,11 @@ export class BackendClient {
     });
     child.on('exit', (code, signal) => {
       if (session.terminationMethod === undefined) {
-        session.terminationMethod = (code === 0 && !signal) ? 'normal_exit' : 'unknown_termination';
+        session.terminationMethod = (session.phase === 'stopping' && code === 0 && !signal)
+          ? 'normal_exit'
+          : 'unknown_termination';
       }
-      if (this.active === session || !this.active) {
+      if (this.active === session) {
         this.lastTermination = session.terminationMethod;
       }
       if (this.isCurrent(session, child)) {
@@ -1148,6 +1150,7 @@ export class BackendClient {
       session.child.kill();
     }
     await session.exited.promise;
+    this.lastTermination = session.terminationMethod;
     session.phase = 'closed';
   }
 
