@@ -1,11 +1,11 @@
-# WP03 — Native metadata-only acceptance: owner procedure
+# WP03 — Native metadata-only acceptance: historical owner procedure
 
-**Status:** procedure only. Not executed by the agent, not authorized by this
-document, and not evidence of acceptance. The owner runs every step.
+**Status:** historical procedure and measured evidence. The obsolete commands
+and pairing-first order are suspended. Native-04 is **NOT AUTHORIZED / NOT RUN**.
+Use the [Native-04 owner runbook](WP03_NATIVE04_OWNER_RUNBOOK.md) for the current
+ordered procedure and [WP03 status](WP03_STATUS.md) for measured results.
 
-Written against candidate `ed952eef334ac9214148619f32e73e82ef45569a`. Re-derive
-the candidate at run time; every command below takes the full 40-hex SHA, and the
-stages refuse an abbreviation.
+The archived procedure was written against `ed952eef334ac9214148619f32e73e82ef45569a`.
 
 | Placeholder | Meaning |
 | --- | --- |
@@ -538,29 +538,27 @@ kind and a path so a mutation test cannot be satisfied by an invalid baseline.
 None of this is a claim of Windows success: the owner reruns the contract stage
 and the supplemental probes.
 
-## What this campaign proves, and what it does not
+## Scope of the historical procedure
 
-**Proves:** the packaged extension stages into an isolated layout; Electron starts
-against isolated storage with no ambient authority; the channel listener appears
-only when the owner pairs; transport becomes ready; the session shuts down leaving
-nothing behind.
+The historical gates were intended to show isolated VSIX staging, Electron
+startup with isolated storage, a listener created only after pairing, transport
+readiness and graceful shutdown. Each measured result is candidate-scoped.
 
-**Does not prove:** native Phase 3 acceptance, AppContainer isolation, real-model
-execution, or extension-host integration by itself. The metadata-only driver
-**launches Electron, not VS Code**. No shipped script starts a VS Code extension
-host — step 7 is a manual owner action, and it is **required** for the
-extension-integration gate.
+The historical desktop stage launches Electron, not VS Code. The driver is
+preparation-only. Native Phase 3 acceptance, AppContainer isolation and real
+model execution are outside the metadata-only procedure. The
+extension-integration gate needs the isolated VS Code exchange.
 
 | Gate | State | Why |
 | --- | --- | --- |
 | Native runner | **UNAVAILABLE** | Native Phase 3 acceptance cannot run at all |
 | Trusted runtime pin | **UNSET** | `RecordedVSCodeSha256` pins the *VS Code executable*, not the runtime the extension executes under |
 | Real-model execution | **not authorized** | `AETHER_RUN_MODEL_INTEGRATION` must stay unset |
-| Extension-integration gate | **requires step 7** | An Electron-only run omits it; a gate run cannot |
+| Extension-integration gate | **requires an authenticated metadata exchange** | An Electron-only run cannot supply it |
 
 ---
 
-## Stages, and which of them launch
+## Historical stages (suspended for Native-04)
 
 | Stage | Script | Starts a process |
 | --- | --- | --- |
@@ -578,90 +576,31 @@ is not repaired by relaunching — start a new attempt in a fresh root.
 
 ---
 
-## Step 1 — Contract verification (no launch)
+## Archived step 1 — Contract verification (no launch)
 
-Run this first. It parses every campaign script with the real 5.1 parser and
+This was the first gate. It parses every campaign script with the real 5.1 parser and
 exercises the storage and workspace contracts against synthetic files in a
 temporary directory. It starts no Electron or VS Code process.
 
-```powershell
-cd <REPO>\tools\windows
-powershell -NoProfile -ExecutionPolicy Bypass -File .\Test-CampaignContract.ps1 -CandidateCommit <SHA>
-```
+The old `-ExecutionPolicy Bypass` invocation is withdrawn. The current
+checkpoint used process-scoped `RemoteSigned` and the tests named in the ledger.
 
-Expect `failed 0`. A failure here blocks everything after it. This stage is
-required precisely because the repository's own tests run on Linux without
-PowerShell and can only read the scripts as text.
+It expected `failed 0`. The original Linux structural checks could only read
+the scripts as text.
 
-## Step 2 — Preparation (cannot launch)
+## Archived step 2 — Preparation (cannot launch)
 
-Choose an explicit campaign parent first. It must **already exist**, must be an
-absolute path, and must be **outside `%USERPROFILE%`**. The default temporary
-directory is usually inside `%USERPROFILE%` (`%LOCALAPPDATA%\Temp`), so it is
-not a safe default for this stage: preparation refuses a root under the user
-profile and exits 36. Create the parent deliberately:
+The historical driver required an existing absolute campaign parent outside
+`%USERPROFILE%` and prebuilt candidate artifacts. The old path and file check
+snippets are withdrawn. The current procedure verifies the full pinned archive
+and stages it in a new campaign root.
 
-```powershell
-$parent = 'D:\aether-campaigns'          # NOT under C:\Users\<you>
-New-Item -ItemType Directory -Path $parent -ErrorAction Stop
-```
+The legacy `Invoke-MetadataOnlyCampaign.ps1` preparation command for
+`8e51843ca8db78b38244462ebeb3560371aa2533` is withdrawn from this procedure.
 
-Confirm it is outside the profile before continuing:
-
-```powershell
-if ([System.IO.Path]::GetFullPath($parent).StartsWith(
-        [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\') + '\',
-        [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "the campaign parent must be outside USERPROFILE: $parent"
-}
-```
-
-The approved artifacts must already exist in the checkout. **Do not rebuild to
-obtain them.** If any is missing, stop and report which paths are absent — a
-rebuild produces different bytes and the whole point of this step is that the
-bytes were reviewed:
-
-```powershell
-cd <REPO>
-$aetherRequired = @(
-    'apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix',
-    'apps\vscode-extension\aether-private-companion-0.1.0.inventory.json',
-    'apps\vscode-extension\aether-private-companion-0.1.0.vsix',
-    'apps\desktop\dist\index.html',
-    'apps\desktop\dist-electron\electron\main.js',
-    'apps\desktop\dist-electron\electron\backend-client.js',
-    'apps\vscode-extension\dist\src\extension.js'
-)
-$aetherMissing = @($aetherRequired | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
-if ($aetherMissing.Count -gt 0) {
-    "STOP. These approved artifacts are absent; do not rebuild, report them:" | Write-Host -ForegroundColor Red
-    $aetherMissing | ForEach-Object { "  $_" }
-    return
-}
-```
-
-Then run the preparation, which stages a copy and **stops**. This is the exact
-non-launch invocation, with the reviewed candidate and the executable digest
-**you independently reviewed** (not one read from the tree):
-
-```powershell
-cd <REPO>\tools\windows
-.\Invoke-MetadataOnlyCampaign.ps1 `
-    -CandidateCommit 8e51843ca8db78b38244462ebeb3560371aa2533 `
-    -Parent $parent `
-    -Label metadata-only-01 `
-    -AcknowledgeNotAuthorized
-```
-
-Before that step, record the executable digest you reviewed. Computing it here
-only tells you what is on disk; the review is the act of comparing it to a value
-you obtained separately:
-
-```powershell
-Get-FileHash -Algorithm SHA256 'C:\Program Files\Microsoft VS Code\Code.exe'
-```
-
-Supply it back to any stage that verifies it, with `-RecordedVSCodeSha256`.
+The historical executable check compared the measured `Code.exe` hash against
+an independently reviewed `-RecordedVSCodeSha256` value. The current runbook
+also pins the CLI and GUI release components.
 
 Prepares, verifies and **stops**. The driver has no launch path: no countdown, no
 `Start-Process`, no automatic shutdown. It writes `evidence\owner-decision.json`
@@ -694,14 +633,13 @@ entries. Expect the canonical digest:
 **If preparation stops on an identity mismatch: stop.** Do not edit the record, the
 inventory or the pin to make it pass. Capture both digests and report them.
 
-## Step 3 — Stage the exact VSIX into the isolated extension directory
+## Archived step 3 — Stage the exact VSIX into the isolated extension directory
 
 This is the step that puts the extension where the isolated VS Code can install it,
 and it verifies the copy byte-for-byte. It does not launch anything.
 
-```powershell
-.\Prepare-VSCodeCampaign.ps1 -CampaignRoot <ROOT> -VSCodeExe <VSCODE> -VsixPath <REPO>\apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix
-```
+The old staging command is suspended. Current preparation requires the
+independently reviewed `Code.exe` pin and an initially absent workspace.
 
 The staged file lands at:
 
@@ -713,136 +651,28 @@ The staged file lands at:
 the owner to install from `<ROOT>\artifacts\...`, a directory no script creates.
 The canonical VSIX lives in the repository at
 `apps\vscode-extension\aether-private-companion-0.1.0.canonical.vsix` and is staged
-by the command above. Use the staged copy for installation, so what installs is
-what was hash-verified.
+by the preparation stage. The current runbook pins that staged copy before the
+separate installation checkpoint.
 
 If `-RecordedVSCodeSha256` is supplied, the staged executable is verified against
 it. Supplying it pins *which* `Code.exe` the campaign may use; it is a file
 identity, not a runtime trust pin.
 
-## Step 4 — Review, then launch (checkpoint 1)
+## Archived steps 4–8 — Launch, exchange and cleanup suspended
 
-Read `evidence\artifacts.json`: confirm `extension/vsix/canonical` is the digest
-above and `candidateCommit` is the commit you intended. Then start a **fresh**
-root; do not reuse a root from an earlier attempt.
+- The old desktop launch and pairing-first `Test-IsolatedPairing.ps1` sequence
+  are withdrawn. That probe could observe transport only; it refuses Native-04
+  roots.
+- **Install into the isolated profile:** the retired direct `--install-extension`
+  and GUI commands passed `--user-data-dir` and `--extensions-dir` only. They
+  omitted shared-data isolation and cannot supply bound install and GUI receipts.
+- **Shutdown and verified cleanup:** the old instruction to disconnect and
+  close VS Code before calling unpinned cleanup is withdrawn. Native-04 requires
+  proof after its own graceful close requests. Keep the entire campaign root for
+  review, including failed attempts.
 
-```powershell
-.\Start-IsolatedSession.ps1 -CampaignRoot <ROOT> -CandidateCommit <SHA> -AcknowledgeNotAuthorized
-```
-
-This launches Electron **once**, records process ownership immediately, and
-verifies, in this order, before reporting anything:
-
-1. the candidate is a full 40-hex SHA, and the campaign layout resolves;
-2. the campaign root has not been launched before;
-3. artifact identity and the approved digest, at the launch boundary;
-4. the source tree is still the candidate;
-5. the isolated database was created inside the campaign root;
-6. Electron runs with the campaign profile, and profile and database are
-   canonically contained by the campaign root;
-7. ordinary application storage is unchanged — all five fingerprint members:
-   presence, exact paths, byte counts and digests;
-8. the synthetic workspace inventory is unchanged — recorded files unchanged in
-   length and content, **and no file added**;
-9. no foreign process owns port 47652.
-
-Then it stops with status `awaiting-pairing` and **exit 0**, leaving the session
-running. It does not require a listener: nothing is listening yet. That is correct
-— production creates the listener only when you pair.
-
-## Step 5 — Pair (checkpoint 2, your action)
-
-In the isolated desktop window:
-
-1. Confirm the window is the isolated instance, not your daily driver.
-2. Click **Pair private VS Code companion**.
-3. Read the one-time code in the dialog.
-
-**Do not record the code.** Not in a terminal, a chat, a log, a screenshot of this
-document, or `evidence\`. It is a session credential and must stay transient. You
-type it into VS Code in step 7; that is its only destination.
-
-## Step 6 — Verify transport readiness (checkpoint 3)
-
-```powershell
-.\Test-IsolatedPairing.ps1 -CampaignRoot <ROOT> -CandidateCommit <SHA> -AcknowledgeNotAuthorized
-```
-
-Starts nothing. It reads the existing `session.json` and `launch-contract.json` and
-refuses to continue if either is missing, has the wrong schema, names another
-candidate, or describes another campaign root.
-
-It revalidates the recorded Electron process by creation time and executable
-digest — a pid alone is not an identity. It then verifies, for a sustained window
-(`-ObservationSeconds`, default 15):
-
-- the recorded process is alive and still matches its recorded identity;
-- campaign storage is present, canonically contained, separate from ordinary
-  storage;
-- the ordinary storage baseline and the workspace baseline still reproduce
-  exactly, including additions;
-- port 47652 is owned by the campaign's process tree and completes a WebSocket
-  upgrade.
-
-A foreign listener is reported distinctly (exit 48) from "nothing answered"
-(exit 47). A missing or stale session is refused (exit 40–46), never repaired.
-
-**What this does not prove:** that the client authenticated. The stage holds no
-pairing key and requests none.
-
-## Step 7 — Isolated VS Code exchange (checkpoint 4, required for the gate)
-
-No script performs this. Do it only after step 6 passes.
-
-**Install into the isolated profile — never your default profile:**
-
-```powershell
-& <VSCODE> --user-data-dir <ROOT>\vscode-user-data --extensions-dir <ROOT>\vscode-extensions --install-extension <ROOT>\vscode-extensions\aether-private-companion-0.1.0.canonical.vsix
-```
-
-**Start the isolated instance and open the synthetic workspace:**
-
-```powershell
-& <VSCODE> --user-data-dir <ROOT>\vscode-user-data --extensions-dir <ROOT>\vscode-extensions <ROOT>\project\synthetic-workspace
-```
-
-Both flags are required. Omitting `--extensions-dir` writes into your real
-extensions directory, which breaks the isolation this campaign is measuring. The
-workspace path must be exactly `<ROOT>\project\synthetic-workspace`; the backend
-accepts no other, and `Start-IsolatedSession.ps1` builds and hashes that one.
-
-**Connect:** the extension prompts for the pairing code. Type the code from step 5.
-
-**Observe and record in your own notes, not in the repository:**
-
-- whether the extension reports a connected state;
-- the extension's output-channel lines for the handshake;
-- any error text verbatim, with the timestamp;
-- whether the synthetic workspace shows the expected read-only metadata;
-- that no edit, command execution or approval prompt appeared.
-
-**If this step is skipped, state in the report: "native extension integration was
-not exercised."** A narrower Electron-only campaign may omit step 7 — the
-extension-integration gate may not.
-
-**Disconnect:** close the isolated VS Code window. Do not sign in, do not sync
-settings, do not install anything else into the isolated extensions directory.
-
-## Step 8 — Shutdown and verified cleanup (checkpoint 5)
-
-```powershell
-.\Stop-IsolatedSession.ps1 -CampaignRoot <ROOT>
-```
-
-The session record is the only thing trusted for cleanup: process handles are
-re-enumerated and identity-revalidated, never matched by name or a stale pid list.
-A forced termination is treated as **failure**, not success.
-
-Confirm it reports: normal shutdown, no listener on 47652, ordinary storage
-unchanged against the pre-launch five-member fingerprint, workspace inventory
-unchanged with nothing added, and no surviving processes.
-
-Then discard the campaign root. It is single-use and must not be relaunched.
+See the [Native-04 owner runbook](WP03_NATIVE04_OWNER_RUNBOOK.md) for the exact
+launch, install, GUI, metadata and graceful shutdown checkpoints.
 
 ---
 
@@ -1677,21 +1507,8 @@ instruction an operator actually follows is the one printed.
 
 ---
 
-## Native-04 Corrected Procedure (3-Directory Isolation & Graceful-Only Shutdown)
+## Native-04 draft commands suspended
 
-Native-04 supersedes the retired Native-03 two-flag VS Code commands and
-pairing-first sequencing:
-
-1. **Non-launching preparation:** Run `tools/windows/Prepare-VSCodeCampaign.ps1`
-   to verify `Code.exe`, `bin\code.cmd`, `resources\app\out\cli.js`,
-   `--user-data-dir` / `--extensions-dir` / `--shared-data-dir` support,
-   capture `ordinaryStateBaseline`, and write `settings.json` (`update.mode: none`,
-   `settingsSync.enable: false`, `telemetry.telemetryLevel: off`).
-2. **Separately authorized VSIX installation:** Run
-   `tools/windows/Start-VSCodeCampaign.ps1 -PreparationRecordPath <path> -InstallExtension`.
-3. **Separately authorized isolated GUI launch:** Run
-   `tools/windows/Start-VSCodeCampaign.ps1 -PreparationRecordPath <path> -LaunchGui -AuthorizeGuiLaunch`.
-4. **Exact synthetic workspace registration & pairing:** Authorize registration
-   of only the synthetic workspace in AETHER, then generate one fresh pairing
-   credential and authenticate immediately through the trusted UI.
-5. **Graceful-only shutdown:** Run `tools/windows/Stop-IsolatedSession.ps1 -GracefulOnly`.
+The draft invocations omitted required candidate, release, authorization and
+session evidence pins. The [Native-04 owner runbook](WP03_NATIVE04_OWNER_RUNBOOK.md)
+supersedes them. Native-03 is permanently retired.

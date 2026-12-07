@@ -1,13 +1,14 @@
 # WP03 — status
 
-**Checkpoint 17. Decision: incomplete; not accepted for release, production or
-native use.**
+**Phase 4 WP03: C1 is frozen; the C2–C4 Windows build and non-operational
+verification are complete. Native-04 is pending independent authorization.
+Phase 4 is incomplete and not accepted for release, production or native use.**
 
-Everything below was produced on **Linux with CPython 3.11.2**. The required
-pinned interpreter is **CPython 3.12.10**, which is not installed here, and no
-Windows host or `pwsh` is available. There is therefore no Windows result in
-this document, and no pinned-interpreter acceptance. Where a limitation is the
-interesting part of a checkpoint, it is stated rather than softened.
+The original Checkpoint 17 baseline used **Linux with CPython 3.11.2** and
+produced no Windows result. Later Windows measurements, including use of the
+pinned **CPython 3.12.10**, are scoped to their named candidates and checks.
+See [C1](#3f-phase-4-ledger--c1-local-freeze-2026-12-07) and
+[C2–C4](#3g-phase-4-ledger--c2c4-checkpoint-2026-12-07) for the current evidence.
 
 | | |
 | --- | --- |
@@ -1317,14 +1318,101 @@ unauthorized; Phase 4 acceptance remains open.
 
 ---
 
+## 3g. Phase 4 ledger — C2–C4 checkpoint, 2026-12-07
+
+**Source candidate:** `315d84239c330b9e3134c16cf728e188600ff4fa`, parent
+`56fb203ee0c0aefd2fb93d6a7d7c3db6e925f08b` (frozen C1), tree
+`26e500214e4e838abaf8f595e94ba1eae0629a4f`. The separate ledger/runbook commit is
+for publication; use the exact clean source candidate for the artifact and
+campaign identity. See the [claims index](WP03_CLAIMS_INDEX.md) for the
+requirement-to-test mapping and the [Native-04 owner runbook](WP03_NATIVE04_OWNER_RUNBOOK.md)
+for separate authorization checkpoints. Native-02 and retired Native-03
+remain historical.
+
+| Gate on the source candidate | Result | Retained evidence and SHA-256 |
+| --- | --- | --- |
+| `New-CampaignRoot.ps1 -Label buildonly` → `Prepare-Candidate.ps1 -CandidateCommit 315d84239c330b9e3134c16cf728e188600ff4fa` | Seven outputs, all 30 desktop output files and three lockfiles; 37 distinct artifact/lockfile files plus two evidence copies in `D:\wp03-b-e4df91fda4ad\verified-artifacts` | `D:\wp03-b-e4df91fda4ad\verification.json` — `06686638207743b788bd2841c6391c3a33bdb8db3a67f86bb805bcd9e0fa584d` |
+| `Test-C1PreparationContract.ps1 -Parent D:\wp03-s-74fac08ee284 -Keep` | 63 passed, 0 failed/skipped; synthetic fixture retained | `D:\wp03-s-74fac08ee284\run.json` — `497876d4c97cd7f649cd89e2e2e79a1991c2a9dc49c930e64aec3fc5529addb9` |
+| `Test-PreparationIntegration.ps1 -Parent D:\wp03-i-a308c62c68e0 -CandidateCommit 315d84239c330b9e3134c16cf728e188600ff4fa -KeepRoots` | 128 passed, 0 failed/skipped; 18 roots retained | `D:\wp03-i-a308c62c68e0\run.json` — `44b693b4ea450e4faacfaa1c39bed87d8deb7a9aa8c406e87f36c2132cba4bf8` |
+| `Test-ScriptSyntax.ps1` | 23/23 scripts parsed on Windows PowerShell 5.1.26100.9818 | `D:\wp03-ps-a25367eea935\syntax.log` — `980c4d003155ff4990797b6d63738060383a0930f4e18d27a3191674d5836284` |
+| `Test-Native04Contract.ps1 -Parent D:\wp03-ps-671c38e55dcb -PythonExe <pinned CPython>` | 49/49; console probes, fixture extraction, receipt, process and TCP facts | `D:\wp03-ps-671c38e55dcb\native04-contract-ce72632bfa2c\run.json` — `8fdc399a12c2ee4e77be6b3c3c44cf46fbf124d711697016faa9e2769b607abd` |
+| `tsx --test --test-concurrency=1 tests/native04.test.ts tests/pairing-clipboard.test.ts tests/backend-client.lifecycle.test.ts` | 46/46 on portable Node 22.22.3; both desktop TypeScript projects passed `tsc --noEmit` | `D:\wp03-final-js-cd388cb2dd\lifecycle.log` — `e9c6379bd075bea18e87fd95c069839c4121b3ba9925ef5b0bea363a9c29087a`; `typecheck-status.txt` — `54bea1a63b42a040a2bd0de03e61f7145563e407d40654584226cd557447e546` |
+| CPython 3.12.10 AMD64, `pytest` on `test_phase2_metadata_only_launch.py` and all `test_wp03*.py` | 475/475; two existing `SyntaxWarning`s; exact arguments in `command.txt` | `D:\wp03-final-py-151e3fc80f\regression.log` — `6e91cd20c1833304b0ae5a1c8da8a76bfce65cc264bc7b51832cf567b51ce42d` |
+| Mocked `Invoke-Native04Stop -IncompleteAttempt` receipt guards | 5/5; missing review pins refused before process lookup; verified desktop-only path reached the guarded attempt write | `D:\wp03-c4-mock-d165c0849d\run.json` — `01c05bd7ad681218bd95c8a47ca84d5df2c2d4dfa96b04d1808517e20f975330` |
+
+The offline build used process-local PATH and `RemoteSigned`; both portable npm
+shims reported 10.9.8 with portable Node 22.22.3. Locked, checkout-local `npm ci`
+ran against a scratch copy of 383 unique integrity-checked tarballs, covering
+282 desktop and 123 extension Windows x64 lock entries. Dependency lifecycle
+scripts and the reviewed `esbuild` and `@vscode/vsce-sign` download fallbacks
+were disabled. Prior artifacts were retained in `D:\wp03-b-e4df91fda4ad\prior-artifacts`.
+The reviewed driver is `D:\wp03-b-50acb9580b6c\build-driver.ps1` (SHA-256
+`d5d3b33d194add8634c800ec87bc11d28cfdb55e93c0952781461f82febe0d26`), run with
+`-Root D:\wp03-b-e4df91fda4ad -Candidate 315d84239c330b9e3134c16cf728e188600ff4fa`.
+The same parent retains `transcript.txt` (SHA-256
+`67626af88c510b5fadb523c4ae137deaac70fd26b65b1a579075d884ee900ceb`) and
+`verified-inputs.json` (SHA-256
+`7c75c5db956895414d4873c35039ee80b62dccbf989165b91cc4e8f25736747c`).
+
+Build-only evidence is in `D:\wp03-b-e4df91fda4ad\AETHER-Phase2-MetadataOnly-buildonly-20261207T110525Z\evidence`:
+`artifacts.json` SHA-256 `97f852741d09833b882796ec5d92876bb23635309726d91ddbe25363cd8c79e3`;
+`desktop-outputs.json` SHA-256 `794804b8adef93a388f215907c48779013f5429a6462f16a7752adeb0708a3b5`.
+The approved VSIX remained 218,888 bytes, SHA-256
+`0edd3d7dc9f6ef0d2bf33b2f23e20225bcf0a6e1ef07b95ecd4f6a2223d0ff1d`;
+the 30-entry **content** digest is
+`6c291e1ab084c119a4bab30aab2efca20f51694354346009beefde8c673863d6` and the
+inventory **file** SHA-256 is
+`4cdcd08e32fd9871b8a7d046f43d50ec5f8e560f74f38ae807020c8500577f22`.
+The read-only audit rehashed the checkout and archive files, both C1 logs and
+the cited build and source-test evidence, and checked all 18 retained integration
+roots for launch/install attempts: `D:\wp03-audit-50b6e591d4\run.json`, SHA-256
+`b9b5319c641597f5ae6ac1efc2757fbb8ff4117a309fb8ee59b431652e93e3f9`.
+
+**C2:** Isolated CLI install/list use CRT arguments and three distinct
+directories. Static review of VS Code 1.146.0 explained staging
+`extensions.autoUpdate: "off"` directly, the allowed install transformation
+and why the index remains pinned: the CLI already writes `relativeLocation`
+and `size`; the stale/obsolete cleanup paths have no matching entries in the
+expected inventory. No pinned Code process ran. The native procedure needs a
+disconnected host and disposable Windows user because CLI install can query
+the Marketplace and the GUI retains its Windows AppUserModelID.
+
+**C3:** The console-only Python probe identified the venv launcher and CPython
+runtime separately. Electron runtime ZIP/member hashes were verified without
+extraction; GUI startup, registration, one-time pairing and authenticated
+metadata acknowledgment were covered by contracts or mocks. No VS Code
+extension host ran and no Native-04 credential was issued.
+
+**C4:** Signed shutdown dispatch and distinct exit classifications were
+exercised with simulated facts or synthetic pipes. A native pass needs the
+bound shutdown acknowledgment, accepted window closes, zero process exit
+codes, listener removal and preservation. Incomplete attempts require reviewed
+desktop evidence and any applicable install and GUI/process receipts; they
+cannot pass. Disappearance alone provides no evidence of external force; the
+classifier models that outcome when separate evidence establishes it.
+
+The earlier signed-pipe failure (`D:\wp03-pyt-6228ba205d7c`) exposed a missing
+`datetime` import; the next regression (`D:\wp03-pyt-59f232cf0240`) exposed two
+structural failures in help text. Both attempts were retained, fixed and
+rerun in fresh roots. The mock profile-guard harness failure
+(`D:\wp03-c4-mock-b241ee06b0`) was corrected by using real scratch sentinels.
+The supplemental audit retains the earlier audit roots and criteria corrections.
+The campaign-facing scripts ran only in parse, preparation, preflight or
+synthetic test modes.
+
+---
+
 ## 4. Blocking limitations
 
-1. **No pinned-interpreter acceptance.** 3.12.10 is not installed here. All
-   numbers are 3.11.2.
-2. **No Windows result.** Runbook prepared only; native ACL behaviour, reparse
-   handling and AppContainer effect are untested.
-3. **AppContainer runner `UNAVAILABLE`.** No profile, ACL, process or campaign
-   has been created. The capability probe checks exports, not isolation.
+1. **No pinned-interpreter acceptance.** The scoped CPython 3.12.10 results
+   do not exercise the full Phase 4 flow on the current candidate.
+2. **No Windows result for Native-04 acceptance.** Sections 3f–3g cover Windows
+   build, preparation and synthetic verification. The independently authorized
+   Native-04 sequence is still pending, as are native selected-source and
+   diagnostics evidence.
+3. **AppContainer runner `UNAVAILABLE`; trusted runtime pin unset.** Export and
+   contract checks do not establish the runner's ACL, filesystem, process or
+   network isolation.
 4. **Real model/provider boundary unproven.** The fixture gateway's
    cancellation acknowledgement is not evidence that Qwen3.5-4B or any other
    provider stops. Confirmed and requested remain distinguished.
@@ -1337,6 +1425,10 @@ unauthorized; Phase 4 acceptance remains open.
    defensible and the review evidence honest, but trusted-external-binary
    identity is unsolved: until an independently trusted Git executable and
    runtime identity exist, ordinary Git inspection remains fail-closed.
+8. **Pinned bug-corpus gate open.** The [Master Spec Phase 4 gate](../architecture/MASTER_SPEC.md#phase-4---coding-assistant-and-vs-code-integration)
+   requires dependency-aware patch plans and user-reviewed diffs, controlled
+   writes without raw shell privilege, risk-classified local test execution,
+   and success/failure receipts on a pinned corpus.
 
 ---
 
@@ -1356,7 +1448,7 @@ rights, change BIOS/boot/VBS/Memory Integrity, or run an unauthorized campaign.
 
 No merge, ordinary production mutation, unisolated project execution,
 AppContainer activation, Phase 3 native effect, automatic cloud/RSI fallback, or
-Windows campaign is claimed or authorized by this status.
+new Windows campaign is authorized by this status.
 
 ---
 

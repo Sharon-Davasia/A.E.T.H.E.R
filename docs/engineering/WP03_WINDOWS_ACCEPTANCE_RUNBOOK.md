@@ -1,16 +1,18 @@
-# WP03 — Metadata-Only Windows Acceptance Runbook (executable)
+# WP03 — Metadata-Only Windows Acceptance Runbook (historical)
 
-**Status: PREPARED / NOT AUTHORIZED / NOT RUN.**
+**Native-04 status: PREPARED / NOT AUTHORIZED / NOT RUN.** The old launch,
+pairing-first and cleanup procedure is suspended. Use the
+[Native-04 owner runbook](WP03_NATIVE04_OWNER_RUNBOOK.md) for the exact candidate,
+pins and separate authorization checkpoints. This file records the earlier
+procedure and verification contract.
 
-The scripts in `tools/windows/` implement the metadata-only acceptance campaign.
-
-## 0.1 What each campaign does and does not establish
+## 0.1 What each historical campaign was intended to establish
 
 Three different things are easy to conflate. They are not interchangeable.
 
 | Campaign | Driver | Establishes | Does **not** establish |
 | --- | --- | --- | --- |
-| Metadata-only Electron launch | `Invoke-MetadataOnlyCampaign.ps1` | Isolation, startup, storage redirection, ownership, cleanup | Any VS Code extension-host integration. It launches Electron only. |
+| Metadata-only Electron launch | Separate `Start-IsolatedSession.ps1` stage | Isolation, startup, storage redirection, ownership, cleanup | Any VS Code extension-host integration. |
 | Authenticated extension exchange | Owner, manually, in a running isolated session | That a paired VS Code companion can exchange evidence over the authenticated channel | Native Phase 3 acceptance, or any mutation authority |
 | Native Phase 3 acceptance | `WP03_RUNNER_ISOLATION.md` runner | Native observation and control | Requires the native runner, which is **UNAVAILABLE** |
 
@@ -18,19 +20,18 @@ Three different things are easy to conflate. They are not interchangeable.
 from this checkout, and nothing in the metadata-only campaign substitutes for it.
 **Trusted runtime pin: UNSET.** Stage capability, but do not claim provenance.
 
-**The metadata-only driver launches Electron, not VS Code.** It stages the VSIX and
-records its identity, and it never installs or starts an extension host. Reading a
-green metadata-only campaign as "native extension integration passed" would be
-wrong: no extension-host session has been exercised.
+The historical desktop stage launches Electron, not VS Code. The driver
+`Invoke-MetadataOnlyCampaign.ps1` is preparation-only. The extension integration
+gate requires its own isolated VS Code install, GUI and authenticated exchange.
 
 **`RecordedVSCodeSha256` is a VS Code executable identity parameter, not an
 AppContainer runtime trust pin.** Supplying it pins which `Code.exe` the campaign
-may copy into the isolated layout. It says nothing about which runtime the
+may use. It says nothing about which runtime the
 extension executes under, and it is not the trusted-runtime provenance gate. That
 gate remains **unset**; `appcontainer-capability-probe.ps1` can probe capability,
 but probing is not a pin.
 
-### 0.1.1 Checkpoints in a metadata-only campaign
+### 0.1.1 Historical checkpoints (suspended for Native-04)
 
 The launch stage no longer requires a channel listener up front, because the
 listener does not exist until the owner pairs. Production starts `CodingTransport`
@@ -56,14 +57,10 @@ VS Code process. It exists because the repository's own tests run on Linux witho
 PowerShell and can only read the scripts as text — they cannot establish that a
 script parses or that a runtime data contract holds.
 
-**Each checkpoint is a separate invocation, and only one of them launches.**
-`Start-IsolatedSession.ps1` has no resume mode: it reaches its port precheck, its
-`Start-Process` call and its `session.json` write before anything else could
-branch, so a second invocation used to either refuse at the port check or start a
-second isolated instance and overwrite the first session's records. The resume
-parameter is gone. Checkpoint 3 is `Test-IsolatedPairing.ps1`, which reads the
-existing `session.json` and `launch-contract.json`, revalidates the recorded
-process by creation time and executable digest, and starts nothing.
+The archived checkpoint 3 used `Test-IsolatedPairing.ps1` to revalidate the
+process identity and observe transport readiness. It now refuses Native-04
+roots. Native-04 requires the authenticated metadata receipt in the current
+owner runbook.
 
 Preparation is likewise a separate act: `Invoke-MetadataOnlyCampaign.ps1` prepares
 and stops unconditionally, with no countdown into a launch and no automatic
@@ -82,13 +79,11 @@ Checkpoint 3 therefore requires the listener to be owned by the campaign process
 tree *and* to answer a WebSocket upgrade, sustained across samples. Even that is
 transport readiness, not authentication: that needs a pairing key the script does
 not hold, and is proven by the application's own handshake.
-They are executable procedure, not a checklist. No stage has been executed on
-Windows by the project; the repository does not authorize a run. A green local
-run is the owner's own evidence and authorizes nothing on its own.
+See the [status ledger](WP03_STATUS.md) for the scoped Windows results and the
+disposition of Native-02 and Native-03.
 
-This runbook supersedes the *descriptive* gates in
-`WP03_WINDOWS_ACCEPTANCE.md` for the metadata-only campaign. That document is
-retained as the historical specification of the five campaigns.
+This historical runbook followed the descriptive gates in
+`WP03_WINDOWS_ACCEPTANCE.md`, the archived specification of the five campaigns.
 
 ---
 
@@ -113,22 +108,9 @@ is corrected here.
 
 ### Stage 1 - source and artifact preparation
 
-```powershell
-Set-Location <repo>\tools\windows
-
-# The preparation root must be a real metadata-only campaign layout: the
-# scripts refuse a bare directory, because Get-CampaignLayout requires the
-# marker name and an existing project/ + storage/ pair. Create one, then never
-# launch from it.
-.\New-CampaignRoot.ps1 -Parent D:\aether-buildonly -Label buildonly
-# -> prints the root but does NOT return it as an object; copy the path by
-#    hand into $root. Do not capture the script's output: it is decorated
-#    console text, and assigning it silently gives you a string array.
-$root = 'D:\aether-buildonly\AETHER-Phase2-MetadataOnly-buildonly-<timestamp>'  # <- paste
-
-.\Prepare-Candidate.ps1 -CandidateCommit <40-hex sha> -CampaignRoot $root
-Get-Content (Join-Path $root 'evidence\artifacts.json')
-```
+The historical build used `New-CampaignRoot.ps1` and `Prepare-Candidate.ps1` to
+produce `evidence\artifacts.json` in a build-only root. The old build commands
+are suspended; Native-04 verifies the separately archived offline build.
 
 No application launch occurs during preparation. **Keep the preparation root.**
 Do not delete it recursively after the run: `artifacts.json`, the canonical VSIX
@@ -146,26 +128,10 @@ Stage 1 spawns no such child; it only builds.
 
 ### Stage 2 and 3 - locked dependencies and pinned tests
 
-This runs in an **isolated detached worktree** at the candidate commit, so the
-owner's working tree, index and editable backend installation are untouched.
-
-```powershell
-Set-Location <repo>\tools\windows
-
-.\Test-CandidateVerification.ps1 `
-    -CandidateCommit <40-hex sha> `
-    -WorktreeRoot D:\aether-verify\wt-<candidate-prefix>
-```
-
-If the isolated worktree has **already been prepared** - the normal case when
-the owner has made one by hand, as for CP16 - pass `-AdoptExisting`:
-
-```powershell
-.\Test-CandidateVerification.ps1 `
-    -CandidateCommit <40-hex sha> `
-    -WorktreeRoot D:\AETHER-WP03-Build-<hash>\source `
-    -AdoptExisting
-```
+The archived `Test-CandidateVerification.ps1` procedure used an **isolated
+detached worktree** at the candidate commit. The `-AdoptExisting` variant was
+used for an already prepared worktree such as CP16. Those invocations are
+suspended; the current ledger records the separately scoped offline checks.
 
 Adoption is verified, not trusted. The path must share a git common dir with
 this repository (so it is a worktree of *this* checkout and not a copy), be
@@ -308,7 +274,7 @@ through `ActivationScope`, and the backend rejects a metadata-only launch
 configured with it. Earlier revisions of this runbook created fixture roots,
 which the backend would have refused — the campaign could not have run.
 
-## 2. Stage map
+## 2. Historical stage map
 
 | Stage | Script | Produces |
 | --- | --- | --- |
@@ -319,12 +285,12 @@ which the backend would have refused — the campaign could not have run.
 | 4 | `Prepare-Candidate.ps1` | `evidence\artifacts.json` identity record |
 | 5 | `Start-IsolatedSession.ps1` | isolation refusal checks, layout, launch-time storage baseline, profile/database separation |
 | 6 | `Start-IsolatedSession.ps1` | isolated launch + `evidence\session.json` |
-| 6a | `Start-IsolatedSession.ps1` | **sustained-session check** - process survives every sample in the window, and a real WebSocket upgrade reaches the channel endpoint |
+| 6a | `Test-IsolatedPairing.ps1` (legacy roots) | **sustained-session check** - process survives each sample and a WebSocket upgrade reaches the channel endpoint |
 | 7 | `Stop-IsolatedSession.ps1` | graceful shutdown |
 | 8 | `Stop-IsolatedSession.ps1` | listener + process cleanup verdict |
 
-`Invoke-MetadataOnlyCampaign.ps1` runs 0→8 with a mandatory human checkpoint
-between preparation and launch.
+`Invoke-MetadataOnlyCampaign.ps1` stops after preparation and does not run any
+of the launch, pairing or cleanup stages.
 
 Stage 6a is worth reading carefully, because it is the stage most likely to be
 oversold. The sustained check samples the process repeatedly and fails on the
@@ -338,35 +304,12 @@ For a build-only run with none of stages 5-8, see §0a.
 
 ---
 
-## 3. Manual procedure
+## 3. Manual procedure suspended
 
-```powershell
-Set-Location <repo>\tools\windows
-
-# Stage 0 - create a fresh, isolated campaign root.
-.\New-CampaignRoot.ps1 -Parent D:\aether-campaign -Label cp13
-# -> prints the root; copy it.
-
-# Stage 1-4 - prepare artifacts and record their identities.
-.\Prepare-Candidate.ps1 -CandidateCommit <40-hex sha> -CampaignRoot <root>
-
-# READ <root>\evidence\artifacts.json and compare with what you reviewed.
-# The canonical VSIX digest is the value to write down and quote.
-
-# Stage 6-11 - isolated launch.
-.\Start-IsolatedSession.ps1 -CandidateCommit <same sha> -CampaignRoot <root> `
-    -AcknowledgeNotAuthorized
-
-# Stage 12-13 - shutdown and verified cleanup.
-.\Stop-IsolatedSession.ps1 -CampaignRoot <root>
-```
-
-Or, end to end:
-
-```powershell
-.\Invoke-MetadataOnlyCampaign.ps1 -CandidateCommit <sha> -Parent D:\aether-campaign `
-    -Label cp13 -AcknowledgeNotAuthorized
-```
+The abbreviated `Start-IsolatedSession.ps1` and `Stop-IsolatedSession.ps1`
+invocations and the driver-as-launcher example are withdrawn. Follow the
+[Native-04 owner runbook](WP03_NATIVE04_OWNER_RUNBOOK.md), beginning with offline
+verification of the exact archived candidate.
 
 ---
 
@@ -456,7 +399,7 @@ expected to differ between builds and is not an identity.
 | 24 | backend readiness not sustained, or listener ownership/isolation unproven |
 | 25 | synthetic workspace drifted during the campaign |
 | 26 | checkout not clean, or HEAD moved during the campaign |
-| 30 | graceful shutdown did not complete; tree was terminated |
+| 30 | graceful shutdown was not established; consult the applicable receipt |
 | 34 | cleanup uncertain: a process could not be proven campaign-owned and was left running |
 | 35 | ownership unverified: the root identity could not be re-established before shutdown |
 | 36 | absence unobserved: every identity checked out cleanly, but nothing established that the processes had actually gone |
@@ -475,9 +418,9 @@ expected to differ between builds and is not an identity.
 | exit 4 from the backend, never ready | the launch contract was refused | a fixture/authority variable is present, or the database is not a metadata-only campaign path. The launch must not be "fixed" by loosening the backend |
 | exit 34 | a process survived that could not be proven campaign-owned | this is the *safe* outcome. Record it; do not add a broader kill |
 | exit 35 | identity could not be re-established | a stale or recycled pid. Nothing was signalled |
-| exit 21 | rebuild since preparation | re-run `Prepare-Candidate.ps1` |
+| exit 21 | build identity changed since preparation | retain this root and inspect the pinned build |
 | exit 15 | checkout drifted from the contract | review the drift; do not edit the script constants to match |
-| exit 20, port in use | another AETHER instance | stop it; the campaign will not share a port |
+| exit 20, port in use | another listener | retain the evidence and leave the listener alone |
 | exit 30 | application hung on quit | record it; this is a finding, not a flake |
 
 Never "fix" a failing stage by loosening a check in the scripts. The constants
@@ -501,9 +444,9 @@ A run is only reportable with all seven. A partial run is reported as partial.
 
 ## 8. Known limitations (do not overclaim)
 
-- **Not executed.** No Windows host was available during Checkpoint 13. The
-  scripts are guarded by static/structural tests only; the first real run will
-  be the owner's.
+- **Not executed.** No Windows host was available for the original
+  Checkpoint 13 verification. Later, candidate-scoped Windows evidence is
+  recorded in the status ledger. Native-04 remains unrun.
 - **PowerShell 5.1 parsing is not verified by CI.** The development host has no
   PowerShell, so the `.ps1` files are not syntax-checked by any automated gate.
   Treat a first run as a shakedown and report any parse error verbatim.

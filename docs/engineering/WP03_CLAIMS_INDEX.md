@@ -2,9 +2,8 @@
 
 Every row names a claim this checkpoint makes and the *specific test node IDs*
 that would fail if the implementing behaviour were reverted. The index is
-machine-checked: `backend/tests/test_wp03_claims_index.py` collects the node
-IDs from pytest and fails if a row names a test that does not exist or does not
-run.
+machine-checked: `backend/tests/test_wp03_claims_index.py` validates the cited
+files and test definitions.
 
 Two rules make the index honest rather than decorative:
 
@@ -12,8 +11,9 @@ Two rules make the index honest rather than decorative:
    [Not claimed](#not-claimed) instead.
 2. **Evidence is scoped to the interpreter and host that produced it.** The
    historical Python test rows are CPython 3.11.2 on Linux; a structural check
-   is not a Windows result. The separately dated Windows section records local
-   C1 runs. None establishes full acceptance on the pinned CPython 3.12.10.
+   is not a Windows result. The dated sections record Windows C1 and C2–C4
+   build, preparation and synthetic checks. None establishes full acceptance
+   on the pinned CPython 3.12.10.
 
 ---
 
@@ -429,6 +429,36 @@ Tested candidate `4c9efb69ec19fd4ddfcaace9727b3a56addaf92f`, tree
 
 ---
 
+## C2–C4 Windows build and contract verification — 2026-12-07
+
+Candidate `315d84239c330b9e3134c16cf728e188600ff4fa`, parent
+`56fb203ee0c0aefd2fb93d6a7d7c3db6e925f08b`, tree
+`26e500214e4e838abaf8f595e94ba1eae0629a4f`. Counts and record hashes are in the
+[status ledger](WP03_STATUS.md#3g-phase-4-ledger--c2c4-checkpoint-2026-12-07).
+
+| Requirement | Implementation | Windows evidence and scope |
+| --- | --- | --- |
+| Exact clean candidate; all artifacts and lockfiles; read-only C1 preflight | `tools/windows/Prepare-Candidate.ps1`, `Get-Native04DesktopOutputs`, `Start-VSCodeCampaign.ps1 -PreflightOnly` | Offline build bound seven outputs, all 30 desktop output files and three lockfiles. `Test-C1PreparationContract.ps1` 63/63 and `Test-PreparationIntegration.ps1` 128/128 cover staged settings, absent/present workspaces, immutable refusal snapshots and original launch-contract binding. No application launched. |
+| C2: Windows PowerShell 5.1 CLI argv, three roots, profile, updates/telemetry, output and exit deadlines | `Start-VSCodeCampaign.ps1 -InstallExtension`; `ConvertTo-Native04Arguments`, `Get-Native04CodeArguments`, `Start-Native04CodeProcess`, `Invoke-Native04CodeCli` in `tools/windows/Wp03Native04.ps1` | `Test-Native04Contract.ps1` exercises console argv round trip, failure, output limits, deadlines, isolated flags, pinned update settings, offline and SID guards. Pinned VS Code was inspected as bytes. |
+| C2: exact install/listing and immutable, session-bound receipt | `Invoke-Native04Install`, `Assert-Native04InstalledInventory`, `Read-Native04InstallReceipt` | `Test-Native04Contract.ps1` checks the exact `aether-private.aether-private-companion@0.1.0` listing, 28 installed payload files with the reviewed rewrite, index fields and single-use receipt; mismatches, extra bytes and stale pins are refused. Extracted fixture only. |
+| C3: separate desktop/install/GUI/pairing gates; exact workspace and process identities | `Start-IsolatedSession.ps1`, `Start-VSCodeCampaign.ps1`, `Read-Native04Startup`, `Read-Native04GuiProcess`, `Assert-Native04MetadataPeer`, `apps/desktop/electron/native04.ts` | `Test-Native04Contract.ps1` checks receipt revalidation, incomplete GUI argv/install binding, exact Windows file URI and TCP tuple. `apps/desktop/tests/native04.test.ts` checks stale/foreign receipt and authorization refusals. A console probe independently distinguished the Python launcher from its AMD64 runtime. |
+| C3: observation-only registration precedes transient credential; metadata-only acknowledgment and scope refusals | `apps/desktop/electron/main.ts`, `apps/desktop/src/renderer.tsx`, `backend/aether/channel/service.py`, `backend/aether/coding/transport.py` | `apps/desktop/tests/native04.test.ts`, `apps/desktop/tests/pairing-clipboard.test.ts` and `tests/test_phase2_metadata_only_launch.py::test_native04_metadata_dispatch_and_shutdown` exercise registration, stale observations, cancellation/expiry and a non-disclosing authenticated acknowledgment. `tests/test_phase2_metadata_only_launch.py::test_forbidden_operations_are_refused_by_the_backend` and `tests/test_phase2_metadata_only_launch.py::test_metadata_only_refuses_source_and_diagnostics_disclosure` cover authority and disclosure refusals. |
+| C4: session-bound graceful exit, timing/exit codes, listener removal and preservation | `apps/desktop/electron/backend-client.ts`, `backend/aether/channel/service.py`, `tools/windows/Stop-IsolatedSession.ps1`, `tools/windows/Wp03Native04Shutdown.ps1` | `apps/desktop/tests/backend-client.lifecycle.test.ts` tests authenticated completion and fallback reporting; `tests/test_phase2_metadata_only_launch.py::test_native04_shutdown_refuses_a_different_signed_session` checks stale signed shutdown. `Test-Native04Contract.ps1` distinguishes normal, unexpected, fallback, external force (constructed fact), already absent, timeout, stale session and unknown termination, and refuses exits preceding the relevant close. `tests/test_wp03_shutdown_verdict_model.py` covers precedence of cleanup and containment failures. |
+| C4: incomplete cleanup requires available install and GUI evidence | `Invoke-Native04Stop` in `tools/windows/Wp03Native04Shutdown.ps1` | Five mock scenarios in the [ledger](WP03_STATUS.md#3g-phase-4-ledger--c2c4-checkpoint-2026-12-07) exercised refusal for missing review pins and entry into the desktop-only cleanup branch, without looking up or closing a process. |
+
+Release review: `D:\wp03-vsw-f2b262b56eae\review.json` (SHA-256
+`f9e0d6b80275b23f5990c42f98a6f24b4d0927109f3c2ecb3163b03bff172bb1`),
+pin check `D:\wp03-vsp-fc14dc5e5b96\run.json` (SHA-256
+`5ec8fbe2931c36df6a1b1703b201ac85aeece29ca759351afdfde1e2a29660d9`).
+Runtime probes: `D:\wp03-lineage-ecba1a42ddf7\lineage.json` (SHA-256
+`02a98b184bf961e726e1a5b812cb37736beb8c151cb109596a780be935e5e734`),
+`D:\wp03-electron-4dd65b121672\run.json` (SHA-256
+`b3deff01b1773a691483a75c77a3a18aad4a7d226a48e90719b9aa12ae590e93`).
+Offline venv provisioning: `D:\wp03-vp-9e5da331729c\provision.json` (SHA-256
+`82cd5eb756408e6851490d15715cda6f2e2b05f9a1ee0f1bb427b967933bdb91`).
+
+---
+
 ## Not claimed
 
 These are capabilities and results that appear plausible but are **not**
@@ -436,9 +466,9 @@ established by any evidence in this repository:
 
 | Not claimed | Why |
 | --- | --- |
-| Native-04 Windows native pass | The dated C1 runs cover Windows preparation only. Native-02 and Native-03 observations are historical and scoped in the status ledger. |
+| Native-04 Windows native pass | The dated checks cover build, preparation and synthetic verification. The isolated install, GUI exchange and graceful cleanup remain unrun. |
 | AppContainer isolation effectiveness | Native path untested; probe only checks exports. |
-| Full pinned CPython 3.12.10 acceptance | C1 used 3.12.10 on Windows; it did not exercise the native Phase 4 product flow. |
+| Full pinned CPython 3.12.10 acceptance | The Windows backend checks cover scoped regressions. The native Phase 4 product flow remains open. |
 | Real model/provider behaviour or cancellation | Fixture gateway is synthetic. |
 | Qwen3.5-4B inference, prompt quality, offline operation | Not exercised. |
 | Native approval UX | Fixture confirmation callback, not a real dialog. |
