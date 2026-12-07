@@ -99,7 +99,7 @@ def read_code(path: Path) -> str:
 # have it loaded -- which on the owner's machine means the script dies at that
 # line, partway through a procedure that has already changed state.
 BUILTIN_CMDLETS = (
-    "Add-Content", "Add-Member", "Add-Type", "Clear-Host", "ConvertFrom-Json", "ConvertTo-Json", "Copy-Item", "ForEach-Object",
+    "Add-Content", "Add-Member", "Add-Type", "Clear-Host", "Compare-Object", "ConvertFrom-Json", "ConvertTo-Json", "Copy-Item", "ForEach-Object",
     "Get-Acl", "Get-ChildItem", "Get-CimInstance", "Get-Command", "Get-Content", "Get-Date",
     "Get-EventLog", "Get-FileHash", "Get-Host", "Get-Item", "Get-ItemProperty", "Get-Job",
     "Get-Location", "Get-NetTCPConnection", "Get-Process", "Get-Random", "Get-Variable",
@@ -2527,7 +2527,13 @@ def test_the_integration_test_names_the_real_staging_record() -> None:
     assert "PreparationRecordPath = $preflightPath" in preflight
     assert "ExpectedPreparationRecordSha256 = Get-Sha256 -Path $preflightPath" in preflight
     assert "PreflightOnly = $true" in preflight and "'Start-VSCodeCampaign.ps1') @parameters" in preflight
-    assert "(Get-StagingState -Layout $Layout) -ceq $before" in preflight
+    invoke = preflight.index("'Start-VSCodeCampaign.ps1') @parameters")
+    assert preflight.index("$before = Get-StagingState -Layout $Layout") < invoke
+    assert invoke < preflight.index("$after = Get-StagingState -Layout $Layout")
+    assert "$after -ceq $before" in preflight
+    snapshot = ps_function_body(integration, "Get-StagingState")
+    for item in ("$rootItem", "$item"):
+        assert snapshot.index(f"{item}.Refresh()") < snapshot.index(f"{item}.LastWriteTimeUtc")
     for layout in ("$layout", "$absentLayout"):
         assert f"Invoke-C1PreflightCheck -Layout {layout} -Name 'real preflight consumes" in integration
 

@@ -211,9 +211,13 @@ function Get-StagingState {
     $pending.Push($Layout.Root)
     [string[]]$entries = @(
         $rootItem = Get-Item -LiteralPath $Layout.Root -Force -ErrorAction Stop
+        $rootItem.Refresh()
         "$($rootItem.FullName)=$($rootItem.Attributes):$($rootItem.LastWriteTimeUtc.Ticks)"
         while ($pending.Count -gt 0) {
             foreach ($item in Get-ChildItem -LiteralPath ($pending.Pop()) -Force -ErrorAction Stop) {
+                # Windows directory enumeration can return cached timestamps
+                # from before staging. Query the entry directly before comparing.
+                $item.Refresh()
                 $metadata = "$($item.FullName)=$($item.Attributes):$($item.LastWriteTimeUtc.Ticks)"
                 if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
                     $metadata
@@ -253,7 +257,13 @@ function Invoke-C1PreflightCheck {
     } else {
         Write-Check $Name (-not $refusal -and $result.Count -eq 1 -and $result[0] -like 'C1 preflight passed*') $refusal
     }
-    Write-Check "$Name - preflight wrote nothing" ((Get-StagingState -Layout $Layout) -ceq $before)
+    $after = Get-StagingState -Layout $Layout
+    $detail = ''
+    if ($after -cne $before) {
+        $changes = Compare-Object -ReferenceObject ($before -split "`n") -DifferenceObject ($after -split "`n") -CaseSensitive
+        $detail = ($changes | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join "`n"
+    }
+    Write-Check "$Name - preflight wrote nothing" ($after -ceq $before) $detail
 }
 
 # --- 2. Real preparation ----------------------------------------------------
