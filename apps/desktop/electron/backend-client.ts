@@ -65,12 +65,27 @@ interface RequestOptions {
   failSessionOnTimeout?: boolean;
   signal?: AbortSignal;
 }
+export class MetadataOnlyLaunchRefusedError extends Error {
+  readonly code = 'metadata_only_launch_refused';
+  constructor() {
+    super('backend operation refused in metadata-only launch mode');
+    this.name = 'MetadataOnlyLaunchRefusedError';
+  }
+}
+
+function isMetadataOnlyLaunchRefusedPayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  const keys = Object.keys(payload);
+  return keys.length === 1 && keys[0] === 'reason' && (payload as { reason?: unknown }).reason === 'metadata_only_launch_refused';
+}
+
 interface Session {
   readonly child: Child;
   readonly sessionId: string;
   readonly key: Buffer;
   readonly gestureKey: Buffer;
   readonly challenge: Buffer;
+  readonly metadataOnly: boolean;
   readonly hello: Deferred<void>;
   readonly exited: Deferred<void>;
   readonly pending: Map<string, Pending>;
@@ -270,6 +285,7 @@ export class BackendClient {
     }
 
     const key = randomBytes(32);
+    const metadataOnly = Boolean(spec.env?.AETHER_METADATA_ONLY_LAUNCH?.trim());
     const session: Session = {
       child,
       sessionId: randomBytes(16).toString('hex'),
@@ -279,6 +295,7 @@ export class BackendClient {
       // only in main-process memory for gesture signing.
       gestureKey: randomBytes(32),
       challenge: randomBytes(32),
+      metadataOnly,
       hello: deferred<void>(),
       exited: deferred<void>(),
       pending: new Map(),
@@ -1000,7 +1017,19 @@ export class BackendClient {
     }
     const pending = session.pending.get(envelope.requestId);
     if (!pending && session.abandoned.delete(envelope.requestId)) return;
-    if (!pending || !pending.expectedKinds.includes(envelope.kind)) {
+    if (!pending) {
+      throw new StartupRejectionError('invalid-response');
+    }
+    if (session.metadataOnly && envelope.kind === 'live.error' && isMetadataOnlyLaunchRefusedPayload(envelope.payload)) {
+      session.pending.delete(envelope.requestId);
+      clearTimeout(pending.timer);
+      if (pending.abortSignal && pending.abortHandler) {
+        pending.abortSignal.removeEventListener('abort', pending.abortHandler);
+      }
+      pending.reject(new MetadataOnlyLaunchRefusedError());
+      return;
+    }
+    if (!pending.expectedKinds.includes(envelope.kind)) {
       throw new StartupRejectionError('invalid-response');
     }
     session.pending.delete(envelope.requestId);

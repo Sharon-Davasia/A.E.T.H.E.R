@@ -38,7 +38,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
-import { BackendClient } from '../electron/backend-client';
+import { BackendClient, MetadataOnlyLaunchRefusedError } from '../electron/backend-client';
 import { resolveBackendLaunchSpec } from '../electron/launch-spec';
 import {
   FrameDecoder, parseEnvelope, PROTOCOL_VERSION, verifyEnvelopeMac,
@@ -442,5 +442,100 @@ test('the production metadata-only spec is authenticated only when the runtime m
       'the client default and the backend runtime agree, so startup should succeed');
   } else {
     assert.match(verdict, /unsupported backend Python runtime/i);
+  }
+});
+
+test("real client + real Python service: metadata-only phase3GetState refusal", async () => {
+  const root = makeCampaignRoot();
+  const env: Record<string, string> = {
+    AETHER_DEV_PYTHON: interpreter(),
+    AETHER_METADATA_ONLY_LAUNCH: "interop",
+    AETHER_APP_DB: path.join(root, "storage", "tasks.sqlite3"),
+  };
+  let spawnedChild: ReturnType<typeof spawn> | undefined;
+  let childExited = false;
+  const client = new BackendClient({
+    launchSpec: () => {
+      const spec = resolveBackendLaunchSpec({
+        packaged: false,
+        resourcesPath: path.join(BACKEND_ROOT, "unused-resources"),
+        appRoot: path.resolve(BACKEND_ROOT, "..", "apps", "desktop"),
+        userDataPath: path.join(root, "userdata"),
+        platform: process.platform,
+        env,
+      });
+      spec.expectedPythonVersion = backendRuntimeVersion();
+      return spec;
+    },
+    spawnFactory: (executable, args, spawnOptions) => {
+      const child = spawn(executable, args, spawnOptions);
+      spawnedChild = child;
+      child.once("exit", () => {
+        childExited = true;
+      });
+      return child as never;
+    },
+    handshakeTimeoutMs: 20_000,
+  });
+
+  let cleanupError: unknown;
+  try {
+    // 1. Authenticated hello succeeds.
+    const startStatus = await client.start();
+    assert.equal(startStatus.state, "ready");
+
+    // 2 & 3. Automatic Phase 3 state request is denied as an operation-level refusal.
+    await assert.rejects(
+      () => client.phase3GetState(),
+      (err: unknown) => {
+        assert.ok(err instanceof MetadataOnlyLaunchRefusedError);
+        assert.equal(err.code, "metadata_only_launch_refused");
+        return true;
+      },
+    );
+
+    // 4. BackendClient remains ready.
+    assert.equal(client.status().state, "ready");
+
+    // 5. Subsequent client.ping() succeeds through the same authenticated session.
+    const ping1 = await client.ping();
+    assert.equal(typeof ping1, "string");
+
+    // 6. Repeated forbidden state request remains denied.
+    await assert.rejects(
+      () => client.phase3GetState(),
+      (err: unknown) => err instanceof MetadataOnlyLaunchRefusedError,
+    );
+    assert.equal(client.status().state, "ready");
+
+    // 7. Another permitted request succeeds without relaunch or reauthentication.
+    const ping2 = await client.ping();
+    assert.equal(typeof ping2, "string");
+
+    // 8. Normal client shutdown completes with observed owned-child exit.
+    await client.stop();
+    if (!childExited && spawnedChild) {
+      await new Promise<void>((resolve) => {
+        spawnedChild!.once("exit", () => resolve());
+        setTimeout(resolve, 2000);
+      });
+    }
+    assert.equal(client.status().state, "stopped");
+    assert.ok(spawnedChild, "expected spawned child");
+    assert.equal(childExited, true, "expected owned child exit to be observed");
+  } finally {
+    try {
+      if (client.status().state !== "offline") {
+        await client.stop();
+      }
+    } catch (err) {
+      cleanupError = err;
+    }
+    if (!cleanupError && childExited) {
+      rmSync(path.dirname(root), { recursive: true, force: true });
+    }
+  }
+  if (cleanupError) {
+    throw cleanupError;
   }
 });

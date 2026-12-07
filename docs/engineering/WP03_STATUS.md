@@ -1198,6 +1198,26 @@ Nothing was rebuilt. No VSIX was repackaged.
 
 ---
 
+## 3d. Native-02 metadata-only campaign and automated shutdown (`42155f1e`)
+
+Owner-reported native Windows execution at baseline `42155f1e` (compiled
+`backend-client.js` SHA-256
+`8C15FBA92CC16EE4FE033D3D287A871F377D2CD651987427A66ADF399B8E2C9A`):
+
+- **Campaign:** `campaigns\AETHER-Phase2-MetadataOnly-native-02-20261206T214805Z`
+- **Evidence root:** `D:\AETHER-A-Evidence-5b02b5d18c3c4e649c469a7920b63c6a\wp03-native-campaign-42155f1-b61be37a7772486da1d0a7e4bbb11586`
+- **Native process/storage startup:** PASSED (ordinary storage, extended storage, approved artifacts, lockfiles and synthetic workspace unchanged).
+- **Actual Electron integration:** **FAILED** (`offline: Backend channel failed closed`, `Phase 3 surface unavailable: backend_unavailable`, console: `Error occurred in handler for 'desktop:phase3-state': Error: unsolicited or invalid backend response`). Startup authorization consumed; campaign must not be reused.
+- **Native automated shutdown:** **PASS** (`SHUTDOWN_EXIT=0`, `GRACEFUL_SHUTDOWN_VERIFIED=True`, `NATIVE_AUTOMATED_SHUTDOWN=PASS`, `status=clean`, `schemaSupported=true`, all four recorded PIDs matched: `5352, 21420, 24500, 14364`, `closeAttempted=true`, `closeAccepted=true`, `exitObserved=true`, `gracefulRequested=true`, `gracefulSucceeded=true`, `observedAbsent=true`, `forcedTermination=false`, `identityRefusals=[]`, `unverified=[]`, `survivors=[]`, `portOwnersAfter=[]`, remaining relevant runtime processes `0`, recorded PIDs remaining `0`, channel listeners `0`, storage/artifacts/lockfiles/synthetic workspace unchanged, original campaign events preserved, candidate checkout clean, shutdown timestamp `2026-12-07T03:06:32Z`).
+  - Accepted for this offline-session scope; do not infer successful shutdown of a healthy paired backend session.
+- **Owner-reported evidence hashes:**
+  - `native-startup.log`: `AD0813DBA6075CD396F96E0717CAF8DF6AF88A3AA0301645C0DC8D009AC7D90C`
+  - `native-shutdown.log`: `1349104A8BAF7560CADAF92A24140C22953585414D3963A85C523E435974D83B`
+  - `owner-ordinary-storage-after-shutdown.json`: `24B24600335E3B98AD202E2458CF5270FC94380281A198549FC650FAC36B9A3E`
+  - `final campaign.jsonl`: `173CB3EFEB0AC7599792B07AEF855B1D013D51294B4941B1BDE062AE7E3AE8C9`
+
+---
+
 ## 4. Blocking limitations
 
 1. **No pinned-interpreter acceptance.** 3.12.10 is not installed here. All

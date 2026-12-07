@@ -7,7 +7,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   encodeFrame, FrameDecoder, parseEnvelope, PROTOCOL_VERSION, signEnvelope,
 } from '../shared/channel';
-import { BackendClient, type BackendLaunchSpec, type SpawnFactory } from '../electron/backend-client';
+import { BackendClient, MetadataOnlyLaunchRefusedError, type BackendLaunchSpec, type SpawnFactory } from '../electron/backend-client';
 
 const MAGIC = Buffer.from([0x41, 0x45, 0x54, 0x48, 0x52, 0x31, 0x00, 0x01]);
 const HELLO_ID = '00000000-0000-4000-8000-000000000000';
@@ -467,4 +467,191 @@ test('an unsolicited post-handshake response is reported as an invalid response'
   // The invalid response fails the session closed; no request was pending to reject.
   await child.exited;
   assert.equal(client.status().state, 'offline');
+});
+
+async function startReadyTestClient(metadataOnly: boolean) {
+  const children: FakeChild[] = [];
+  const client = new BackendClient({
+    launchSpec: () => ({
+      executable: "python",
+      args: [],
+      cwd: ".",
+      env: metadataOnly ? { AETHER_METADATA_ONLY_LAUNCH: "1" } : {},
+      expectedPythonVersion: "3.12.10",
+    }),
+    spawnFactory: () => {
+      const child = new FakeChild("normal");
+      children.push(child);
+      return child as unknown as ChildProcessWithoutNullStreams;
+    },
+    handshakeTimeoutMs: 5000,
+    requestTimeoutMs: 5000,
+  });
+  await client.start();
+  const child = children[0];
+  assert.ok(child);
+  return { client, child };
+}
+
+async function waitForInbound(child: FakeChild, index = 0) {
+  const deadline = Date.now() + 2000;
+  while (child.inbound.length <= index) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for inbound frame");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  return child.inbound[index]!;
+}
+
+function sendSignedResponse(
+  child: FakeChild,
+  opts: {
+    sessionId?: string;
+    seq: number;
+    requestId: string;
+    kind: string;
+    payload: unknown;
+    key?: Buffer;
+  },
+) {
+  const key = opts.key ?? child.key;
+  const env = signEnvelope({
+    v: 1,
+    session: opts.sessionId ?? child.sessionId!,
+    direction: "child-to-parent",
+    seq: opts.seq,
+    nonce: randomBytes(16).toString("hex"),
+    timestamp: Date.now(),
+    requestId: opts.requestId,
+    kind: opts.kind,
+    payload: opts.payload,
+  }, key);
+  child.stdout.write(encodeFrame(env));
+}
+
+test("metadata-only refusal: wrong MAC fails closed", async () => {
+  const { client, child } = await startReadyTestClient(true);
+  const req = client.phase3GetState();
+  const frame = await waitForInbound(child, 0);
+  sendSignedResponse(child, {
+    seq: 1,
+    requestId: frame.requestId,
+    kind: "live.error",
+    payload: { reason: "metadata_only_launch_refused" },
+    key: randomBytes(32),
+  });
+  await assert.rejects(req, (e: Error) => !(e instanceof MetadataOnlyLaunchRefusedError));
+  assert.equal(client.status().state, "offline");
+});
+
+test("metadata-only refusal: wrong session or sequence fails closed", async () => {
+  const { client, child } = await startReadyTestClient(true);
+  const req = client.phase3GetState();
+  const frame = await waitForInbound(child, 0);
+  sendSignedResponse(child, {
+    sessionId: "wrong-session",
+    seq: 1,
+    requestId: frame.requestId,
+    kind: "live.error",
+    payload: { reason: "metadata_only_launch_refused" },
+  });
+  await assert.rejects(req, (e: Error) => !(e instanceof MetadataOnlyLaunchRefusedError));
+  assert.equal(client.status().state, "offline");
+});
+
+test("metadata-only refusal: unknown requestId fails closed", async () => {
+  const { client, child } = await startReadyTestClient(true);
+  const req = client.phase3GetState();
+  await waitForInbound(child, 0);
+  sendSignedResponse(child, {
+    seq: 1,
+    requestId: "11111111-1111-4111-8111-111111111111",
+    kind: "live.error",
+    payload: { reason: "metadata_only_launch_refused" },
+  });
+  await assert.rejects(req, (e: Error) => !(e instanceof MetadataOnlyLaunchRefusedError));
+  assert.equal(client.status().state, "offline");
+});
+
+test("metadata-only refusal: unexpected response kind fails closed", async () => {
+  const { client, child } = await startReadyTestClient(true);
+  const req = client.phase3GetState();
+  const frame = await waitForInbound(child, 0);
+  sendSignedResponse(child, {
+    seq: 1,
+    requestId: frame.requestId,
+    kind: "demo.pong",
+    payload: { reason: "metadata_only_launch_refused" },
+  });
+  await assert.rejects(req, (e: Error) => !(e instanceof MetadataOnlyLaunchRefusedError));
+  assert.equal(client.status().state, "offline");
+});
+
+test("metadata-only refusal: wrong refusal reason fails closed", async () => {
+  const { client, child } = await startReadyTestClient(true);
+  const req = client.phase3GetState();
+  const frame = await waitForInbound(child, 0);
+  sendSignedResponse(child, {
+    seq: 1,
+    requestId: frame.requestId,
+    kind: "live.error",
+    payload: { reason: "some_other_error" },
+  });
+  await assert.rejects(req, (e: Error) => !(e instanceof MetadataOnlyLaunchRefusedError));
+  assert.equal(client.status().state, "offline");
+});
+
+test("metadata-only refusal: malformed refusal payload fails closed", async () => {
+  const { client, child } = await startReadyTestClient(true);
+  const req = client.phase3GetState();
+  const frame = await waitForInbound(child, 0);
+  sendSignedResponse(child, {
+    seq: 1,
+    requestId: frame.requestId,
+    kind: "live.error",
+    payload: { reason: "metadata_only_launch_refused", extra: true },
+  });
+  await assert.rejects(req, (e: Error) => !(e instanceof MetadataOnlyLaunchRefusedError));
+  assert.equal(client.status().state, "offline");
+});
+
+test("metadata-only refusal: outside metadata-only launch scope fails closed", async () => {
+  const { client, child } = await startReadyTestClient(false);
+  const req = client.phase3GetState();
+  const frame = await waitForInbound(child, 0);
+  sendSignedResponse(child, {
+    seq: 1,
+    requestId: frame.requestId,
+    kind: "live.error",
+    payload: { reason: "metadata_only_launch_refused" },
+  });
+  await assert.rejects(req, (e: Error) => !(e instanceof MetadataOnlyLaunchRefusedError));
+  assert.equal(client.status().state, "offline");
+});
+
+test("metadata-only refusal: multiple outstanding requests, denial affects only matching request", async () => {
+  const { client, child } = await startReadyTestClient(true);
+  const req1 = client.phase3GetState();
+  const frame1 = await waitForInbound(child, 0);
+  const req2 = client.ping();
+  const frame2 = await waitForInbound(child, 1);
+
+  sendSignedResponse(child, {
+    seq: 1,
+    requestId: frame1.requestId,
+    kind: "live.error",
+    payload: { reason: "metadata_only_launch_refused" },
+  });
+  await assert.rejects(req1, (e: unknown) => e instanceof MetadataOnlyLaunchRefusedError);
+  assert.equal(client.status().state, "ready");
+
+  sendSignedResponse(child, {
+    seq: 2,
+    requestId: frame2.requestId,
+    kind: "demo.pong",
+    payload: { text: "synthetic-only" },
+  });
+  const pong = await req2;
+  assert.equal(typeof pong, "string");
+  assert.equal(client.status().state, "ready");
+  await client.stop();
 });
