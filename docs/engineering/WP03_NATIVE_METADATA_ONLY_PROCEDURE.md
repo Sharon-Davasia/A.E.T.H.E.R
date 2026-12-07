@@ -1664,3 +1664,25 @@ route end to end, and the executable output matches it:
 
 The script no longer prints a runnable pairing invocation, because the
 instruction an operator actually follows is the one printed.
+
+
+---
+
+## Native-04 Corrected Procedure (3-Directory Isolation & Graceful-Only Shutdown)
+
+Native-04 supersedes the retired Native-03 two-flag VS Code commands and
+pairing-first sequencing:
+
+1. **Non-launching preparation:** Run `tools/windows/Prepare-VSCodeCampaign.ps1`
+   to verify `Code.exe`, `bin\code.cmd`, `resources\app\out\cli.js`,
+   `--user-data-dir` / `--extensions-dir` / `--shared-data-dir` support,
+   capture `ordinaryStateBaseline`, and write `settings.json` (`update.mode: none`,
+   `settingsSync.enable: false`, `telemetry.telemetryLevel: off`).
+2. **Separately authorized VSIX installation:** Run
+   `tools/windows/Start-VSCodeCampaign.ps1 -PreparationRecordPath <path> -InstallExtension`.
+3. **Separately authorized isolated GUI launch:** Run
+   `tools/windows/Start-VSCodeCampaign.ps1 -PreparationRecordPath <path> -LaunchGui -AuthorizeGuiLaunch`.
+4. **Exact synthetic workspace registration & pairing:** Authorize registration
+   of only the synthetic workspace in AETHER, then generate one fresh pairing
+   credential and authenticate immediately through the trusted UI.
+5. **Graceful-only shutdown:** Run `tools/windows/Stop-IsolatedSession.ps1 -GracefulOnly`.

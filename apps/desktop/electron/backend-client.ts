@@ -106,6 +106,7 @@ interface Session {
   sendSequence: number;
   sendChain: Promise<void>;
   expectedPythonVersion: string;
+  terminationMethod: BackendTerminationMethod | undefined;
 }
 
 function deferred<T>(): Deferred<T> {
@@ -318,6 +319,7 @@ export class BackendClient {
       sendSequence: 1,
       sendChain: Promise.resolve(),
       expectedPythonVersion: spec.expectedPythonVersion ?? this.expectedPythonVersion,
+      terminationMethod: undefined,
     };
     session.guard = new SessionGuard({
       key, session: session.sessionId, inboundDirection: 'child-to-parent', firstSequence: 1,
@@ -926,7 +928,9 @@ export class BackendClient {
     const pendingRetirements = [...this.retiring];
     if (session) this.beginStop(session);
     else if (!this.startPromise) {
-      if (this.lastTermination === undefined) this.lastTermination = 'already_absent';
+      if (pendingRetirements.length === 0 && this.lastTermination === undefined) {
+        this.lastTermination = 'already_absent';
+      }
       this.state = 'stopped';
       this.message = 'Backend stopped';
     }
@@ -976,8 +980,11 @@ export class BackendClient {
       if (this.isCurrent(session, child)) this.failSession(session, backendError('backend process error'));
     });
     child.on('exit', (code, signal) => {
-      if (this.lastTermination === undefined) {
-        this.lastTermination = (code === 0 && !signal) ? 'normal_exit' : 'unknown_termination';
+      if (session.terminationMethod === undefined) {
+        session.terminationMethod = (code === 0 && !signal) ? 'normal_exit' : 'unknown_termination';
+      }
+      if (this.active === session || !this.active) {
+        this.lastTermination = session.terminationMethod;
       }
       if (this.isCurrent(session, child)) {
         this.failSession(session, backendError(`backend exited (${code ?? 'no code'}, ${signal ?? 'no signal'})`));
@@ -1136,6 +1143,7 @@ export class BackendClient {
       session.exited.promise.then(() => { clearTimeout(timer); resolve(true); });
     });
     if (!exitedDuringGrace && !session.exited.settled) {
+      session.terminationMethod = 'internal_fallback_kill';
       this.lastTermination = 'internal_fallback_kill';
       session.child.kill();
     }

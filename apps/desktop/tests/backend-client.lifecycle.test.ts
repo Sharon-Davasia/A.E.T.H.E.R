@@ -801,3 +801,29 @@ test("termination telemetry: records normal_exit, already_absent, unknown_termin
   await client.stop();
   assert.equal(client.lastTerminationMethod(), "normal_exit");
 });
+
+test("termination telemetry: records unknown_termination on non-zero exit", async () => {
+  const client = new BackendClient({
+    launchSpec: () => ({
+      executable: "python",
+      args: [],
+      cwd: ".",
+      env: {},
+      expectedPythonVersion: "3.12.10",
+    }),
+    spawnFactory: () => {
+      const child = new FakeChild("normal");
+      child.stdin.end = (() => {
+        child.emit("exit", 1, null);
+        return child.stdin;
+      }) as unknown as typeof child.stdin.end;
+      return child as unknown as ChildProcessWithoutNullStreams;
+    },
+    handshakeTimeoutMs: 5000,
+    requestTimeoutMs: 5000,
+  });
+
+  await client.start();
+  await client.stop();
+  assert.equal(client.lastTerminationMethod(), "unknown_termination");
+});
