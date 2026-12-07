@@ -340,12 +340,13 @@ def test_a_real_refusal_from_the_real_backend_is_classified_not_malformed() -> N
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory) / f"{diag.METADATA_ONLY_MARKER}refused-{os.getpid()}"
         (root / "storage").mkdir(parents=True)
-        # Deliberately NOT owner-only: the store refuses, and it refuses before
-        # the hello, which is the case under test.
-        root.chmod(0o755)
-        (root / "storage").chmod(0o755)
+        sentinel = root / "storage" / "synthetic-sentinel.txt"
+        sentinel.write_text("synthetic", encoding="utf-8")
 
         result = diag.run_diagnostic(sys.executable, sys.version.split()[0], root)
+
+        assert sentinel.read_text(encoding="utf-8") == "synthetic"
+        assert not (root / "storage" / "tasks.sqlite3").exists()
 
     assert result.classification == "refused", result.measurements
     assert result.measurements["refusalCode"] in diag.REFUSAL_CODES

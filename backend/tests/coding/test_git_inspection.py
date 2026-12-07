@@ -141,6 +141,7 @@ def test_git_executable_hash_pin_is_rechecked(tmp_path: Path) -> None:
         pytest.skip("Git executable unavailable in this environment")
     repo = tmp_path / "project"
     repo.mkdir()
+    git(executable, repo, "init", "-q")
     registry = ResourceRegistry(volume_inspector=FixedVolume(), windows_semantics=False)
     root = registry.register_root(
         "git-fixture", repo, allowed_capabilities=frozenset({"coding.inspect.repository"})
