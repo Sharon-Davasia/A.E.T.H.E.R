@@ -175,17 +175,14 @@ try {
     # Workspace inventory comparison (positive + drift)
     $wsFile = Join-Path $syntheticWs 'sample.txt'
     Set-Content -LiteralPath $wsFile -Value 'hello' -Encoding UTF8
-    $wsBase = @(
-        [ordered]@{
-            relativePath = 'sample.txt'
-            sha256 = (Get-FileHash -LiteralPath $wsFile -Algorithm SHA256).Hash
-        }
-    )
+    $wsBase = @{
+        $wsFile = (Get-FileHash -LiteralPath $wsFile -Algorithm SHA256).Hash
+    }
     $wsOk = Compare-WorkspaceInventory -Baseline $wsBase -WorkspacePath $syntheticWs
     Assert-True ($wsOk.Ok -eq $true) 'Compare-WorkspaceInventory accepts matching workspace'
     Set-Content -LiteralPath $wsFile -Value 'drifted' -Encoding UTF8
     $wsDrift = Compare-WorkspaceInventory -Baseline $wsBase -WorkspacePath $syntheticWs
-    Assert-True ($wsDrift.Ok -eq $false) 'Compare-WorkspaceInventory rejects drifted workspace'
+    Assert-True ($wsDrift.Ok -eq $false -and @($wsDrift.Changed).Count -eq 1) 'Compare-WorkspaceInventory rejects drifted workspace with Changed entry'
 
     $errMsg = ''
     try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit $actualCommit -InstallExtension -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
