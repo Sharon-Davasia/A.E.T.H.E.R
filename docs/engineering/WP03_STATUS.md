@@ -1402,6 +1402,28 @@ synthetic test modes.
 
 ---
 
+## 3g. PR #38 Final Restricted Integration Checkpoint (`9b568fc`)
+
+PR #38 (`https://github.com/Sharon-Davasia/A.E.T.H.E.R/pull/38`, targeting
+`main`) consolidates the Phase 4 integration candidate on
+`arena/fe75dbf4-a-e-t-h-e-r`:
+
+- **Implemented & verified on Arena Linux:**
+  - Python focused (9 suites): **452 passed, 0 failed, 1 skipped**.
+  - Desktop TypeScript (`native04`, `backend-client.lifecycle`, `startup-refusal.interop`, `channel`): **55 passed, 0 failed, 0 todo**.
+  - VS Code extension (`apps/vscode-extension` `tsc -p .` + `npm test`): **15 passed, 0 failed, 0 todo**.
+  - Desktop Electron `tsc --noEmit -p tsconfig.electron.json`: **clean**.
+- **Disabled / unfinished / restricted capabilities:**
+  - **AppContainer production runner:** **UNAVAILABLE** until independent Windows isolation acceptance.
+  - **Native-04 Windows campaign:** **BLOCKED** pending independent review, controlled Electron + VS Code extension rebuild, and explicit owner authorization.
+  - **Owner-side Windows build & synthetic regression order:**
+    1. Rebuild Electron (`cd apps/desktop && npm run build:electron`).
+    2. Rebuild & package VS Code extension (`cd apps/vscode-extension && npm run compile && npm run package`), recording new reproducible VSIX SHA-256 without overwriting approved pins until independent review.
+    3. Run synthetic PowerShell 5.1 regressions (`Test-Native04Contract.ps1`, `Test-C1PreparationContract.ps1`, `Test-PreparationIntegration.ps1`).
+    4. Obtain explicit owner authorization before any Native-04 campaign.
+
+---
+
 ## 4. Blocking limitations
 
 1. **No pinned-interpreter acceptance.** The scoped CPython 3.12.10 results
