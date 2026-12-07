@@ -157,8 +157,9 @@ try {
     Assert-True ($errMsg -match 'Preparation record SHA-256 mismatch') 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects digest mismatch'
 
     # Record-candidate mismatch (record B, expected A, actual A)
+    $badCand = '0' * 40
     $badCandRecord = $prepRecord.Clone()
-    $badCandRecord.preparedRecord = [ordered]@{ candidateCommit = '0000000' }
+    $badCandRecord.preparedRecord = [ordered]@{ candidateCommit = $badCand }
     $badCandPath = Join-Path $shortCamp 'preparation.json'
     $badCandRecord | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $badCandPath -Encoding UTF8
     $badCandHash = (Get-FileHash -LiteralPath $badCandPath -Algorithm SHA256).Hash
@@ -168,8 +169,23 @@ try {
 
     # Actual-checkout mismatch (record B, expected B, actual A)
     $errMsg = ''
-    try { & $startScript -PreparationRecordPath $badCandPath -ExpectedPreparationRecordSha256 $badCandHash -ExpectedCandidateCommit '0000000' -PreflightOnly -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
+    try { & $startScript -PreparationRecordPath $badCandPath -ExpectedPreparationRecordSha256 $badCandHash -ExpectedCandidateCommit $badCand -PreflightOnly -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }
     Assert-True ($errMsg -match 'does not match ExpectedCandidateCommit') 'Start-VSCodeCampaign.ps1 -PreflightOnly rejects checkout mismatch'
+
+    # Workspace inventory comparison (positive + drift)
+    $wsFile = Join-Path $syntheticWs 'sample.txt'
+    Set-Content -LiteralPath $wsFile -Value 'hello' -Encoding UTF8
+    $wsBase = @(
+        [ordered]@{
+            relativePath = 'sample.txt'
+            sha256 = (Get-FileHash -LiteralPath $wsFile -Algorithm SHA256).Hash
+        }
+    )
+    $wsOk = Compare-WorkspaceInventory -Baseline $wsBase -WorkspacePath $syntheticWs
+    Assert-True ($wsOk.Ok -eq $true) 'Compare-WorkspaceInventory accepts matching workspace'
+    Set-Content -LiteralPath $wsFile -Value 'drifted' -Encoding UTF8
+    $wsDrift = Compare-WorkspaceInventory -Baseline $wsBase -WorkspacePath $syntheticWs
+    Assert-True ($wsDrift.Ok -eq $false) 'Compare-WorkspaceInventory rejects drifted workspace'
 
     $errMsg = ''
     try { & $startScript -PreparationRecordPath $prepPath -ExpectedPreparationRecordSha256 $prepHash -ExpectedCandidateCommit $actualCommit -InstallExtension -OrdinaryStateTargets $targets } catch { $errMsg = $_.Exception.Message }

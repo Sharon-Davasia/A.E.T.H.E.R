@@ -242,7 +242,7 @@ if ($LaunchGui) {
         throw 'launch-contract.json missing workspaceHashes.'
     }
     $wsCheck = Compare-WorkspaceInventory -Baseline $launchContract.workspaceHashes -WorkspacePath $expectedWorkspace
-    if (-not $wsCheck.Matched) {
+    if (-not $wsCheck.Ok) {
         throw "Synthetic workspace inventory drift detected: $($wsCheck.Error)"
     }
     $guiArgs = @(
