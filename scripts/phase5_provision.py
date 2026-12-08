@@ -26,6 +26,11 @@ Subcommands (all exit 2 with ``REFUSED: <reason>`` on any refusal):
                       UTF-8 JSON array - the production transport; Windows
                       PowerShell 5.1 strips embedded quotes from argv) or
                       --assets-json (test transport)
+  verify-extraction   evidence-backed resume gate: re-verify the source
+                      archives against their independent identities, then
+                      compare the COMPLETE already-extracted file set,
+                      sizes and SHA-256 hashes against the verified ZIP
+                      entries (refuse missing, unexpected, drift, reparse)
   import-proof        import the runtime modules under the REVIEWED
                       interpreter flags (-P -I -B -u are enforced) -
                       replaces inline ``python -c`` strings that cannot
@@ -61,7 +66,7 @@ import stat
 import sys
 import zipfile
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 EXIT_OK = 0
 EXIT_REFUSED = 2
@@ -261,7 +266,8 @@ def _validate_assets_list(data: object, label: str) -> list[dict]:
     return data
 
 
-def cmd_place_assets(args: argparse.Namespace) -> None:
+def _load_assets_input(args: argparse.Namespace) -> list[dict]:
+    """Load + validate an assets plan via --assets-file or --assets-json."""
     label = "--assets-file" if args.assets_file else "--assets-json"
     if args.assets_file:
         # File-based transport (the production one): PowerShell 5.1 native
@@ -289,10 +295,89 @@ def cmd_place_assets(args: argparse.Namespace) -> None:
         except json.JSONDecodeError:
             _refuse("--assets-json is not a valid JSON list of assets")
     else:
-        _refuse("place-assets requires --assets-file or --assets-json")
-    assets = _validate_assets_list(data, label)
+        _refuse("an assets plan is required (--assets-file or --assets-json)")
+    return _validate_assets_list(data, label)
+
+
+def cmd_place_assets(args: argparse.Namespace) -> None:
+    assets = _load_assets_input(args)
     result = _place_transaction(assets, Path(args.dest), args.kind)
     print(json.dumps(result))
+
+
+def _zip_member_rel(filename: str) -> str:
+    """Normalized relative member path, refusing escaping/unbounded names."""
+    normalized = filename.replace("\\", "/")
+    member_path = PurePosixPath(normalized)
+    if member_path.is_absolute() or ".." in member_path.parts:
+        _refuse(f"archive member escapes the destination: {filename}")
+    if len(member_path.parts) > 8:
+        _refuse(f"archive member path is unbounded: {filename}")
+    return normalized.rstrip("/")
+
+
+def _sha256_stream(reader: object) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    for chunk in iter(lambda: reader.read(1024 * 1024), b""):  # type: ignore[union-attr]
+        digest.update(chunk)
+        size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def cmd_verify_extraction(args: argparse.Namespace) -> None:
+    """Evidence-backed resume gate: already-extracted content vs verified ZIPs.
+
+    Re-verifies each source archive against its independent expected
+    identity, then compares the COMPLETE installed file set, sizes and
+    SHA-256 hashes against the decompressed ZIP entries: missing files,
+    unexpected files, drift and reparse points (files AND directories) are
+    all refused.  Nothing is written.
+    """
+    assets = _load_assets_input(args)
+    dest = Path(args.dest)
+    if _is_reparse_point(dest):
+        _refuse(f"extraction destination is a reparse point: {dest}")
+    if not dest.is_dir():
+        _refuse(f"extraction destination missing: {dest}")
+    expected: dict[str, tuple[int, str]] = {}
+    for asset in assets:
+        source = Path(asset["source"])
+        _verify_asset_source(source, asset["sha256"], asset.get("size"))
+        with zipfile.ZipFile(source) as archive:
+            for member in archive.infolist():
+                if member.is_dir():
+                    continue
+                rel = _zip_member_rel(member.filename)
+                if not rel:
+                    continue
+                with archive.open(member) as reader:
+                    digest, size = _sha256_stream(reader)
+                identity = (size, digest)
+                if rel in expected and expected[rel] != identity:
+                    _refuse(f"archive members collide with different content: {member.filename}")
+                expected[rel] = identity
+    if not expected:
+        _refuse("archives contain no files")
+    for path in _iter_dirs(dest, set()):
+        if _is_reparse_point(path):
+            _refuse(f"reparse-point directory in the extracted layout: {path}")
+    actual: dict[str, tuple[int, str]] = {}
+    for path in _iter_files(dest, set()):
+        if _is_reparse_point(path):
+            _refuse(f"reparse point in the extracted layout: {path}")
+        rel = path.relative_to(dest).as_posix()
+        actual[rel] = (path.stat().st_size, _sha256_file(path))
+    missing = sorted(set(expected) - set(actual))
+    extra = sorted(set(actual) - set(expected))
+    if missing:
+        _refuse(f"missing extracted files: {missing}")
+    if extra:
+        _refuse(f"unexpected extracted files: {extra}")
+    for rel in sorted(expected):
+        if expected[rel] != actual[rel]:
+            _refuse(f"extracted file size or SHA-256 drift: {rel}")
+    print(json.dumps({"extraction_verified": str(dest), "files": len(expected)}))
 
 
 def cmd_import_proof(args: argparse.Namespace) -> None:
@@ -549,6 +634,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--dest", required=True)
     p.add_argument("--kind", choices=["zip", "file"], required=True)
     p.set_defaults(func=cmd_place_assets)
+
+    p = sub.add_parser("verify-extraction")
+    p.add_argument("--assets-file", default=None)
+    p.add_argument("--assets-json", default=None)
+    p.add_argument("--dest", required=True)
+    p.set_defaults(func=cmd_verify_extraction)
 
     p = sub.add_parser("import-proof")
     p.add_argument("--module", action="append")

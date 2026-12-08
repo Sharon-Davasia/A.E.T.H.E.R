@@ -359,6 +359,18 @@ SID ACLs, emits and backend-schema-validates six manifests, and writes
 `D:\AETHER-Phase5-Runtimes\manifests\inventory.proposed.json` +
 `env.proposed.ps1` (MIC and WAKE disabled).
 
+**Evidence-backed continuation** (only when asset placement already
+succeeded and NO inventory artifact exists - e.g. preparation stopped at a
+later step; the complete already-extracted llama.cpp/Whisper file sets are
+re-verified against the verified ZIP entries and nothing is re-extracted):
+
+```powershell
+.\scripts\Prepare-AetherPhase5Runtimes.ps1 -Mode ResumePreparation `
+  -AssetsDir D:\AETHER-Phase5-Runtimes\reviewed-downloads `
+  -PythonExe C:\Python312\python.exe `
+  -ElectronArchive D:\AETHER-Phase5-Runtimes\reviewed-downloads\electron-v44.11.5-win32-x64.zip
+```
+
 ### E.2 Independent proposal verification (zero writes)
 
 ```powershell

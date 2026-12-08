@@ -20,6 +20,15 @@
                      installation, no manifest regeneration), require the
                      EXACT reviewed proposal digest, and adopt
                      manifests\inventory.json + env.ps1.
+    ResumePreparation  evidence-backed continuation after asset placement
+                     already succeeded (e.g. preparation stopped later):
+                     independently re-verify archives and models, compare
+                     the COMPLETE already-extracted llama.cpp/Whisper file
+                     sets against the verified ZIP entries (refusing missing,
+                     unexpected, drifted, reparse-point content), then run
+                     the downstream steps unchanged.  Refuses if any
+                     inventory artifact already exists.  Ordinary Prepare
+                     keeps its full freshness requirements.
 
   Trust decisions are made by scripts\phase5_provision.py (the executed and
   demonstrated trust core); this script adds the Windows-only mechanics.
@@ -29,6 +38,9 @@
 .EXAMPLE
   .\Prepare-AetherPhase5Runtimes.ps1 -Mode Prepare -AssetsDir D:\AETHER-Phase5-Runtimes\reviewed-downloads -PythonExe C:\Python312\python.exe
 .EXAMPLE
+  # evidence-backed continuation after placement already succeeded:
+  .\Prepare-AetherPhase5Runtimes.ps1 -Mode ResumePreparation -AssetsDir D:\AETHER-Phase5-Runtimes\reviewed-downloads -PythonExe C:\Python312\python.exe
+.EXAMPLE
   .\Prepare-AetherPhase5Runtimes.ps1 -Mode VerifyProposal -AssetsDir ... -PythonExe ...
   Get-FileHash .\..\manifests\inventory.proposed.json   # independent digest
 .EXAMPLE
@@ -36,7 +48,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Prepare', 'VerifyProposal', 'Approve')]
+    [ValidateSet('Prepare', 'VerifyProposal', 'Approve', 'ResumePreparation')]
     [string]$Mode = 'Prepare',
     [Parameter(Mandatory = $true)][string]$AssetsDir,
     [Parameter(Mandatory = $true)][string]$PythonExe,
@@ -153,13 +165,23 @@ if ($Mode -eq 'Approve') {
     exit 0
 }
 
-# =============================== Prepare ===================================
-Write-Host "== Prepare"
+# ============================ Prepare / ResumePreparation ===================
+# ResumePreparation is evidence-backed continuation for a runtime root whose
+# asset placement already SUCCEEDED (e.g. preparation stopped at a later
+# step): it independently re-verifies the original archives and model files
+# and compares the COMPLETE already-extracted llama.cpp/Whisper file sets,
+# sizes and hashes against the verified ZIP entries (refusing missing,
+# unexpected, drifted and reparse-point content), then continues with the
+# downstream steps.  Ordinary Prepare keeps its full freshness requirements.
+Write-Host "== ${Mode}"
 if (-not (Test-Path -LiteralPath $AssetsDir -PathType Container)) {
     Refuse "assets directory not found: ${AssetsDir}"
 }
 if (Test-Path -LiteralPath $inventoryPath) {
     Refuse "proposal already exists (immutable): ${inventoryPath} - use VerifyProposal/Approve"
+}
+if (Test-Path -LiteralPath $approvedInventory) {
+    Refuse "approved inventory already exists: ${approvedInventory} - no preparation or resume after approval"
 }
 
 # 1. Verify every source byte against the independently established identities.
@@ -178,13 +200,12 @@ if (-not (Test-Path -LiteralPath $QwenSourcePath -PathType Leaf)) {
 }
 Invoke-Core @('verify-source', '--file', $QwenSourcePath, '--sha256', $QWEN_SHA256, '--size', "$QWEN_SIZE") 'Qwen weights (source, independently established identity)'
 
-# 2. Fresh bounded destinations + placement transactions (the trust core
-#    refuses pre-populated destinations, reparse points and escaping
-#    members; every group is ONE bounded transaction and every copied file
-#    is re-verified at its final destination).  Asset plans travel as
-#    BOM-free UTF-8 JSON ARRAY files - never through native argv, which
-#    strips embedded double quotes under Windows PowerShell 5.1.
-Write-Host '-- placement into fresh bounded destinations'
+# 2. Placement (Prepare) / evidence-backed placement verification (Resume).
+#    Asset plans travel as BOM-free UTF-8 JSON ARRAY files - never through
+#    native argv, which strips embedded double quotes under Windows
+#    PowerShell 5.1.  The trust core refuses pre-populated destinations,
+#    reparse points and escaping members; every copied file is re-verified
+#    at its final destination.
 $provDir = Join-Path $RuntimeRoot 'provisioning'
 New-Item -ItemType Directory -Path $provDir -Force | Out-Null
 # 2a. BOTH llama.cpp archives share ONE destination in ONE transaction.
@@ -192,45 +213,61 @@ $llamaFile = Write-AssetsFile $provDir 'assets-llama.json' @(
     [ordered]@{ source = (Join-Path $AssetsDir 'llama-b13071-bin-win-cuda-12.4-x64.zip'); sha256 = 'efff30e2301cd11c7f8146f1b976dadfea65c47ad3eea880d7158d3c13b86711' },
     [ordered]@{ source = (Join-Path $AssetsDir 'cudart-llama-bin-win-cuda-12.4-x64.zip'); sha256 = '8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6' }
 )
-Invoke-Core @('place-assets', '--assets-file', $llamaFile, '--dest', (Join-Path $RuntimeRoot 'llama.cpp'), '--kind', 'zip') 'llama.cpp runtime archives (one bounded transaction)'
 # 2b. whisper.cpp runtime archive (single-asset JSON array, same transport).
 $whisperFile = Write-AssetsFile $provDir 'assets-whisper.json' @(
     [ordered]@{ source = (Join-Path $AssetsDir 'whisper-blas-bin-x64.zip'); sha256 = '98a4691eb23a3a2afe91b0773bea5b2b4bcd5e7432a49e588724e84268711f11' }
 )
-Invoke-Core @('place-assets', '--assets-file', $whisperFile, '--dest', (Join-Path $RuntimeRoot 'whisper.cpp'), '--kind', 'zip') 'whisper.cpp runtime archive'
 # 2c. Recognition model (single-asset JSON array).
 $ggmlFile = Write-AssetsFile $provDir 'assets-ggml.json' @(
     [ordered]@{ source = (Join-Path $AssetsDir 'ggml-small.en.bin'); sha256 = 'c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d' }
 )
-Invoke-Core @('place-assets', '--assets-file', $ggmlFile, '--dest', (Join-Path $RuntimeRoot 'whisper-models'), '--kind', 'file') 'whisper recognition model'
-# 2d. BOTH Kokoro files in their final shared kokoro/ directory in ONE
-#     bounded placement transaction (never two separate calls).
+# 2d. Kokoro model + voices (one bounded transaction into shared directory).
 $kokoroFile = Write-AssetsFile $provDir 'assets-kokoro.json' @(
     [ordered]@{ source = (Join-Path $AssetsDir 'kokoro-v1.0.onnx'); sha256 = 'beb0d1848dee9a49da392cc3df26958d46cfa35d321edf434f52949153f0df3a'; size = 325505369 },
     [ordered]@{ source = (Join-Path $AssetsDir 'voices-v1.0.bin'); sha256 = 'bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d'; size = 28214398 }
 )
-Invoke-Core @('place-assets', '--assets-file', $kokoroFile, '--dest', (Join-Path $RuntimeRoot 'kokoro'), '--kind', 'file') 'Kokoro model + voice package (one bounded transaction into shared directory)'
-# 2e. Qwen: reuse the owner's existing VERIFIED copy (read-only source),
-#     then re-verify the DESTINATION bytes independently of the copy path.
 $qwenDir = Join-Path (Join-Path $RuntimeRoot 'models') 'qwen35-4b-q4_k_m'
 $qwenDest = Join-Path $qwenDir 'Qwen3.5-4B-Q4_K_M.gguf'
-Invoke-Core @('place-asset', '--source', $QwenSourcePath, '--sha256', $QWEN_SHA256, '--size', "$QWEN_SIZE",
-    '--dest', $qwenDir, '--kind', 'file') 'Qwen weights placement (read-only source copy)'
-# Re-verify the DESTINATION bytes independently of the copy path.
+if ($Mode -eq 'Prepare') {
+    Write-Host '-- placement into fresh bounded destinations'
+    Invoke-Core @('place-assets', '--assets-file', $llamaFile, '--dest', (Join-Path $RuntimeRoot 'llama.cpp'), '--kind', 'zip') 'llama.cpp runtime archives (one bounded transaction)'
+    Invoke-Core @('place-assets', '--assets-file', $whisperFile, '--dest', (Join-Path $RuntimeRoot 'whisper.cpp'), '--kind', 'zip') 'whisper.cpp runtime archive'
+    Invoke-Core @('place-assets', '--assets-file', $ggmlFile, '--dest', (Join-Path $RuntimeRoot 'whisper-models'), '--kind', 'file') 'whisper recognition model'
+    Invoke-Core @('place-assets', '--assets-file', $kokoroFile, '--dest', (Join-Path $RuntimeRoot 'kokoro'), '--kind', 'file') 'Kokoro model + voice package (one bounded transaction into shared directory)'
+    # 2e. Qwen: reuse the owner's existing VERIFIED copy (read-only source).
+    Invoke-Core @('place-asset', '--source', $QwenSourcePath, '--sha256', $QWEN_SHA256, '--size', "$QWEN_SIZE",
+        '--dest', $qwenDir, '--kind', 'file') 'Qwen weights placement (read-only source copy)'
+} else {
+    # Evidence-backed continuation: nothing is extracted, copied or moved;
+    # the COMPLETE already-extracted llama.cpp and Whisper file sets are
+    # compared (paths, sizes, SHA-256) against the verified ZIP entries.
+    Write-Host '-- resume: verify already-extracted layouts against the verified archives'
+    Invoke-Core @('verify-extraction', '--assets-file', $llamaFile, '--dest', (Join-Path $RuntimeRoot 'llama.cpp')) 'llama.cpp extraction verification (complete file set vs ZIP entries)'
+    Invoke-Core @('verify-extraction', '--assets-file', $whisperFile, '--dest', (Join-Path $RuntimeRoot 'whisper.cpp')) 'whisper.cpp extraction verification (complete file set vs ZIP entries)'
+}
+# Shared: independent destination identity re-verification (all modes).
+Invoke-Core @('verify-source', '--file', (Join-Path (Join-Path $RuntimeRoot 'whisper-models') 'ggml-small.en.bin'), '--sha256', 'c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d') 'whisper recognition model (destination identity)'
+Invoke-Core @('verify-source', '--file', (Join-Path (Join-Path $RuntimeRoot 'kokoro') 'kokoro-v1.0.onnx'), '--sha256', 'beb0d1848dee9a49da392cc3df26958d46cfa35d321edf434f52949153f0df3a', '--size', '325505369') 'Kokoro model (destination identity)'
+Invoke-Core @('verify-source', '--file', (Join-Path (Join-Path $RuntimeRoot 'kokoro') 'voices-v1.0.bin'), '--sha256', 'bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d', '--size', '28214398') 'Kokoro voices (destination identity)'
 Invoke-Core @('verify-source', '--file', $qwenDest, '--sha256', $QWEN_SHA256, '--size', "$QWEN_SIZE") 'Qwen weights (destination re-verification)'
 
 # 3. Final executable + DLL inventory locations (exact names beside the exe).
+#    The reviewed official whisper-blas-bin-x64.zip keeps its official nested
+#    layout: whisper-cli.exe and its sibling runtime DLLs live under Release/.
 Write-Host '-- executable/DLL location verification'
 $llamaServer = Join-Path (Join-Path $RuntimeRoot 'llama.cpp') 'llama-server.exe'
-$whisperCli = Join-Path (Join-Path $RuntimeRoot 'whisper.cpp') 'whisper-cli.exe'
+$whisperRelease = Join-Path (Join-Path $RuntimeRoot 'whisper.cpp') 'Release'
+$whisperCli = Join-Path $whisperRelease 'whisper-cli.exe'
 foreach ($exe in @($llamaServer, $whisperCli)) {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { Refuse "required executable missing: ${exe}" }
 }
 if (-not (Test-Path -LiteralPath (Join-Path (Split-Path $llamaServer) 'cudart64_12.dll') -PathType Leaf)) {
     Refuse 'required CUDA runtime DLL missing beside llama-server.exe (cudart64_12.dll)'
 }
-if (@(Get-ChildItem -LiteralPath (Split-Path $whisperCli) -Filter '*.dll').Count -lt 1) {
-    Refuse 'required DLL inventory missing beside whisper-cli.exe'
+foreach ($dll in @('whisper.dll', 'ggml.dll', 'ggml-base.dll', 'libopenblas.dll', 'SDL2.dll')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $whisperRelease $dll) -PathType Leaf)) {
+        Refuse "required runtime DLL missing beside whisper-cli.exe (Release\${dll})"
+    }
 }
 
 # 4. Complete pinned runtime environment (uv.lock closure + voice closure +
@@ -321,7 +358,7 @@ function Voice-Doc([string]$component, [string]$version, [string]$sha, [string]$
 }
 $plan = [ordered]@{
     manifests = @(
-        @{ name = 'whisper-runtime.json'; document = (Voice-Doc 'stt.whisper_cpp.runtime' 'b5907' $measured.whisper_exe 'whisper-cli.exe' 'MIT' 'runtime' 'whisper.cpp MIT; owner-reviewed local installation.' 'WhisperCppSTT CLI contract -f <wav> -nt -np') },
+        @{ name = 'whisper-runtime.json'; document = (Voice-Doc 'stt.whisper_cpp.runtime' 'b5907' $measured.whisper_exe 'Release/whisper-cli.exe' 'MIT' 'runtime' 'whisper.cpp MIT; owner-reviewed local installation (official nested Release layout preserved).' 'WhisperCppSTT CLI contract -f <wav> -nt -np') },
         @{ name = 'whisper-model.json'; document = (Voice-Doc 'stt.whisper_cpp.model' 'c521a4b02f422512d734391fdf08bb08c0862f68' $measured.ggml 'ggml-small.en.bin' 'MIT' 'weights' 'ggerganov/whisper.cpp revision c521a4b0... reviewed 2026-12.' 'whisper.cpp ggml quantised English model') },
         @{ name = 'kokoro-runtime.json'; document = (Voice-Doc 'tts.kokoro.runtime' '0.6.1' $measured.kokoro_init 'site-packages/kokoro_onnx/__init__.py' 'MIT' 'runtime' 'kokoro-onnx MIT; phonemizer GPL-3.0+ and bundled espeak-ng GPL-3.0 constrain redistribution, not local use.' 'KokoroTTS binds the executing kokoro_onnx package under this installation') },
         @{ name = 'kokoro-model.json'; document = (Voice-Doc 'tts.kokoro.model' 'model-files-v1.1' $measured.kokoro_model 'kokoro-v1.0.onnx' 'Apache-2.0' 'model' 'Kokoro-82M weights via model-files-v1.1; redistribution not assumed.' 'Kokoro(model_path, voices_path) with voices-v1.0.bin') },

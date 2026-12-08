@@ -15,6 +15,12 @@ the production PowerShell orchestration (``Prepare-AetherPhase5Runtimes.ps1``):
     with aether + pydantic), and a bare interpreter is refused;
   * unexpected additional files and directory reparse points are refused;
   * prepare, verify and approve are separate executed stages;
+  * the reviewed official nested ``Release/`` Whisper layout is preserved
+    (never flattened) and mirrored here;
+  * the resume gate (``verify-extraction``) proves already-extracted file
+    sets against the verified ZIP entries - with refusals for changed,
+    missing, unexpected and reparse-point content - and a separate resume
+    scenario continues to inventory generation without re-extraction;
   * the Electron launch contract is checked against the actual sources
     (Electron-owned authenticated backend bootstrap, built entry point,
     reviewed interpreter flags, mic values).
@@ -96,9 +102,18 @@ def build_fixtures(assets: Path) -> dict[str, Path]:
         {"cudart64_12.dll": b"mock cudart", "cudnn64_9.dll": b"mock cudnn"},
     )
     fixtures["whisper_zip"] = assets / "whisper-mock.zip"
+    # Mirror the reviewed official whisper-blas-bin-x64.zip: the executable
+    # and its sibling runtime DLLs keep the official nested Release/ layout.
     make_zip(
         fixtures["whisper_zip"],
-        {"whisper-cli.exe": b"mock whisper cli", "libblas.dll": b"mock blas"},
+        {
+            "Release/whisper-cli.exe": b"mock whisper cli",
+            "Release/whisper.dll": b"mock whisper dll",
+            "Release/ggml.dll": b"mock ggml dll",
+            "Release/ggml-base.dll": b"mock ggml base dll",
+            "Release/libopenblas.dll": b"mock openblas dll",
+            "Release/SDL2.dll": b"mock sdl2 dll",
+        },
     )
     fixtures["ggml"] = assets / "ggml-small.en.bin"
     fixtures["ggml"].write_bytes(b"mock ggml model")
@@ -132,7 +147,7 @@ def manifest_plan(runtime: Path) -> Path:
         }
 
     runtime_exe = runtime / "llama.cpp" / "llama-server.exe"
-    whisper_exe = runtime / "whisper.cpp" / "whisper-cli.exe"
+    whisper_exe = runtime / "whisper.cpp" / "Release" / "whisper-cli.exe"
     model = {
         "schema_version": "1.0",
         "model_id": "Qwen3.5-4B-Q4_K_M",
@@ -166,7 +181,7 @@ def manifest_plan(runtime: Path) -> Path:
     }
     plan = {
         "manifests": [
-            {"name": "whisper-runtime.json", "document": voice("stt.whisper_cpp.runtime", "b5907", sha(whisper_exe), "whisper-cli.exe", "MIT", "runtime", "mock", "mock")},
+            {"name": "whisper-runtime.json", "document": voice("stt.whisper_cpp.runtime", "b5907", sha(whisper_exe), "Release/whisper-cli.exe", "MIT", "runtime", "mock", "mock")},
             {"name": "whisper-model.json", "document": voice("stt.whisper_cpp.model", "demo", sha(runtime / "whisper-models" / "ggml-small.en.bin"), "ggml-small.en.bin", "MIT", "weights", "mock", "mock")},
             {"name": "kokoro-runtime.json", "document": voice("tts.kokoro.runtime", "0.6.1", sha(runtime / "py312" / "site-packages" / "kokoro_onnx" / "__init__.py"), "site-packages/kokoro_onnx/__init__.py", "MIT", "runtime", "mock", "mock")},
             {"name": "kokoro-model.json", "document": voice("tts.kokoro.model", "model-files-v1.1", sha(runtime / "kokoro" / "kokoro-v1.0.onnx"), "kokoro-v1.0.onnx", "Apache-2.0", "model", "mock", "mock")},
@@ -311,6 +326,17 @@ def main() -> None:
         qwen_dest = runtime / "models" / "qwen35-4b-q4_k_m" / "Qwen3.5-4B-Q4_K_M.gguf"
         run(["verify-source", "--file", str(qwen_dest), "--sha256", QWEN_DEMO_SHA],
             expect=0, label="prepare: Qwen copy re-verified at the destination")
+        check(not (runtime / "whisper.cpp" / "whisper-cli.exe").exists()
+              and (runtime / "whisper.cpp" / "Release" / "whisper-cli.exe").is_file(),
+              "prepare: reviewed nested Release/ layout preserved (never flattened)")
+
+        # Resume gate (evidence-backed continuation): the COMPLETE
+        # already-extracted file sets, sizes and hashes must match the
+        # verified ZIP entries exactly.
+        run(["verify-extraction", "--assets-file", llama_file, "--dest", str(runtime / "llama.cpp")],
+            expect=0, label="resume: complete llama.cpp file set verified against the verified ZIP entries")
+        run(["verify-extraction", "--assets-file", whisper_file, "--dest", str(runtime / "whisper.cpp")],
+            expect=0, label="resume: complete Whisper file set verified (nested Release layout)")
 
         (runtime / "py312" / "site-packages" / "kokoro_onnx").mkdir(parents=True)
         (runtime / "py312" / "site-packages" / "kokoro_onnx" / "__init__.py").write_bytes(b"mock kokoro_onnx package")
@@ -497,7 +523,7 @@ def main() -> None:
         dir_link.unlink()
 
         # installed-byte drift after proposal
-        drift = runtime / "whisper.cpp" / "whisper-cli.exe"
+        drift = runtime / "whisper.cpp" / "Release" / "whisper-cli.exe"
         saved = drift.read_bytes()
         drift.write_bytes(saved + b"!")
         run(["verify-proposal", "--inventory", str(inventory), "--root", str(runtime)],
@@ -525,6 +551,68 @@ def main() -> None:
         run(["verify-proposal", "--inventory", str(inventory), "--root", str(runtime)],
             expect=2, label="refusal: file reparse point inside the installed layout")
         rogue.unlink()
+
+        # --- exact archive-to-installed-set verification refusals ---------
+        target = runtime / "llama.cpp" / "llama-server.exe"
+        saved_target = target.read_bytes()
+        target.write_bytes(saved_target + b"!")
+        run(["verify-extraction", "--assets-file", llama_file, "--dest", str(runtime / "llama.cpp")],
+            expect=2, label="refusal: changed extracted file (archive-to-installed drift)")
+        target.write_bytes(saved_target)
+
+        lost = runtime / "whisper.cpp" / "Release" / "SDL2.dll"
+        saved_lost = lost.read_bytes()
+        lost.unlink()
+        run(["verify-extraction", "--assets-file", whisper_file, "--dest", str(runtime / "whisper.cpp")],
+            expect=2, label="refusal: missing extracted file")
+        lost.write_bytes(saved_lost)
+
+        extra = runtime / "llama.cpp" / "extra.dll"
+        extra.write_bytes(b"smuggled")
+        run(["verify-extraction", "--assets-file", llama_file, "--dest", str(runtime / "llama.cpp")],
+            expect=2, label="refusal: unexpected extracted file")
+        extra.unlink()
+
+        rogue_extract = runtime / "whisper.cpp" / "Release" / "rogue.dll"
+        rogue_extract.symlink_to(runtime / "whisper.cpp" / "Release" / "whisper.dll")
+        run(["verify-extraction", "--assets-file", whisper_file, "--dest", str(runtime / "whisper.cpp")],
+            expect=2, label="refusal: reparse point in the extracted layout")
+        rogue_extract.unlink()
+
+        # ================= RESUME SCENARIO (evidence-backed continuation) ==
+        # Simulates the owner's stopped run: extraction/copies happened
+        # earlier; NOTHING is re-extracted or re-copied through the core.
+        resumed = Path(tmp) / "resumed"
+        resumed.mkdir()
+        for archive_path in (fx["llama_zip"], fx["cudart_zip"]):
+            with zipfile.ZipFile(archive_path) as archive:
+                archive.extractall(resumed / "llama.cpp")
+        with zipfile.ZipFile(fx["whisper_zip"]) as archive:
+            archive.extractall(resumed / "whisper.cpp")
+        (resumed / "whisper-models").mkdir()
+        (resumed / "whisper-models" / "ggml-small.en.bin").write_bytes(fx["ggml"].read_bytes())
+        (resumed / "kokoro").mkdir()
+        (resumed / "kokoro" / "kokoro-v1.0.onnx").write_bytes(fx["kokoro"].read_bytes())
+        (resumed / "kokoro" / "voices-v1.0.bin").write_bytes(fx["voices"].read_bytes())
+        (resumed / "models" / "qwen35-4b-q4_k_m").mkdir(parents=True)
+        (resumed / "models" / "qwen35-4b-q4_k_m" / "Qwen3.5-4B-Q4_K_M.gguf").write_bytes(fx["qwen"].read_bytes())
+        run(["verify-extraction", "--assets-file", llama_file, "--dest", str(resumed / "llama.cpp")],
+            expect=0, label="resume: already-extracted llama.cpp verified (no re-extraction)")
+        run(["verify-extraction", "--assets-file", whisper_file, "--dest", str(resumed / "whisper.cpp")],
+            expect=0, label="resume: already-extracted Whisper verified (no re-extraction)")
+        run(["verify-source", "--file", str(resumed / "whisper-models" / "ggml-small.en.bin"), "--sha256", sha(fx["ggml"])],
+            expect=0, label="resume: copied Whisper model verified against its identity")
+        run(["verify-source", "--file", str(resumed / "kokoro" / "kokoro-v1.0.onnx"), "--sha256", sha(fx["kokoro"])],
+            expect=0, label="resume: copied Kokoro model verified against its identity")
+        run(["verify-source", "--file", str(resumed / "kokoro" / "voices-v1.0.bin"), "--sha256", sha(fx["voices"])],
+            expect=0, label="resume: copied Kokoro voices verified against its identity")
+        run(["verify-source", "--file", str(resumed / "models" / "qwen35-4b-q4_k_m" / "Qwen3.5-4B-Q4_K_M.gguf"), "--sha256", QWEN_DEMO_SHA],
+            expect=0, label="resume: Qwen destination verified against the established identity")
+        (resumed / "manifests").mkdir()
+        run(["build-inventory", "--root", str(resumed), "--out", str(resumed / "manifests" / "inventory.proposed.json"),
+             "--python-version", "3.12.10", "--qwen-sha256", QWEN_DEMO_SHA,
+             "--qwen-size", str((resumed / "models" / "qwen35-4b-q4_k_m" / "Qwen3.5-4B-Q4_K_M.gguf").stat().st_size)],
+            expect=0, label="resume: continuation reached proposed inventory generation without re-extraction")
 
         # ================= ELECTRON LAUNCH CONTRACT =================
         electron_launch_contract(runtime)
