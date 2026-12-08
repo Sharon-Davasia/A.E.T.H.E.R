@@ -18,6 +18,7 @@ import { MediaPermissionPolicy, VoiceProvider, type VoiceProviderEvent } from '.
 import { PushToTalkManager, type ShortcutRegistrar } from './push-to-talk';
 import { voiceAllowedInMetadataOnly, type MicStateView, type VoiceSettings } from '../shared/voice';
 import { performVoiceStop } from './voice-stop';
+import { performSummonSubmit } from './voice-summon';
 import { NotificationPolicyView, type FocusObservationView, type NotificationRequestView } from '../shared/notification-policy';
 
 export interface VoiceDesktopDeps {
@@ -260,53 +261,12 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
 
   ipcMain.handle('desktop:voice-summon-submit', async (event, raw: unknown) => {
     guard(event, 'desktop:voice-summon-submit');
-    const text = typeof raw === 'string' ? raw.slice(0, 2000) : '';
-    if (!text.trim()) return { status: 'unavailable', reason: 'empty_request' };
-    // The real authenticated request path (WP2): typed/summon input enters
-    // the SAME validated intent boundary as voice transcripts, routed by the
-    // backend service.  The result is authoritative and is also surfaced to
-    // the ambient UI.
-    const response = await deps.backendRequest('voice.request.submit', {
-      text,
-      source: 'summon',
-    });
-    // Genuine conversational answers arrive asynchronously from the shared
-    // supervised model runtime (Phase 5 blocker 5).  Poll the bounded
-    // operation registry; the displayed and spoken response is the same
-    // canonical personalised string produced by the backend presentation
-    // layer.  Without a model the deterministic response is returned as-is.
-    let finalResponse: unknown = response;
-    const pending = response as { responsePending?: boolean; operationId?: string } | null;
-    if (pending && pending.responsePending === true && typeof pending.operationId === 'string') {
-      const operationId = pending.operationId;
+    const outcome = await performSummonSubmit(deps.backendRequest, raw, (operationId) => {
       pendingConversationOperationId = operationId;
-      for (let attempt = 0; attempt < 40; attempt += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 250));
-        let polled: { state?: string; response?: string } | null;
-        try {
-          polled = (await deps.backendRequest('voice.conversation.result', {
-            operationId,
-          })) as { state?: string; response?: string } | null;
-        } catch {
-          break;
-        }
-        if (
-          polled &&
-          (polled.state === 'completed' || polled.state === 'unavailable' || polled.state === 'cancelled')
-        ) {
-          finalResponse = {
-            ...(response as Record<string, unknown>),
-            state: polled.state,
-            response: polled.response,
-            responsePending: false,
-          };
-          pendingConversationOperationId = null;
-          break;
-        }
-      }
-    }
-    deps.broadcast({ kind: 'summon-submit', text, response: finalResponse });
-    return finalResponse;
+    });
+    if (!outcome.submitted) return outcome.reply;
+    deps.broadcast({ kind: 'summon-submit', text: outcome.text, response: outcome.response });
+    return outcome.response;
   });
 
   ipcMain.handle('desktop:voice-cancel', async (event) => {

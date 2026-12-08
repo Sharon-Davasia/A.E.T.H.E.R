@@ -15,7 +15,7 @@ import { pathToFileURL } from 'node:url';
 import { BackendClient, type BackendLaunchSpec, type ObservedBackendSession } from './backend-client';
 import { metadataOnlyRequested, resolveBackendLaunchSpec as resolveLaunchSpec } from './launch-spec';
 import { resolveIsolatedProfile } from './desktop-profile';
-import { isFocusedTrustedSender, isTrustedSender, requiresFocusedSender } from './security';
+import { isFocusedTrustedSender, isTrustedSender, requiresFocusedSender, verifyRoleSpecificSender } from './security';
 import { createChannelReviewProvider } from './channel-review-provider';
 import { createLiveApprovalProvider } from './live-approval-provider';
 import { createPhase3Provider, type Phase3InteractionSummary } from './phase3-provider';
@@ -279,14 +279,18 @@ function validateInvoke(event: IpcMainInvokeEvent): void {
 
 // Every IPC handler routes through here, so the tested channel
 // classification in security.ts is the runtime authority.
-function validateInvokeFor(event: IpcMainInvokeEvent, channel: string): void {
-  if (requiresFocusedSender(channel)) validateInvoke(event);
-  else validateReadOnlyInvoke(event);
+function validateMetadataGates(channel: string): void {
   if (metadataOnly && shuttingDown) throw new Error('metadata_only_launch_refused');
   if (metadataOnly && !['desktop:backend-status', 'desktop:demo-ping', 'desktop:workflow-select-project',
     'desktop:vscode-pairing', 'desktop:vscode-context-authorize'].includes(channel)) {
     throw new Error('metadata_only_launch_refused');
   }
+}
+
+function validateInvokeFor(event: IpcMainInvokeEvent, channel: string): void {
+  if (requiresFocusedSender(channel)) validateInvoke(event);
+  else validateReadOnlyInvoke(event);
+  validateMetadataGates(channel);
 }
 
 async function registerSyntheticWorkspace() {
@@ -1045,21 +1049,22 @@ function registerIpc(): void {
   });
 
   // Phase 5: voice + ambient surface.  Sender identity is validated per
-  // window role: ambient channels require the ambient window's exact
-  // WebContents/frame/URL identity, everything else the trusted dashboard
-  // window (focus-bound for effectful commands, per security.ts).  The
-  // ambient surface holds NO approval authority.
+  // window ROLE against the exact file each window actually loads: the
+  // ambient surface (ambient.html) on its own identity, restricted to the
+  // ambient allowlist with no approval authority; the dashboard
+  // (index.html) on its own identity with the channel's focus class from
+  // security.ts.  Cross-role, wrong-URL, wrong-frame and unauthorized
+  // senders all fail closed.
   voiceDesktop = createVoiceDesktop({
     validateInvoke: (event, channel) => {
-      if (ambientMayUse(channel)) {
-        const ambientWindow = ambientBrowserWindow;
-        if (!ambientWindow
-          || !isTrustedSender(ambientWindow, event.sender, event.senderFrame ?? undefined, RENDERER_FILE)) {
-          throw new Error('Untrusted ambient IPC sender');
-        }
-        return;
-      }
-      validateInvokeFor(event, channel);
+      const role = verifyRoleSpecificSender({
+        ambientWindow: ambientBrowserWindow,
+        dashboardWindow: mainWindow,
+        ambientFile: AMBIENT_FILE,
+        dashboardFile: RENDERER_FILE,
+        ambientMayUse,
+      }, event.sender, event.senderFrame ?? undefined, channel);
+      if (role === 'dashboard') validateMetadataGates(channel);
     },
     metadataOnly,
     backendRequest: (kind, payload) => backend.voiceRequest(kind, payload),
