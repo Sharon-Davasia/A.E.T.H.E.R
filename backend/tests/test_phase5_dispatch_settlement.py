@@ -25,6 +25,7 @@ import warnings
 from datetime import UTC, datetime, timedelta
 
 from aether.channel.voice_bridge import (
+    CONVERSATION_MAX_PENDING,
     CONVERSATION_OP_TTL_SECONDS,
     ConversationOperation,
     VerifiedModelPort,
@@ -999,3 +1000,102 @@ def test_admitted_speech_job_dispatches_no_stale_speech_after_revocation() -> No
     assert service.await_speech(timeout_seconds=5.0)
     assert output.played == [], "revoked request played stale speech"
     service.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Part B executable provisioning closure: admission bounds and pre-start
+# cancellation settlement.
+# ---------------------------------------------------------------------------
+
+
+class _CountingLateGateway(_LateCompletionGateway):
+    """Late-completion gateway signalling when N generations are in flight."""
+
+    def __init__(self, expected: int) -> None:
+        super().__init__()
+        self.expected = expected
+        self.all_started = threading.Event()
+
+    async def generate_text(self, messages: list[dict[str, str]], *, max_tokens: int) -> str:
+        self.calls.append((list(messages), max_tokens))
+        self.started.set()
+        if len(self.calls) >= self.expected:
+            self.all_started.set()
+        while not self.release.is_set():
+            try:
+                await self.release.wait_async()
+            except asyncio.CancelledError:
+                continue
+        self.completed.set()
+        return "late answer"
+
+
+def test_admission_bounds_count_cancelled_but_unterminated_live_work() -> None:
+    """Cancelled operations whose coroutines demonstrably continue are LIVE
+    work and still count against the bounded admission limit."""
+    with _no_unawaited_coroutines():
+        gateway = _CountingLateGateway(CONVERSATION_MAX_PENDING)
+        port = _owned_port(gateway)
+        submitted: list[str] = []
+        try:
+            for index in range(CONVERSATION_MAX_PENDING):
+                operation_id = port.submit(f"live-{index}", session_id="s", generation=1)
+                assert operation_id is not None
+                submitted.append(operation_id)
+            assert gateway.all_started.wait(timeout=5.0)
+            for operation_id in submitted:
+                assert port.cancel_operation(operation_id) is True
+            # Cancellation proves nothing about the coroutines - each one
+            # demonstrably continues (the gateway swallows cancellation), so
+            # the unsettled live work still fills the bound.
+            with port._lock:
+                live = sum(
+                    1 for entry in port._submissions.values() if not entry.settled
+                )
+            assert live == CONVERSATION_MAX_PENDING
+            assert port.submit("over-bound", session_id="s", generation=1) is None
+        finally:
+            gateway.release.set()
+            port.close()
+        with port._lock:
+            assert port._submissions == {}
+
+
+def test_pre_start_cancellation_dispatches_no_inference_work() -> None:
+    """A submission cancelled before its first loop turn performs NO
+    inference work and settles on the pre-start path."""
+    with _no_unawaited_coroutines():
+        loop, thread = _shared_loop()
+        barrier = _LoopBlock()
+        gateway = _HangingGateway()
+        port: VerifiedModelPort | None = None
+        try:
+            blocker = asyncio.run_coroutine_threadsafe(barrier.block(), loop)
+            assert barrier.entered.wait(timeout=5.0), "loop barrier never engaged"
+            port = VerifiedModelPort(gateway, loop=loop)
+            operation_id = port.submit("hello", session_id="s", generation=1)
+            assert operation_id is not None
+            assert port.cancel_operation(operation_id) is True
+            # Release the loop: the queued coroutine runs its single
+            # pre-start step behind the settled future and stops there.
+            barrier.gate.set()
+            assert blocker.result(timeout=5.0) == "released"
+
+            async def _turn_barrier() -> None:
+                return None
+
+            # One further loop turn orders every earlier callback (the
+            # submission's first step) before this assertion point.
+            asyncio.run_coroutine_threadsafe(_turn_barrier(), loop).result(timeout=5.0)
+            assert gateway.calls == []
+            final = port.operation_result(operation_id, wait_seconds=2.0)
+            assert final is not None and final.state == "cancelled"
+            with port._lock:
+                assert port._submissions == {}
+        finally:
+            barrier.gate.set()
+            if port is not None:
+                port.close()
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=5.0)
+            loop.close()

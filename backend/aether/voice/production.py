@@ -204,6 +204,7 @@ def build_production_voice_service(
             executable_path=stt_runtime_path,
             model_path=stt_model_path,
             sample_rate_hz=config.sample_rate_hz,
+            wav_dir=values.get("AETHER_VOICE_STT_TMPDIR", "").strip(),
         )
 
     kokoro_model, kokoro_path = _manifest_asset(

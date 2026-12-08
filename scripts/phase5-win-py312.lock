@@ -1,0 +1,60 @@
+# Phase 5 Part B executable provisioning - Windows CPython 3.12 runtime
+# dependency closure (AETHER-Phase5-Runtimes reviewed runtime environment).
+#
+# Resolved from official PyPI metadata on 2026-12-07 and pinned to exact
+# wheel identities.  Owner activation NEVER uses an unrestricted resolver:
+#
+#   python -m pip install --no-index --find-links <wheelhouse> ^
+#             --require-hashes -r phase5-win-py312.lock
+#
+# The preparation script (Prepare-AetherPhase5Runtimes.ps1) downloads each
+# wheel by exact identity into the wheelhouse, verifies every byte against
+# the hashes below and refuses on any mismatch.  Both hashes are not listed
+# per package on purpose: exactly ONE reviewed wheel identity is admitted.
+#
+# Licensing closure (local owner use; redistribution obligations noted):
+#   sounddevice MIT (bundles PortAudio, MIT-style)      cffi MIT
+#   pycparser BSD-3-Clause                              kokoro-onnx MIT
+#   espeakng-loader MIT (bundles espeak-ng, GPL-3.0)    numpy BSD-3-Clause
+#   phonemizer GPL-3.0-or-later (runs in-process)       joblib BSD-3-Clause
+#   cloudpickle BSD-3-Clause                            attrs MIT
+#   dlinfo MIT                                          typing-extensions PSF-2.0
+#   onnxruntime MIT                                     flatbuffers Apache-2.0
+#   packaging Apache-2.0 OR BSD-2-Clause                protobuf BSD-3-Clause
+# GPL components (phonemizer, bundled espeak-ng) do NOT restrict local use,
+# but redistributing the combined runtime triggers GPL-3.0 obligations.
+
+sounddevice==0.5.6 --hash=sha256:7f4162f514f007b0bf25a3ccfed3f1705bc2ec311888a90232729eec4f57a4f4
+cffi==2.1.1 --hash=sha256:f53e442b08449d42821fa4a4fba000095af9f62742a500f978a9f557ec44339a
+pycparser==3.12 --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
+kokoro-onnx==0.6.1 --hash=sha256:50c8de4950d601df41428ee5462a48c8a78bef441bf671f2492e070ef44d8a32
+espeakng-loader==0.2.4 --hash=sha256:41f1e08ac9deda2efd1ea9de0b81dab9f5ae3c4b24284f76533d0a7b1dd7abd7
+numpy==2.5.5 --hash=sha256:919eb420662b0b4ba34889df503f3d5329775b0c1d5f7e5f5af4fba8315b1e30
+phonemizer==3.6.0 --hash=sha256:efb0703d3204f334756cafc9c97390c588446469c69214af4092836ca128cbab
+joblib==1.6.0 --hash=sha256:3dbbf9f6e4b592a2357b854608e980fe6390d131d7a82f011a377ef2ebef7aba
+cloudpickle==3.1.3 --hash=sha256:1654f4f18e416447210a63c5c25a135d65a292156aa5fa519dfa4baf7726dddb
+attrs==26.1.0 --hash=sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309
+dlinfo==2.0.0 --hash=sha256:b32cc18e3ea67c0ca9ca409e5b41eed863bd1363dbc9dd3de90fedf11b61e7bc
+typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+onnxruntime==1.32.0 --hash=sha256:efe7456952c243a05a53d5b8732953625144642c2f3989094277f6217f0c0c40
+flatbuffers==25.12.19 --hash=sha256:7634f50c427838bb021c2d66a3d1168e9d199b0607e6329399f04846d42e20b4
+packaging==26.4 --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+protobuf==7.36.2 --hash=sha256:bdb3a345d48db958e6ce1f18e508beb0cc981d64f24088427549c866cd039f1e
+
+# Exact wheel filenames per package (for the wheelhouse download step):
+#   sounddevice-0.5.6-py3-none-win_amd64.whl            (1009630 bytes)
+#   cffi-2.1.1-cp312-cp312-win_amd64.whl                (185919 bytes)
+#   pycparser-3.12-py3-none-any.whl                     (62600 bytes)
+#   kokoro_onnx-0.6.1-py3-none-any.whl                  (26084 bytes)
+#   espeakng_loader-0.2.4-py3-none-win_amd64.whl        (9437292 bytes)
+#   numpy-2.5.5-cp312-cp312-win_amd64.whl               (12580189 bytes)
+#   phonemizer-3.6.0-py3-none-any.whl                   (125087 bytes)
+#   joblib-1.6.0-py3-none-any.whl                       (306115 bytes)
+#   cloudpickle-3.1.3-py3-none-any.whl                  (22399 bytes)
+#   attrs-26.1.0-py3-none-any.whl                       (67548 bytes)
+#   dlinfo-2.0.0-py3-none-any.whl                       (3654 bytes)
+#   typing_extensions-4.16.0-py3-none-any.whl           (45571 bytes)
+#   onnxruntime-1.32.0-cp312-cp312-win_amd64.whl        (16698767 bytes)
+#   flatbuffers-25.12.19-py2.py3-none-any.whl           (26661 bytes)
+#   packaging-26.4-py3-none-any.whl                     (140049 bytes)
+#   protobuf-7.36.2-py3-none-any.whl                    (179806 bytes)

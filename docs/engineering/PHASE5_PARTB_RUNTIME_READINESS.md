@@ -1,244 +1,181 @@
-# Phase 5 Part B — Real Voice Runtime and Owner Acceptance Readiness
+# Phase 5 Part B — Executable Provisioning and Native Acceptance Procedure
 
 **Date:** 2026-12-07 (UTC) · **Branch:** `arena/433f20ee-a-e-t-h-e-r` ·
-**Baseline:** main `6ae96576132ee822364f92da2c11fe4edb67efde` (tree
-`a3972588c37a5c02f66a55a5449f3a801ac5cbdb`) — PR #39 merged.
+**Baseline:** PR #40 commit `3e9ac5e47ac7b3258f4fbef4df0ccd30831bb8e9`.
 **Target:** the owner's first REAL conversation with AETHER on Windows 11
-(i7-14650HX, 16 GB RAM, RTX 4050 Laptop 6 GB VRAM), push-to-talk first.
-**This document is the single consolidated Part B deliverable** (WP1–WP5):
-runtime readiness audit, verified provisioning inventory, activation-blocker
-status, owner PowerShell runbook, and owner speech acceptance protocol.
+(i7-14650HX, 16 GB RAM, RTX 4050 Laptop 6 GB VRAM), output-only first,
+push-to-talk second.
+**This document is the single consolidated Part B deliverable**, revised
+after independent review: runtime readiness audit, verified provisioning
+inventory (with the reviewed identities below), corrected launch
+configuration, reproducible dependency closure, executable preparation
+script, native privacy closure, and the owner acceptance procedure.
 
 > **Ground rules preserved.** No synthetic gateway, fake transcript,
-> recording-only playback, or simulated speech counts as native acceptance
-> evidence. No real microphone capture occurs inside the Arena development
-> environment. Nothing below was executed against a microphone or a real
-> model: every runtime claim is either a source-level contract reading or a
-> digest captured from an official distribution channel, and every
-> HuggingFace-hosted artifact is an explicit **owner-review prerequisite**
-> (the development environment cannot reach HuggingFace). No hash below was
-> invented; no binary was approved without an upstream identity; no model or
-> runtime was auto-downloaded.
+> recording-only playback, or simulated speech counts as acceptance evidence.
+> No real microphone capture occurs inside the Arena development environment.
+> No hash below was invented; every identity is either reviewed by the owner
+> (marked *reviewed*) or published by the official distribution channel
+> (marked *published digest*). Nothing is auto-downloaded without the owner's
+> explicit `-Download`/`npm ci` action.
 
 ---
 
-## 0. WP1 — Runtime readiness audit (merged production vs Master Spec)
+## 0. WP1 — Runtime readiness audit (unchanged from PR #40)
 
-Adapters, entry points, and their real dependencies were audited in the
-merged tree. Everything needed for the first conversation exists in code;
-what is missing on any fresh machine is **provisioned runtime assets** and
-their **manifest byte pins** (WP2/WP3).
-
-| Capability | Production entry point | Real dependency | Windows state |
+| Capability | Production entry point | Real dependency | State |
 |---|---|---|---|
-| Conversation model | `model_runtime/supervisor.py` → `llama-server.exe` (exact argv contract: `--model <file> --host 127.0.0.1 --port <p> --alias <model_id> --ctx-size <n> --parallel 1 --n-gpu-layers <n> --no-agent --no-webui-mcp-proxy [--mmproj]`, API key via child env, `WindowsJob` containment) | llama.cpp Windows CUDA build + Qwen3.5-4B Q4_K_M GGUF | **BLOCKED on assets** (WP2); code ready; executable sha256 + build_id verified pre-launch by `ModelManifest.RuntimeCompatibility` |
-| Speech recognition | `voice/audio/stt.py` `WhisperCppSTT` — bounded subprocess: `whisper-cli -f <wav> -nt -np`, deadline + kill-on-cancel | whisper.cpp Windows build + ggml model | **BLOCKED on assets** (WP2); code ready |
-| Speech synthesis | `voice/audio/tts.py` `KokoroTTS` — lazy `import kokoro_onnx` | `kokoro-onnx` pip package + Kokoro-82M ONNX + voices.bin + voice .npz | **BLOCKED on assets** (WP2); code ready |
-| Microphone | `voice/audio/microphone.py` `SoundDeviceMicrophone` — lazy `import sounddevice` | `sounddevice` (bundles PortAudio) | package pin published (WP2); consent-bound capture verified in source (WP3) |
-| Playback | `voice/audio/playback.py` `PlaybackEngine` — lazy `import sounddevice` | `sounddevice` | package pin published (WP2) |
-| VAD | `voice/audio/vad.py` `EnergyVAD` (default) / `SileroVAD` — `import onnxruntime`, model asset must be verified | energy: none; silero: `onnxruntime` + Silero VAD ONNX | energy default is provision-free; silero optional (WP2) |
-| Wake word | `voice/audio/wake_word.py` `DisabledWakeWord` (default) / energy / openWakeWord — `importlib.util.find_spec("openwakeword")` | optional `openwakeword` + weights (non-commercial terms — acceptance §7) | **optional, deferred** (push-to-talk is the first acceptance mode) |
-| Piper TTS | `voice/audio/tts.py` `PiperTTS` — unshipped GPL-3.0 fallback | Piper + voice | **not selected** (licensing: only if the owner separately selects and verifies it) |
+| Conversation model | `model_runtime/supervisor.py` → `llama-server.exe` (exact argv contract, exec sha256 + build_id verified pre-launch) | llama.cpp Windows CUDA build + Qwen3.5-4B Q4_K_M GGUF | ready; Qwen identity PENDING (§2.3) |
+| Speech recognition | `voice/audio/stt.py` `WhisperCppSTT` — bounded `whisper-cli -f <wav> -nt -np` | whisper.cpp b5907 BLAS + ggml-small.en.bin | ready (§2) |
+| Speech synthesis | `voice/audio/tts.py` `KokoroTTS` — lazy `kokoro_onnx`, executing-package identity bound to the reviewed runtime installation | `kokoro-onnx` 0.6.1 + `kokoro-v1.0.onnx` + `voices-v1.0.bin` | ready (§2) |
+| Microphone / playback | lazy `sounddevice` | `sounddevice` 0.5.6 win_amd64 (PortAudio bundled) | ready |
+| VAD | `energy` default / `SileroVAD` (`onnxruntime`) | energy: none | energy default first |
+| Wake word | disabled first (push-to-talk) | optional `openwakeword` (weights non-commercial) | deferred |
+| Piper | unshipped GPL-3.0 fallback | — | not selected |
 
-**Configuration surface (exact, fail-closed):**
-`RuntimeSettings.from_env` — `AETHER_BACKEND_PORT` (9931), `AETHER_MODEL_PORT`
-(9932; must differ from backend), `AETHER_CONTEXT_TOKENS` (512–4096),
-`AETHER_MAX_OUTPUT_TOKENS` (1–512), `AETHER_GPU_LAYERS` (0–256),
-`AETHER_MODEL_ROOT`, `AETHER_MODEL_MANIFEST`, `AETHER_LLAMA_SERVER`,
-`AETHER_MODEL_STARTUP_TIMEOUT` (1–300), `AETHER_MODEL_REQUEST_TIMEOUT` (1–300).
-Voice env allowlist (`voice/production.py` `build_production_voice_service`):
-`AETHER_VOICE_MIC` (sounddevice|disabled), `AETHER_VOICE_WAKE`
-(disabled|energy|openwakeword), `AETHER_VOICE_VAD` (energy|silero),
-`AETHER_VOICE_STT` (whisper_cpp|disabled) + `AETHER_VOICE_STT_RUNTIME(_PATH)` /
-`AETHER_VOICE_STT_MODEL(_PATH)`, `AETHER_VOICE_TTS` (kokoro|piper) +
-`AETHER_VOICE_KOKORO_RUNTIME/MODEL/VOICE(_PATH)` /
-`AETHER_VOICE_PIPER_RUNTIME/VOICE(_PATH)`, `AETHER_VOICE_OUTPUT`
-(sounddevice|none), `AETHER_VOICE_SILERO_MODEL(_PATH)`,
-`AETHER_VOICE_WAKE_MODEL(_PATH)`, `AETHER_VOICE_RUNTIME_ROOT` (every asset
-must resolve STRICTLY under it), and per-asset `*_MANIFEST` +
-`*_MANIFEST_SHA256` byte pins (`_manifest_asset` fails closed without them).
-
-**Manifests (actual schemas, in-repo):** `models/manifests/schema.json` —
-`ModelManifest` (id/revision/source_repo/license, `ModelFile`
-{filename `^[A-Za-z0-9._-]+$`, role weights|projector, size_bytes, sha256},
-`RuntimeCompatibility` {project `llama.cpp`, version, build_id,
-executable_sha256, cuda_required}, capability record); `VoiceAssetManifest`
-schema 1.0 (`voice/manifests.py`) — component levels
-code/runtime/weights/model/voice_package with `AssetLicenseRecord`
-{spdx_id, component, redistributable, commercial_use, notes} and
-`load_pinned_manifest(path, pinned_sha256)` byte-pin enforcement.
-
-**API-compatibility notes (source-verified):**
-- The supervisor requires a `llama-server` supporting `--no-agent` and
-  `--no-webui-mcp-proxy` (recent builds; the pinned candidate below qualifies).
-- `WhisperCppSTT` expects a `whisper-cli` accepting `-f <wav> -nt -np` with
-  plain transcription text on stdout (whisper.cpp ≥ v1.6 naming; the older
-  `main.exe` name is not used).
-- `kokoro-onnx` is imported as module `kokoro_onnx`; `sounddevice` and
-  `onnxruntime` are lazy imports — a missing package surfaces as a clear
-  runtime-unavailable record, never a crash.
+Configuration surface and fail-closed manifest pinning (`_manifest_asset`,
+strict `AETHER_VOICE_RUNTIME_ROOT` containment, `ModelManifest` /
+`VoiceAssetManifest` schemas) are unchanged from the merged baseline.
 
 ---
 
 ## 1. WP2 — Verified runtime provisioning inventory
-**Provisioning root: `D:\AETHER-Phase5-Runtimes`** (never modify
-`D:\A.E.T.H.E.R`). Dev-environment probes ran 2026-12-07 UTC against PyPI
-JSON metadata and GitHub Releases API (`api.github.com`) — the published
-digests below are those channels' own SHA-256 values for the exact asset
-names; the owner RE-VERIFIES every downloaded file against the value in this
-table (and the upstream identity) before it is admitted. Any mismatch =
-refuse the file.
 
-### 1.1 Python packages (installed into the owner's AETHER Python 3.12 venv)
+Provisioning root: **`D:\AETHER-Phase5-Runtimes`** (never modify
+`D:\A.E.T.H.E.R`; the owner's regression venv is preserved — the reviewed
+runtime environment is a SEPARATE venv at `D:\AETHER-Phase5-Runtimes\py312`).
 
-| Package (module) | Version | Exact wheel | Size (bytes) | Published SHA-256 (PyPI) | License / local-use |
-|---|---|---|---|---|---|
-| `sounddevice` | 0.5.6 | `sounddevice-0.5.6-py3-none-win_amd64.whl` | 1,009,630 | `7f4162f514f007b0bf25a3ccfed3f1705bc2ec311888a90232729eec4f57a4f4` | MIT (bundles PortAudio binaries — same terms) |
-| `kokoro-onnx` | 0.6.1 | `kokoro_onnx-0.6.1-py3-none-any.whl` | 26,084 | `50c8de4950d601df41428ee5462a48c8a78bef441bf671f2492e070ef44d8a32` | MIT |
-| `onnxruntime` (Silero VAD) | 1.32.0 | `onnxruntime-1.32.0-cp312-cp312-win_amd64.whl` | 16,698,767 | `efe7456952c243a05a53d5b8732953625144642c2f3989094277f6217f0c0c40` | MIT |
-| `openwakeword` (optional) | 0.6.0 | `openwakeword-0.6.0-py3-none-any.whl` | 60,690 | `6f423a4e3ae9dd0e3cd12b50ff8abf69679f687b4ab349d7c82c021c0e2abc9d` | code: per PyPI classifiers; **weights carry separate non-commercial/share-alike terms (acceptance §7) — optional and deferred** |
+### 1.1 Six verified assets (owner-staged; every byte re-verified by the
+preparation script against these identities)
 
-Transitive dependencies (numpy, scipy, etc.) resolve through pip against
-these pinned top-level wheels; the owner verifies the resolution report
-(`pip freeze`) against `docs/engineering/PHASE5_OWNER_PRELAUNCH_TEST_MATRIX.md`
-expectations. CPython target: 3.12 (cp312 wheel above matches the owner tool
-chain in §19: CPython 3.12.10).
+| Asset | Identity | Size | SHA-256 | Provenance |
+|---|---|---|---|---|
+| llama.cpp CUDA runtime | `llama-b13071-bin-win-cuda-12.4-x64.zip` | 376,896,868 | `efff30e2301cd11c7f8146f1b976dadfea65c47ad3eea880d7158d3c13b86711` | *published digest* (GitHub release b13071 → commit `309dc3403ad7ce504ef0dec3d3cae079d08e0616`) — reviewed ✅ |
+| llama.cpp CUDA deps | `cudart-llama-bin-win-cuda-12.4-x64.zip` | 391,443,627 | `8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6` | *published digest* — reviewed ✅ |
+| whisper.cpp runtime | `whisper-blas-bin-x64.zip` (b5907) | 21,955,392 | `98a4691eb23a3a2afe91b0773bea5b2b4bcd5e7432a49e588724e84268711f11` | *published digest* — reviewed ✅ |
+| whisper model | `ggml-small.en.bin` @ `ggerganov/whisper.cpp` rev `c521a4b02f422512d734391fdf08bb08c0862f68` | (measured at staging) | `c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d` | **reviewed** |
+| Kokoro synthesis model | `kokoro-v1.0.onnx` @ `thewh1teagle/kokoro-onnx` tag `model-files-v1.1` | 325,505,369 | `beb0d1848dee9a49da392cc3df26958d46cfa35d321edf434f52949153f0df3a` | **reviewed** |
+| Kokoro voice package | `voices-v1.0.bin` (same tag) | 28,214,398 | `bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d` | **reviewed** |
 
-### 1.2 Native runtimes (Windows x64)
+**Correction (independent review):** the official Kokoro examples use exactly
+these two files together (`Kokoro(model_path, voices_path)`). **No separate
+npz voice asset exists or is required** — the earlier PR #40 wording is
+withdrawn. Windows compatibility: CUDA 12.4 build targets sm_89 (RTX 4050
+Laptop), NVIDIA driver ≥ 550 series; whisper BLAS build is CPU. Licenses:
+llama.cpp/whisper.cpp MIT (code); CUDA redistributables under the NVIDIA
+EULA; Kokoro-82M weights Apache-2.0 (via `model-files-v1.1`); ggml models MIT
+(whisper.cpp).
 
-**llama.cpp** — release `b13071` (2026-12-08; tag → commit
-`309dc3403ad7ce504ef0dec3d3cae079d08e0616`) — license: MIT (code); NVIDIA
-CUDA redistributables under NVIDIA EULA (runtime package):
+### 1.2 Pinned Python 3.12 dependency closure (hash-checking only)
 
-| Asset (exact name) | Size (bytes) | Published SHA-256 (GitHub release digest) |
-|---|---|---|
-| `llama-b13071-bin-win-cuda-12.4-x64.zip` | 376,896,868 | `efff30e2301cd11c7f8146f1b976dadfea65c47ad3eea880d7158d3c13b86711` |
-| `cudart-llama-bin-win-cuda-12.4-x64.zip` | 391,443,627 | `8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6` |
-
-Windows compatibility: CUDA 12.4 build targets RTX 40-series (sm_89 —
-RTX 4050 Laptop) and requires an NVIDIA driver with CUDA 12.4 support
-(GeForce ≥ 550 series). The zip contains `llama-server.exe` (the only binary
-the supervisor launches); the cudart zip supplies the CUDA DLLs that must sit
-beside it or on PATH. The `ModelManifest` record for the model must carry
-this build's `build_id` (`b13071`) and the **file** SHA-256 of
-`llama-server.exe` (measured after extraction — see runbook step 4).
-
-**whisper.cpp** — the newest tagged release `v1.9.6` (tag
-`00c1630c14fc8fc187aa4c5ae3975d81ac2e6517`) ships **no binary assets**
-(source-only). The newest immutable build tag that publishes Windows
-binaries with GitHub release digests is **`b5907`** (2026-11-20) — license MIT:
-
-| Asset (exact name) | Size (bytes) | Published SHA-256 (GitHub release digest) | Use |
-|---|---|---|---|
-| `whisper-blas-bin-x64.zip` | 21,955,392 | `98a4691eb23a3a2afe91b0773bea5b2b4bcd5e7432a49e588724e84268711f11` | **recommended first-conversation runtime** (CPU + BLAS; `whisper-cli.exe`) |
-| `whisper-bin-x64.zip` | 9,168,428 | `ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b` | CPU without BLAS (fallback) |
-| `whisper-bin-win-cuda-12.4.0-x64.zip` | 735,571,214 | `34f872ce724ca1ff0a4afca481853e5ee74250f8cb22153e499f953562846039` | optional GPU recognition (shares the CUDA 12.4 stack) |
-
-### 1.3 Owner-review prerequisites (upstream identity/revision NOT
-establishable from this environment — HuggingFace unreachable)
-
-Each item below must be fetched by the owner from the named official repo,
-hashed, license-reviewed, and recorded in the matching manifest before the
-runbook proceeds past step 3. **No value may be filled in from memory or
-guessed.**
-
-| Asset | Official source (owner-verified identity required) | Required record |
-|---|---|---|
-| `Qwen3.5-4B-Q4_K_M.gguf` | `ggml-org/Qwen3.5-4B-GGUF` (HF) | exact revision, filename, size, SHA-256, license + local-use terms → `ModelManifest` per `models/manifests/schema.json` |
-| `kokoro-82M.onnx`, `voices.bin`, voice `.npz` (e.g. `af_heart`) | kokoro-onnx model repository (`thewh1teagle/kokoro-onnx`, HF) | revision + SHA-256 + license for model, voices file, and each voice package → `VoiceAssetManifest` 1.0 |
-| whisper ggml model (e.g. `ggml-small.en.bin` or `ggml-medium.en.bin`) | `gggerganov/whisper.cpp` (HF) | revision + SHA-256 + MIT license → `VoiceAssetManifest` 1.0 |
-| Silero VAD ONNX (optional) | `snakers4/silero-vad` (MIT) | revision + SHA-256 → `VoiceAssetManifest` 1.0 |
-| openWakeWord pretrained weights (optional, deferred) | `dscripka/openwakeword` / openWakeWord docs | revision + SHA-256 + **non-commercial/share-alike weight terms** → `VoiceAssetManifest` 1.0 |
-
-Owner verification command for every downloaded file (runbook step 3):
-
-```powershell
-Get-FileHash -Algorithm SHA256 .\Qwen3.5-4B-Q4_K_M.gguf
-```
-
-### 1.4 Dependency closure for `D:\AETHER-Phase5-Runtimes`
+Exact wheel identities and hashes: `scripts/phase5-win-py312.lock` (16
+packages resolved from official PyPI metadata 2026-12-07). Owner activation
+NEVER uses an unrestricted resolver:
 
 ```
-D:\AETHER-Phase5-Runtimes\
-  models\Qwen3.5-4B-Q4_K_M.gguf                (owner-reviewed; WP2 §1.3)
-  models\manifest.json                          (ModelManifest — schema.json; executable_sha256 of llama-server.exe)
-  llama.cpp\llama-server.exe + DLLs             (b13071 cuda-12.4 zip + cudart zip)
-  whisper.cpp\whisper-cli.exe + DLLs            (b5907 whisper-blas-bin-x64.zip)
-  whisper-models\ggml-*.bin                     (owner-reviewed; §1.3)
-  kokoro\kokoro-82M.onnx, voices.bin            (owner-reviewed; §1.3)
-  kokoro\voices\*.npz                           (owner-reviewed; §1.3)
-  silero\silero_vad.onnx                        (optional; §1.3)
-  manifests\*.json + .sha256 pins               (VoiceAssetManifest 1.0; byte pins for AETHER_VOICE_*_MANIFEST_SHA256)
+python -m pip install --no-index --find-links <wheelhouse> --require-hashes -r phase5-win-py312.lock
 ```
 
-Full dependency closure by layer: OS = Windows 11 x64 + NVIDIA driver
-(≥ 550) for the CUDA build; Python 3.12 venv with the four wheels in §1.1;
-Node 22 + npm for the desktop shell; the AETHER repository checkout
-(verification checkout — runbook step 1). Every asset referenced through
-`AETHER_VOICE_RUNTIME_ROOT=D:\AETHER-Phase5-Runtimes` must resolve strictly
-under that root (production containment — assets outside are refused).
+Closure (selected entries; the lock is authoritative): `sounddevice-0.5.6-py3-none-win_amd64.whl` (bundles PortAudio), `cffi 2.1.1` + `pycparser 3.12`, `kokoro_onnx 0.6.1`, `espeakng_loader 0.2.4` (bundles espeak-ng binaries), `numpy 2.5.5` cp312, `phonemizer 3.6.0`, `joblib 1.6.0`, `cloudpickle 3.1.3`, `attrs 26.1.0`, `dlinfo 2.0.0`, `typing-extensions 4.16.0`, `onnxruntime 1.32.0` cp312, `flatbuffers 25.12.19`, `packaging 26.4`, `protobuf 7.36.2`.
+**Licensing closure (required by review):** kokoro-onnx MIT; **phonemizer
+GPL-3.0-or-later** (runs in-process with the backend) and **espeak-ng
+GPL-3.0** (bundled by espeakng-loader) — local owner use is permitted;
+redistributing the combined runtime triggers GPL-3.0 obligations. NumPy
+BSD-3; onnxruntime MIT; cffi MIT; pycparser BSD-3; sounddevice/PortAudio MIT;
+everything else per the lock header.
+
+### 1.3 Electron executable availability
+
+Desktop tests/start require the Electron 44.11.5 binary (`node_modules/electron/dist`),
+which `--ignore-scripts` installs never fetch. One-time, online, BEFORE the
+campaign (never at acceptance time):
+
+```
+cd apps\desktop
+npm ci          # full install, postinstall scripts enabled
+node scripts\check-electron-runtime.mjs   # offline preflight (already wired to npm prestart)
+```
+
+Reviewed identity for re-use of any previously downloaded artifact:
+`electron-v44.11.5-win32-x64.zip`, 158,322,092 bytes, SHA-256
+`2938040ee81382bb8a99954425a316fee17f23d55f5be0ef413275f7e793c8af`
+(*published digest*, GitHub release v44.11.5). `npm ci` verifies the download
+against Electron's SHASUMS256.txt automatically; the preparation script's
+`-VerifyElectron` re-checks the archive identity.
+
+### 1.4 Qwen — explicitly PENDING
+
+`Qwen3.5-4B-Q4_K_M.gguf` from `ggml-org/Qwen3.5-4B-GGUF`: the owner is
+independently obtaining repository metadata and staging the verified asset.
+The template `models/manifests/templates/qwen3.5-4b-q4_k_m.manifest.template.json`
+carries explicit `<PENDING_OWNER_REVIEW_...>` fields (source/conversion
+revisions, file size/SHA-256, license). The preparation script generates the
+schema-valid `model.manifest.json` ONLY when the owner passes the reviewed
+identity (`-QwenFile/-QwenSize/-QwenSourceRevision/-QwenConversionRevision/-QwenLicense`),
+and refuses pin approval while it is pending.
 
 ---
 
 ## 2. WP3 — Activation blockers
 
-### 2.1 RESOLVED in this change: submission-registry resource retention
+### 2.1 RESOLVED in this change (essential code fixes only)
 
-`VerifiedModelPort` (backend/aether/channel/voice_bridge.py) retained every
-settled submission entry (`_submissions`) for the life of a long-running
-process — settled entries were never pruned (documented as the gating
-limitation in `PHASE5_VOICE_AMBIENT_ACCEPTANCE.md` §19). **Resolved:** a
-submission's registry entry is now settled and removed at the exact moment
-its coroutine stops — every exit path (completion, exception, or a late
-completion after the concurrent future was cancelled) — so the registry is
-bounded by LIVE owned work only. Cancellation alone deliberately does not
-prune: while the coroutine may still be alive the entry stays registered
-(ownership is retained until demonstrated settlement). Verified by
-`test_submission_registry_is_bounded_by_live_work_only` plus the existing
-settlement suite (21/21, three consecutive runs) and the full backend
-regression (2315 tests, 0 failures, 0 errors, 12 skipped, exit 0). Operation
-records (`_ops`) keep their existing bounded-pruning and expiry semantics
-unchanged; public APIs unchanged.
+1. **Submission-registry retention** (from PR #40): settled entries removed
+   at coroutine settlement on every exit path.
+   **Added this change:** the admission bound now counts **unsettled live
+   work including cancelled operations that have not actually terminated**
+   (`CONVERSATION_MAX_PENDING` over `_submissions`), so cancel-and-resubmit
+   storms cannot exceed bounded concurrency; and **every pre-start
+   cancellation path settles** — a submission whose future settled before
+   its first loop turn raises on its first step and performs **no inference
+   work** (proven: gateway receives zero calls).
+2. **Native privacy — Windows ACL reality.** `chmod(0600)` is not ACL
+   enforcement on Windows. `WhisperCppSTT` now requires a **dedicated
+   reviewed private temporary directory** (`AETHER_VOICE_STT_TMPDIR`),
+   verified before ANY audio is written: Windows ACL principals must be the
+   current user / SYSTEM / Administrators only (bounded `icacls` query, fixed
+   argv, fail-closed on any other principal or an unverifiable ACL); POSIX
+   requires no group/other permission bits. Ephemeral WAVs are created only
+   inside that directory and deleted by **exact path** on every path — no
+   wildcard, no recursive cleanup anywhere (the PR #40 runbook's
+   `Remove-Item -Recurse -Force $env:TEMP\aether-stt-*` step is withdrawn).
+3. **Launch configuration corrections** (desktop `launch-spec.ts`, typed
+   ordinary-launch boundary; restricted-launch exclusion preserved):
+   - The typed voice boundary forwards the **exact `AETHER_VOICE_*_PATH`
+     names** (bare names never reach the backend through the desktop; the
+     runbook and `env.proposed.ps1` use `_PATH` names only).
+   - `AETHER_VOICE_KOKORO_RUNTIME_PATH` + `AETHER_VOICE_KOKORO_RUNTIME_MANIFEST`
+     + `AETHER_VOICE_KOKORO_RUNTIME_MANIFEST_SHA256` are required and
+     forwarded; the runtime asset binds the **installed `kokoro_onnx` module
+     identity** — `KokoroTTS` refuses any executing package outside the
+     reviewed runtime installation.
+   - `AETHER_CODING_MODEL_MANIFEST_SHA256` is required by the coding model
+     runtime (`coding_runtime.py` refuses with
+     `coding_model_manifest_pin_missing` without it) and is forwarded.
+   - **GPU/context configuration:** `AETHER_GPU_LAYERS` (0–256),
+     `AETHER_CONTEXT_TOKENS` (512–4096), `AETHER_MAX_OUTPUT_TOKENS` (1–512)
+     are now forwarded through a **typed, validated** boundary
+     (`MODEL_NUMERIC_LIMITS`, exact backend ranges; malformed values refuse
+     the launch). Metadata-only, controlled-entry and acceptance-fixture
+     launches carry none of the new configuration (restricted-launch
+     exclusion preserved and tested).
+   - `AETHER_VOICE_STT_TMPDIR` forwarded (absolute only).
 
-### 2.2 Verified in source (no change required)
+### 2.2 Verified in source (unchanged)
 
-- **Desktop→backend launch path carries model/speech configuration.**
-  `apps/desktop/electron/launch-spec.ts` forwards the exact voice env
-  allowlist (`AETHER_VOICE_MIC/WAKE/VAD/STT/TTS/OUTPUT`, `AETHER_VOICE_*_PATH`
-  keys, `AETHER_VOICE_SILERO_MODEL`, `AETHER_VOICE_WAKE_MODEL`,
-  `AETHER_VOICE_RUNTIME_ROOT` — resolved) and the model keys
-  (`AETHER_MODEL_ROOT`, `AETHER_MODEL_MANIFEST`, `AETHER_LLAMA_SERVER`) into
-  the backend process; the backend consumes them through
-  `RuntimeSettings.from_env` and `build_production_voice_service`
-  (fail-closed `_manifest_asset` pins).
-- **Microphone capture is consent-bound.** Open/capture requires a granted
-  session consent through `MicrophonePermissionController`; disabling the
-  microphone propagates cancellation to active workers (settlement suite F).
-- **No raw-audio retention.** `WhisperCppSTT` writes a 0600 ephemeral WAV in
-  a private temp directory (`tempfile.mkstemp(prefix="aether-stt-")`,
-  `chmod 0o600`) and deletes it on every path (`os.unlink` in success and
-  error paths); it is never stored under the workspace, model root, or any
-  persistent store (`docs/engineering/MODEL_INSTALLATION.md` privacy
-  contract).
-- **Stop/privacy controls.** Stop acknowledges `requested` vs verified
-  completion separately; shutdown settles every owned submission before loop
-  closure; microphone disable/consent revoke are terminal for capture.
-
-### 2.3 Remaining preconditions (require the OWNER, outside Arena)
-
-1. Owner-reviewed runtime assets and manifest byte pins (WP2 §1.3) — nothing
-   runs without them (fail closed by design).
-2. Windows execution of the runbook below (WP4) — the Arena environment is
-   Linux and cannot exercise PortAudio, CUDA, or the real model stack.
+Desktop→backend env chain (`launch-spec.ts` → backend env →
+`RuntimeSettings.from_env` / `build_production_voice_service`); consent-bound
+mic capture; Stop acks distinguishing requested vs verified completion;
+shutdown settling owned work. Production configuration reaching the selected
+adapters is now proven by tests end-to-end at the launch boundary
+(`launch-spec.voice.test.ts` 13/13) plus the adapter wiring tests.
 
 ---
 
-## 3. WP4 — Owner PowerShell runbook (exact commands)
+## 3. WP4 — Owner procedure (executable provisioning and first activation)
 
-Run on the owner's Windows 11 machine. Push-to-talk first: wake-word is
-disabled in this runbook. **Abort on any hash mismatch or manifest pin
-failure** — the system is designed to refuse unverified assets; do not
-override it.
+Run on the owner's Windows 11 machine. **Abort on any refusal** — the system
+fails closed by design.
 
 **Step 1 — Verify the source candidate (separate verification checkout).**
 ```powershell
@@ -248,174 +185,140 @@ git rev-parse HEAD            # must equal the reviewed commit
 git status --porcelain        # must be empty
 ```
 
-**Step 2 — Prepare reviewed runtime assets (owner-authorized download).**
-Download from the official sources ONLY (§1.1–§1.3), then verify every file:
+**Step 2 — Stage the six verified assets** (§1.1) into `D:\Downloads\AETHER-assets`
+(downloading them is an explicit owner action; `-Download` on the script does
+it with per-file verification). Optionally stage the Electron archive (§1.3).
+
+**Step 3 — Run the preparation script** (validates bytes, extracts into fresh
+bounded directories, verifies DLL inventories, measures executable identities,
+builds the pinned runtime venv, ACLs the private WAV directory, generates the
+manifests and PROPOSES the pins):
 ```powershell
-Get-FileHash -Algorithm SHA256 .\llama-b13071-bin-win-cuda-12.4-x64.zip   # efff30e2…6711
-Get-FileHash -Algorithm SHA256 .\cudart-llama-bin-win-cuda-12.4-x64.zip  # 8c79a9b2…e1d6
-Get-FileHash -Algorithm SHA256 .\whisper-blas-bin-x64.zip                 # 98a4691e…8f11
+cd D:\aether-verify\scripts
+.\Prepare-AetherPhase5Runtimes.ps1 -AssetsDir D:\Downloads\AETHER-assets `
+    -Download -VerifyElectron
+# after the Qwen review (§1.4), re-run adding the -Qwen* arguments, then:
+.\Prepare-AetherPhase5Runtimes.ps1 -AssetsDir D:\Downloads\AETHER-assets `
+    -QwenFile D:\Downloads\Qwen3.5-4B-Q4_K_M.gguf -QwenSize <measured> `
+    -QwenSourceRevision <reviewed-40-hex> -QwenConversionRevision <reviewed-40-hex> `
+    -QwenLicense '<reviewed SPDX and local-use terms>' -ApprovePins
 ```
-Compare against §1.2 exactly. For §1.3 assets, compare against the
-owner-recorded official revision/hash — then extract the zips and lay out
-`D:\AETHER-Phase5-Runtimes` per §1.4. Measure the extracted binaries
-(`Get-FileHash .\llama.cpp\llama-server.exe`) and record their SHA-256 in
-`models\manifest.json` (`RuntimeCompatibility.executable_sha256`,
-`build_id: "b13071"`).
+`-ApprovePins` is the explicit owner approval of the manifest byte pins; the
+script generated them from verified bytes — nothing is a placeholder to edit.
 
-**Step 3 — Configure the approved local environment.**
-```powershell
-cd D:\aether-verify\backend
-py -3.12 -m venv .venv
-.\.venv\Scripts\python -m pip install --upgrade pip
-# pin exactly the §1.1 wheels (verify hashes against the PyPI values):
-.\.venv\Scripts\python -m pip install `
-  ".\..\requirements"  # or explicit: sounddevice==0.5.6 kokoro-onnx==0.6.1 onnxruntime==1.32.0
-.\.venv\Scripts\python -m pip freeze > D:\AETHER-Phase5-Runtimes\pip-freeze.txt
-```
-Create the voice manifest pins under `D:\AETHER-Phase5-Runtimes\manifests\`
-(VoiceAssetManifest 1.0 for each asset in §1.4) and write each manifest's
-own SHA-256 beside it (`*.sha256`).
-
-**Step 4 — Set the approved configuration (fail-closed contract).**
-```powershell
-$env:AETHER_BACKEND_PORT = "9931"
-$env:AETHER_MODEL_PORT   = "9932"          # must differ from backend
-$env:AETHER_CONTEXT_TOKENS = "4096"
-$env:AETHER_MAX_OUTPUT_TOKENS = "256"
-$env:AETHER_GPU_LAYERS = "32"              # tune after first run; 0 = CPU-only
-$env:AETHER_MODEL_ROOT = "D:\AETHER-Phase5-Runtimes\models"
-$env:AETHER_MODEL_MANIFEST = "D:\AETHER-Phase5-Runtimes\models\manifest.json"
-$env:AETHER_LLAMA_SERVER = "D:\AETHER-Phase5-Runtimes\llama.cpp\llama-server.exe"
-
-$env:AETHER_VOICE_RUNTIME_ROOT = "D:\AETHER-Phase5-Runtimes"
-$env:AETHER_VOICE_MIC = "sounddevice"
-$env:AETHER_VOICE_WAKE = "disabled"        # push-to-talk first
-$env:AETHER_VOICE_VAD = "energy"           # silero only after owner review
-$env:AETHER_VOICE_STT = "whisper_cpp"
-$env:AETHER_VOICE_STT_RUNTIME = "D:\AETHER-Phase5-Runtimes\whisper.cpp\whisper-cli.exe"
-$env:AETHER_VOICE_STT_MODEL = "D:\AETHER-Phase5-Runtimes\whisper-models\ggml-small.en.bin"
-$env:AETHER_VOICE_TTS = "kokoro"
-$env:AETHER_VOICE_KOKORO_MODEL = "D:\AETHER-Phase5-Runtimes\kokoro\kokoro-82M.onnx"
-$env:AETHER_VOICE_KOKORO_VOICE = "D:\AETHER-Phase5-Runtimes\kokoro\voices.bin"
-$env:AETHER_VOICE_OUTPUT = "sounddevice"
-# byte-pin EVERY voice asset (values = SHA-256 of each manifest file):
-$env:AETHER_VOICE_STT_RUNTIME_MANIFEST = "D:\AETHER-Phase5-Runtimes\manifests\whisper-runtime.json"
-$env:AETHER_VOICE_STT_RUNTIME_MANIFEST_SHA256 = "<sha256-of-that-manifest>"
-$env:AETHER_VOICE_STT_MODEL_MANIFEST = "D:\AETHER-Phase5-Runtimes\manifests\whisper-model.json"
-$env:AETHER_VOICE_STT_MODEL_MANIFEST_SHA256 = "<sha256-of-that-manifest>"
-$env:AETHER_VOICE_KOKORO_MODEL_MANIFEST = "D:\AETHER-Phase5-Runtimes\manifests\kokoro-model.json"
-$env:AETHER_VOICE_KOKORO_MODEL_MANIFEST_SHA256 = "<sha256-of-that-manifest>"
-$env:AETHER_VOICE_KOKORO_VOICE_MANIFEST = "D:\AETHER-Phase5-Runtimes\manifests\kokoro-voice.json"
-$env:AETHER_VOICE_KOKORO_VOICE_MANIFEST_SHA256 = "<sha256-of-that-manifest>"
-```
-
-**Step 5 — Start AETHER from the verification checkout.**
+**Step 4 — Desktop toolchain and Electron (one-time, online).**
 ```powershell
 cd D:\aether-verify\apps\desktop
-npm install
-npm run build
-npm run start        # launches the desktop shell; it spawns the backend with
-                     # the allowlisted env above (launch-spec.ts)
+npm ci        # scripts enabled: fetches the pinned Electron binary (§1.3)
+node scripts\check-electron-runtime.mjs
 ```
 
-**Step 6 — Confirm model-server readiness.** In a second terminal:
+**Step 5 — Configure the approved environment.**
 ```powershell
-curl.exe http://127.0.0.1:9932/health     # llama-server readiness probe
-# backend log must show: manifest verified, llama-server started (b13071),
-# startup probe passed within AETHER_MODEL_STARTUP_TIMEOUT.
+. D:\AETHER-Phase5-Runtimes\manifests\env.ps1   # approved by -ApprovePins
 ```
-A failure here must surface as an honest unavailable record — treat it as a
-stop, not a warning.
+This sets the exact `AETHER_VOICE_*_PATH` names, the Kokoro runtime path +
+manifest + pin, `AETHER_CODING_MODEL_MANIFEST_SHA256`, `AETHER_GPU_LAYERS` /
+`AETHER_CONTEXT_TOKENS` / `AETHER_MAX_OUTPUT_TOKENS`, and
+`AETHER_VOICE_STT_TMPDIR` — every value computed, validated and typed.
 
-**Step 7 — Real audible greeting.** Confirm the desktop shows AETHER idle and
-you hear the greeting spoken through the default output device (Kokoro
-voice). No greeting = stop and check the backend log and `AETHER_VOICE_OUTPUT`.
-
-**Step 8 — Explicit microphone consent.** Grant consent in the desktop UI when
-prompted. Windows privacy settings must permit the desktop app's microphone
-access (Settings → Privacy → Microphone). Consent is per-session and
-revocable; the capture path refuses to open without it.
-
-**Step 9 — First push-to-talk conversation.** Use the push-to-talk control,
-speak one clear question, release, and wait for the canonical response (one
-response, displayed and spoken, addressed "Sir" exactly once). Then two
-follow-ups and one interruption (talking over a response and stopping it).
-
-**Step 10 — Disable the microphone and clean up.** Disable the microphone in
-the UI (consent revoke), then close the desktop app. Verify settlement:
+**Step 6 — Start AETHER from the verification checkout.**
 ```powershell
-tasklist | findstr /i "llama-server whisper-cli"   # must return nothing after shutdown
-Remove-Item -Recurse -Force $env:TEMP\aether-stt-*  # normally empty: ephemeral WAVs self-delete
+cd D:\aether-verify\apps\desktop
+npm run start
 ```
-Only after the process check is clean may `D:\AETHER-Phase5-Runtimes` temp
-files be reviewed. Never delete or modify `D:\A.E.T.H.E.R`.
+
+**Step 7 — Confirm model-server readiness (local Qwen readiness test).**
+```powershell
+curl.exe http://127.0.0.1:9932/health
+```
+Then, with AETHER idle, type into the ambient input (microphone OFF — the
+surface reads "Microphone off (typed input available)"): **"Confirm you are
+ready and tell me which model is serving you, AETHER."** The typed request
+travels the real authenticated channel (`voice.request.submit`) to the real
+Qwen inference and back. A failure here is a stop, not a warning.
+
+**Step 8 — OUTPUT-ONLY first audible response (before any microphone).**
+Keep the microphone disabled and wake word disabled. Type: **"Greet me and
+confirm your speech system is ready, AETHER."** AETHER's canonical response
+is synthesized by real Kokoro (`kokoro-v1.0.onnx` + `voices-v1.0.bin`) and
+played by real SoundDevice; the presentation layer addresses the owner as
+"**Sir**" by default (`presentation.py`, `DEFAULT_PREFERRED_ADDRESS`), so the
+audible greeting contains "Sir". **Source-evidence note:** no automatic
+startup greeting exists in the codebase (the only startup handshake is the
+channel `channel.hello` protocol message; no speech is emitted at startup) —
+this typed-request step IS the real authenticated synthesis path
+(`voice.request.submit`; `voice.speech.synthesize` is the direct synthesis
+operation if needed).
+
+**Step 9 — Explicit owner-consented push-to-talk activation.**
+Enable the microphone in the desktop UI (per-session consent; Windows
+Settings → Privacy → Microphone must permit the app). Press push-to-talk,
+speak one clear question, release; expect one canonical response, displayed
+and spoken, "Sir" exactly once. Then two follow-ups and one interruption.
+
+**Step 10 — Disable and clean up (exact, no wildcards).**
+Disable the microphone (consent revoke), close the desktop app, then verify:
+```powershell
+tasklist | findstr /i "llama-server whisper-cli"   # must return nothing
+icacls $env:LOCALAPPDATA\AETHER\stt-temp            # ACL still owner-only
+dir $env:LOCALAPPDATA\AETHER\stt-temp               # must be empty: WAVs self-delete by exact path
+```
+Never delete `D:\A.E.T.H.E.R` or anything by wildcard.
 
 ---
 
 ## 4. WP5 — Owner speech acceptance protocol
 
-Record observations honestly; every row is measured vs the stated target.
-Synthetic or recorded playback is NOT evidence — this protocol runs only
-against the live system from §3. Wispr Flow is a recognition-quality
-reference only; the expected composure is "Jarvis-like" — calm, brief,
-respectful — not an actor's voice.
+Record measured values; synthetic substitutes are not evidence. Wispr Flow =
+recognition-quality reference only; expected composure is Jarvis-like, not an
+actor's voice.
 
 | # | Criterion | Method | Target |
 |---|---|---|---|
-| 1 | Recognition accuracy (accent) | 10 push-to-talk utterances, owner's natural accent | ≥ 9/10 transcribed with intent intact (Wispr Flow-level reference) |
-| 2 | Transcription fidelity | compare heard words to on-screen transcript | proper nouns and numbers correct or visibly flagged |
-| 3 | Intent handling | ask time/navigation/model questions + one unsupported request | correct action or honest refusal; never claims granted permissions or completed side effects |
-| 4 | Mandatory address | every spoken response | "Sir" exactly once per response — no more, no fewer |
-| 5 | Prosody | listen to 3 responses | calm, brief, natural phrasing (Jarvis-like composure); no actor impression |
-| 6 | Latency | stopwatch: release of push-to-talk → first spoken audio | target ≤ 2 s small.en / ≤ 4 s medium.en on this hardware; record measured |
-| 7 | Endpointing & interruption | talk over a long response; use Stop | response halts promptly; Stop ack distinguishes `requested` from verified completion |
-| 8 | Follow-up coherence | 2-context follow-up ("and tomorrow?", "the second one") | context retained across the bounded window |
-| 9 | Noise robustness | one utterance with steady background noise | either correct transcription or an honest low-confidence behavior |
-| 10 | Offline behavior | disconnect network, repeat 2 utterances | identical local behavior; no cloud call attempted or claimed |
-| 11 | Safe folder navigation | ask to open a permitted folder; ask for one outside the roots | permitted action with receipt; out-of-scope request refused safely |
-| 12 | Mic disable & shutdown | step 10 of §3 | capture stops immediately; no `llama-server`/`whisper-cli` processes remain; no `aether-stt-*` WAVs remain in `%TEMP%` |
-| 13 | Privacy boundary | inspect `%TEMP%` and workspace during/after the session | no raw audio retained anywhere (ephemeral WAV 0600 → deleted) |
-| 14 | Resource reality | Task Manager during a response | GPU used by llama.cpp per `AETHER_GPU_LAYERS`; no runaway memory growth after 20 submissions |
+| 1 | Output-only first response | §3 step 8 | real audible greeting containing "Sir", mic disabled, no synthetic playback |
+| 2 | Qwen readiness | §3 step 7 | model answers via the real channel; correct model identity |
+| 3 | Recognition accuracy | 10 PTT utterances, natural accent | ≥ 9/10 intent intact (Wispr Flow-level reference) |
+| 4 | Transcription fidelity | compare heard words to transcript | proper nouns/numbers correct or visibly flagged |
+| 5 | Intent handling | 3 supported + 1 unsupported request | correct action or honest refusal; never claims uncompleted effects |
+| 6 | Mandatory address | every spoken response | "Sir" exactly once |
+| 7 | Prosody | listen to 3 responses | calm, brief, natural (Jarvis-like composure) |
+| 8 | Latency | release → first spoken audio | measure; target ≤ 2 s (small.en) / ≤ 4 s |
+| 9 | Interruption | talk over a response; use Stop | halts promptly; ack distinguishes requested vs verified |
+| 10 | Follow-ups | 2-context follow-up | context retained across the bounded window |
+| 11 | Noise robustness | one noisy utterance | correct transcription or honest low-confidence behavior |
+| 12 | Offline | repeat 2 utterances offline | identical local behavior; no cloud call |
+| 13 | Safe navigation | permitted + out-of-scope folder request | receipt for permitted; safe refusal otherwise |
+| 14 | Privacy boundary | inspect `AETHER_VOICE_STT_TMPDIR` + `%TEMP%` during/after | no raw audio retained; WAVs deleted by exact path |
+| 15 | Mic disable & shutdown | §3 step 10 | capture stops; no runtime processes remain; temp dir empty |
+| 16 | Resource reality | Task Manager during a response | GPU used per `AETHER_GPU_LAYERS`; no runaway growth after 20 typed submissions |
 
-Disposition: the first native conversation is accepted when rows 1–14 are
-recorded with measured values and no synthetic substitution. Wake-word and
-acoustic tuning are explicitly out of scope for this acceptance (later
-phase).
+Wake-word and acoustic tuning remain out of scope. Disposition: the first
+native conversation is accepted when rows 1–16 are recorded with measured
+values.
 
 ---
 
 ## 5. Evidence, limitations, and disposition
 
-**Evidence for this report:** source audit of the merged baseline
-`6ae96576` (paths cited inline); PyPI JSON metadata and GitHub Releases API
-digests (probed 2026-12-07 UTC, §1); test evidence from the change in this
-branch: `backend/tests/test_phase5_dispatch_settlement.py` 21/21 × 3 runs
-exit 0; full backend suite 2315 tests / 0 failures / 0 errors / 12 skipped
-exit 0 (junit `/tmp/junit-partb.xml`); `ruff check` clean; `mypy aether`
-195 source files clean. The 12th skip is the recorded-artifact digest test
-(self-skipping without rebuilt VSIX artifacts in this environment).
+**Evidence:** source audit of the baseline and this change (paths inline);
+reviewed identities per the independent review; PyPI/GitHub published digests
+(2026-12-07); test evidence in §6.
 
 **Limitations (honest):**
-1. HuggingFace-hosted artifacts (§1.3) were NOT downloaded and NOT hashed
-   here — owner-review prerequisites only. Their sizes/hashes are
-   deliberately absent until the owner measures them.
-2. The wheel digests are PyPI's published values and the native-runtime
-   digests are GitHub's published release digests, captured over the network
-   from those official channels; the owner re-verifies each downloaded file
-   against them (any mismatch = refuse).
+1. Qwen identity fields remain PENDING owner review (§1.4); the ModelManifest
+   is not generated without them and pin approval refuses while pending.
+2. Wheel digests are PyPI-published values; the owner's preparation script
+   re-verifies every downloaded byte (refuses on mismatch).
 3. No microphone, CUDA device, or Windows host exists in the development
-   environment — WP3's Windows execution and WP5's speech protocol are
-   owner-executed (WP4 runbook).
-4. Piper is not provisioned (GPL-3.0 fallback; separate owner selection).
-5. openWakeWord is optional and deferred (weights carry non-commercial
-   terms); push-to-talk is the first acceptance mode by design.
-6. The whisper.cpp recommendation pins build tag `b5907` because the newer
-   `v1.9.6` tag publishes no Windows binaries; if the owner prefers a newer
-   build, re-verify digests against that build's release page.
+   environment — the procedure is owner-executed by design.
+4. Piper unprovisioned (GPL-3.0 fallback); openWakeWord deferred (weights
+   non-commercial).
+5. phonemizer (GPL-3.0+) and bundled espeak-ng (GPL-3.0) constrain
+   redistribution of the combined runtime, not local use.
 
-**Disposition:** the merged production surface plus this change are ready
-for the owner's real Windows conversation once the §1.3 owner-review
-prerequisites are satisfied. The one activation blocker fixable in code
-(submission-registry retention) is resolved in this change with demonstrated
-bounded pruning; the remaining blockers are asset provisioning and
-owner-side execution only.
+**Disposition:** the executable provisioning closure is complete in-repo
+(preparation script, hash-pinned closure, manifest templates, typed launch
+boundary, native privacy enforcement) and the remaining prerequisites are
+owner-side only: stage the six assets, review Qwen identity, approve pins,
+run the procedure.

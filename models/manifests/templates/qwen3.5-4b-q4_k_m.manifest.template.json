@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "model_id": "Qwen3.5-4B-Q4_K_M",
+  "publisher": "ggml-org",
+  "source_repository": "ggml-org/Qwen3.5-4B-GGUF",
+  "source_revision": "<PENDING_OWNER_REVIEW_40_HEX>",
+  "conversion_repository": "ggml-org/Qwen3.5-4B-GGUF",
+  "conversion_revision": "<PENDING_OWNER_REVIEW_40_HEX>",
+  "architecture": "qwen3",
+  "quantisation": "Q4_K_M",
+  "files": [
+    {
+      "filename": "Qwen3.5-4B-Q4_K_M.gguf",
+      "role": "weights",
+      "size_bytes": 1,
+      "sha256": "<PENDING_OWNER_REVIEW_64_HEX>"
+    }
+  ],
+  "license": "<PENDING_OWNER_REVIEW_SPDX_AND_LOCAL_USE>",
+  "local_install_path": "models/Qwen3.5-4B-Q4_K_M.gguf",
+  "context_length": 4096,
+  "chat_template": "qwen3",
+  "runtime": {
+    "project": "llama.cpp",
+    "version": "b13071",
+    "build_id": "b13071",
+    "executable_sha256": "__MEASURED_BY_PREPARATION_SCRIPT__",
+    "cuda_required": true
+  },
+  "text_generation": true
+}

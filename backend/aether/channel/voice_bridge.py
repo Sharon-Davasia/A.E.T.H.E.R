@@ -878,6 +878,12 @@ class VerifiedModelPort:
             # on its first step, so settlement can await the REAL coroutine.
             submission.task = asyncio.current_task()
             try:
+                # Pre-start cancellation (Phase 5 Part B): a submission whose
+                # future already settled while this coroutine waited for its
+                # first loop turn performs NO inference work and settles
+                # immediately on this path.
+                if submission.future is not None and submission.future.done():
+                    raise RuntimeError("operation cancelled")
                 gateway = self._gateway
                 if gateway is None and self._runtime is not None:
                     gateway = await self._runtime.gateway()  # type: ignore[attr-defined]
@@ -909,8 +915,13 @@ class VerifiedModelPort:
             if loop is None or not loop.is_running():
                 return None
             expired = self._prune_ops()
+            # Admission bounds UNSETTLED LIVE WORK (Phase 5 Part B): the
+            # registry holds exactly the submissions whose coroutines have
+            # not demonstrably stopped - including cancelled operations that
+            # have not actually terminated - so a storm of cancel-and-resubmit
+            # cannot exceed the bounded concurrency.
             if (
-                sum(1 for op in self._ops.values() if op.state == "pending")
+                sum(1 for entry in self._submissions.values() if not entry.settled)
                 >= CONVERSATION_MAX_PENDING
             ):
                 pass  # refused below after the lock: no operation admitted

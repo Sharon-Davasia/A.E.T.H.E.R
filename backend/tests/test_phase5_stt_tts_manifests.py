@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -11,7 +12,12 @@ from pathlib import Path
 import pytest
 
 from aether.voice.audio.frames import AudioSegment, synth_silence, synth_tone
-from aether.voice.audio.stt import SttError, SyntheticSTT, WhisperCppSTT
+from aether.voice.audio.stt import (
+    SttError,
+    SyntheticSTT,
+    WhisperCppSTT,
+    verify_private_directory,
+)
 from aether.voice.audio.tts import (
     KokoroTTS,
     PiperTTS,
@@ -172,7 +178,7 @@ class _Runner:
         return subprocess.CompletedProcess(argv, self.returncode, self.payload, b"")
 
 
-def _stt_with_runner(runner: _Runner, tmp_path: Path) -> WhisperCppSTT:
+def _stt_with_runner(runner: _Runner, tmp_path: Path, *, wav_dir: str = "") -> WhisperCppSTT:
     # Provision real files with known hashes so integrity verification passes.
     executable = tmp_path / "whisper-cli"
     executable.write_bytes(b"synthetic whisper.cpp binary")
@@ -191,6 +197,7 @@ def _stt_with_runner(runner: _Runner, tmp_path: Path) -> WhisperCppSTT:
         model_path=str(model),
         deadline_seconds=5.0,
         runner=runner,
+        wav_dir=wav_dir,
     )
 
 
@@ -435,3 +442,106 @@ def test_synthetic_tts_rejects_empty_text() -> None:
                 created_at=_NOW,
             )
         )
+
+
+# ---------------------------------------------------------------------------
+# Native privacy: dedicated reviewed private temporary directory (Part B).
+# ---------------------------------------------------------------------------
+
+
+def test_verify_private_directory_enforces_owner_only_access(tmp_path: Path) -> None:
+    owner_only = tmp_path / "owner-only"
+    owner_only.mkdir()
+    os.chmod(owner_only, 0o700)
+    assert verify_private_directory(str(owner_only), windows=False) is None
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o755)
+    reason = verify_private_directory(str(shared), windows=False)
+    assert reason is not None and "other users" in reason
+
+    # Windows: chmod is not ACL enforcement - every ACL principal must be
+    # the current user, SYSTEM or Administrators.  Anything else is refused
+    # fail-closed, and an ACL that cannot be established is also refused.
+    assert (
+        verify_private_directory(
+            str(owner_only),
+            windows=True,
+            username="alice",
+            principals_provider=lambda _p: ["nt authority\\system", "builtin\\users"],
+        )
+        is not None
+    )
+    assert (
+        verify_private_directory(
+            str(owner_only),
+            windows=True,
+            username="alice",
+            principals_provider=lambda _p: [
+                "nt authority\\system",
+                "builtin\\administrators",
+                "desktop-x\\alice",
+            ],
+        )
+        is None
+    )
+    assert (
+        verify_private_directory(
+            str(owner_only),
+            windows=True,
+            username="alice",
+            principals_provider=lambda _p: None,
+        )
+        is not None
+    )
+    assert verify_private_directory(str(tmp_path / "missing"), windows=False) is not None
+
+
+def test_whispercpp_refuses_unverified_private_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aether.voice.audio import stt as stt_module
+
+    monkeypatch.setattr(stt_module, "_WINDOWS", True)
+    monkeypatch.setattr(stt_module, "_current_username", lambda: "alice")
+    private = tmp_path / "stt-private"
+    private.mkdir()
+    with pytest.raises(ValueError, match="required on Windows"):
+        stt_module.WhisperCppSTT()
+    with pytest.raises(ValueError, match="ACL grants access"):
+        stt_module.WhisperCppSTT(
+            wav_dir=str(private),
+            directory_principals=lambda _p: ["everyone"],
+        )
+    with pytest.raises(ValueError, match="ACL could not be established"):
+        stt_module.WhisperCppSTT(wav_dir=str(private), directory_principals=lambda _p: None)
+    stt = stt_module.WhisperCppSTT(
+        wav_dir=str(private),
+        directory_principals=lambda _p: ["desktop-x\\alice"],
+    )
+    assert stt._wav_dir == str(private)
+
+
+def test_whispercpp_ephemeral_wav_stays_in_the_private_directory_and_is_deleted(
+    tmp_path: Path,
+) -> None:
+    private = tmp_path / "stt-private"
+    private.mkdir()
+    os.chmod(private, 0o700)
+    runner = _Runner(json.dumps({"text": "open the projects folder"}).encode())
+    stt = _stt_with_runner(runner, tmp_path, wav_dir=str(private))
+    result = stt.transcribe(
+        _closed_segment(),
+        session_id="s-1",
+        generation=1,
+        mode=CommandMode.COMMAND,
+        language="en",
+        detect_language=False,
+    )
+    assert result.text == "open the projects folder"
+    # The WAV was created INSIDE the reviewed private directory ...
+    assert runner.wav_paths and runner.wav_paths[0].startswith(str(private))
+    # ... and deleted by exact path afterwards: nothing lingers, and no
+    # wildcard cleanup is ever involved.
+    assert list(private.iterdir()) == []

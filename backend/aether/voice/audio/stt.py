@@ -19,6 +19,8 @@ import contextlib
 import hashlib
 import json
 import os
+import re
+import stat
 import subprocess
 import tempfile
 import threading
@@ -55,20 +57,102 @@ class _SttTimeout(Exception):
     pass
 
 
+#: True when this interpreter runs on Windows (patchable test seam).
+_WINDOWS = os.name == "nt"
+
+#: Principals permitted in a reviewed private directory's Windows ACL.
+_PRIVATE_ACL_PRINCIPALS = ("nt authority\\system", "builtin\\administrators")
+
+
+def _current_username() -> str:
+    return (os.environ.get("USERNAME") or os.environ.get("USER") or "").strip().lower()
+
+
+def _windows_directory_principals(path: str) -> list[str] | None:
+    """Read the DACL principals of ``path`` via one bounded ``icacls`` query.
+
+    A fixed argument vector and a hard deadline; nothing is interpolated into
+    a shell string.  Returns ``None`` when the ACL cannot be established —
+    the caller then FAILS CLOSED rather than writing audio into an
+    unverified directory.
+    """
+    try:
+        completed = subprocess.run(
+            ["icacls", path],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    principals: list[str] = []
+    for line in completed.stdout.decode("utf-8", "replace").splitlines():
+        match = re.match(r"^\s*([^:]+):\(", line)
+        if match:
+            principals.append(match.group(1).strip().lower())
+    return principals or None
+
+
+def verify_private_directory(
+    path: str,
+    *,
+    windows: bool,
+    username: str = "",
+    principals_provider: Callable[[str], list[str] | None] | None = None,
+) -> str | None:
+    """Verify ``path`` is a directory private to the current user only.
+
+    Returns ``None`` when verified, otherwise a bounded refusal reason.
+    Windows: every ACL principal must be the current user, SYSTEM or
+    Administrators (``chmod`` is not ACL enforcement on Windows).  POSIX:
+    no group/other permission bits may be set.
+    """
+    if not path:
+        return "private temporary directory is not configured"
+    try:
+        info = os.stat(path)
+    except OSError:
+        return "private temporary directory is missing"
+    if not stat.S_ISDIR(info.st_mode):
+        return "private temporary directory is not a directory"
+    if windows:
+        provider = principals_provider or _windows_directory_principals
+        principals = provider(path)
+        if not principals:
+            return "private temporary directory ACL could not be established"
+        user = username.strip().lower() or _current_username()
+        for principal in principals:
+            if principal in _PRIVATE_ACL_PRINCIPALS:
+                continue
+            if user and (principal == user or principal.endswith("\\" + user)):
+                continue
+            return f"private temporary directory ACL grants access to {principal}"
+        return None
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        return "private temporary directory is accessible to other users"
+    return None
+
+
 class _SttCancelled(Exception):
     pass
 
 
-def _write_ephemeral_wav(pcm: bytes, sample_rate_hz: int) -> str:
+def _write_ephemeral_wav(pcm: bytes, sample_rate_hz: int, wav_dir: str = "") -> str:
     """Write one explicitly ephemeral 16-bit mono WAV for the CLI.
 
     Privacy contract (documented in PHASE5_VOICE_AMBIENT_ACCEPTANCE.md):
-    the file lives in the OS temporary directory with user-only
-    permissions, is never placed in the workspace, model root or any
-    persistent store, and the caller deletes it on every path.  It is a
-    transport format for the subprocess, not a recording.
+    the file lives in the REVIEWED private temporary directory (ACL/
+    ownership verified before use; ``wav_dir``) — or, only where POSIX
+    permissions are real, the OS temporary directory with user-only
+    permissions — is never placed in the workspace, model root or any
+    persistent store, and the caller deletes THIS exact file on every path.
+    It is a transport format for the subprocess, not a recording.
     """
-    fd, path = tempfile.mkstemp(prefix="aether-stt-", suffix=".wav")
+    fd, path = tempfile.mkstemp(
+        prefix="aether-stt-", suffix=".wav", dir=wav_dir or None
+    )
     try:
         with os.fdopen(fd, "wb") as handle:
             os.chmod(path, 0o600)
@@ -156,6 +240,8 @@ class WhisperCppSTT:
         deadline_seconds: float = 30.0,
         sample_rate_hz: int = 16_000,
         runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
+        wav_dir: str = "",
+        directory_principals: Callable[[str], list[str] | None] | None = None,
     ) -> None:
         self._executable = executable
         self._model = model
@@ -168,6 +254,32 @@ class WhisperCppSTT:
         self._runner = runner
         self._active: subprocess.Popen[bytes] | None = None
         self._cancel_requested = False
+        # Private ephemeral-WAV directory (Phase 5 Part B native privacy).
+        # The directory is verified to be current-user-only BEFORE any audio
+        # is written; Windows ``chmod(0600)`` is not ACL enforcement, so an
+        # unverified directory is refused fail-closed.  Every WAV created
+        # here is deleted by EXACT path (never a wildcard).
+        self._wav_dir = self._verified_wav_dir(wav_dir, directory_principals)
+
+    def _verified_wav_dir(
+        self,
+        wav_dir: str,
+        directory_principals: Callable[[str], list[str] | None] | None = None,
+    ) -> str:
+        if not wav_dir:
+            if _WINDOWS:
+                raise ValueError(
+                    "a verified private temporary directory is required on Windows"
+                )
+            return ""
+        reason = verify_private_directory(
+            wav_dir,
+            windows=_WINDOWS,
+            principals_provider=directory_principals,
+        )
+        if reason is not None:
+            raise ValueError(reason)
+        return wav_dir
 
     def _argv(
         self,
@@ -262,7 +374,9 @@ class WhisperCppSTT:
         # the workspace or model root) and is deleted in the ``finally``
         # below on every path including cancellation and timeout.  Raw-audio
         # persistence remains disabled; this file is not a recording.
-        audio_path = _write_ephemeral_wav(segment.pcm, self._sample_rate_hz)
+        audio_path = _write_ephemeral_wav(
+            segment.pcm, self._sample_rate_hz, self._wav_dir
+        )
         try:
             try:
                 returncode, stdout, stderr_tail = self._invoke(
