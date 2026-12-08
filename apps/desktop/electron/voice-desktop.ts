@@ -17,6 +17,7 @@ import {
 import { MediaPermissionPolicy, VoiceProvider, type VoiceProviderEvent } from './voice-provider';
 import { PushToTalkManager, type ShortcutRegistrar } from './push-to-talk';
 import { voiceAllowedInMetadataOnly, type MicStateView, type VoiceSettings } from '../shared/voice';
+import { performVoiceStop } from './voice-stop';
 import { NotificationPolicyView, type FocusObservationView, type NotificationRequestView } from '../shared/notification-policy';
 
 export interface VoiceDesktopDeps {
@@ -55,14 +56,55 @@ export interface VoiceDesktop {
 function ptWireBackend(
   ptt: PushToTalkManager,
   backendRequest: (kind: string, payload: Record<string, unknown>) => Promise<unknown>,
+  broadcast: (payload: unknown) => void,
 ): void {
   const safe = (kind: string): void => {
     void backendRequest(kind, {}).catch(() => undefined);
   };
   ptt.onEvent((event) => {
     if (event.type === 'press') safe('voice.ptt.press');
-    else if (event.type === 'release') safe('voice.ptt.release');
-    else safe('voice.ptt.cancel');
+    else if (event.type === 'release') {
+      // Recognized text, assistant response and speech state are delivered
+      // through the authenticated bounded operation results (item 4).
+      void (async () => {
+        try {
+          const response = (await backendRequest('voice.ptt.release', {})) as
+            | { operationId?: string }
+            | undefined;
+          const operationId = response?.operationId;
+          if (typeof operationId !== 'string' || operationId.length === 0) return;
+          for (let attempt = 0; attempt < 40; attempt += 1) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+            let polled: {
+              state?: string;
+              text?: string | null;
+              response?: string | null;
+              speech?: string | null;
+            } | null;
+            try {
+              polled = (await backendRequest('voice.conversation.result', {
+                operationId,
+              })) as typeof polled;
+            } catch {
+              break;
+            }
+            if (polled && typeof polled.state === 'string' && polled.state !== 'pending') {
+              broadcast({
+                kind: 'voice-recognition',
+                operationId,
+                state: polled.state,
+                text: polled.text ?? null,
+                response: polled.response ?? null,
+                speech: polled.speech ?? null,
+              });
+              break;
+            }
+          }
+        } catch {
+          /* bounded: the PTT path never throws into the shortcut manager */
+        }
+      })();
+    } else safe('voice.ptt.cancel');
   });
 }
 
@@ -73,7 +115,7 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
   // Push-to-talk drives the ACTUAL recording lifecycle in the backend voice
   // service (native capture): press starts capture, release closes and
   // transcribes the segment, cancellation discards it (WP4).
-  ptWireBackend(ptt, deps.backendRequest);
+  ptWireBackend(ptt, deps.backendRequest, deps.broadcast);
   const notifications = new NotificationPolicyView();
   const ambient = new AmbientWindowManager(deps.createAmbientShell, deps.now);
 
@@ -214,6 +256,8 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     return { mode: ambient.current };
   });
 
+  let pendingConversationOperationId: string | null = null;
+
   ipcMain.handle('desktop:voice-summon-submit', async (event, raw: unknown) => {
     guard(event, 'desktop:voice-summon-submit');
     const text = typeof raw === 'string' ? raw.slice(0, 2000) : '';
@@ -235,9 +279,10 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     const pending = response as { responsePending?: boolean; operationId?: string } | null;
     if (pending && pending.responsePending === true && typeof pending.operationId === 'string') {
       const operationId = pending.operationId;
+      pendingConversationOperationId = operationId;
       for (let attempt = 0; attempt < 40; attempt += 1) {
         await new Promise((resolve) => setTimeout(resolve, 250));
-        let polled: { state?: string; response?: string } | null = null;
+        let polled: { state?: string; response?: string } | null;
         try {
           polled = (await deps.backendRequest('voice.conversation.result', {
             operationId,
@@ -255,6 +300,7 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
             response: polled.response,
             responsePending: false,
           };
+          pendingConversationOperationId = null;
           break;
         }
       }
@@ -263,10 +309,16 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     return finalResponse;
   });
 
-  ipcMain.handle('desktop:voice-cancel', (event) => {
+  ipcMain.handle('desktop:voice-cancel', async (event) => {
     guard(event, 'desktop:voice-cancel');
-    ptt.cancel('ipc-cancel');
-    return { status: 'cancellation_requested' };
+    // Explicit backend cancellation (item 5): active speech AND listening
+    // are cancelled even when push-to-talk is not currently pressed, and
+    // the exact in-flight conversation operation is cancelled where
+    // applicable.  Task-cancellation authority stays separate.
+    return performVoiceStop(deps.backendRequest, {
+      localPttCancel: () => ptt.cancel('ipc-cancel'),
+      pendingConversationOperationId,
+    });
   });
 
   ipcMain.handle('desktop:voice-ambient-options', (event) => {

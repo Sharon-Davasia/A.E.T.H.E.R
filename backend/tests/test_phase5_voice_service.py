@@ -227,6 +227,9 @@ def test_wake_word_pipeline_reaches_routing_and_speech() -> None:
     service.push_frame(_silence_frame("session-1", generation, 5, at))
     service.push_frame(_silence_frame("session-1", generation, 6, at + timedelta(milliseconds=30)))
 
+    # Recognition and synthesis run on owned workers (correction item 1).
+    assert service.await_recognition()
+    assert service.await_speech()
     assert service.last_transcript is not None
     assert service.last_transcript.text == "open the projects folder"
     assert service.last_route is not None
@@ -324,6 +327,8 @@ def test_barge_in_stops_pending_speech_and_keeps_wake_suppressed_while_speaking(
     service.push_frame(_silence_frame("session-1", generation, 4, at))
     service.push_frame(_silence_frame("session-1", generation, 5, at + timedelta(milliseconds=30)))
     # Speech is now pending in the playback ring buffer.
+    assert service.await_recognition()
+    assert service.await_speech()
     assert service._playback.queued > 0
     ack = service.interrupt_speech()
     assert ack.scope is CancellationScope.SPEECH
@@ -342,6 +347,8 @@ def test_follow_up_window_opens_after_response_and_expires() -> None:
     at = _T0 + timedelta(milliseconds=90)
     service.push_frame(_silence_frame("session-1", generation, 4, at))
     service.push_frame(_silence_frame("session-1", generation, 5, at + timedelta(milliseconds=30)))
+    assert service.await_recognition()
+    assert service.await_speech()
     assert service.follow_up.current is not None
     clock.advance(7.0)
     service.poll()

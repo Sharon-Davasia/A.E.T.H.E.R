@@ -294,7 +294,7 @@ def test_refinement_runs_between_recognition_and_intent(tmp_path: Path) -> None:
     )
     meta = segment.close(datetime(2026, 12, 9, 12, 0, 1, tzinfo=UTC))
     service._segmenter = None
-    service._transcribe_and_route(session, meta, segment, mode=CommandMode.COMMAND)
+    service._transcribe_and_route(session, meta, segment, mode=CommandMode.COMMAND, wait=True)
     # The REFINED transcript crossed the intent boundary; raw is preserved.
     assert seen_texts and "AETHER" in seen_texts[-1]
     assert service._last_transcript is not None

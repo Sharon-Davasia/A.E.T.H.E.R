@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import uuid4
 
 from aether.voice.audio.frames import AudioFrame, AudioSegment
@@ -35,6 +37,8 @@ from aether.voice.audio.wake_word import WakeWordDetector
 from aether.voice.contracts import (
     AudioSegmentMeta,
     CancellationAck,
+    CancellationOutcome,
+    CancellationScope,
     CommandMode,
     ConfidenceReport,
     ListeningSession,
@@ -71,7 +75,19 @@ from aether.voice.presentation import PresentationLayer, ResponseKind
 from aether.voice.refinement import RefinementMode, RefinementResult, Vocabulary, refine
 from aether.voice.resources import AdmissionDenied, ResourceGovernor
 from aether.voice.routing import RouteResult, RouteStatus, VoiceActionGateway, VoiceActionPorts
-from aether.voice.workers import CaptureWorker, StageExecutor
+from aether.voice.workers import CancelledToken, CaptureWorker, StageExecutor
+
+RECOGNITION_WAIT_SECONDS = 30.0
+
+
+class StaleRecognition(Exception):
+    """Settled-state marker: recognition output was discarded as stale.
+
+    Carried to completion callbacks WITHOUT being raised: the recognition
+    itself ran, but invalidated authority prevented any routing or action.
+    """
+
+    stale = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +116,15 @@ _SERVICE_SCOPED_KINDS = frozenset(
         VoiceIntentKind.NOTIFICATION_SUPPRESS,
         VoiceIntentKind.HELP,
         VoiceIntentKind.STATUS,
+    }
+)
+
+# Informational requests consult the shared conversational model
+# runtime through the unified hook (typed and captured alike).
+_INFORMATIONAL_CONVERSATION_KINDS = frozenset(
+    {
+        VoiceIntentKind.STATUS,
+        VoiceIntentKind.HELP,
     }
 )
 
@@ -168,7 +193,20 @@ class VoiceService:
         # Owned pipeline workers (blocker 3/4): real capture acquisition and
         # bounded recognition stage execution with cancellation + shutdown.
         self._capture: CaptureWorker | None = None
-        self._recognition_stage = StageExecutor(name="recognition")
+        self._recognition_stage = StageExecutor(name="recognition", workers=1)
+        # Synthesis/playback run on their OWN bounded worker so TTS and
+        # device I/O never block the authenticated control channel or the
+        # shared model inference loop (correction assignment, item 1).
+        self._synthesis_stage = StageExecutor(name="synthesis", workers=1)
+        self._recognition_epoch = 0
+        self._last_recognition_future: Future[Any] | None = None
+        self._last_speech_future: Future[Any] | None = None
+        # Unified conversational boundary: typed AND captured informational
+        # requests invoke the shared production model through ONE hook
+        # (registered by the channel bridge).  ``None`` keeps the
+        # deterministic answers (unit tests, model-less launches).
+        self._conversation_submit: Callable[[str, str, int], str | None] | None = None
+        self._last_conversation_operation: str | None = None
         # Production acquires frames from the REAL adapter on the owned
         # capture worker.  Deterministic unit tests may set
         # ``acquire_frames=False`` to drive the explicit ``push_frame`` seam
@@ -216,14 +254,28 @@ class VoiceService:
             self._transition(VoiceLifecycleState.IDLE)
         return self._lifecycle.state
 
-    def shutdown(self) -> None:
-        """Controlled shutdown: release device, buffers, sessions, callbacks."""
+    def shutdown(self) -> bool:
+        """Controlled shutdown: release device, buffers, sessions, callbacks.
+
+        Returns True only when every owned worker stopped and the capture
+        device was released within the deadline.  Cleanup is never reported
+        as completed while a worker or device remains active (item 3/6).
+        """
+        fully_released = True
         try:
             self._playback.shutdown()
         finally:
             try:
-                self._stop_capture()
-                self._recognition_stage.shutdown(timeout_seconds=2.0)
+                self._recognition_epoch += 1  # invalidate recognition authority first
+                self._segmenter = None
+                self._recognition_stage.cancel_all()
+                self._synthesis_stage.cancel_all()
+                if not self._stop_capture():
+                    fully_released = False
+                if not self._recognition_stage.shutdown(timeout_seconds=2.0):
+                    fully_released = False
+                if not self._synthesis_stage.shutdown(timeout_seconds=2.0):
+                    fully_released = False
             finally:
                 self._permissions.disable()
                 self._session = None
@@ -231,7 +283,13 @@ class VoiceService:
                 self._follow_up.close(reason="shutdown")
                 self._lifecycle.force(VoiceLifecycleState.DISABLED)
                 self._started = False
-                self._record("shutdown", "voice pipeline shut down; resources released")
+                detail = (
+                    "voice pipeline shut down; resources released"
+                    if fully_released
+                    else "voice pipeline shutdown incomplete; a worker or device may still be active"
+                )
+                self._record("shutdown", detail)
+        return fully_released
 
     # ------------------------------------------------------------------
     # Microphone / sessions (Work Packages B1, A3)
@@ -257,25 +315,34 @@ class VoiceService:
         return self._begin_session(session_id)
 
     def disable_microphone(self) -> None:
-        """Immediate privacy disable (R-012, E-22)."""
+        """Immediate privacy disable (R-012, E-22).
+
+        Capture and recognition authority is invalidated BEFORE waiting for
+        worker settlement, then active acquisition is stopped and the actual
+        device is released (item 3).  Typed interaction remains functional.
+        """
         self._playback.revoke(reason="microphone disabled")
+        self._recognition_epoch += 1
         self._permissions.disable()
         self._session = None
         self._segmenter = None
         self._follow_up.close(reason="microphone disabled")
+        self._stop_capture()
         self._lifecycle.force(VoiceLifecycleState.DISABLED)
         self._record("mic_disabled", "microphone capture disabled; typed input unaffected")
 
     def revoke_consent(self) -> None:
         self._playback.revoke(reason="consent revoked")
-        # Consent revocation closes the ACTUAL capture stream immediately and
-        # clears buffered audio; nothing may restart it afterwards (WP-I).
-        with contextlib.suppress(Exception):
-            self._stop_capture()
+        # Consent revocation invalidates capture/recognition authority
+        # FIRST, then closes the ACTUAL capture stream and releases the
+        # device; nothing may restart it afterwards (WP-I, item 3).
+        self._recognition_epoch += 1
         self._permissions.revoke()
         self._session = None
         self._segmenter = None
         self._follow_up.close(reason="consent revoked")
+        with contextlib.suppress(Exception):
+            self._stop_capture()
         self._lifecycle.force(VoiceLifecycleState.DISABLED)
         self._record("privacy_revoke", "microphone consent revoked immediately")
 
@@ -337,8 +404,19 @@ class VoiceService:
         self._open_capture(session)
         self._record("ptt_press", "push-to-talk capture started", session.session_id)
 
-    def ptt_release(self, *, captured_at: datetime | None = None) -> TranscriptionResult | None:
-        """End push-to-talk capture: close the segment and recognize it."""
+    def ptt_release(
+        self,
+        *,
+        captured_at: datetime | None = None,
+        wait: bool = True,
+        on_settled: Callable[[BaseException | None], None] | None = None,
+    ) -> TranscriptionResult | None:
+        """End push-to-talk capture: close the segment and recognize it.
+
+        With ``wait=False`` recognition runs on the owned worker and this
+        call returns immediately (the authenticated channel stays
+        responsive); ``on_settled`` observes the completion outcome.
+        """
         session = self._require_session()
         segmenter = self._segmenter
         if segmenter is None:
@@ -376,7 +454,13 @@ class VoiceService:
         if meta is None:
             self._to_idle()
             return None
-        return self._transcribe_and_route(session, meta, _last_segment(segmenter))
+        return self._transcribe_and_route(
+            session,
+            meta,
+            _last_segment(segmenter),
+            wait=wait,
+            on_settled=on_settled,
+        )
 
     def push_frame(self, frame: AudioFrame) -> WakeEvent | None:
         """Feed one captured frame through wake word / segmentation."""
@@ -420,15 +504,26 @@ class VoiceService:
         self._capture = CaptureWorker(self._microphone, on_frame=self.push_frame, on_error=on_error)
         self._capture.start()
 
-    def _stop_capture(self) -> None:
-        """Stop the capture worker and close the actual capture stream."""
+    def _stop_capture(self) -> bool:
+        """Stop the capture worker and close the actual capture stream.
+
+        Cancellation is signalled to the recognition stage BEFORE waiting
+        for worker settlement (item 3).  Returns True when the capture
+        worker stopped and the device closed; False while either is active.
+        """
+        self._recognition_stage.cancel_all()
+        self._segmenter = None
         capture = self._capture
         self._capture = None
+        stopped = True
         if capture is not None:
-            capture.stop()
-        self._recognition_stage.cancel_all()
-        with contextlib.suppress(Exception):
+            stopped = capture.stop()
+        closed = True
+        try:
             self._microphone.close()
+        except Exception:
+            closed = False
+        return stopped and closed
 
     def _open_capture(self, session: ListeningSession) -> None:
         self._authorize(session)
@@ -482,7 +577,9 @@ class VoiceService:
         segment = _last_segment(segmenter)
         self._segmenter = None
         self._stop_capture()
-        self._transcribe_and_route(session, meta, segment)
+        # Recognition runs on the owned worker: the capture loop must not
+        # block inside STT (item 1).
+        self._transcribe_and_route(session, meta, segment, wait=False)
 
     # ------------------------------------------------------------------
     # Recognition and intent (Work Packages B5, C1)
@@ -494,7 +591,8 @@ class VoiceService:
         meta: AudioSegmentMeta,
         *,
         mode: CommandMode | None = None,
-    ) -> TranscriptionResult:
+        wait: bool = True,
+    ) -> TranscriptionResult | None:
         """Submit one closed audio segment for recognition.
 
         Duplicate submissions of the same segment are rejected, and results
@@ -509,7 +607,7 @@ class VoiceService:
         self._processed_segments.add(meta.segment_id)
         if len(self._processed_segments) > 4_096:
             raise self._fail(VoiceFailureCode.BOUND_EXCEEDED, "processed-segment bound exceeded")
-        return self._transcribe_and_route(session, meta, segment, mode=mode)
+        return self._transcribe_and_route(session, meta, segment, mode=mode, wait=wait)
 
     def submit_text(
         self,
@@ -528,6 +626,7 @@ class VoiceService:
         refusal and ambiguity detection all apply exactly as for captured
         audio.  Text can never carry authorization weight.
         """
+        self._last_conversation_operation = None
         session = self._session if self._session is not None else self._begin_session(session_id)
         if source == "voice":
             report = ConfidenceReport()
@@ -577,7 +676,18 @@ class VoiceService:
         segment: AudioSegment,
         *,
         mode: CommandMode | None = None,
-    ) -> TranscriptionResult:
+        wait: bool = False,
+        on_settled: Callable[[BaseException | None], None] | None = None,
+    ) -> TranscriptionResult | None:
+        """Validate, then run recognition on the OWNED recognition worker.
+
+        Cheap validation stays synchronous; the expensive ``transcribe``
+        call and everything after it run as ONE bounded stage job so the
+        authenticated control channel stays responsive during actual STT
+        execution (item 1).  After STT returns, session identity, generation,
+        consent and cancellation state are REVALIDATED before refinement,
+        intent routing or any computer action (item 3).
+        """
         if self._lifecycle.state not in {
             VoiceLifecycleState.LISTENING,
             VoiceLifecycleState.TRANSCRIBING,
@@ -612,49 +722,141 @@ class VoiceService:
             self._record("degraded_typed", exc.failure.message, session.session_id)
             self._to_idle()
             raise VoiceServiceError(exc.failure) from exc
+        epoch = self._recognition_epoch
+        # Consent state at submission: a capture that started under granted
+        # consent must STILL have it when recognition completes; privacy
+        # invalidation (revoke/disable) is additionally caught by the epoch
+        # and session-identity checks below.
+        consent_expected = self._permissions.state is MicrophonePermissionState.GRANTED
+
+        def run(token: CancelledToken) -> TranscriptionResult:
+            error: BaseException | None = None
+            result: TranscriptionResult | None = None
+            try:
+                try:
+                    result = self._stt.transcribe(
+                        segment,
+                        session_id=session.session_id,
+                        generation=session.generation,
+                        mode=effective_mode,
+                        language=self.config.stt_language,
+                        detect_language=self.config.stt_detect_language,
+                    )
+                except SttError as exc:
+                    self._to_idle()
+                    raise VoiceServiceError(exc.failure) from exc
+                finally:
+                    self._governor.release(job_id)
+                self._last_transcript = result
+                self._record(
+                    "transcription",
+                    "transcription refused" if result.refused else "transcription completed",
+                    session.session_id,
+                    {"result_id": result.result_id},
+                )
+                # POST-recognition revalidation (item 3): a result produced
+                # under revoked consent, a replaced session/generation, a
+                # cancellation or an invalidated authority must never reach
+                # refinement, intent routing or any computer action.
+                if not self._recognition_authority_valid(
+                    session, epoch, token, consent_expected=consent_expected
+                ):
+                    self._record(
+                        "stale_recognition_discarded",
+                        "recognition result discarded: capture/recognition authority was invalidated",
+                        session.session_id,
+                    )
+                    self._to_idle()
+                    error = StaleRecognition()
+                    return result
+                # WP5 (D): refinement runs between final recognition and
+                # semantic intent.  The RAW recognized transcript stays in
+                # ``_last_transcript``; the REFINED transcript is what
+                # semantic validation sees; every applied operation is
+                # recorded and reversible.
+                effective_refinement = {
+                    CommandMode.COMMAND: RefinementMode.CONVERSATIONAL_COMMAND,
+                    CommandMode.DICTATION: RefinementMode.VERBATIM,
+                }.get(effective_mode, RefinementMode.CLEAN)
+                refinement = refine(result.text, effective_refinement, vocabulary=self._vocabulary)
+                self._last_refinement = refinement
+                result_for_intent = result
+                if refinement.steps:
+                    self._record(
+                        "refinement",
+                        "refinement applied between recognition and intent",
+                        session.session_id,
+                        {"operations": ",".join(step.operation for step in refinement.steps)},
+                    )
+                    result_for_intent = result.model_copy(update={"text": refinement.refined})
+                routed = self._router.route_transcript(result_for_intent)
+                self._apply_routing(session, routed)
+                return result
+            except BaseException as exc:
+                error = exc
+                raise
+            finally:
+                if on_settled is not None:
+                    with contextlib.suppress(Exception):
+                        on_settled(error)
+
+        _, future = self._recognition_stage.submit(job_id, session.generation, run)
+        self._last_recognition_future = future
+        if not wait:
+            return None
+        recognized: TranscriptionResult | None = future.result(timeout=RECOGNITION_WAIT_SECONDS)
+        return recognized
+
+    def _recognition_authority_valid(
+        self,
+        session: ListeningSession,
+        epoch: int,
+        token: CancelledToken,
+        *,
+        consent_expected: bool,
+    ) -> bool:
+        """Post-recognition authority revalidation (item 3)."""
+        if token.cancelled:
+            return False
+        if epoch != self._recognition_epoch:
+            return False
+        live = self._session
+        if (
+            live is None
+            or live.session_id != session.session_id
+            or live.generation != session.generation
+        ):
+            return False
+        if consent_expected and self._permissions.state is not MicrophonePermissionState.GRANTED:
+            return False
+        if self._permissions.state is MicrophonePermissionState.REVOKED:
+            return False
+        return self._lifecycle.state not in {
+            VoiceLifecycleState.DISABLED,
+            VoiceLifecycleState.CANCELLING,
+        }
+
+    def await_recognition(self, timeout_seconds: float = 5.0) -> bool:
+        """Wait boundedly for the in-flight recognition job (tests/flows)."""
+        future = self._last_recognition_future
+        if future is None:
+            return True
         try:
-            result = self._stt.transcribe(
-                segment,
-                session_id=session.session_id,
-                generation=session.generation,
-                mode=effective_mode,
-                language=self.config.stt_language,
-                detect_language=self.config.stt_detect_language,
-            )
-        except SttError as exc:
-            self._to_idle()
-            raise VoiceServiceError(exc.failure) from exc
-        finally:
-            self._governor.release(job_id)
-        self._last_transcript = result
-        self._record(
-            "transcription",
-            "transcription refused" if result.refused else "transcription completed",
-            session.session_id,
-            {"result_id": result.result_id},
-        )
-        # WP5 (D): refinement runs between final recognition and semantic
-        # intent.  The RAW recognized transcript stays in ``_last_transcript``;
-        # the REFINED transcript is what semantic validation sees; every
-        # applied operation is recorded and reversible.
-        effective_refinement = {
-            CommandMode.COMMAND: RefinementMode.CONVERSATIONAL_COMMAND,
-            CommandMode.DICTATION: RefinementMode.VERBATIM,
-        }.get(effective_mode, RefinementMode.CLEAN)
-        refinement = refine(result.text, effective_refinement, vocabulary=self._vocabulary)
-        self._last_refinement = refinement
-        result_for_intent = result
-        if refinement.steps:
-            self._record(
-                "refinement",
-                "refinement applied between recognition and intent",
-                session.session_id,
-                {"operations": ",".join(step.operation for step in refinement.steps)},
-            )
-            result_for_intent = result.model_copy(update={"text": refinement.refined})
-        routed = self._router.route_transcript(result_for_intent)
-        self._apply_routing(session, routed)
-        return result
+            future.result(timeout=timeout_seconds)
+        except Exception:
+            return False
+        return True
+
+    def await_speech(self, timeout_seconds: float = 5.0) -> bool:
+        """Wait boundedly for the in-flight synthesis/playback job."""
+        future = self._last_speech_future
+        if future is None:
+            return True
+        try:
+            future.result(timeout=timeout_seconds)
+        except Exception:
+            return False
+        return True
 
     def _apply_routing(self, session: ListeningSession, routed: RoutedIntent) -> None:
         if routed.disposition is IntentDisposition.CLARIFICATION_REQUIRED:
@@ -696,10 +898,26 @@ class VoiceService:
                 session.session_id,
                 {"intent_id": result.intent_id, "kind": result.kind.value},
             )
-            self._speak(
-                self.present_conversational(result.detail, kind=ResponseKind.TASK_UPDATE),
-                session,
-            )
+            presented = self.present_conversational(result.detail, kind=ResponseKind.TASK_UPDATE)
+            # Unified conversational boundary (item 4): an informational
+            # request invokes the shared production model runtime through
+            # the SAME hook whether it originated from typed input or from
+            # actually captured frames.  Exactly ONE canonical response is
+            # spoken: the model answer on settle, or the deterministic
+            # answer when no model operation was opened.
+            operation_id = None
+            if (
+                routed.intent.kind in _INFORMATIONAL_CONVERSATION_KINDS
+                and self._conversation_submit is not None
+            ):
+                operation_id = self._conversation_submit(
+                    routed.intent.utterance[:2000],
+                    session.session_id,
+                    session.generation,
+                )
+            self._last_conversation_operation = operation_id
+            if operation_id is None:
+                self._speak(presented, session)
             return
         if self._lifecycle.state in (
             VoiceLifecycleState.LISTENING,
@@ -800,6 +1018,21 @@ class VoiceService:
         """Refinement operations of the most recent recognition (reversible)."""
         return self._last_refinement
 
+    def set_conversation_submit(self, submit: Callable[[str, str, int], str | None] | None) -> None:
+        """Register the unified conversational boundary (item 4).
+
+        The hook receives ``(text, session_id, generation)`` and returns a
+        bounded operation id from the shared production model runtime.  It
+        is invoked identically for typed input and for informational
+        requests originating from actually captured frames.
+        """
+        self._conversation_submit = submit
+
+    @property
+    def last_conversation_operation(self) -> str | None:
+        """Operation id opened for the most recent informational request."""
+        return self._last_conversation_operation
+
     def speak_presented(self, text: str) -> bool:
         """Speak one ALREADY personalised conversational answer (WP-F).
 
@@ -813,67 +1046,98 @@ class VoiceService:
             self._last_presented_text = text
             return False
         try:
-            self._speak(text, session)
+            # Never block the shared model inference loop with TTS or
+            # device playback: synthesis runs on the owned worker (item 1).
+            self._speak(text, session, wait=False)
         except Exception:
             return False
         return True
 
-    def _speak(self, text: str, session: ListeningSession) -> None:
-        """Synthesize and play a bounded response; typed output always remains.
+    def _speak(self, text: str, session: ListeningSession, *, wait: bool = False) -> None:
+        """Synthesize and play a bounded response on the OWNED synthesis worker.
 
         ``text`` is the canonical personalised response computed exactly once
         by :meth:`present_conversational` at the response site - this method
-        never personalizes a second time.
+        never personalizes a second time.  Synthesis and device playback run
+        on the bounded synthesis stage so the authenticated control channel
+        and the shared model inference loop are never blocked by TTS or
+        device I/O (item 1).  Typed output always remains.
         """
         self._last_presented_text = text
-        # Legal lifecycle entry for speech: asynchronous conversational
-        # answers may arrive while listening/idle; follow the established
-        # LISTENING -> IDLE -> PROCESSING -> SPEAKING path (never force).
-        if self._lifecycle.state in {
-            VoiceLifecycleState.LISTENING,
-            VoiceLifecycleState.FOLLOW_UP_LISTENING,
-            VoiceLifecycleState.IDLE,
-        }:
-            self._transition(VoiceLifecycleState.IDLE)
-            self._transition(VoiceLifecycleState.PROCESSING)
-        # WP8/G: the DISPLAYED response keeps the canonical form; only the
-        # spoken rendering is normalized (acronyms, units, filenames, IPs).
-        # Substantive meaning is never changed.
-        from aether.voice.speakable import for_speech
-
-        spoken_text = for_speech(text)
-        request = SynthesisRequest(
-            request_id=str(uuid4()),
-            session_id=session.session_id,
-            generation=session.generation,
-            text=spoken_text[: self.config.tts_max_chars],
-            voice_id=self.config.tts_voice_id,
-            created_at=self._clock(),
-        )
         job_id = str(uuid4())
-        try:
-            self._governor.admit(job_id, "tts")
-        except AdmissionDenied as exc:
-            self._record("degraded_typed", exc.failure.message, session.session_id)
-            self._to_idle()
-            return
-        try:
-            chunks = self._tts.synthesize(request)
-        except TtsError as exc:
-            self._record("tts_unavailable", exc.failure.message, session.session_id)
-            # Missing speech runtime must not disable typed responses.
-            self._to_idle()
-            return
-        finally:
-            self._governor.release(job_id)
-        self._transition(VoiceLifecycleState.SPEAKING)
-        for chunk in chunks[: self.config.max_pending_syntheses]:
+        speech_generation = session.generation
+
+        def run(token: CancelledToken) -> None:
+            if token.cancelled:
+                self._record(
+                    "speech_discarded", "speech job cancelled before synthesis", session.session_id
+                )
+                return
+            # Legal lifecycle entry for speech: asynchronous conversational
+            # answers may arrive while listening/idle; follow the established
+            # LISTENING -> IDLE -> PROCESSING -> SPEAKING path (never force).
+            if self._lifecycle.state in {
+                VoiceLifecycleState.LISTENING,
+                VoiceLifecycleState.FOLLOW_UP_LISTENING,
+                VoiceLifecycleState.IDLE,
+            }:
+                self._transition(VoiceLifecycleState.IDLE)
+                self._transition(VoiceLifecycleState.PROCESSING)
+            elif self._lifecycle.state is VoiceLifecycleState.TRANSCRIBING:
+                # Recognition-driven informational responses may speak
+                # directly after transcription settles.
+                self._transition(VoiceLifecycleState.PROCESSING)
+            # WP8/G: the DISPLAYED response keeps the canonical form; only the
+            # spoken rendering is normalized (acronyms, units, filenames, IPs).
+            # Substantive meaning is never changed.
+            from aether.voice.speakable import for_speech
+
+            spoken_text = for_speech(text)
+            request = SynthesisRequest(
+                request_id=str(uuid4()),
+                session_id=session.session_id,
+                generation=speech_generation,
+                text=spoken_text[: self.config.tts_max_chars],
+                voice_id=self.config.tts_voice_id,
+                created_at=self._clock(),
+            )
+            admit_id = str(uuid4())
             try:
-                self._playback.enqueue(chunk)
-            except PlaybackError as exc:
-                self._record("playback_error", exc.failure.message, session.session_id)
-                break
-        self._play_next_chunks(session)
+                self._governor.admit(admit_id, "tts")
+            except AdmissionDenied as exc:
+                self._record("degraded_typed", exc.failure.message, session.session_id)
+                self._to_idle()
+                return
+            try:
+                chunks = self._tts.synthesize(request)
+            except TtsError as exc:
+                self._record("tts_unavailable", exc.failure.message, session.session_id)
+                # Missing speech runtime must not disable typed responses.
+                self._to_idle()
+                return
+            finally:
+                self._governor.release(admit_id)
+            if token.cancelled:
+                self._record(
+                    "speech_discarded",
+                    "speech job cancelled during synthesis; result discarded",
+                    session.session_id,
+                )
+                return
+            self._transition(VoiceLifecycleState.SPEAKING)
+            for chunk in chunks[: self.config.max_pending_syntheses]:
+                try:
+                    self._playback.enqueue(chunk)
+                except PlaybackError as exc:
+                    self._record("playback_error", exc.failure.message, session.session_id)
+                    break
+            self._play_next_chunks(session)
+
+        _, future = self._synthesis_stage.submit(job_id, speech_generation, run)
+        self._last_speech_future = future
+        if wait:
+            with contextlib.suppress(Exception):
+                future.result(timeout=RECOGNITION_WAIT_SECONDS)
 
     def _play_next_chunks(self, session: ListeningSession) -> None:
         while True:
@@ -934,13 +1198,60 @@ class VoiceService:
     # ------------------------------------------------------------------
 
     def interrupt_speech(self) -> CancellationAck:
-        """Barge-in / Stop: stop pending speech only (never task execution)."""
+        """Barge-in / Stop: stop pending speech only (never task execution).
+
+        In-flight synthesis is signalled cooperatively too: a TTS result
+        arriving after the interruption is discarded, never played.
+        """
+        self._synthesis_stage.cancel_all()
         ack = self._playback.stop()
         self._wake_word.mark_playback_active(False)
         self._record("speech_cancelled", ack.detail or "speech cancelled")
         if self._lifecycle.state is VoiceLifecycleState.SPEAKING:
             self._lifecycle.force(VoiceLifecycleState.IDLE)
         return ack
+
+    def cancel_listening(self) -> CancellationAck:
+        """Stop control: cancel CAPTURE and recognition, not merely speech.
+
+        PTT/Stop cancellation must cancel capture (item 3/5).  Capture and
+        recognition authority is invalidated BEFORE waiting for worker
+        settlement so a recognition completing afterwards can never execute
+        a stale command.  The acknowledgement distinguishes a REQUESTED
+        cancellation (workers may still be settling) from an ACKNOWLEDGED
+        one (capture stopped, no owned recognition job remains).
+        """
+        requested = self._clock()
+        # 1. Invalidate capture/recognition authority first.
+        self._recognition_epoch += 1
+        self._segmenter = None
+        # 2. Signal cooperative cancellation to owned workers, then wait
+        #    bounded for capture settlement and release the device.
+        self._recognition_stage.cancel_all()
+        capture_settled = self._stop_capture()
+        # 3. Speech is stopped too (Stop covers speech + listening); task
+        #    cancellation authority remains strictly separate.
+        self.interrupt_speech()
+        self._synthesis_stage.cancel_all()
+        remaining = self._recognition_stage.active
+        verified = capture_settled and remaining == 0
+        return CancellationAck(
+            ack_id=str(uuid4()),
+            scope=CancellationScope.LISTENING,
+            outcome=(
+                CancellationOutcome.CANCELLATION_ACKNOWLEDGED
+                if verified
+                else CancellationOutcome.CANCELLATION_REQUESTED
+            ),
+            requested_at=requested,
+            acknowledged_at=self._clock() if verified else None,
+            task_id=None,
+            detail=(
+                "capture stopped, recognition cancelled and speech interrupted"
+                if verified
+                else f"cancellation requested; {remaining} recognition job(s) still settling"
+            ),
+        )
 
     def pause_task(self, task_hint: str) -> RouteResult:
         return self._task_control(VoiceIntentKind.PAUSE_TASK, task_hint)

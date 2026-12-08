@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -46,11 +47,18 @@ class CancelledToken:
 
 @dataclass
 class StageJob:
-    """One owned stage execution with generation-bound staleness."""
+    """One owned stage execution with generation-bound staleness.
+
+    The job RETAINS its cancellation token and its future together: a
+    cancelled job stays owned (its future can be polled and its token is
+    signalled cooperatively) instead of being silently dropped.
+    """
 
     job_id: str
     generation: int
     token: CancelledToken = field(default_factory=CancelledToken)
+    future: Future[Any] | None = None
+    created_at: float = field(default_factory=time.monotonic)
 
 
 class StageExecutor:
@@ -66,9 +74,14 @@ class StageExecutor:
         self._name = name
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"aether-{name}")
         self._lock = threading.Lock()
-        self._pending: dict[str, Future[Any]] = {}
+        self._pending: dict[str, StageJob] = {}
         self._max_pending = max_pending
         self._closed = False
+
+    @property
+    def active(self) -> int:
+        with self._lock:
+            return len(self._pending)
 
     def submit(
         self,
@@ -76,10 +89,17 @@ class StageExecutor:
         generation: int,
         fn: Callable[[CancelledToken], Any],
     ) -> tuple[StageJob, Future[Any]]:
-        """Run ``fn`` on an owned worker; raise when the bound is exceeded."""
+        """Run ``fn`` on an owned worker; raise when the bound is exceeded.
+
+        Duplicate ACTIVE job identities are rejected; completion callbacks
+        are registered AFTER the lock is released (they acquire the same
+        lock and must never run under it).
+        """
         with self._lock:
             if self._closed:
                 raise RuntimeError(f"{self._name} stage is shut down")
+            if job_id in self._pending:
+                raise RuntimeError(f"{self._name} stage duplicate active job identity")
             if len(self._pending) >= self._max_pending:
                 raise RuntimeError(f"{self._name} stage backlog bound exceeded")
             job = StageJob(job_id=job_id, generation=generation)
@@ -90,50 +110,78 @@ class StageExecutor:
                 return fn(job.token)
 
             future = self._pool.submit(guarded)
-            self._pending[job_id] = future
+            job.future = future
+            self._pending[job_id] = job
 
-            def _done(_: Future[Any]) -> None:
-                with self._lock:
-                    self._pending.pop(job_id, None)
+        def _done(_: Future[Any]) -> None:
+            with self._lock:
+                self._pending.pop(job_id, None)
 
-            future.add_done_callback(_done)
+        future.add_done_callback(_done)
         return job, future
 
     def cancel(self, job_id: str, *, generation: int | None = None) -> bool:
-        """Request cancellation; True when an owned job was cancelled."""
+        """Cancel one owned job by exact identity.
+
+        Signals cooperative cancellation (running jobs observe the token)
+        and cancels queued work.  ``generation`` filters by generation: a
+        mismatched generation is never cancelled.  Returns True when an
+        owned job identity matched and cancellation was signalled.
+        """
         with self._lock:
-            future = self._pending.get(job_id)
-        if future is None:
-            return False
-        return future.cancel()
+            job = self._pending.get(job_id)
+            if job is None:
+                return False
+            if generation is not None and job.generation != generation:
+                return False
+        job.token.cancel()
+        future = job.future
+        if future is not None:
+            future.cancel()
+        return True
 
     def cancel_all(self, *, generation: int | None = None) -> int:
-        """Request cancellation of every pending job; returns how many."""
+        """Request cancellation of every owned job; returns how many matched.
+
+        With ``generation`` set only jobs of that generation are cancelled
+        (generation isolation); without it every job is cancelled.
+        """
         with self._lock:
-            futures = list(self._pending.items())
-        cancelled = 0
-        for _, future in futures:
-            if future.cancel():
-                cancelled += 1
-        return cancelled
+            jobs = [
+                job
+                for job in self._pending.values()
+                if generation is None or job.generation == generation
+            ]
+        for job in jobs:
+            job.token.cancel()
+            if job.future is not None:
+                job.future.cancel()
+        return len(jobs)
 
     def shutdown(self, *, timeout_seconds: float = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS) -> bool:
-        """Verified worker shutdown; True when every worker stopped in time."""
+        """Verified worker shutdown; True when every owned job finished in time.
+
+        The result must be CHECKED by the caller: an unsuccessful shutdown
+        means workers (or devices they hold) may still be active and cleanup
+        must never be reported as completed.
+        """
         with self._lock:
             self._closed = True
-            futures = list(self._pending.values())
-        for future in futures:
-            future.cancel()
+            jobs = list(self._pending.values())
+        for job in jobs:
+            job.token.cancel()
+            if job.future is not None:
+                job.future.cancel()
         self._pool.shutdown(wait=False, cancel_futures=True)
         deadline = threading.Event()
-        # ThreadPoolExecutor has no join API; poll completion within bound.
+        # ThreadPoolExecutor has no public join API; poll completion bound.
         remaining = timeout_seconds
         while remaining > 0:
-            if all(future.done() for future in futures):
+            if all(job.future is None or job.future.done() for job in jobs):
                 return True
             deadline.wait(0.05)
             remaining -= 0.05
-        return all(future.done() for future in futures)
+        return all(job.future is None or job.future.done() for job in jobs)
 
 
 class CaptureWorker:

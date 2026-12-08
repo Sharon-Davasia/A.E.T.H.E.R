@@ -32,6 +32,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -506,16 +507,28 @@ class AuthoritativeTaskPort:
 
 #: Bounded inline wait for a conversational answer on the command path.
 CONVERSATION_INLINE_WAIT_SECONDS = 2.5
+#: Bound for the pending/completed operation registries (item 4).
+CONVERSATION_MAX_PENDING = 16
+CONVERSATION_MAX_OPS = 32
+#: Operation expiry: entries older than this are pruned (item 4).
+CONVERSATION_OP_TTL_SECONDS = 600.0
 
 
 @dataclass(frozen=True, slots=True)
 class ConversationOperation:
-    """One in-flight conversational inference operation (pollable)."""
+    """One in-flight conversational inference operation (pollable).
+
+    Operations are bound to the originating session and generation so a
+    completion callback from a replaced session can never speak (item 4).
+    """
 
     operation_id: str
     state: str  # "pending" | "completed" | "unavailable" | "cancelled"
     answer: str | None = None
     detail: str = ""
+    session_id: str = ""
+    generation: int = 0
+    source_text: str = ""
 
 
 class VerifiedModelPort:
@@ -557,6 +570,8 @@ class VerifiedModelPort:
         self._context: list[dict[str, str]] = []
         self._lock = threading.Lock()
         self._ops: dict[str, ConversationOperation] = {}
+        self._op_times: dict[str, float] = {}
+        self._op_order: list[str] = []
         self._futures: dict[str, concurrent.futures.Future[Any]] = {}
         self._pending: set[concurrent.futures.Future[Any]] = set()
         self._closed = False
@@ -605,19 +620,67 @@ class VerifiedModelPort:
         with self._lock:
             self._context.clear()
 
+    def _prune_ops(self) -> None:
+        """Registry bound + expiry enforcement (caller holds the lock)."""
+        now = time.monotonic()
+        for op_id in list(self._op_order):
+            op = self._ops.get(op_id)
+            if op is None:
+                self._op_order.remove(op_id)
+                self._op_times.pop(op_id, None)
+                continue
+            age = now - self._op_times.get(op_id, now)
+            if age <= CONVERSATION_OP_TTL_SECONDS and len(self._op_order) < CONVERSATION_MAX_OPS:
+                continue
+            if op.state == "pending":
+                if age <= CONVERSATION_OP_TTL_SECONDS:
+                    # Bound reached with pending work: never silently drop
+                    # an active future — leave it owned until it settles.
+                    continue
+                # Expiry: explicit cancellation retains ownership semantics.
+                future = self._futures.get(op_id)
+                if future is not None:
+                    future.cancel()
+                self._ops[op_id] = ConversationOperation(
+                    operation_id=op_id,
+                    state="cancelled",
+                    detail="operation expired",
+                    session_id=op.session_id,
+                    generation=op.generation,
+                    source_text=op.source_text,
+                )
+                continue
+            self._ops.pop(op_id, None)
+            self._op_times.pop(op_id, None)
+            self._op_order.remove(op_id)
+
+    def cancel_operation(self, operation_id: str) -> bool:
+        """Cancel ONE exact operation identity (item 4/5)."""
+        with self._lock:
+            op = self._ops.get(operation_id)
+            if op is None:
+                return False
+            if op.state != "pending":
+                return op.state == "cancelled"
+            self._ops[operation_id] = ConversationOperation(
+                operation_id=operation_id,
+                state="cancelled",
+                detail="cancelled by request",
+                session_id=op.session_id,
+                generation=op.generation,
+                source_text=op.source_text,
+            )
+            future = self._futures.get(operation_id)
+        if future is not None:
+            future.cancel()
+        return True
+
     def cancel(self) -> None:
         """Cancel every outstanding inference operation (retained ownership)."""
         with self._lock:
-            futures = list(self._pending)
-            op_ids = [k for k, f in self._futures.items() if f in self._pending]
-        for future in futures:
-            future.cancel()
-        with self._lock:
-            for op_id in op_ids:
-                if op_id in self._ops:
-                    self._ops[op_id] = ConversationOperation(
-                        operation_id=op_id, state="cancelled", detail="cancelled by request"
-                    )
+            op_ids = [k for k, op in self._ops.items() if op.state == "pending"]
+        for op_id in op_ids:
+            self.cancel_operation(op_id)
 
     def close(self) -> None:
         """Verified worker shutdown (owned loop only; shared loop is untouched)."""
@@ -631,10 +694,18 @@ class VerifiedModelPort:
                 self._thread.join(timeout=2.0)
             self._loop = None
 
-    def submit(self, text: str) -> str | None:
+    def submit(
+        self,
+        text: str,
+        *,
+        session_id: str = "",
+        generation: int = 0,
+    ) -> str | None:
         """Schedule conversational inference; return the operation id.
 
-        Returns None when no verified gateway is bound (honest unavailable).
+        Returns None when no verified gateway is bound (honest unavailable)
+        or the bounded pending registry is full.  The operation is bound to
+        the originating session and generation (item 4).
         """
         if not self.available:
             return None
@@ -656,9 +727,21 @@ class VerifiedModelPort:
             {"role": "user", "content": text[:_MAX_TEXT]},
         ]
         with self._lock:
+            self._prune_ops()
+            if (
+                sum(1 for op in self._ops.values() if op.state == "pending")
+                >= CONVERSATION_MAX_PENDING
+            ):
+                return None
             self._ops[operation_id] = ConversationOperation(
-                operation_id=operation_id, state="pending"
+                operation_id=operation_id,
+                state="pending",
+                session_id=session_id,
+                generation=generation,
+                source_text=text[:_MAX_TEXT],
             )
+            self._op_times[operation_id] = time.monotonic()
+            self._op_order.append(operation_id)
 
         async def run() -> str:
             gateway = self._gateway
@@ -681,17 +764,27 @@ class VerifiedModelPort:
                 self._pending.discard(done)
                 self._futures.pop(operation_id, None)
                 current = self._ops.get(operation_id)
-            if current is None or current.state == "cancelled":
+            # Stale-completion race (item 4): a cancelled/replaced operation
+            # never receives a completion record and its result is dropped.
+            if current is None or current.state != "pending":
                 return
             if done.cancelled():
                 settled: ConversationOperation = ConversationOperation(
-                    operation_id=operation_id, state="cancelled", detail="cancelled"
+                    operation_id=operation_id,
+                    state="cancelled",
+                    detail="cancelled",
+                    session_id=session_id,
+                    generation=generation,
+                    source_text=text[:_MAX_TEXT],
                 )
             elif done.exception() is not None:
                 settled = ConversationOperation(
                     operation_id=operation_id,
                     state="unavailable",
                     detail="verified model inference failed",
+                    session_id=session_id,
+                    generation=generation,
+                    source_text=text[:_MAX_TEXT],
                 )
             else:
                 answer = str(done.result() or "")[:_MAX_TEXT]
@@ -700,6 +793,9 @@ class VerifiedModelPort:
                     state="completed" if answer else "unavailable",
                     answer=answer or None,
                     detail="" if answer else "model returned no answer",
+                    session_id=session_id,
+                    generation=generation,
+                    source_text=text[:_MAX_TEXT],
                 )
                 if answer:
                     with self._lock:
@@ -708,7 +804,13 @@ class VerifiedModelPort:
                         if len(self._context) > self._max_context:
                             self._context = self._context[-self._max_context :]
             with self._lock:
+                # Re-check under the lock: cancellation may have raced the
+                # computation above; never overwrite a cancelled record.
+                again = self._ops.get(operation_id)
+                if again is not None and again.state == "cancelled":
+                    return
                 self._ops[operation_id] = settled
+                self._op_times[operation_id] = time.monotonic()
             if self._on_response is not None:
                 with contextlib.suppress(Exception):
                     self._on_response(operation_id, settled)
@@ -728,6 +830,7 @@ class VerifiedModelPort:
         """Poll one operation; optionally wait bounded for its completion."""
         future: concurrent.futures.Future[Any] | None
         with self._lock:
+            self._prune_ops()
             current = self._ops.get(operation_id)
             future = self._futures.get(operation_id)
         if current is None:
@@ -779,7 +882,12 @@ class VoiceBridge:
         # the service, and retained for polling (blocker 4/5).
         self._model.set_response_listener(self._on_conversation_settled)
         self._conversation_results: dict[str, dict[str, object]] = {}
+        self._conversation_meta: dict[str, tuple[str, int, float, str]] = {}
         self._conversation_lock = threading.Lock()
+        # Unified conversational boundary (item 4): typed input AND captured
+        # informational requests reach the shared production model through
+        # this one hook (see VoiceService._apply_routing).
+        self._service.set_conversation_submit(self._submit_conversation)
         # Production composition must not fall back to synthetic doubles:
         # absent ports mean honest UNAVAILABLE results inside the gateway.
         from aether.voice.routing import VoiceActionGateway, VoiceActionPorts
@@ -1001,54 +1109,233 @@ class VoiceBridge:
         return {"status": "ready", "state": self._service.state.value}
 
     def ptt_release(self, payload: object) -> dict[str, object]:
+        """Release PTT: recognition runs on the owned worker (item 1/3).
+
+        The authenticated channel returns immediately; recognized text,
+        assistant response and speech state are delivered through the
+        bounded operation registry (``voice.conversation.result``).
+        """
         self._require(payload, set())
-        result = self._service.ptt_release()
+        service = self._service
+        session = service.session
+        generation = session.generation if session is not None else 0
+        operation_id = self._open_operation(
+            session.session_id if session is not None else self._session_id,
+            generation,
+            "recognition",
+        )
+
+        def on_settled(error: BaseException | None) -> None:
+            self._settle_recognition(operation_id, error)
+
+        try:
+            service.ptt_release(wait=False, on_settled=on_settled)
+        except VoiceServiceError as exc:
+            with self._conversation_lock:
+                self._conversation_results[operation_id] = {
+                    "status": "unavailable",
+                    "state": "unavailable",
+                    "text": None,
+                    "response": None,
+                    "speech": service.state.value,
+                    "detail": exc.failure.message[:256],
+                }
+            return {
+                "status": "ready",
+                "processing": False,
+                "operationId": operation_id,
+                "transcription": None,
+                "route": self._route_payload(service.last_route),
+            }
         return {
             "status": "ready",
-            "transcription": self._transcription_payload(result),
-            "route": self._route_payload(self._service.last_route),
+            "processing": True,
+            "operationId": operation_id,
+            "transcription": None,
+            "route": self._route_payload(service.last_route),
         }
 
     def ptt_cancel(self, payload: object) -> dict[str, object]:
+        """Stop control: cancel CAPTURE and recognition, not merely speech."""
         self._require(payload, set())
-        ack = self._service.interrupt_speech()
+        ack = self._service.cancel_listening()
         return {"status": "ready", "cancellation": self._ack_payload(ack)}
+
+    def _submit_conversation(self, text: str, session_id: str, generation: int) -> str | None:
+        """The ONE conversational boundary shared by typed and captured input."""
+        if not self._model.available:
+            return None
+        return self._model.submit(text, session_id=session_id, generation=generation)
+
+    def _prune_conversation_registry(self) -> None:
+        """Bound + expiry for the completed/pending operation registry."""
+        now = time.monotonic()
+        for op_id, meta in list(self._conversation_meta.items()):
+            _, _, created, _scope = meta
+            entry = self._conversation_results.get(op_id)
+            pending = entry is None or entry.get("state") == "pending"
+            expired = now - created > CONVERSATION_OP_TTL_SECONDS
+            over_bound = len(self._conversation_meta) >= CONVERSATION_MAX_OPS
+            if pending:
+                if not expired:
+                    # Pending work is never silently dropped while fresh,
+                    # even when the registry is full (ownership is retained).
+                    continue
+                with contextlib.suppress(Exception):
+                    self._model.cancel_operation(op_id)
+            elif not expired and not over_bound:
+                continue
+            self._conversation_meta.pop(op_id, None)
+            self._conversation_results.pop(op_id, None)
+
+    def _open_operation(self, session_id: str, generation: int, scope: str) -> str:
+        operation_id = str(uuid4())
+        with self._conversation_lock:
+            self._prune_conversation_registry()
+            self._conversation_meta[operation_id] = (
+                session_id,
+                generation,
+                time.monotonic(),
+                scope,
+            )
+            self._conversation_results[operation_id] = {
+                "status": "ready",
+                "state": "pending",
+                "text": None,
+                "response": None,
+                "speech": self._service.state.value,
+            }
+        return operation_id
+
+    def _settle_recognition(
+        self,
+        operation_id: str,
+        error: BaseException | None,
+    ) -> None:
+        """Deliver recognized text, assistant response and speech state.
+
+        Runs when the owned recognition worker settles (item 4): the payload
+        is an authenticated bounded operation result polled through
+        ``voice.conversation.result``.  A cancelled/replaced operation is
+        never updated (stale-completion races are rejected).
+        """
+        service = self._service
+        transcript = service.last_transcript
+        route = service.last_route
+        with self._conversation_lock:
+            meta = self._conversation_meta.get(operation_id)
+            current = self._conversation_results.get(operation_id)
+            if meta is None or current is None or current.get("state") != "pending":
+                return
+            session_id, generation, _, _ = meta
+        live = service.session
+        stale_result = isinstance(error, BaseException) and bool(getattr(error, "stale", False))
+        if (
+            stale_result
+            or (
+                live is not None
+                and (live.session_id != session_id or live.generation != generation)
+            )
+            or (live is None and error is None)
+        ):
+            with self._conversation_lock:
+                self._conversation_results[operation_id] = {
+                    "status": "unavailable",
+                    "state": "cancelled",
+                    "text": transcript.text if transcript else None,
+                    "response": None,
+                    "speech": service.state.value,
+                }
+            return
+        with self._conversation_lock:
+            self._conversation_results[operation_id] = {
+                "status": "unavailable" if error is not None else "ready",
+                "state": "unavailable" if error is not None else "completed",
+                "text": transcript.text if transcript else None,
+                "response": service.last_presented_text,
+                "route": VoiceBridge._route_payload(route)["route"],
+                "speech": service.state.value,
+            }
 
     def _on_conversation_settled(self, operation_id: str, outcome: object) -> None:
         """Completion of one conversational inference operation.
 
         The answer is untrusted input: presented (canonical "Sir" form) and
-        spoken as conversational speech; it never executes anything.
+        spoken as conversational speech; it never executes anything.  The
+        result is bound to its originating session and generation: a
+        replaced session or a cancelled operation is never spoken (item 4).
         """
         answer = getattr(outcome, "answer", None)
         state = getattr(outcome, "state", "")
-        if answer and state == "completed":
-            presented = self._service.present_conversational(str(answer))
-            # Genuine conversational responses reach speech synthesis
-            # (blocker 5), not only deterministic route messages.
-            with contextlib.suppress(Exception):
-                self._service.speak_presented(presented)
+        session_id = str(getattr(outcome, "session_id", "") or "")
+        generation = int(getattr(outcome, "generation", 0) or 0)
+        source_text = str(getattr(outcome, "source_text", "") or "")
+        if state != "completed" or not answer:
             with self._conversation_lock:
-                self._conversation_results[operation_id] = {
-                    "status": "ready",
-                    "state": "completed",
-                    "response": presented,
-                }
-        else:
-            with self._conversation_lock:
+                self._prune_conversation_registry()
                 self._conversation_results[operation_id] = {
                     "status": "unavailable",
                     "state": state or "unavailable",
+                    "text": source_text[:256] or None,
                     "response": self._service.present_conversational(
                         "the local model did not produce a conversational answer"
                     ),
+                    "speech": self._service.state.value,
                 }
+                self._conversation_meta.setdefault(
+                    operation_id, (session_id, generation, time.monotonic(), "conversation")
+                )
+            return
+        # Revalidate against the LIVE session before presenting or speaking.
+        live = self._service.session
+        stale = session_id and (
+            live is None or live.session_id != session_id or live.generation != generation
+        )
+        if stale:
+            with self._conversation_lock:
+                self._conversation_results[operation_id] = {
+                    "status": "unavailable",
+                    "state": "cancelled",
+                    "text": source_text[:256] or None,
+                    "response": None,
+                    "speech": self._service.state.value,
+                }
+                self._conversation_meta.setdefault(
+                    operation_id, (session_id, generation, time.monotonic(), "conversation")
+                )
+            return
+        presented = self._service.present_conversational(str(answer))
+        # Genuine conversational responses reach speech synthesis
+        # (blocker 5), not only deterministic route messages.  Exactly ONE
+        # canonical response string is displayed and spoken ("Sir").
+        with contextlib.suppress(Exception):
+            self._service.speak_presented(presented)
+        with self._conversation_lock:
+            self._conversation_results[operation_id] = {
+                "status": "ready",
+                "state": "completed",
+                "text": source_text[:256] or None,
+                "response": presented,
+                "speech": self._service.state.value,
+            }
+            self._conversation_meta.setdefault(
+                operation_id, (session_id, generation, time.monotonic(), "conversation")
+            )
 
     def conversation_status(self, payload: object) -> dict[str, object]:
         data = self._require(payload, {"operationId"}, required={"operationId"})
         operation_id = data["operationId"]
         if not isinstance(operation_id, str):
             raise VoiceBridgeRefused("invalid_operation")
+        with self._conversation_lock:
+            self._prune_conversation_registry()
+            entry = self._conversation_results.get(operation_id)
+        if entry is not None:
+            return {
+                "status": "ready",
+                "operationId": operation_id,
+                "state": entry.get("state", "pending"),
+            }
         outcome = self._model.operation_result(operation_id)
         if outcome is None:
             raise VoiceBridgeRefused("unknown_operation")
@@ -1060,6 +1347,7 @@ class VoiceBridge:
         if not isinstance(operation_id, str):
             raise VoiceBridgeRefused("invalid_operation")
         with self._conversation_lock:
+            self._prune_conversation_registry()
             settled = self._conversation_results.get(operation_id)
         if settled is not None:
             return dict(settled)
@@ -1073,9 +1361,24 @@ class VoiceBridge:
         operation_id = data["operationId"]
         if not isinstance(operation_id, str):
             raise VoiceBridgeRefused("invalid_operation")
-        self._model.cancel()
+        # Exact operation identity (item 4/5): only the named operation is
+        # cancelled; other pending work keeps its ownership.
+        known = False
         with self._conversation_lock:
-            self._conversation_results.pop(operation_id, None)
+            known = (
+                operation_id in self._conversation_meta
+                or operation_id in self._conversation_results
+            )
+            current = self._conversation_results.get(operation_id)
+            if current is not None and current.get("state") == "pending":
+                self._conversation_results[operation_id] = {
+                    **current,
+                    "status": "unavailable",
+                    "state": "cancelled",
+                }
+        cancelled = self._model.cancel_operation(operation_id)
+        if not known and not cancelled:
+            raise VoiceBridgeRefused("unknown_operation")
         return {
             "status": "ready",
             "cancellation": {
@@ -1099,24 +1402,18 @@ class VoiceBridge:
         submission = self._submit_text(text, source=str(source))
         payload_out = self._submission_payload(submission)
         route = submission.route
-        if (
-            route is not None
-            and route.status is RouteStatus.INFORMATIONAL
-            and self._model.available
-        ):
-            # Non-blocking (blocker 4): inference runs on the shared managed
-            # loop; the command loop returns immediately and the answer is
-            # polled via voice.conversation.result and spoken on arrival.
-            operation_id = self._model.submit(text)
-            if operation_id is not None:
-                payload_out["responsePending"] = True
-                payload_out["operationId"] = operation_id
-            else:
-                payload_out["response"] = self._service.present_conversational(
-                    "local model runtime is not configured; this request was handled deterministically"
-                )
+        # UNIFIED conversational path (item 4): the model operation is opened
+        # by VoiceService._apply_routing through ONE hook — identically for
+        # typed input and for informational requests from captured frames.
+        # Non-blocking (item 1): the command loop returns immediately and the
+        # answer is polled via voice.conversation.result and spoken on
+        # arrival exactly once (canonical "Sir" form).
+        operation_id = self._service.last_conversation_operation
+        if operation_id is not None:
+            payload_out["responsePending"] = True
+            payload_out["operationId"] = operation_id
         elif route is not None and route.status is RouteStatus.INFORMATIONAL:
-            # Runtime-unavailable responses preserve the address too (WP-F).
+            # Deterministic fallback preserves the address too (WP-F).
             payload_out["response"] = self._service.present_conversational(
                 "local model runtime is not configured; this request was handled deterministically"
             )

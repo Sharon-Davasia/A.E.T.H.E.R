@@ -344,3 +344,21 @@ The official llama.cpp server README was inspected on GitHub for its HTTP API/au
 | V-01 RTX 4050 benchmark | Pending verified assets and target laptop |
 
 CI remains manual-only. Phase 2A is in the baseline after PR #5 and hotfix PR #6 were merged; PR #7, #8, #9 and #10 (Phase 2B-1 persistence and the Stage 1 desktop foundation) are merged. Stage 2 is on branch `arena/ac46d51a-a-e-t-h-e-r` awaiting independent review; Stage 3 is on branch `arena/bff0ea7b-a-e-t-h-e-r` awaiting independent re-review after the S3-1/S3-2/S3-3 corrections; `main` has not been modified by either. Automated secret scanning remains pending.
+
+## Phase 5 — final worker and conversation corrections (2026-12-12)
+
+The Phase 5 functional-integration candidate (PR #39, branch
+`arena/433f20ee-a-e-t-h-e-r`) received a bounded correction assignment over
+`b8db141`: owned recognition/synthesis worker execution, StageExecutor
+cancellation/generation/shutdown corrections, microphone privacy and stale
+result race closure (post-recognition revalidation), one unified spoken/typed
+conversational boundary with session/generation-bound bounded operation
+registries, and explicit desktop Stop cancellation of speech + listening +
+exact conversation operations.  The authoritative acceptance/traceability
+ledger is `docs/architecture/PHASE5_VOICE_AMBIENT_ACCEPTANCE.md` (§13-§14);
+the engineering copy of that document is a pointer stub and must not be
+re-duplicated.  Verification: backend 2293/0/0/10 (mypy/ruff clean), desktop
+287 tests with the 11 pre-existing Linux-only failures (exit 1; lint/typecheck/
+build clean), extension 15/15.  Windows Part A/Part B procedures and the
+unavailable-capability list (WebRTC-APM, full-duplex AEC, acoustic
+measurement, streaming Whisper) are unchanged; no readiness claims.
