@@ -146,16 +146,29 @@ def test_manifest_loader_is_bounded_and_strict(tmp_path: Path) -> None:
 
 
 class _Runner:
+    """Test seam that captures the verified whisper.cpp CLI invocation.
+
+    The corrected contract (WP4): audio is handed over as an explicitly
+    ephemeral WAV file via ``-f <path>`` — whisper.cpp does NOT read raw
+    PCM from stdin.  The runner snapshots the file *while it exists* so
+    the test can verify encoding and deletion afterwards.
+    """
+
     def __init__(self, payload: bytes, *, returncode: int = 0) -> None:
         self.payload = payload
         self.returncode = returncode
         self.calls: list[list[str]] = []
-        self.stdin: list[bytes] = []
+        self.wav_snapshots: list[bytes] = []
+        self.wav_paths: list[str] = []
 
     def __call__(self, *args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
         argv = list(args[0])  # type: ignore[arg-type]
         self.calls.append(argv)  # type: ignore[arg-type]
-        self.stdin.append(kwargs.get("input", b""))  # type: ignore[arg-type]
+        assert kwargs.get("input") is None, "raw PCM must not travel on stdin"
+        assert kwargs.get("shell") is False
+        audio_path = argv[argv.index("-f") + 1]
+        self.wav_paths.append(audio_path)
+        self.wav_snapshots.append(Path(audio_path).read_bytes())
         return subprocess.CompletedProcess(argv, self.returncode, self.payload, b"")
 
 
@@ -200,9 +213,17 @@ def test_whispercpp_uses_fixed_argv_without_shell(tmp_path: Path) -> None:
     assert result.text == "open the projects folder"
     argv = runner.calls[0]
     assert argv[0] == stt._executable_path
-    assert "-m" in argv and "-l" in argv
-    # No shell string was built; input travelled on stdin.
-    assert runner.stdin[0] == segment.pcm
+    assert "-m" in argv and "-l" in argv and "-nt" in argv and "-np" in argv
+    # No shell string was built; audio travelled as an ephemeral WAV file
+    # (16-bit mono PCM), never raw on stdin, and was deleted afterwards.
+    assert "-f" in argv
+    assert not argv[argv.index("-f") + 1].endswith("-")
+    wav = runner.wav_snapshots[0]
+    assert wav[:4] == b"RIFF" and wav[8:12] == b"WAVE"
+    assert wav[20:22] == b"\x01\x00"  # PCM format
+    assert wav[22:24] == b"\x01\x00"  # mono
+    assert segment.pcm in wav
+    assert not Path(runner.wav_paths[0]).exists(), "ephemeral WAV must be deleted"
     assert result.confidence.value is not None
     assert result.confidence.source == "runtime"
 

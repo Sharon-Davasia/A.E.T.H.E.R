@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from voice_scenario_doubles import RegisteredRootsNavigation, ScopedCodingContext
 
 from aether.voice.audio.frames import (
     AudioFrame,
@@ -42,12 +43,7 @@ from aether.voice.lifecycle import VoiceLifecycleState
 from aether.voice.notifications import NotificationLevel, NotificationPolicy
 from aether.voice.permissions import MicrophonePermissionController
 from aether.voice.routing import RouteResult, RouteStatus
-from aether.voice.scenarios import (
-    CanonicalScenarioHarness,
-    RegisteredRootsNavigation,
-    ScenarioStatus,
-    ScopedCodingContext,
-)
+from aether.voice.scenarios import CanonicalScenarioHarness, ScenarioStatus
 from aether.voice.service import VoiceService, VoiceServiceError
 
 _T0 = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
@@ -440,23 +436,40 @@ def test_canonical_scenario_code_inspection_and_ambiguity() -> None:
 
 
 def test_canonical_scenario_pause_batch_uses_cancellation_vocabulary() -> None:
-    def pause(hint: str) -> CancellationAck:
-        return CancellationAck(
-            ack_id="ack-1",
-            scope=CancellationScope.TASK,
-            outcome=CancellationOutcome.CANCELLATION_REQUESTED,
-            requested_at=_T0,
-            task_id="task-1",
-            detail="pause requested at next safe checkpoint",
-        )
-
     harness = CanonicalScenarioHarness(
         navigation=RegisteredRootsNavigation({}),
         coding=ScopedCodingContext({}),
     )
-    report = harness.scenario_pause_batch(pause)
-    assert report.status is ScenarioStatus.PASSED
-    assert "checkpoint" in report.detail.lower() or report.steps
+
+    def ack(outcome: CancellationOutcome, detail: str) -> CancellationAck:
+        return CancellationAck(
+            ack_id="ack-1",
+            scope=CancellationScope.TASK,
+            outcome=outcome,
+            requested_at=_T0,
+            acknowledged_at=(
+                None if outcome is CancellationOutcome.CANCELLATION_REQUESTED else _T0
+            ),
+            task_id="task-1",
+            detail=detail,
+        )
+
+    # WP6: only a CONFIRMED safe pause passes.  A request that was merely
+    # recorded, an unverified outcome or recovery-required state must NOT
+    # count as a passing safe-batch pause scenario.
+    confirmed = harness.scenario_pause_batch(
+        lambda hint: ack(CancellationOutcome.TASK_SAFELY_PAUSED, "safely paused at checkpoint")
+    )
+    assert confirmed.status is ScenarioStatus.PASSED
+
+    for outcome, detail in (
+        (CancellationOutcome.CANCELLATION_REQUESTED, "pause requested at next safe checkpoint"),
+        (CancellationOutcome.UNVERIFIED_OUTCOME, "pause not confirmed"),
+        (CancellationOutcome.RECOVERY_REQUIRED, "recovery required"),
+    ):
+        report = harness.scenario_pause_batch(lambda hint, o=outcome, d=detail: ack(o, d))
+        assert report.status is not ScenarioStatus.PASSED, detail
+        assert any(step.name == "not_confirmed" for step in report.steps), outcome
 
 
 def test_canonical_scenario_notification_suppression() -> None:
