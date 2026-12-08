@@ -47,6 +47,8 @@ class WakeWordError(Exception):
 class WakeWordDetector(Protocol):
     def analyze(self, frame: AudioFrame) -> WakeEvent | None: ...
 
+    def reset(self) -> None: ...
+
     def mark_playback_active(self, active: bool) -> None: ...
 
     def health(self) -> RuntimeHealth: ...
@@ -69,6 +71,10 @@ class WakeWordSuppression:
     @property
     def playback_active(self) -> bool:
         return self._playback_active
+
+    def reset(self) -> None:
+        """Explicit reset on session replacement: buffer + model state."""
+        return None
 
     def mark_playback_active(self, active: bool) -> None:
         self._playback_active = active
@@ -119,6 +125,10 @@ class DisabledWakeWord:
 
     def analyze(self, frame: AudioFrame) -> WakeEvent | None:
         del frame
+        return None
+
+    def reset(self) -> None:
+        """Explicit reset on session replacement: buffer + model state."""
         return None
 
     def mark_playback_active(self, active: bool) -> None:
@@ -176,6 +186,10 @@ class EnergyWakeWord:
             source="wake_word",
             suppressed_as_self_trigger=False,
         )
+
+    def reset(self) -> None:
+        """Explicit reset on session replacement: rolling buffer cleared."""
+        self._buffer.clear()
 
     def mark_playback_active(self, active: bool) -> None:
         self._suppression.mark_playback_active(active)
@@ -291,6 +305,8 @@ class OpenWakeWordDetector:
         self._model_license_recorded = model_license_recorded
         self._model_path = model_path
         self._inference = inference
+        # ONE persistent inference bridge per detector lifecycle (WP4/WP9).
+        self._bridge: WakeInference | None = None
 
     @staticmethod
     def _runtime_available() -> bool:
@@ -307,7 +323,12 @@ class OpenWakeWordDetector:
                 )
             )
         self._buffer.push(frame)
-        infer = self._inference or _openwakeword_bridge(self._model_path)
+        if self._inference is not None:
+            infer = self._inference
+        else:
+            if self._bridge is None:
+                self._bridge = _openwakeword_bridge(self._model_path)
+            infer = self._bridge
         try:
             score = float(infer(frame.pcm))
         except WakeWordError:
@@ -335,6 +356,14 @@ class OpenWakeWordDetector:
             source="wake_word",
             suppressed_as_self_trigger=False,
         )
+
+    def reset(self) -> None:
+        """Explicit reset on session replacement: buffer + model state."""
+        self._buffer.clear()
+        bridge = getattr(self, "_bridge", None) or getattr(self, "_inference", None)
+        reset = getattr(bridge, "reset", None)
+        if callable(reset):
+            reset()
 
     def mark_playback_active(self, active: bool) -> None:
         self._suppression.mark_playback_active(active)

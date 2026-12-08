@@ -28,7 +28,7 @@ import subprocess
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 from uuid import uuid4
 
 from aether.voice.audio.payload import (
@@ -205,36 +205,59 @@ KokoroInference = Callable[[str, str, float], tuple[bytes, int]]
 def _kokoro_onnx_bridge(model_path: str, voices_path: str, runtime_path: str) -> KokoroInference:
     """Build the real inference bridge through the ``kokoro-onnx`` runtime.
 
-    The runtime module is imported only at activation time.  A missing or
-    broken runtime surfaces an explicit unavailable state — it never yields
-    placeholder chunks.
+    The runtime module is imported once at activation and the initialized
+    ``Kokoro`` runtime is REUSED for every phrase (WP1/B) — the verified
+    model is not reloaded per sentence.  Runtime identity is bound: the
+    executing ``kokoro_onnx`` package must resolve under the reviewed
+    runtime installation path, so a verified unrelated file cannot stand in
+    for the package that actually executes.
     """
-    del runtime_path  # identity is pinned through its own verified manifest
+    holder: dict[str, object] = {}
+    runtime_dir = Path(runtime_path).resolve().parent if runtime_path else None
+
+    def _fail(
+        message: str, code: VoiceFailureCode = VoiceFailureCode.SYNTHESIS_UNAVAILABLE
+    ) -> TtsError:
+        return TtsError(VoiceFailure(code=code, message=message, component="tts.kokoro"))
 
     def infer(text: str, voice_id: str, speed: float) -> tuple[bytes, int]:
         try:
-            from kokoro_onnx import Kokoro  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise TtsError(
-                VoiceFailure(
-                    code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
-                    message="kokoro-onnx runtime is not provisioned",
-                    component="tts.kokoro",
+            import importlib as _importlib
+
+            kokoro_onnx = _importlib.import_module("kokoro_onnx")
+            Kokoro = kokoro_onnx.Kokoro
+        except (ImportError, AttributeError) as exc:
+            raise _fail("kokoro-onnx runtime is not provisioned") from exc
+        # Dependency identity: the package that actually executes must come
+        # from the reviewed runtime installation (WP1.5/A).
+        if runtime_dir is not None:
+            package_file = getattr(kokoro_onnx, "__file__", None)
+            try:
+                resolved = Path(str(package_file)).resolve()
+            except (OSError, ValueError) as exc:
+                raise _fail("kokoro-onnx package identity cannot be established") from exc
+            if runtime_dir not in resolved.parents:
+                raise _fail(
+                    "kokoro-onnx executing package is outside the reviewed runtime installation",
+                    VoiceFailureCode.ASSET_INTEGRITY_FAILED,
                 )
-            ) from exc
+        kokoro: Any = holder.get("runtime")
+        if kokoro is None:
+            try:
+                kokoro = Kokoro(model_path, voices_path)
+            except Exception as exc:
+                raise _fail(
+                    "kokoro runtime failed to initialise against the provisioned assets",
+                    VoiceFailureCode.ASSET_INTEGRITY_FAILED,
+                ) from exc
+            holder["runtime"] = kokoro
         try:
-            kokoro = Kokoro(model_path, voices_path)
             samples, sample_rate = kokoro.create(text, voice=voice_id, speed=speed)
         except TtsError:
             raise
         except Exception as exc:  # runtime/model/voice failure — fail closed
-            raise TtsError(
-                VoiceFailure(
-                    code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
-                    message="kokoro inference failed against the provisioned assets",
-                    component="tts.kokoro",
-                    detail=type(exc).__name__,
-                )
+            raise _fail(
+                "kokoro inference failed against the provisioned assets",
             ) from exc
         pcm = _f32_to_s16le(samples)
         if not pcm:
@@ -247,6 +270,11 @@ def _kokoro_onnx_bridge(model_path: str, voices_path: str, runtime_path: str) ->
             )
         return pcm, int(sample_rate)
 
+    def reset() -> None:
+        """Release the initialized runtime (verified worker shutdown)."""
+        holder.clear()
+
+    infer.reset = reset  # type: ignore[attr-defined]
     return infer
 
 
@@ -279,6 +307,7 @@ class KokoroTTS:
         self._runtime_path = runtime_path
         self._model_path = model_path
         self._voices_path = voices_path
+        self._bridge: KokoroInference | None = None
         self._voice_id = voice_id
         self._speed = min(2.0, max(0.5, speed))
         self._deadline_seconds = deadline_seconds
@@ -305,9 +334,16 @@ class KokoroTTS:
                 )
             )
         voice_id = request.voice_id if request.voice_id != "default" else self._voice_id
-        infer = self._inference or _kokoro_onnx_bridge(
-            self._model_path, self._voices_path, self._runtime_path
-        )
+        if self._inference is not None:
+            infer = self._inference
+        else:
+            # ONE persistent runtime per synthesizer lifecycle: the verified
+            # Kokoro model loads once and is reused for every phrase (WP1/B).
+            if self._bridge is None:
+                self._bridge = _kokoro_onnx_bridge(
+                    self._model_path, self._voices_path, self._runtime_path
+                )
+            infer = self._bridge
         pcms: list[AudioPayload] = []
         for piece in pieces:
             try:
@@ -335,6 +371,13 @@ class KokoroTTS:
                     )
                 ) from exc
         return _pair(request, pieces, pcms)
+
+    def close(self) -> None:
+        """Verified worker shutdown: release the initialized runtime."""
+        reset = getattr(self._bridge or self._inference, "reset", None)
+        if callable(reset):
+            reset()
+        self._bridge = None
 
     def health(self) -> RuntimeHealth:
         if self._inference is not None:
@@ -490,13 +533,61 @@ class PiperTTS:
             ) from exc
         if self._runner is not None:
             return b""  # unreachable: handled above
+        # Bounded reads (WP-G): never accumulate unbounded subprocess output
+        # before applying limits.  Read at most the payload ceiling + one
+        # probe byte; a stream that still has data is refused and the worker
+        # is killed.
+        import time as _time
+
+        from aether.voice.audio.payload import MAX_PCM_BYTES
+
+        limit = MAX_PCM_BYTES + 2
         try:
-            stdout, _ = process.communicate(
-                input=text.encode("utf-8"), timeout=self._deadline_seconds
-            )
+            assert process.stdin is not None and process.stdout is not None
+            process.stdin.write(text.encode("utf-8"))
+            process.stdin.close()
+            deadline = _time.monotonic() + self._deadline_seconds
+            chunks: list[bytes] = []
+            total = 0
+            while total < limit:
+                if self._cancelled:
+                    process.kill()
+                    raise TtsError(
+                        VoiceFailure(
+                            code=VoiceFailureCode.CANCELLED,
+                            message="Piper synthesis was cancelled",
+                            component="tts.piper",
+                        )
+                    )
+                if _time.monotonic() > deadline:
+                    process.kill()
+                    raise TtsError(
+                        VoiceFailure(
+                            code=VoiceFailureCode.SYNTHESIS_TIMEOUT,
+                            message="Piper synthesis exceeded its deadline",
+                            component="tts.piper",
+                            retriable=True,
+                        )
+                    )
+                chunk = process.stdout.read(min(65_536, limit - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            stdout = b"".join(chunks)
+            if total >= limit:
+                # Unbounded output attempt: refuse and kill the worker.
+                process.kill()
+                raise TtsError(
+                    VoiceFailure(
+                        code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
+                        message="Piper output exceeded the bounded payload contract",
+                        component="tts.piper",
+                    )
+                )
+            process.wait(timeout=self._deadline_seconds)
         except subprocess.TimeoutExpired as exc:
             process.kill()
-            process.communicate()
             raise TtsError(
                 VoiceFailure(
                     code=VoiceFailureCode.SYNTHESIS_TIMEOUT,
@@ -505,16 +596,6 @@ class PiperTTS:
                     retriable=True,
                 )
             ) from exc
-        if self._cancelled:
-            process.kill()
-            process.communicate()
-            raise TtsError(
-                VoiceFailure(
-                    code=VoiceFailureCode.CANCELLED,
-                    message="Piper synthesis was cancelled",
-                    component="tts.piper",
-                )
-            )
         if process.returncode != 0:
             raise TtsError(
                 VoiceFailure(

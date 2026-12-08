@@ -19,6 +19,7 @@ Hard rules enforced here:
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -64,7 +65,10 @@ from aether.voice.notifications import (
 from aether.voice.permissions import (
     MicrophonePermissionController,
     MicrophonePermissionError,
+    MicrophonePermissionState,
 )
+from aether.voice.presentation import PresentationLayer, ResponseKind
+from aether.voice.refinement import RefinementMode, RefinementResult, Vocabulary, refine
 from aether.voice.resources import AdmissionDenied, ResourceGovernor
 from aether.voice.routing import RouteResult, RouteStatus, VoiceActionGateway, VoiceActionPorts
 
@@ -129,6 +133,9 @@ class VoiceService:
         notifications: NotificationPolicy | None = None,
         governor: ResourceGovernor | None = None,
         vad_model_verified: bool = False,
+        vad_detector_factory: Callable[[], object] | None = None,
+        vocabulary: Vocabulary | None = None,
+        presentation: PresentationLayer | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.config = config
@@ -151,6 +158,11 @@ class VoiceService:
         self._notifications = notifications or NotificationPolicy()
         self._governor = governor or ResourceGovernor(config.resource_policy)
         self._vad_model_verified = vad_model_verified
+        self._vad_detector_factory = vad_detector_factory
+        self._vocabulary = vocabulary or Vocabulary()
+        self._presentation = presentation or PresentationLayer()
+        self._last_refinement: RefinementResult | None = None
+        self._last_presented_text: str | None = None
         self._clock = clock or (lambda: datetime.now(UTC))
         self._lifecycle = VoiceLifecycle(clock=self._clock)
         self._session: ListeningSession | None = None
@@ -243,6 +255,10 @@ class VoiceService:
 
     def revoke_consent(self) -> None:
         self._playback.revoke(reason="consent revoked")
+        # Consent revocation closes the ACTUAL capture stream immediately and
+        # clears buffered audio; nothing may restart it afterwards (WP-I).
+        with contextlib.suppress(Exception):
+            self._microphone.close()
         self._permissions.revoke()
         self._session = None
         self._segmenter = None
@@ -394,6 +410,7 @@ class VoiceService:
             max_utterance_ms=self.config.max_utterance_ms,
             silence_endpoint_ms=self.config.silence_endpoint_ms,
             max_recording_ms=self.config.max_recording_ms,
+            detector_factory=self._vad_detector_factory,  # type: ignore[arg-type]
             model_asset_verified=self._vad_model_verified,
             clock=self._clock,
         )
@@ -574,7 +591,26 @@ class VoiceService:
             session.session_id,
             {"result_id": result.result_id},
         )
-        routed = self._router.route_transcript(result)
+        # WP5 (D): refinement runs between final recognition and semantic
+        # intent.  The RAW recognized transcript stays in ``_last_transcript``;
+        # the REFINED transcript is what semantic validation sees; every
+        # applied operation is recorded and reversible.
+        effective_refinement = {
+            CommandMode.COMMAND: RefinementMode.CONVERSATIONAL_COMMAND,
+            CommandMode.DICTATION: RefinementMode.VERBATIM,
+        }.get(effective_mode, RefinementMode.CLEAN)
+        refinement = refine(result.text, effective_refinement, vocabulary=self._vocabulary)
+        self._last_refinement = refinement
+        result_for_intent = result
+        if refinement.steps:
+            self._record(
+                "refinement",
+                "refinement applied between recognition and intent",
+                session.session_id,
+                {"operations": ",".join(step.operation for step in refinement.steps)},
+            )
+            result_for_intent = result.model_copy(update={"text": refinement.refined})
+        routed = self._router.route_transcript(result_for_intent)
         self._apply_routing(session, routed)
         return result
 
@@ -585,7 +621,10 @@ class VoiceService:
                 routed.clarification.clarification_prompt if routed.clarification else None
             ) or "Please clarify."
             self._record("clarification", prompt, session.session_id)
-            self._speak(prompt, session)
+            self._speak(
+                self.present_conversational(prompt, kind=ResponseKind.CLARIFICATION),
+                session,
+            )
             return
         if routed.disposition is IntentDisposition.REFUSED:
             self._record(
@@ -615,7 +654,10 @@ class VoiceService:
                 session.session_id,
                 {"intent_id": result.intent_id, "kind": result.kind.value},
             )
-            self._speak(result.detail, session)
+            self._speak(
+                self.present_conversational(result.detail, kind=ResponseKind.TASK_UPDATE),
+                session,
+            )
             return
         if self._lifecycle.state in (
             VoiceLifecycleState.LISTENING,
@@ -637,7 +679,17 @@ class VoiceService:
         # A completed voice route is NOT a task success claim; verified task
         # receipts in the authoritative workflow are the only success source.
         self._task_success_claimed = False
-        self._speak(self._response_text(result), session)
+        kind = (
+            ResponseKind.COMPLETION
+            if result.status.value == "COMPLETED"
+            else ResponseKind.ERROR
+            if result.status.value == "UNAVAILABLE"
+            else ResponseKind.TASK_UPDATE
+        )
+        self._speak(
+            self.present_conversational(self._response_text(result), kind=kind),
+            session,
+        )
 
     def _service_scoped(self, intent: VoiceIntent) -> RouteResult:
         """Speech/notification-scoped intents execute inside this service.
@@ -684,13 +736,47 @@ class VoiceService:
             return f"That capability is unavailable: {result.detail}"
         return result.detail
 
+    def present_conversational(
+        self, text: str, *, kind: ResponseKind = ResponseKind.CONVERSATION
+    ) -> str:
+        """The ONE canonical personalised conversational response (WP14).
+
+        Displayed text and spoken synthesis share this exact string; the
+        personalization happens exactly once and survives unavailable models
+        because it lives outside inference.  Structured receipts and raw
+        content never pass through here.
+        """
+        return self._presentation.conversational(text, kind=kind)
+
+    @property
+    def last_presented_text(self) -> str | None:
+        """Canonical personalised text of the most recent response (display)."""
+        return self._last_presented_text
+
+    @property
+    def refinement(self) -> RefinementResult | None:
+        """Refinement operations of the most recent recognition (reversible)."""
+        return self._last_refinement
+
     def _speak(self, text: str, session: ListeningSession) -> None:
-        """Synthesize and play a bounded response; typed output always remains."""
+        """Synthesize and play a bounded response; typed output always remains.
+
+        ``text`` is the canonical personalised response computed exactly once
+        by :meth:`present_conversational` at the response site - this method
+        never personalizes a second time.
+        """
+        self._last_presented_text = text
+        # WP8/G: the DISPLAYED response keeps the canonical form; only the
+        # spoken rendering is normalized (acronyms, units, filenames, IPs).
+        # Substantive meaning is never changed.
+        from aether.voice.speakable import for_speech
+
+        spoken_text = for_speech(text)
         request = SynthesisRequest(
             request_id=str(uuid4()),
             session_id=session.session_id,
             generation=session.generation,
-            text=text[: self.config.tts_max_chars],
+            text=spoken_text[: self.config.tts_max_chars],
             voice_id=self.config.tts_voice_id,
             created_at=self._clock(),
         )
@@ -741,6 +827,24 @@ class VoiceService:
                 window = None
             if window is not None:
                 self._transition(VoiceLifecycleState.FOLLOW_UP_LISTENING)
+                # The follow-up window runs REAL authorized capture (WP-I):
+                # transitioning the state without an open capture stream would
+                # listen to nothing.  Revoked consent is never restarted.
+                if self._permissions.state is not MicrophonePermissionState.GRANTED:
+                    self._follow_up.close(reason="consent no longer granted")
+                    self._to_idle()
+                    return
+                try:
+                    self._microphone.open(
+                        session.session_id,
+                        session.generation,
+                        device_id=self._permissions.permission.device_id,
+                    )
+                except MicrophoneError as exc:
+                    self._follow_up.close(reason=exc.failure.message)
+                    self._record("followup_error", exc.failure.message, session.session_id)
+                    self._to_idle()
+                    return
                 self._record(
                     "followup_open",
                     f"follow-up window open for {self.config.follow_up_window_seconds}s",

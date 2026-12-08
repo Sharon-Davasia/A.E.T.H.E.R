@@ -46,6 +46,7 @@ from aether.voice.audio.microphone import (
 from aether.voice.audio.playback import PlaybackEngine, SoundDevicePlaybackSink
 from aether.voice.audio.stt import SpeechToText, WhisperCppSTT
 from aether.voice.audio.tts import KokoroTTS, PiperTTS, SpeechSynthesizer, synthesizer_for
+from aether.voice.audio.vad import SileroVAD
 from aether.voice.audio.wake_word import DisabledWakeWord, EnergyWakeWord, OpenWakeWordDetector
 from aether.voice.contracts import TtsEngine, VadEngine, VoiceConfig, WakeWordEngine
 from aether.voice.followup import FollowUpWindowManager
@@ -147,7 +148,6 @@ def build_production_voice_service(
         wake_model, wake_path = _manifest_asset(
             values, "AETHER_VOICE_WAKE_MODEL", "AETHER_VOICE_WAKE_MODEL_PATH"
         )
-        del wake_path  # identity is pinned through the verified manifest
         wake_word: Any = OpenWakeWordDetector(
             phrase=config.wake_phrase,
             sensitivity=config.wake_sensitivity,
@@ -157,6 +157,9 @@ def build_production_voice_service(
             # verified and its license record is on file, or neither is true.
             model_asset_verified=wake_model is not None,
             model_license_recorded=wake_model is not None,
+            # The exact verified model path is passed to the detector so the
+            # inference worker loads THIS reviewed asset (WP-A).
+            model_path=wake_path if wake_model is not None else "",
         )
     elif wake_engine == "energy":
         wake_word = EnergyWakeWord()
@@ -169,8 +172,18 @@ def build_production_voice_service(
     silero_model, silero_path = _manifest_asset(
         values, "AETHER_VOICE_SILERO_MODEL", "AETHER_VOICE_SILERO_MODEL_PATH"
     )
-    del silero_path  # identity is pinned through the verified manifest
     vad_model_verified = vad_engine == "silero" and silero_model is not None
+    # Typed detector boundary (WP-A): ONE owned Silero worker with the
+    # verified asset and its exact model path; each per-session segmenter
+    # reuses it after an explicit lifecycle reset.  The Boolean flag alone
+    # never carries runtime identity.
+    vad_detector_factory: Callable[[], Any] | None = None
+    if vad_engine == "silero" and vad_model_verified:
+        owned_silero = SileroVAD(model_asset_verified=True, model_path=silero_path)
+
+        def vad_detector_factory() -> Any:
+            owned_silero.reset()
+            return owned_silero
 
     stt_setting = values.get("AETHER_VOICE_STT", "whisper_cpp").lower()
     stt: SpeechToText
@@ -205,21 +218,28 @@ def build_production_voice_service(
     piper_runtime, piper_runtime_path = _manifest_asset(
         values, "AETHER_VOICE_PIPER_RUNTIME", "AETHER_VOICE_PIPER_RUNTIME_PATH"
     )
-    piper_voice, _piper_voice_path = _manifest_asset(
+    piper_voice, piper_voice_path = _manifest_asset(
         values, "AETHER_VOICE_PIPER_VOICE", "AETHER_VOICE_PIPER_VOICE_PATH"
     )
+    # Each identity keeps its OWN exact path (WP-A): one asset path is never
+    # used as the identity of another, and Piper's model configuration
+    # (sidecar sample rate) is read from the verified voice model path.
     tts: SpeechSynthesizer = synthesizer_for(
         config.tts_engine,
         kokoro=KokoroTTS(
             runtime=kokoro_model,
             model=kokoro_weights,
             voice_package=kokoro_voice,
-            runtime_path=kokoro_path or kokoro_weights_path or kokoro_voice_path,
+            runtime_path=kokoro_path,
+            model_path=kokoro_weights_path,
+            voices_path=kokoro_voice_path,
+            voice_id=config.tts_voice_id,
         ),
         piper=PiperTTS(
             executable=piper_runtime,
             voice_model=piper_voice,
             executable_path=piper_runtime_path,
+            voice_model_path=piper_voice_path,
         ),
     )
 
@@ -231,7 +251,29 @@ def build_production_voice_service(
     sink = SoundDevicePlaybackSink(
         enabled=output_setting != "none", sample_rate_hz=config.sample_rate_hz
     )
-    playback = PlaybackEngine(output=sink.play, clock=now)
+    # The COMPLETE cancellation interface (WP-A/WP9): cancellation reaches
+    # the active output stream, not only the play function.
+    playback = PlaybackEngine(output=sink, clock=now)
+
+    # WP-F: personality + owner vocabulary live in the approved application
+    # configuration storage (next to the authoritative app database).  No
+    # unrestricted settings path is introduced; absence means the safe
+    # defaults (address "Sir", empty vocabulary).
+    from aether.voice.presentation import PersonalityConfig, PresentationLayer, load_personality
+    from aether.voice.refinement import Vocabulary, load_vocabulary
+
+    app_db = values.get("AETHER_APP_DB") or values.get("AETHER_FIXTURE_DB") or ""
+    storage_dir = Path(app_db).resolve().parent if app_db else None
+    personality = (
+        load_personality(storage_dir / "personality.json")
+        if storage_dir is not None
+        else PersonalityConfig()
+    )
+    vocabulary = (
+        load_vocabulary(storage_dir / "vocabulary.json")
+        if storage_dir is not None
+        else Vocabulary()
+    )
 
     service = VoiceService(
         config,
@@ -250,6 +292,9 @@ def build_production_voice_service(
         ),
         notifications=NotificationPolicy(clock=now),
         vad_model_verified=vad_model_verified,
+        vad_detector_factory=vad_detector_factory,
+        vocabulary=vocabulary,
+        presentation=PresentationLayer(personality),
         clock=now,
     )
     return ProductionVoiceRuntime(service, clock=now)

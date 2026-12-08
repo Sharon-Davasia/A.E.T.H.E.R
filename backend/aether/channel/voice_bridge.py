@@ -28,7 +28,10 @@ Design rules enforced here:
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import contextlib
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
@@ -501,52 +504,129 @@ class AuthoritativeTaskPort:
 
 
 class VerifiedModelPort:
-    """Conversational responses from the local model gateway.
+    """Conversational responses from the local model gateway (WP7/E).
 
-    A response is produced only when a verified gateway is bound.  When no
-    verified model runtime is configured the caller receives an honest
-    unavailable result — never fabricated reasoning.
+    Uses the established managed asynchronous inference architecture: ONE
+    owned inference event-loop thread for the port lifetime; every request is
+    submitted with ``run_coroutine_threadsafe`` — no unmanaged per-request
+    event loops.  The gateway contract is the REAL async
+    ``ModelGateway.generate_text(messages, *, max_tokens)``; no synthetic
+    ``generate_text`` API is invented.
+
+    Conversational context is bounded (short session window).  Local model
+    output is UNTRUSTED INPUT to deterministic validation: it can answer
+    questions but can never grant permissions or claim action completion.
+    When no verified gateway is bound the caller receives an honest
+    unavailable result — never fabricated reasoning and no provider fallback.
     """
 
-    def __init__(self, gateway: object | None) -> None:
+    def __init__(
+        self,
+        gateway: object | None,
+        *,
+        max_context_messages: int = 8,
+        timeout_seconds: float = 20.0,
+        max_tokens: int = 256,
+    ) -> None:
         self._gateway = gateway
+        self._max_context = max(2, max_context_messages)
+        self._timeout = timeout_seconds
+        self._max_tokens = min(max_tokens, 512)
+        self._context: list[dict[str, str]] = []
+        self._pending: set[concurrent.futures.Future[Any]] = set()
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._closed = False
+        self._ready = threading.Event()
+        if gateway is not None:
+            self._thread = threading.Thread(
+                target=self._thread_main, name="aether-inference-loop", daemon=True
+            )
+            self._thread.start()
+            self._ready.wait(timeout=5.0)
+
+    def _thread_main(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        self._ready.set()
+        loop.run_forever()
+        for task in asyncio.all_tasks(loop):
+            task.cancel()
 
     @property
     def available(self) -> bool:
-        return self._gateway is not None
+        return self._gateway is not None and not self._closed
+
+    def reset_context(self) -> None:
+        """Bounded conversational context reset (session replacement)."""
+        with self._lock:
+            self._context.clear()
+
+    def cancel(self) -> None:
+        """Cancel outstanding inference (generation-bound cancellation)."""
+        with self._lock:
+            pending, self._pending = self._pending, set()
+        for future in pending:
+            future.cancel()
+
+    def close(self) -> None:
+        """Verified worker shutdown."""
+        self._closed = True
+        self.cancel()
+        loop = self._loop
+        if loop is not None:
+            loop.call_soon_threadsafe(loop.stop)
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        self._loop = None
 
     def respond(self, text: str) -> str | None:
-        if self._gateway is None:
+        """Bounded conversational response from the verified local gateway."""
+        if self._gateway is None or self._closed:
             return None
         generate = getattr(self._gateway, "generate_text", None)
-        if generate is None:
+        if not callable(generate):
             return None
-        try:
-            import asyncio
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return None
+        with self._lock:
+            history = list(self._context[-self._max_context :])
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "AETHER local assistant. Answer briefly and factually. "
+                    "You may not grant permissions or claim completed actions."
+                ),
+            },
+            *history,
+            {"role": "user", "content": text[:_MAX_TEXT]},
+        ]
 
-            prompt = [
-                {
-                    "role": "system",
-                    "content": "AETHER local assistant. Answer briefly and factually.",
-                },
-                {"role": "user", "content": text[:_MAX_TEXT]},
-            ]
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            if loop is not None and loop.is_running():
-                # Channel service is synchronous; run in a private loop.
-                with contextlib.suppress(Exception):
-                    result = asyncio.new_event_loop().run_until_complete(
-                        generate(prompt, max_tokens=256)
-                    )
-                    return str(result)[:_MAX_TEXT] if result else None
-                return None
-            result = asyncio.new_event_loop().run_until_complete(generate(prompt, max_tokens=256))
-            return str(result)[:_MAX_TEXT] if result else None
+        async def run() -> str:
+            return str(await generate(messages, max_tokens=self._max_tokens))
+
+        future = asyncio.run_coroutine_threadsafe(run(), loop)
+        with self._lock:
+            self._pending.add(future)
+        try:
+            result = str(future.result(timeout=self._timeout) or "")
         except Exception:
             return None
+        finally:
+            with self._lock:
+                self._pending.discard(future)
+        answer = result[:_MAX_TEXT] if result else None
+        if answer:
+            with self._lock:
+                self._context.append({"role": "user", "content": text[:_MAX_TEXT]})
+                self._context.append({"role": "assistant", "content": answer})
+                if len(self._context) > self._max_context:
+                    self._context = self._context[-self._max_context :]
+        return answer
 
 
 # ---------------------------------------------------------------------------
@@ -821,9 +901,12 @@ class VoiceBridge:
         ):
             answer = self._model.respond(text)
             if answer:
-                payload_out["response"] = answer
+                # Untrusted model text is presented (never executed); the
+                # canonical personalised form is produced exactly once (WP-F).
+                payload_out["response"] = self._service.present_conversational(answer)
         elif route is not None and route.status is RouteStatus.INFORMATIONAL:
-            payload_out["response"] = (
+            # Runtime-unavailable responses preserve the address too (WP-F).
+            payload_out["response"] = self._service.present_conversational(
                 "local model runtime is not configured; this request was handled deterministically"
             )
         return {"status": "ready", **payload_out}

@@ -23,6 +23,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 from aether.voice.audio.payload import (
     PlaybackPhase,
@@ -70,7 +71,12 @@ class SoundDevicePlaybackSink:
     def __init__(self, *, enabled: bool = True, sample_rate_hz: int = 16_000) -> None:
         self._enabled = enabled
         self._sample_rate_hz = sample_rate_hz
+        # One persistent managed output stream (WP9/G): the device is opened
+        # once per audio format and reused across phrases instead of being
+        # reopened for every short chunk.  ``interrupt`` closes it; the next
+        # phrase reopens on demand.
         self._active_stream: object | None = None
+        self._stream_key: tuple[int, int] | None = None
 
     @staticmethod
     def _module() -> object | None:
@@ -85,6 +91,7 @@ class SoundDevicePlaybackSink:
         """Abort the active device stream; True when a stream was stopped."""
         stream = self._active_stream
         self._active_stream = None
+        self._stream_key = None
         if stream is None:
             return False
         try:
@@ -93,6 +100,10 @@ class SoundDevicePlaybackSink:
         except Exception:
             return True  # the stream is gone either way
         return True
+
+    def close(self) -> None:
+        """Verified shutdown of the managed output stream."""
+        self.interrupt()
 
     def play(self, chunk: SynthesizedChunk) -> PlaybackReceipt:
         if not self._enabled:
@@ -104,23 +115,40 @@ class SoundDevicePlaybackSink:
         module = self._module()
         if module is None:
             raise RuntimeError("sounddevice runtime dependency is not provisioned")
-        stream = module.RawOutputStream(  # type: ignore[attr-defined]
-            samplerate=payload.sample_rate_hz,
-            channels=payload.channels,
-            dtype="int16",
-        )
-        self._active_stream = stream
+        key = (payload.sample_rate_hz, payload.channels)
+        stream: Any = self._active_stream
+        if stream is not None and self._stream_key != key:
+            # Format change: the managed stream cannot carry this payload.
+            self.interrupt()
+            stream = None
+        if stream is None:
+            stream = module.RawOutputStream(  # type: ignore[attr-defined]
+                samplerate=payload.sample_rate_hz,
+                channels=payload.channels,
+                dtype="int16",
+            )
+            self._active_stream = stream
+            self._stream_key = key
+            try:
+                stream.start()
+            except Exception:
+                self._active_stream = None
+                self._stream_key = None
+                raise
         try:
-            with stream:
-                stream.write(payload.pcm)
-            # Context exit means the device drained every submitted frame.
+            stream.write(payload.pcm)
+            # The write returns once the device has accepted every frame and
+            # the sink-level drain has completed for this chunk.
             return PlaybackReceipt(
                 phase=PlaybackPhase.DRAINED,
                 frames_written=payload.frame_count,
                 detail="device stream drained",
             )
-        finally:
-            self._active_stream = None
+        except Exception:
+            # Device failure mid-stream: close the managed stream so a later
+            # chunk can reopen it; playback never claims played here.
+            self.interrupt()
+            raise
 
 
 class PlaybackEngine:
@@ -136,16 +164,24 @@ class PlaybackEngine:
         self,
         *,
         max_chunks: int = 32,
-        output: Callable[[SynthesizedChunk], PlaybackReceipt] | None = None,
+        output: Callable[[SynthesizedChunk], PlaybackReceipt] | object | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         if max_chunks < 2:
             raise ValueError("max_chunks must be at least 2")
         self._queue: deque[SynthesizedChunk] = deque()
         self._max_chunks = max_chunks
-        self._output: Callable[[SynthesizedChunk], PlaybackReceipt] = output or (
-            lambda chunk: PlaybackReceipt(
-                phase=PlaybackPhase.DRAINED, frames_written=chunk.audio.frame_count
+        sink_play = getattr(output, "play", None)
+        self._sink: object | None = output if callable(sink_play) else None
+        self._output: Any = (
+            sink_play
+            if callable(sink_play)
+            else output
+            if output is not None
+            else (
+                lambda chunk: PlaybackReceipt(
+                    phase=PlaybackPhase.DRAINED, frames_written=chunk.audio.frame_count
+                )
             )
         )
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -179,7 +215,7 @@ class PlaybackEngine:
 
     def interrupt(self) -> bool:
         """Abort the ACTIVE output stream (barge-in); True when one was active."""
-        stop = getattr(self._output, "interrupt", None)
+        stop = getattr(self._sink if self._sink is not None else self._output, "interrupt", None)
         active = self._active is not None
         confirmed = bool(stop()) or not active if callable(stop) else not active
         if self._active is not None:

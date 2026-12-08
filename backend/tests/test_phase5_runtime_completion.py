@@ -349,16 +349,30 @@ def test_silero_uses_real_inference_seam_and_never_energy_substitution() -> None
         return 0.9 if len(seen) % 2 else 0.1
 
     vad = SileroVAD(inference=infer)
+    # One EXACT model window (512 samples @16 kHz): the windowing contract
+    # consumes complete windows and preserves the remainder (WP1.4/B).
     frame = AudioFrame(
         session_id="s-1",
         generation=1,
         sequence=0,
-        pcm=b"\x01\x00" * 160,
+        pcm=b"\x01\x00" * 512,
         sample_rate_hz=16_000,
         captured_at=_NOW,
     )
     assert vad.speech_probability(frame) == 0.9
     assert seen and seen[0] == frame.pcm, "the real inference path must receive the audio"
+    # A sub-window frame is buffered, not discarded: no inference runs yet.
+    small = AudioFrame(
+        session_id="s-1",
+        generation=1,
+        sequence=1,
+        pcm=b"\x01\x00" * 160,
+        sample_rate_hz=16_000,
+        captured_at=_NOW,
+    )
+    calls_before = len(seen)
+    assert vad.speech_probability(small) == 0.0
+    assert len(seen) == calls_before  # remainder preserved, nothing lost
     # Without a runtime or seam: unavailable — NOT energy detection.
     strict = SileroVAD(model_asset_verified=True, model_path="/nonexistent.onnx")
     from aether.voice.audio.vad import VadError

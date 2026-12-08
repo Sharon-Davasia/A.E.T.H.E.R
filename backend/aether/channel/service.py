@@ -1749,6 +1749,7 @@ class _CodingTransportHost:
 
 
 def main(env_override: dict[str, str] | None = None) -> int:
+    fixture_gateway: ModelGateway | None = None
     # Bootstrap (private stdin pipe, written once by Electron main):
     # MAGIC | 16B session id | 32B channel HMAC key | 32B challenge |
     # 32B gesture key. The gesture key is an independent per-launch secret
@@ -1953,7 +1954,6 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     return 4
 
             live_bridge = LiveBridge(composition, metadata_only=metadata_only_root is not None)
-            fixture_gateway: ModelGateway | None = None
             if fixture_project_root is not None and env.get("AETHER_CODING_ACCEPTANCE_MODEL") in {
                 "fixed-answer-fixture-v1",
                 "delayed-answer-fixture-v1",
@@ -2021,11 +2021,12 @@ def main(env_override: dict[str, str] | None = None) -> int:
             coding=coding_port,
             tasks=task_port,
             # Conversational answers come from the verified local model
-            # gateway when one is bound; until a manifest-verified runtime
-            # is composed here the port stays unbound and the request path
-            # returns an honest deterministic response instead of
-            # fabricated reasoning (Work Package WP2).
-            model=VerifiedModelPort(None),
+            # gateway (WP7/E): the SAME verified gateway that serves coding
+            # inference is bound here, executed on the port's managed
+            # inference loop.  With no verified gateway the port stays
+            # unbound and the request path returns an honest deterministic
+            # response instead of fabricated reasoning — never a fallback.
+            model=VerifiedModelPort(fixture_gateway),
         )
 
     # Hello is emitted here, and only here: after the pre-composition

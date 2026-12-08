@@ -461,3 +461,89 @@ evaluation remain; the Windows acceptance gate (Part B, separately
 authorized) has NOT run — no natural-speech-quality claim is made.  Desktop
 `npm test` baseline remains 11 failures, exit 1 (Windows-only
 `git_approved_identity_missing`/`git_platform_unsupported`).
+
+---
+
+## §12 Phase 5 Conversational Pipeline Completion (A–L) — over `6336edb`
+
+### §12.1 A — production composition corrected
+Wake model: the verified asset AND exact model path now reach
+`OpenWakeWordDetector` (the path was previously discarded).  Silero: the
+verified model asset and exact path reach ONE owned `SileroVAD` worker
+through a typed `detector_factory` boundary with explicit reset on session
+replacement (no Boolean-only identity).  Kokoro: runtime, model and voice
+paths each flow to their own parameter; the bridge binds dependency identity
+(the executing `kokoro_onnx` package must resolve under the reviewed runtime
+installation) and REUSES the initialized runtime across phrases.  Piper:
+runtime and voice-model paths both flow (sidecar sample rate read from the
+verified model path); subprocess output is read BOUNDED (never accumulated
+unbounded).  Playback: the engine receives the complete sink object, so
+cancellation reaches the ACTIVE output stream; the sink holds one persistent
+managed device stream per format (reopened on demand after interrupt).
+Production-composition tests (`test_phase5_pipeline_completion.py`) use five
+DISTINCT asset identities and prove no path stands in for another and no
+synthetic adapter is silently selected.
+
+### §12.2 B — persistent inference workers
+Silero and openWakeWord create their inference bridge ONCE per worker
+lifecycle (verified model loaded once, recurrent model state preserved across
+correctly sized consecutive windows), with exact windowing: every captured
+sample is consumed by complete 512-sample model windows and the bounded
+remainder is preserved — never silently discarded.  `reset()` clears buffers
+and recurrent state on session replacement; `close()` provides verified
+shutdown.  `PersistentRecognitionWorker` (`streaming.py`) adds the WP4
+incremental semantics over the pinned batch adapter (explicitly configured
+compatibility backend): bounded overlapping windows, partial transcripts
+with stable-prefix commitment, duplicate-word suppression, monotonic
+revisions, generation-bound cancellation; partials are presentation-only.
+
+### §12.3 C/D/E/F/I — integration
+Adaptive endpoint profiles reach production segmenters via the detector
+factory.  Refinement (`refinement.py`) now runs BETWEEN final recognition
+and semantic intent inside `VoiceService._transcribe_and_route`: the raw
+transcript is preserved (`last_transcript`), the refined transcript crosses
+the intent boundary, and every operation is recorded and reversible
+(`VoiceService.refinement`); wire-level tests prove routing sees the refined
+text while dictation and structured data stay unchanged.  The genuine local
+conversation boundary (`VerifiedModelPort`) executes the REAL async
+`ModelGateway.generate_text` contract on ONE managed inference event-loop
+thread (no per-request loops), with bounded context, bounded timeouts and
+cancellation; it is bound to the same verified gateway that serves coding
+inference, and untrusted model text is presented, never executed.  The
+mandatory "Sir" address is produced ONCE per response by the service
+presentation layer for both displayed and spoken text, survives unavailable
+models, and persists in the approved application configuration storage
+(adjacent to the authoritative app database; no unrestricted settings
+path).  Follow-up listening now runs REAL authorized capture (and never
+after consent revocation, which closes the capture stream and clears
+buffers).
+
+### §12.4 G/K — speech quality groundwork
+`speakable.py` normalizes only the SPOKEN rendering (acronyms spelled, units
+in full, IPs/filenames verbalized) without changing substantive meaning;
+displayed text keeps the canonical form.  The evaluation harness
+(`evaluation.py`) separates synthetic/runtime-contract/real-speech/acoustic
+layers, keeps the provisional targets as targets, records unavailable
+measurements with their native gate, and `EvaluationReport.verdict()` can
+NEVER pass synthetic PCM as acoustic success (verdict stays
+`PENDING_NATIVE_ACCEPTANCE_GATE` until real audio is measured).
+
+### §12.5 Verification (actual)
+Backend `pytest --deselect tests/test_model_integration.py`: **2266 tests,
+0 failed, 0 errors, 10 skipped** (junit-verified).  `ruff check` + `ruff
+format` + `mypy` clean (193 files).  Desktop `npm test`: **273 tests,
+260 pass, 11 fail, 2 skipped, exit 1** — the SAME Linux-only baseline
+failures (not ok 67–72 backend-child crash/restart, 74 dev-interpreter
+coding flow, 91 authenticated readiness, 92–94 metadata-only =
+`git_approved_identity_missing`/`git_platform_unsupported` Windows gate).
+Extension `npm test`: 15/15, exit 0.  The aggregate verification is NOT
+"all exit 0".
+
+### §12.6 Remaining runtime blockers (honest)
+WebRTC-APM acoustic front end (AEC against the real playback reference,
+noise suppression, AGC) requires reviewed Windows native builds — the
+native gate; H's owned async worker stages for capture→playback remain on
+the synchronous service orchestrator; J's measured Quiet/Balanced/
+Performance budgets and K's real-speech corpus runs require the hardware.
+The Windows acceptance gate (Part B) has NOT run; no natural-speech-quality
+claim is made.

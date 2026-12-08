@@ -86,6 +86,10 @@ def _silero_onnx_bridge(model_path: str) -> SileroInference:
 
     state_holder: dict[str, object] = {}
 
+    def reset() -> None:
+        """Drop buffered windows and recurrent state (session replacement)."""
+        state_holder.clear()
+
     def infer(pcm: bytes) -> float:
         try:
             import onnxruntime as ort  # type: ignore[import-not-found]
@@ -141,6 +145,7 @@ def _silero_onnx_bridge(model_path: str) -> SileroInference:
         state_holder["state"] = new_state
         return float(np.asarray(probability).reshape(-1).mean())
 
+    infer.reset = reset  # type: ignore[attr-defined]
     return infer
 
 
@@ -164,13 +169,18 @@ class SileroVAD:
         self._model_asset_verified = model_asset_verified
         self._model_path = model_path
         self._inference = inference
+        # ONE persistent inference bridge per detector lifecycle (WP4/WP9):
+        # the verified model loads once and recurrent state survives across
+        # correctly sized consecutive windows.
+        self._bridge: SileroInference | None = None
+        self._pending = bytearray()
 
     @staticmethod
     def _runtime_available() -> bool:
         return importlib.util.find_spec("onnxruntime") is not None
 
     def speech_probability(self, frame: AudioFrame) -> float:
-        """Real model speech probability for one frame."""
+        """Real model speech probability over exact model windows (WP1.4/B)."""
         health = self.health()
         if health.state is not RuntimeComponentState.AVAILABLE:
             raise VadError(
@@ -180,9 +190,30 @@ class SileroVAD:
                     component="vad.silero",
                 )
             )
-        infer = self._inference or _silero_onnx_bridge(self._model_path)
+        if self._inference is not None:
+            infer = self._inference
+        else:
+            if self._bridge is None:
+                self._bridge = _silero_onnx_bridge(self._model_path)
+            infer = self._bridge
+        # Exact supported window contract: every captured sample is consumed
+        # by a complete model window; the bounded remainder is preserved for
+        # the next frame instead of being silently discarded.
+        self._pending.extend(frame.pcm)
+        window_bytes = SILERO_WINDOW_SAMPLES * 2
+        probabilities: list[float] = []
+        while len(self._pending) >= window_bytes:
+            chunk = bytes(self._pending[:window_bytes])
+            del self._pending[:window_bytes]
+            probabilities.append(self._run_infer(infer, chunk))
+        if not probabilities:
+            return 0.0
+        return max(0.0, min(1.0, sum(probabilities) / len(probabilities)))
+
+    @staticmethod
+    def _run_infer(infer: SileroInference, chunk: bytes) -> float:
         try:
-            probability = infer(frame.pcm)
+            return float(infer(chunk))
         except VadError:
             raise
         except Exception as exc:
@@ -194,7 +225,13 @@ class SileroVAD:
                     detail=type(exc).__name__,
                 )
             ) from exc
-        return max(0.0, min(1.0, float(probability)))
+
+    def reset(self) -> None:
+        """Explicit reset on session replacement: buffers + recurrent state."""
+        self._pending.clear()
+        reset = getattr(self._bridge or self._inference, "reset", None)
+        if callable(reset):
+            reset()
 
     def is_speech(self, frame: AudioFrame) -> bool:
         return self.speech_probability(frame) >= 0.5
@@ -477,11 +514,21 @@ def make_segmenter(
     max_utterance_ms: int,
     silence_endpoint_ms: int,
     max_recording_ms: int,
+    detector_factory: Callable[[], VoiceActivityDetector] | None = None,
     model_asset_verified: bool = False,
     clock: Callable[[], datetime] | None = None,
 ) -> SpeechSegmenter:
+    """Build a per-session segmenter over a typed detector boundary (WP1/A).
+
+    ``detector_factory`` is the production dependency boundary: it returns
+    the owned detector (verified asset + exact model path + real runtime
+    interface) and is responsible for lifecycle reset on session
+    replacement.  The boolean parameter remains only for the legacy path.
+    """
     detector: VoiceActivityDetector
-    if engine is VadEngine.SILERO:
+    if detector_factory is not None:
+        detector = detector_factory()
+    elif engine is VadEngine.SILERO:
         detector = SileroVAD(model_asset_verified=model_asset_verified)
     else:
         detector = EnergyVAD()

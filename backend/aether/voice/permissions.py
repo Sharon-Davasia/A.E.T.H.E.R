@@ -24,6 +24,12 @@ from aether.voice.contracts import (
     VoiceFailureCode,
 )
 
+__all__ = [
+    "MicrophonePermissionController",
+    "MicrophonePermissionError",
+    "MicrophonePermissionState",
+]
+
 
 class MicrophonePermissionError(Exception):
     """Raised when capture is attempted without live session-bound consent."""
