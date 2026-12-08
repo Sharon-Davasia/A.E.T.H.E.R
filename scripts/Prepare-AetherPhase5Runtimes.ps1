@@ -69,6 +69,17 @@ function Invoke-Core([string[]]$CoreArgs, [string]$Label, [string]$Interpreter =
     if ($LASTEXITCODE -ne 0) { Refuse "${Label} failed (trust core exit ${LASTEXITCODE})" }
 }
 
+function Write-AssetsFile([string]$Dir, [string]$Name, [array]$Assets) {
+    # JSON asset plans NEVER travel in argv (Windows PowerShell 5.1 native
+    # argument transport strips embedded double quotes).  Each plan is a
+    # JSON ARRAY - one element for single-asset groups - written BOM-free
+    # UTF-8 with explicit -InputObject semantics.
+    $json = ConvertTo-Json -InputObject $Assets -Compress -Depth 4
+    $path = Join-Path $Dir $Name
+    [System.IO.File]::WriteAllText($path, $json, (New-Object System.Text.UTF8Encoding($false)))
+    return $path
+}
+
 $Script:CorePath = Join-Path $PSScriptRoot 'phase5_provision.py'
 if (-not (Test-Path -LiteralPath $Script:CorePath -PathType Leaf)) {
     Refuse 'trust core scripts\phase5_provision.py is missing'
@@ -170,29 +181,35 @@ Invoke-Core @('verify-source', '--file', $QwenSourcePath, '--sha256', $QWEN_SHA2
 # 2. Fresh bounded destinations + placement transactions (the trust core
 #    refuses pre-populated destinations, reparse points and escaping
 #    members; every group is ONE bounded transaction and every copied file
-#    is re-verified at its final destination).
+#    is re-verified at its final destination).  Asset plans travel as
+#    BOM-free UTF-8 JSON ARRAY files - never through native argv, which
+#    strips embedded double quotes under Windows PowerShell 5.1.
 Write-Host '-- placement into fresh bounded destinations'
+$provDir = Join-Path $RuntimeRoot 'provisioning'
+New-Item -ItemType Directory -Path $provDir -Force | Out-Null
 # 2a. BOTH llama.cpp archives share ONE destination in ONE transaction.
-$llamaJson = ConvertTo-Json -Compress @(
+$llamaFile = Write-AssetsFile $provDir 'assets-llama.json' @(
     [ordered]@{ source = (Join-Path $AssetsDir 'llama-b13071-bin-win-cuda-12.4-x64.zip'); sha256 = 'efff30e2301cd11c7f8146f1b976dadfea65c47ad3eea880d7158d3c13b86711' },
     [ordered]@{ source = (Join-Path $AssetsDir 'cudart-llama-bin-win-cuda-12.4-x64.zip'); sha256 = '8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6' }
 )
-Invoke-Core @('place-assets', '--assets-json', $llamaJson, '--dest', (Join-Path $RuntimeRoot 'llama.cpp'), '--kind', 'zip') 'llama.cpp runtime archives (one bounded transaction)'
-# 2b. whisper.cpp runtime archive.
-Invoke-Core @('place-asset', '--source', (Join-Path $AssetsDir 'whisper-blas-bin-x64.zip'), '--sha256', '98a4691eb23a3a2afe91b0773bea5b2b4bcd5e7432a49e588724e84268711f11',
-    '--dest', (Join-Path $RuntimeRoot 'whisper.cpp'), '--kind', 'zip') 'whisper.cpp runtime archive'
-# 2c. Recognition model.
-$ggmlJson = ConvertTo-Json -Compress @(
+Invoke-Core @('place-assets', '--assets-file', $llamaFile, '--dest', (Join-Path $RuntimeRoot 'llama.cpp'), '--kind', 'zip') 'llama.cpp runtime archives (one bounded transaction)'
+# 2b. whisper.cpp runtime archive (single-asset JSON array, same transport).
+$whisperFile = Write-AssetsFile $provDir 'assets-whisper.json' @(
+    [ordered]@{ source = (Join-Path $AssetsDir 'whisper-blas-bin-x64.zip'); sha256 = '98a4691eb23a3a2afe91b0773bea5b2b4bcd5e7432a49e588724e84268711f11' }
+)
+Invoke-Core @('place-assets', '--assets-file', $whisperFile, '--dest', (Join-Path $RuntimeRoot 'whisper.cpp'), '--kind', 'zip') 'whisper.cpp runtime archive'
+# 2c. Recognition model (single-asset JSON array).
+$ggmlFile = Write-AssetsFile $provDir 'assets-ggml.json' @(
     [ordered]@{ source = (Join-Path $AssetsDir 'ggml-small.en.bin'); sha256 = 'c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d' }
 )
-Invoke-Core @('place-assets', '--assets-json', $ggmlJson, '--dest', (Join-Path $RuntimeRoot 'whisper-models'), '--kind', 'file') 'whisper recognition model'
+Invoke-Core @('place-assets', '--assets-file', $ggmlFile, '--dest', (Join-Path $RuntimeRoot 'whisper-models'), '--kind', 'file') 'whisper recognition model'
 # 2d. BOTH Kokoro files in their final shared kokoro/ directory in ONE
 #     bounded placement transaction (never two separate calls).
-$kokoroJson = ConvertTo-Json -Compress @(
+$kokoroFile = Write-AssetsFile $provDir 'assets-kokoro.json' @(
     [ordered]@{ source = (Join-Path $AssetsDir 'kokoro-v1.0.onnx'); sha256 = 'beb0d1848dee9a49da392cc3df26958d46cfa35d321edf434f52949153f0df3a'; size = 325505369 },
     [ordered]@{ source = (Join-Path $AssetsDir 'voices-v1.0.bin'); sha256 = 'bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d'; size = 28214398 }
 )
-Invoke-Core @('place-assets', '--assets-json', $kokoroJson, '--dest', (Join-Path $RuntimeRoot 'kokoro'), '--kind', 'file') 'Kokoro model + voice package (one bounded transaction into shared directory)'
+Invoke-Core @('place-assets', '--assets-file', $kokoroFile, '--dest', (Join-Path $RuntimeRoot 'kokoro'), '--kind', 'file') 'Kokoro model + voice package (one bounded transaction into shared directory)'
 # 2e. Qwen: reuse the owner's existing VERIFIED copy (read-only source),
 #     then re-verify the DESTINATION bytes independently of the copy path.
 $qwenDir = Join-Path (Join-Path $RuntimeRoot 'models') 'qwen35-4b-q4_k_m'
@@ -235,12 +252,19 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 & $venvPython -m pip install --no-deps --no-build-isolation (Join-Path $repoRoot 'backend')
 if ($LASTEXITCODE -ne 0) { Refuse 'aether installation failed (controlled build dependencies only)' }
 
-# 5. Import proof under the ACTUAL Electron interpreter flags.
+# 5. Import proof under the ACTUAL Electron interpreter flags - via the
+#    reviewed trust-core subcommand.  No inline code strings: Windows
+#    PowerShell 5.1 native argument transport strips embedded double quotes,
+#    so python -c payloads can never reach the interpreter intact.  The
+#    subcommand itself refuses to run unless -P -I -B -u are active.
 Write-Host '-- import proof under -P -I -B -u'
-$proof = 'import aether.channel.service, aether.voice.production, aether.core.contracts.model, kokoro_onnx, sounddevice, onnxruntime, numpy, win32security; print("IMPORT-PROOF-OK")'
-$proofOut = & $venvPython -P -I -B -u -c $proof 2>&1
-if ($LASTEXITCODE -ne 0 -or "$proofOut" -notmatch 'IMPORT-PROOF-OK') {
-    Refuse "interpreter import proof failed: ${proofOut}"
+$proofArgs = @('-P', '-I', '-B', '-u', $Script:CorePath, 'import-proof')
+foreach ($moduleName in @('aether.channel.service', 'aether.voice.production', 'aether.core.contracts.model', 'kokoro_onnx', 'sounddevice', 'onnxruntime', 'numpy', 'win32security')) {
+    $proofArgs += @('--module', $moduleName)
+}
+& $venvPython @proofArgs
+if ($LASTEXITCODE -ne 0) {
+    Refuse "interpreter import proof failed (trust core exit ${LASTEXITCODE})"
 }
 
 # 6. Fresh dedicated private STT directory with exact SID ACLs.

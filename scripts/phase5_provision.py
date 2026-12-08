@@ -21,7 +21,15 @@ Subcommands (all exit 2 with ``REFUSED: <reason>`` on any refusal):
                       (e.g. kokoro-v1.0.onnx + voices-v1.0.bin, or the two
                       llama.cpp archives); pre-populated destinations and
                       reparse points are still refused, and every copied
-                      file is re-verified at its final destination
+                      file is re-verified at its final destination.  Assets
+                      arrive via --assets-file (bounded BOM-free/BOM-tolerant
+                      UTF-8 JSON array - the production transport; Windows
+                      PowerShell 5.1 strips embedded quotes from argv) or
+                      --assets-json (test transport)
+  import-proof        import the runtime modules under the REVIEWED
+                      interpreter flags (-P -I -B -u are enforced) -
+                      replaces inline ``python -c`` strings that cannot
+                      survive PowerShell 5.1 native argument transport
   emit-manifests      emit exact schema-valid voice + model manifests from
                       verified/measured identities (BOM-tolerant reader)
   validate-manifest   validate one manifest against the actual backend
@@ -206,7 +214,7 @@ def _place_transaction(assets: list[dict], dest: Path, kind: str) -> dict:
                     )
     except SystemExit:
         raise
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - any failure must roll back + refuse
         # Rollback exactly what this transaction created (exact paths only).
         for name in placed:
             (dest / name).unlink(missing_ok=True)
@@ -224,18 +232,104 @@ def cmd_place_asset(args: argparse.Namespace) -> None:
     print(json.dumps(result))
 
 
+#: Bounds for the assets-plan input (either transport).
+_ASSETS_MAX_BYTES = 65536
+_ASSETS_MAX_ITEMS = 32
+
+
+def _validate_assets_list(data: object, label: str) -> list[dict]:
+    """Validate an assets plan: a bounded JSON array of asset identities."""
+    if not isinstance(data, list) or not data:
+        _refuse(f"{label} must be a non-empty JSON array of assets")
+    if len(data) > _ASSETS_MAX_ITEMS:
+        _refuse(f"{label} has more than {_ASSETS_MAX_ITEMS} assets")
+    allowed_keys = {"source", "sha256", "size"}
+    for asset in data:
+        if not isinstance(asset, dict):
+            _refuse(f"{label}: each asset must be an object")
+        if "source" not in asset or "sha256" not in asset:
+            _refuse(f"{label}: each asset needs source and sha256")
+        if set(asset) - allowed_keys:
+            _refuse(f"{label}: unexpected asset keys {sorted(set(asset) - allowed_keys)}")
+        if not isinstance(asset["source"], str) or not asset["source"]:
+            _refuse(f"{label}: asset source must be a non-empty string")
+        if not isinstance(asset["sha256"], str):
+            _refuse(f"{label}: asset sha256 must be a string")
+        size = asset.get("size")
+        if size is not None and (not isinstance(size, int) or size < 0):
+            _refuse(f"{label}: asset size must be a non-negative integer")
+    return data
+
+
 def cmd_place_assets(args: argparse.Namespace) -> None:
-    try:
-        assets = json.loads(args.assets_json)
-    except json.JSONDecodeError:
-        _refuse("--assets-json is not a valid JSON list of assets")
-    if not isinstance(assets, list) or not assets:
-        _refuse("--assets-json must be a non-empty list")
-    for asset in assets:
-        if not isinstance(asset, dict) or "source" not in asset or "sha256" not in asset:
-            _refuse("each asset needs source and sha256")
+    label = "--assets-file" if args.assets_file else "--assets-json"
+    if args.assets_file:
+        # File-based transport (the production one): PowerShell 5.1 native
+        # argument passing strips embedded double quotes, so JSON NEVER
+        # travels in argv on Windows.  The file is a bounded, BOM-tolerant
+        # UTF-8 JSON array; the path itself must be a plain file (no reparse
+        # points) before any byte is trusted.
+        path = Path(args.assets_file)
+        if _is_reparse_point(path):
+            _refuse(f"assets file is a reparse point: {path}")
+        if not path.is_file():
+            _refuse(f"assets file missing: {path}")
+        size = path.stat().st_size
+        if size > _ASSETS_MAX_BYTES:
+            _refuse(f"assets file exceeds {_ASSETS_MAX_BYTES} bytes: {size}")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except json.JSONDecodeError:
+            _refuse("assets file is not valid JSON")
+    elif args.assets_json:
+        if len(args.assets_json) > _ASSETS_MAX_BYTES:
+            _refuse(f"--assets-json exceeds {_ASSETS_MAX_BYTES} characters")
+        try:
+            data = json.loads(args.assets_json)
+        except json.JSONDecodeError:
+            _refuse("--assets-json is not a valid JSON list of assets")
+    else:
+        _refuse("place-assets requires --assets-file or --assets-json")
+    assets = _validate_assets_list(data, label)
     result = _place_transaction(assets, Path(args.dest), args.kind)
     print(json.dumps(result))
+
+
+def cmd_import_proof(args: argparse.Namespace) -> None:
+    """Import the runtime modules under the REVIEWED interpreter flags.
+
+    Executed as ``<runtime-venv-python> -P -I -B -u phase5_provision.py
+    import-proof --module ...``; this subcommand refuses to run unless those
+    exact isolation flags are active, so the proof can never silently degrade
+    into a plain interpreter check.  No code strings travel through argv.
+    """
+    import importlib
+
+    problems = []
+    if not sys.flags.isolated:
+        problems.append("-I (isolated mode)")
+    if not getattr(sys.flags, "safe_path", 0):
+        problems.append("-P (safe path)")
+    if not sys.dont_write_bytecode:
+        problems.append("-B (no bytecode writes)")
+    if not getattr(sys.stdout, "write_through", False):
+        problems.append("-u (unbuffered output)")
+    if problems:
+        _refuse(
+            "import-proof must run under the reviewed interpreter flags "
+            "-P -I -B -u; missing " + ", ".join(problems)
+        )
+    modules = args.module or []
+    if not modules:
+        _refuse("import-proof requires at least one --module")
+    imported = []
+    for name in modules:
+        try:
+            importlib.import_module(name)
+        except Exception as error:  # noqa: BLE001 - any import failure must refuse
+            _refuse(f"import proof failed for {name}: {error}")
+        imported.append(name)
+    print(json.dumps({"import_proof": "ok", "modules": imported}))
 
 
 def cmd_emit_manifests(args: argparse.Namespace) -> None:
@@ -450,10 +544,15 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(func=cmd_place_asset)
 
     p = sub.add_parser("place-assets")
-    p.add_argument("--assets-json", required=True)
+    p.add_argument("--assets-file", default=None)
+    p.add_argument("--assets-json", default=None)
     p.add_argument("--dest", required=True)
     p.add_argument("--kind", choices=["zip", "file"], required=True)
     p.set_defaults(func=cmd_place_assets)
+
+    p = sub.add_parser("import-proof")
+    p.add_argument("--module", action="append")
+    p.set_defaults(func=cmd_import_proof)
 
     p = sub.add_parser("emit-manifests")
     p.add_argument("--plan", required=True)

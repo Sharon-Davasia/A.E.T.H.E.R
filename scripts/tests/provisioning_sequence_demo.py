@@ -46,9 +46,10 @@ QWEN_DEMO_SHA = hashlib.sha256(b"mock-qwen-bytes").hexdigest()
 PASSED: list[str] = []
 
 
-def run(args: list[str], *, expect: int, label: str, python: str = PYTHON) -> str:
+def run(args: list[str], *, expect: int, label: str, python: str = PYTHON, pre: list[str] | None = None) -> str:
     completed = subprocess.run(
-        [python, str(CORE), *args], capture_output=True, text=True, timeout=120
+        [python, *(pre or []), str(CORE), *args], capture_output=True, text=True, timeout=120,
+        check=False,
     )
     if completed.returncode != expect:
         raise AssertionError(
@@ -57,6 +58,18 @@ def run(args: list[str], *, expect: int, label: str, python: str = PYTHON) -> st
         )
     PASSED.append(label)
     return completed.stdout + completed.stderr
+
+
+def write_assets_file(path: Path, assets: list[dict]) -> str:
+    """Write an assets plan exactly like production: BOM-free UTF-8 JSON array.
+
+    Windows PowerShell 5.1 native argument transport strips embedded double
+    quotes, so asset plans NEVER travel in argv on Windows; the orchestrator
+    writes them to files (``ConvertTo-Json -InputObject``, BOM-free UTF-8).
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(json.dumps(assets).encode("utf-8"))
+    return str(path)
 
 
 def sha(path: Path) -> str:
@@ -255,31 +268,39 @@ def main() -> None:
                 args += ["--size", str(expected_size)]
             run(args, expect=0, label=f"prepare: verify-source accepts reviewed bytes ({key})")
 
-        # Two llama.cpp archives share ONE destination in ONE transaction.
-        llama_assets = json.dumps([
+        # Production transport: asset plans are BOM-free UTF-8 JSON ARRAY
+        # files (PowerShell 5.1 strips embedded quotes from argv).  Exact
+        # production placement groups: llama (2 archives), Whisper (archive
+        # + model), Kokoro (model + voices).
+        prov = runtime / "provisioning"
+        llama_file = write_assets_file(prov / "assets-llama.json", [
             {"source": str(fx["llama_zip"]), "sha256": sha(fx["llama_zip"])},
             {"source": str(fx["cudart_zip"]), "sha256": sha(fx["cudart_zip"])},
         ])
-        out = run(["place-assets", "--assets-json", llama_assets, "--dest", str(runtime / "llama.cpp"), "--kind", "zip"],
-                  expect=0, label="prepare: both llama.cpp archives placed in one bounded transaction")
-        check("cudart64_12.dll" in out and "llama-server.exe" in out,
-              "prepare: shared llama.cpp destination holds both archives' content")
-
-        run(["place-asset", "--source", str(fx["whisper_zip"]), "--sha256", sha(fx["whisper_zip"]),
-             "--dest", str(runtime / "whisper.cpp"), "--kind", "zip"],
-            expect=0, label="prepare: whisper archive extracted into fresh bounded directory")
-
-        run(["place-assets", "--assets-json", json.dumps([{"source": str(fx["ggml"]), "sha256": sha(fx["ggml"])}]),
-             "--dest", str(runtime / "whisper-models"), "--kind", "file"],
-            expect=0, label="prepare: whisper model placed into whisper-models")
-
-        # --- the reviewed defect: the two Kokoro files share kokoro/ ------
-        kokoro_assets = json.dumps([
+        whisper_file = write_assets_file(prov / "assets-whisper.json", [
+            {"source": str(fx["whisper_zip"]), "sha256": sha(fx["whisper_zip"])},
+        ])
+        ggml_file = write_assets_file(prov / "assets-ggml.json", [
+            {"source": str(fx["ggml"]), "sha256": sha(fx["ggml"])},
+        ])
+        kokoro_file = write_assets_file(prov / "assets-kokoro.json", [
             {"source": str(fx["kokoro"]), "sha256": sha(fx["kokoro"])},
             {"source": str(fx["voices"]), "sha256": sha(fx["voices"])},
         ])
-        run(["place-assets", "--assets-json", kokoro_assets, "--dest", str(runtime / "kokoro"), "--kind", "file"],
-            expect=0, label="prepare: BOTH Kokoro files placed in their final shared directory (one transaction)")
+        out = run(["place-assets", "--assets-file", llama_file, "--dest", str(runtime / "llama.cpp"), "--kind", "zip"],
+                  expect=0, label="prepare: llama group via file transport (one bounded transaction)")
+        check("cudart64_12.dll" in out and "llama-server.exe" in out,
+              "prepare: shared llama.cpp destination holds both archives' content")
+
+        run(["place-assets", "--assets-file", whisper_file, "--dest", str(runtime / "whisper.cpp"), "--kind", "zip"],
+            expect=0, label="prepare: Whisper group via file transport (fresh bounded directory)")
+
+        run(["place-assets", "--assets-file", ggml_file, "--dest", str(runtime / "whisper-models"), "--kind", "file"],
+            expect=0, label="prepare: Whisper model group via file transport (single-asset JSON array)")
+
+        # --- the reviewed defect: the two Kokoro files share kokoro/ ------
+        run(["place-assets", "--assets-file", kokoro_file, "--dest", str(runtime / "kokoro"), "--kind", "file"],
+            expect=0, label="prepare: Kokoro group via file transport - BOTH files in their final shared directory")
         check((runtime / "kokoro" / "kokoro-v1.0.onnx").read_bytes() == fx["kokoro"].read_bytes()
               and (runtime / "kokoro" / "voices-v1.0.bin").read_bytes() == fx["voices"].read_bytes(),
               "prepare: shared kokoro/ directory verified against both upstream identities")
@@ -325,6 +346,18 @@ def main() -> None:
             run(["validate-manifest", "--file", str(runtime / "manifests" / name), "--kind", kind],
                 expect=0, label=f"prepare: {name} validated under the RUNTIME interpreter (aether+pydantic)")
 
+        # Import proof via the reviewed trust-core subcommand under the
+        # ACTUAL Electron interpreter flags (no inline python -c strings:
+        # PowerShell 5.1 strips embedded quotes from native arguments).
+        run(["import-proof", "--module", "aether.core.contracts.model", "--module", "aether.voice.manifests"],
+            expect=0, label="import-proof: runtime modules import under -P -I -B -u",
+            pre=["-P", "-I", "-B", "-u"])
+        run(["import-proof", "--module", "aether.nonexistent.module_xyz"],
+            expect=2, label="refusal: import-proof fails closed on a missing module",
+            pre=["-P", "-I", "-B", "-u"])
+        run(["import-proof", "--module", "aether.core.contracts.model"],
+            expect=2, label="refusal: import-proof without -P -I -B -u is refused")
+
         inventory = runtime / "manifests" / "inventory.proposed.json"
         run(["build-inventory", "--root", str(runtime), "--out", str(inventory),
              "--manifest", str(runtime / "manifests" / "whisper-runtime.json"),
@@ -366,12 +399,50 @@ def main() -> None:
         pre = refusals / "pre-populated"
         pre.mkdir()
         (pre / "leftover.dll").write_bytes(b"stale")
-        run(["place-assets", "--assets-json", kokoro_assets, "--dest", str(pre), "--kind", "file"],
+        run(["place-assets", "--assets-file", kokoro_file, "--dest", str(pre), "--kind", "file"],
             expect=2, label="refusal: transactional placement still refuses pre-populated destinations")
         link = refusals / "reparse-dest"
         link.symlink_to(pre)
-        run(["place-assets", "--assets-json", kokoro_assets, "--dest", str(link), "--kind", "file"],
+        run(["place-assets", "--assets-file", kokoro_file, "--dest", str(link), "--kind", "file"],
             expect=2, label="refusal: transactional placement refuses reparse-point destinations")
+
+        # --- file-transport input validation (bounded, structured, no
+        #     reparse points) and legacy --assets-json parity -------------
+        kokoro_assets = json.dumps([
+            {"source": str(fx["kokoro"]), "sha256": sha(fx["kokoro"])},
+            {"source": str(fx["voices"]), "sha256": sha(fx["voices"])},
+        ])
+        run(["place-assets", "--assets-json", kokoro_assets, "--dest", str(refusals / "json-parity"), "--kind", "file"],
+            expect=0, label="prepare: legacy --assets-json transport still accepted (parity)")
+        run(["place-assets", "--assets-file", str(refusals / "missing.json"), "--dest", str(refusals / "d1"), "--kind", "file"],
+            expect=2, label="refusal: assets file missing")
+        reparse_assets = refusals / "reparse-assets.json"
+        reparse_assets.symlink_to(kokoro_file)
+        run(["place-assets", "--assets-file", str(reparse_assets), "--dest", str(refusals / "d2"), "--kind", "file"],
+            expect=2, label="refusal: assets file is a reparse point")
+        reparse_assets.unlink()
+        huge = refusals / "huge.json"
+        huge.write_bytes(b" " * 70000)
+        run(["place-assets", "--assets-file", str(huge), "--dest", str(refusals / "d3"), "--kind", "file"],
+            expect=2, label="refusal: assets file exceeds the size bound")
+        huge.unlink()
+        malformed = refusals / "malformed.json"
+        malformed.write_bytes(b"[{" + b" " * 100)
+        run(["place-assets", "--assets-file", str(malformed), "--dest", str(refusals / "d4"), "--kind", "file"],
+            expect=2, label="refusal: malformed assets file")
+        malformed.unlink()
+        nonarray = refusals / "nonarray.json"
+        nonarray.write_bytes(b'{"source": "x", "sha256": "y"}')
+        run(["place-assets", "--assets-file", str(nonarray), "--dest", str(refusals / "d5"), "--kind", "file"],
+            expect=2, label="refusal: assets file is not a JSON array")
+        nonarray.unlink()
+        missing_keys = refusals / "missing-keys.json"
+        missing_keys.write_bytes(b'[{"source": "x"}]')
+        run(["place-assets", "--assets-file", str(missing_keys), "--dest", str(refusals / "d6"), "--kind", "file"],
+            expect=2, label="refusal: asset entry missing sha256")
+        missing_keys.unlink()
+        run(["place-assets", "--dest", str(refusals / "d7"), "--kind", "file"],
+            expect=2, label="refusal: place-assets without any input transport")
         slip = refusals / "slip.zip"
         make_zip(slip, {"../escape.exe": b"evil"})
         run(["place-asset", "--source", str(slip), "--sha256", sha(slip), "--dest", str(refusals / "slip-dest"), "--kind", "zip"],
