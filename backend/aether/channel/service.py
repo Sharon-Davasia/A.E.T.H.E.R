@@ -514,6 +514,7 @@ class _CodingTransportHost:
         model_manifest_sha256: str | None = None,
         git_manifest: str | None = None,
         git_manifest_sha256: str | None = None,
+        git_platform_boundary: object | None = None,
     ) -> None:
         from aether.channel.coding_runtime import CodingModelRuntime
 
@@ -525,6 +526,12 @@ class _CodingTransportHost:
         self._fixture_model = model_gateway is not None
         self._git_manifest = git_manifest
         self._git_manifest_sha256 = git_manifest_sha256
+        # Explicitly injected synthetic TEST boundary only (item 1): when
+        # present it permits non-Windows Git inspection for acceptance-
+        # fixture runs.  Ordinary production startup passes nothing, and no
+        # environment switch exists; the production platform restriction is
+        # restored below.
+        self._git_platform_boundary = git_platform_boundary
         self._thread = threading.Thread(
             target=self._thread_main, name="aether-vscode-transport", daemon=True
         )
@@ -838,6 +845,15 @@ class _CodingTransportHost:
                 raise EvidenceError(
                     "git_approved_identity_missing",
                     "no independently approved Git installation/runtime identity is configured",
+                )
+            # Phase 4 production capability restriction (restored, item 1):
+            # coding Git inspection is Windows-only.  A Linux acceptance-
+            # fixture run proceeds ONLY behind an explicitly injected
+            # synthetic test boundary; there is no environment bypass and
+            # ordinary production platform support is not expanded.
+            if os.name != "nt" and getattr(self, "_git_platform_boundary", None) is None:
+                raise EvidenceError(
+                    "git_platform_unsupported", "coding Git inspection requires Windows"
                 )
             root_path = self._composition.registry.root_by_id(parsed_root).canonical_root
 
@@ -1996,6 +2012,16 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     from aether.coding.fixture_model import FixedAnswerFixtureGateway
 
                     fixture_gateway = FixedAnswerFixtureGateway()
+            git_platform_boundary: object | None = None
+            if fixture_gateway is not None:
+                # Explicitly injected synthetic test boundary (item 1): the
+                # acceptance-fixture composition is NOT ordinary production
+                # configuration, and this is its only injection point.
+                from aether.coding.synthetic_test_boundary import (
+                    SyntheticGitPlatformBoundary,
+                )
+
+                git_platform_boundary = SyntheticGitPlatformBoundary()
             coding_host = _CodingTransportHost(
                 CodingBridge(composition.registry),
                 composition,
@@ -2003,6 +2029,7 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 model_manifest_sha256=env.get("AETHER_CODING_MODEL_MANIFEST_SHA256"),
                 git_manifest=env.get("AETHER_CODING_GIT_MANIFEST"),
                 git_manifest_sha256=env.get("AETHER_CODING_GIT_MANIFEST_SHA256"),
+                git_platform_boundary=git_platform_boundary,
             )
         except CompositionUnavailable:
             # Fail closed for the trusted-execution tier only; the audit-only

@@ -913,7 +913,140 @@ never-awaited-coroutine warnings.
    `apps/desktop/tests/support/git-runtime-provisioner.ts` (manifest
    `aether-coding-git-runtime/1`, per-file SHA-256 records verified against
    the vendor release, `certutil -hashfile`).
+(SUPERSEDED by §16 item 2: Windows provisioning is explicit-only.)
 3. **Part B** (runtime/model provisioning at `D:\AETHER-Phase5-Runtimes`,
    real-speech acceptance) remains separately authorized and unrun — no
    readiness or speech-quality claims; unavailable capabilities (WebRTC-APM,
    full-duplex AEC, acoustic measurement, streaming Whisper) unchanged.
+
+## 16. Phase 5 final authority preservation and test integrity (2026-12-08) — bounded correction over `449b100`
+
+One bounded correction (five items), on top of the published `449b100`
+checkpoint.  No new voice features, acoustic work, streaming engines, UI
+redesigns or unrelated refactoring were introduced; production pins, path
+controls, security checks and refused capabilities are unchanged.
+
+### 16.1 The five corrections
+
+1. **Phase 4 production platform restriction restored.**
+   `CodingTransportHost.inspect_repository` again refuses with
+   `git_platform_unsupported` on non-Windows when no explicit test permit is
+   present (the identity-missing gate stays first).  The ONLY permit is an
+   explicitly injected `SyntheticGitPlatformBoundary`
+   (`backend/aether/coding/synthetic_test_boundary.py`, opaque object,
+   provenance `synthetic-test-fixture`), injected in exactly one place: the
+   acceptance-fixture composition when a fixture gateway is constructed.
+   There is NO environment-variable bypass and production platform support
+   was not expanded for tests.
+
+2. **Test Git runtime provenance corrected.**
+   `apps/desktop/tests/support/git-runtime-provisioner.ts` now distinguishes
+   provenance from approval: `owner-reviewed-manifest` /
+   `owner-reviewed-install` (independently reviewed) versus
+   `synthetic-test-fixture` (explicitly synthetic; results using it are
+   synthetic evidence only).  Windows has NO discovery fallback: provisioning
+   requires `AETHER_TEST_GIT_INSTALL` (explicit reviewed runtime directory)
+   or `AETHER_TEST_GIT_MANIFEST` + `AETHER_TEST_GIT_MANIFEST_SHA256`
+   (independently reviewed manifest and digest, verified byte-for-byte and
+   passed through unchanged).  The COMPLETE required inventory is verified:
+   the actual runtime executable plus every sibling `*.dll`; a bare
+   `cmd\git.exe` launcher directory is refused (`git_runtime_inventory_incomplete`)
+   instead of being silently accepted.  The module header documents the
+   owner's precise read-only inventory command (PowerShell `Get-FileHash`
+   listing) and the four-step reviewed provisioning procedure.  Executables
+   are never silently substituted and approved production pins are never
+   regenerated; the `reviewSha256`, source-scope and `reviewText` contracts
+   of the desktop API are untouched.
+
+3. **Dispatch/cancellation synchronization completed.**
+   `disable_microphone()`, `revoke_consent()`, `cancel_listening()` and
+   session replacement now participate in the SAME authority protocol as
+   `_dispatch_lock`: every authority flip (epoch/permission/session/segmenter/
+   lifecycle force) is performed under the lock, while device I/O, playback
+   revocation and microphone release stay outside it.  Effect admission is
+   indivisible: `_speak` allocates its bounded `DispatchAdmission` record and
+   enqueues the synthesis task inside ONE lock hold (validation and enqueue
+   cannot straddle a cancellation), the worker re-validates its permit at its
+   own admission point, and `wait()` and all inference/device work run
+   outside the lock.  Task routing uses the same admission records;
+   already-admitted operations retain their safe-checkpoint and receipt
+   semantics and are never converted to new dispatches.  Deterministic
+   barrier-controlled tests revoke authority BETWEEN the final validation
+   and dispatch: `test_phase5_dispatch_settlement.py` now 13/13 (4 new).
+
+4. **Windows test process settlement corrected.**
+   `startup-refusal.interop.test.ts` never runs `taskkill` on a pid after the
+   original process exited: the root tree is terminated only while the
+   ChildProcess is provably alive (pid reuse impossible), and surviving
+   descendants are settled only as individually RE-VERIFIED identities
+   (Windows pid + creation-date match against a read-only CIM query), without
+   `/T`.  Termination operations are bounded (`execFileSync` timeouts) with
+   their outcomes inspected (a "not found" result counts as settlement;
+   anything else is reported).  Actual descendant settlement is VERIFIED
+   (re-queried identities / POSIX group probe) before fixture storage is
+   removed; if verification fails the fixture is PRESERVED and the failure
+   reported with its path.  No unrelated process is ever terminated.
+
+5. **This checkpoint.**  Results below; exact commit provenance is recorded
+   in the PR #39 body and the execution ledger.
+
+### 16.2 Results — LINUX SYNTHETIC RUN (test evidence; separate from Windows acceptance)
+
+All commands exit 0 unless noted.  Runtime interpreter is the sandbox
+CPython 3.11; the backend declares 3.12 and `uv --no-sync` reports that
+environment note (known harness condition, unchanged).
+
+| Gate | Result | Exit |
+| --- | --- | --- |
+| Backend `pytest --deselect tests/test_model_integration.py` | **2306 tests, 0 failed, 0 errors, 10 skipped** (includes the 4 new barrier tests) | 0 |
+| `mypy aether` | no issues (195 files) | 0 |
+| `ruff check` / `ruff format --check` | clean / 339 formatted | 0 |
+| Targeted `test_phase5_dispatch_settlement.py` | **13/13** | 0 |
+| Targeted barrier set (dispatch + final-corrections + channel-voice + voice service/lifecycle) | 71/71 | 0 |
+| Desktop lint/typecheck/build | clean | 0 |
+| Desktop `npm test` | **289 tests, 287 passed, 0 failed, 2 skipped** | 0 |
+| Desktop `npm run test:python` | 22 tests, OK (2 environment skips) | 0 |
+| Extension `npm test` | **15/15** | 0 |
+
+**Synthetic-substitute disclosure (explicit).**  The Git runtime inventory
+used in this Linux run is the harness tooling copied under
+`provenance: synthetic-test-fixture` — it is NOT an independent operational
+approval and the desktop results above are synthetic test evidence.  The
+dispatch tests exercise real service code over deterministic in-process port
+doubles (gated TTS/STT barriers), not recorded audio or model inference; no
+speech-quality or acoustic result is claimed.  Batch recognition only —
+streaming Whisper is unavailable and is never claimed.
+
+### 16.3 Windows acceptance status and owner prerequisites
+
+The December 8 owner results (§15.1/§15.2, commit `d6bbfec`) stand for the
+PREVIOUS checkpoint; this correction was verified on Linux and must be
+re-verified by the owner's Windows Part A run (§13.2 procedure) before any
+acceptance claim.  Owner prerequisites for this candidate:
+
+1. **Item 2 Git identity review (required for the Windows coding tests):**
+   follow the read-only inventory command and reviewed provisioning
+   procedure in `apps/desktop/tests/support/git-runtime-provisioner.ts`
+   (complete `git.exe` + `*.dll` listing with SHA-256, vendor-checksum
+   review, then `AETHER_TEST_GIT_INSTALL=<Git>\mingw64\bin` or a reviewed
+   manifest + digest).  Without it the coding tests fail with
+   `git_test_runtime_prerequisite_missing` — that honest failure is the
+   designed outcome, never a silent fallback.
+2. **Pinned CPython 3.12.10** for the 2 pinned-CPython desktop tests and the
+   2 `test:python` skips (owner-side only).
+3. **Clean rebuild at `D:\A.E.T.H.E.R`** (outside VS Code terminals) for
+   `fsevents.node`-patched binding residue.
+4. **Part B** remains separately authorized and unrun; no readiness or
+   speech-quality claims.
+
+### 16.4 Preserved guarantees (verified unchanged)
+
+Production manifest byte pins and path validation (root drives, canonical
+absolute paths, repo overlap, relative/digest refusals); the exact voice env
+allowlist and controlled/metadata-only launch exclusion; protected-root
+controls and runtime/companion allowlists; fail-closed offline behaviour and
+runtime-mismatch classification; the dedicated Stop authority and
+requested-vs-verified cleanup reporting; task-cancellation and receipt
+semantics; every security assertion and refusal retained.  Forbidden scope
+(main merge, hosted CI, microphone capture, Native-04, AppContainer, Phase
+6, production pin changes) untouched.

@@ -397,3 +397,48 @@ of this candidate; optional owner-reviewed `AETHER_TEST_GIT_INSTALL`
 provisioning (procedure in the provisioner module); Part B remains
 separately authorized and unrun.  `D:\A.E.T.H.E.R` untouched; no readiness
 or speech-quality claims.
+
+**2026-12-08 (Phase 5 — Final Authority Preservation and Test Integrity):**
+one bounded correction over published checkpoint `449b100`, five items:
+(1) Phase 4 production platform restriction restored in
+`CodingTransportHost.inspect_repository` (`git_platform_unsupported` refusal
+on non-Windows); the only Linux testing permit is an explicitly injected
+`SyntheticGitPlatformBoundary` (`backend/aether/coding/synthetic_test_boundary.py`,
+provenance `synthetic-test-fixture`) at the acceptance-fixture composition;
+NO environment-variable bypass; production platform support not expanded.
+(2) Test Git runtime provenance corrected in `git-runtime-provisioner.ts`:
+`owner-reviewed-manifest` / `owner-reviewed-install` versus
+`synthetic-test-fixture` strictly distinguished; Windows provisioning is
+explicit-only (`AETHER_TEST_GIT_INSTALL` or reviewed manifest+digest) with
+the COMPLETE `git.exe` + `*.dll` inventory verified and `cmd\git.exe`
+launcher directories refused; owner read-only inventory command and reviewed
+provisioning procedure in the module header; no silent executable
+substitution; production pins never regenerated; `reviewSha256`, scope and
+`reviewText` contracts preserved.
+(3) Dispatch/cancellation synchronization completed in `voice/service.py`:
+all invalidation paths (`disable_microphone`, `revoke_consent`,
+`cancel_listening`, session replacement) run in the `_dispatch_lock`
+protocol; `DispatchAdmission` bounded records make final admission+enqueue
+indivisible vs cancellation (validation lock released before enqueue NEVER);
+already-admitted operations keep safe-checkpoint semantics; no lock held
+across inference or device I/O; 4 new barrier-controlled revocation tests
+(dispatch-settlement file now 13/13).
+(4) Windows test process settlement corrected in
+`startup-refusal.interop.test.ts`: no `taskkill` on a historical pid (root
+terminated only while alive; descendants only as pid+creation-date
+re-verified identities, without `/T`); bounded taskkill with inspected
+outcomes; actual descendant settlement VERIFIED before fixture removal, and
+an unverifiable settlement preserves the fixture with an honest failure; no
+unrelated processes touched.
+(5) Final bounded checkpoint published (acceptance §16).  Linux synthetic
+verification (separate from Windows acceptance): backend 2306/0/0/10 exit 0
+(incl. 4 barrier tests), mypy 195 clean, ruff clean, desktop 289/287/0/2
+exit 0, `test:python` 22 OK, extension 15/15.  Synthetic disclosure: the
+Linux Git runtime inventory is harness tooling (`synthetic-test-fixture`,
+not an operational approval); dispatch tests use deterministic port doubles;
+no speech-quality claims; batch recognition only.  Owner prerequisites:
+item-2 Git identity review (command/procedure in the provisioner), pinned
+CPython 3.12.10, `D:\A.E.T.H.E.R` clean rebuild, Part B separately
+authorized and unrun.  Forbidden scope untouched (no main merge, no hosted
+CI, no mic capture, no Native-04, no AppContainer, no Phase 6, no
+production pin changes).

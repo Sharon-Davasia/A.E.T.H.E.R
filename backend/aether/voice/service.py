@@ -141,6 +141,22 @@ class TextSubmission:
     session_id: str | None = None
 
 
+@dataclass(frozen=True)
+class DispatchAdmission:
+    """Bounded admission record for one effectful dispatch (item 3).
+
+    Allocated under the authority lock together with the final validation;
+    its existence is the dispatch permit.  Revocation, ``cancel_listening``
+    and session replacement invalidate permits through the same lock and the
+    recognition epoch, so a permit can never outlive its authority unnoticed.
+    """
+
+    epoch: int
+    session_id: str
+    generation: int
+    admitted_at: datetime
+
+
 class VoiceService:
     """Injected, deterministic voice pipeline orchestrator."""
 
@@ -268,8 +284,10 @@ class VoiceService:
             self._playback.shutdown()
         finally:
             try:
-                self._recognition_epoch += 1  # invalidate recognition authority first
-                self._segmenter = None
+                with self._dispatch_lock:
+                    # invalidate recognition authority first (item 3)
+                    self._recognition_epoch += 1
+                    self._segmenter = None
                 self._recognition_stage.cancel_all()
                 self._synthesis_stage.cancel_all()
                 if not self._stop_capture():
@@ -279,11 +297,12 @@ class VoiceService:
                 if not self._synthesis_stage.shutdown(timeout_seconds=2.0):
                     fully_released = False
             finally:
-                self._permissions.disable()
-                self._session = None
-                self._segmenter = None
+                with self._dispatch_lock:
+                    self._permissions.disable()
+                    self._session = None
+                    self._segmenter = None
+                    self._lifecycle.force(VoiceLifecycleState.DISABLED)
                 self._follow_up.close(reason="shutdown")
-                self._lifecycle.force(VoiceLifecycleState.DISABLED)
                 self._started = False
                 detail = (
                     "voice pipeline shut down; resources released"
@@ -310,15 +329,21 @@ class VoiceService:
         ttl_seconds: float | None = None,
     ) -> ListeningSession:
         """Explicit opt-in: grant session-bound consent and open a session."""
-        if self._lifecycle.state is VoiceLifecycleState.DISABLED:
-            self._transition(VoiceLifecycleState.IDLE)
-        # Propagate cancellation to active workers of the PREVIOUS
-        # microphone configuration before opening the fresh session (item F).
-        self._recognition_stage.cancel_all()
-        self._synthesis_stage.cancel_all()
-        self._permissions.grant_consent(session_id, device_id=device_id, ttl_seconds=ttl_seconds)
-        self._wake_word.mark_playback_active(False)
-        return self._begin_session(session_id)
+        with self._dispatch_lock:
+            # Session replacement participates in the same authority protocol
+            # as dispatch (item 3): grant, worker invalidation and the fresh
+            # session are one indivisible step relative to dispatchers.
+            if self._lifecycle.state is VoiceLifecycleState.DISABLED:
+                self._transition(VoiceLifecycleState.IDLE)
+            # Propagate cancellation to active workers of the PREVIOUS
+            # microphone configuration before opening the fresh session (F).
+            self._recognition_stage.cancel_all()
+            self._synthesis_stage.cancel_all()
+            self._permissions.grant_consent(
+                session_id, device_id=device_id, ttl_seconds=ttl_seconds
+            )
+            self._wake_word.mark_playback_active(False)
+            return self._begin_session(session_id)
 
     def disable_microphone(self) -> None:
         """Immediate privacy disable (R-012, E-22).
@@ -328,10 +353,15 @@ class VoiceService:
         device is released (item 3).  Typed interaction remains functional.
         """
         self._playback.revoke(reason="microphone disabled")
-        self._recognition_epoch += 1
-        self._permissions.disable()
-        self._session = None
-        self._segmenter = None
+        with self._dispatch_lock:
+            # Authority invalidation participates in the same protocol as
+            # dispatch (item 3): no dispatcher can validate against the old
+            # authority and enqueue after this point.
+            self._recognition_epoch += 1
+            self._permissions.disable()
+            self._session = None
+            self._segmenter = None
+            self._lifecycle.force(VoiceLifecycleState.DISABLED)
         self._follow_up.close(reason="microphone disabled")
         self._stop_capture()
         # Propagate cancellation to the active voice workers (recognition
@@ -339,18 +369,20 @@ class VoiceService:
         # and are never cancelled here (item F).
         self._recognition_stage.cancel_all()
         self._synthesis_stage.cancel_all()
-        self._lifecycle.force(VoiceLifecycleState.DISABLED)
         self._record("mic_disabled", "microphone capture disabled; typed input unaffected")
 
     def revoke_consent(self) -> None:
         self._playback.revoke(reason="consent revoked")
         # Consent revocation invalidates capture/recognition authority
-        # FIRST, then closes the ACTUAL capture stream and releases the
-        # device; nothing may restart it afterwards (WP-I, item 3).
-        self._recognition_epoch += 1
-        self._permissions.revoke()
-        self._session = None
-        self._segmenter = None
+        # FIRST (under the dispatch lock, item 3), then closes the ACTUAL
+        # capture stream and releases the device; nothing may restart it
+        # afterwards (WP-I, item 3).
+        with self._dispatch_lock:
+            self._recognition_epoch += 1
+            self._permissions.revoke()
+            self._session = None
+            self._segmenter = None
+            self._lifecycle.force(VoiceLifecycleState.DISABLED)
         self._follow_up.close(reason="consent revoked")
         with contextlib.suppress(Exception):
             self._stop_capture()
@@ -359,7 +391,6 @@ class VoiceService:
         # results are refused at every dispatch boundary (item F).
         self._recognition_stage.cancel_all()
         self._synthesis_stage.cancel_all()
-        self._lifecycle.force(VoiceLifecycleState.DISABLED)
         self._record("privacy_revoke", "microphone consent revoked immediately")
 
     @property
@@ -824,6 +855,25 @@ class VoiceService:
         recognized: TranscriptionResult | None = future.result(timeout=RECOGNITION_WAIT_SECONDS)
         return recognized
 
+    def _admit_dispatch(self, session: ListeningSession) -> DispatchAdmission | None:
+        """Bounded admission record (item 3).
+
+        MUST be called while holding ``_dispatch_lock``: validation and
+        permit allocation form the single indivisible dispatch decision
+        relative to cancellation.  Work executed later under this permit is
+        ALREADY-ADMITTED and settles with safe-checkpoint and receipt
+        semantics; it never produces stale speech (the speech boundary
+        revalidates separately).
+        """
+        if not self._final_admission(session):
+            return None
+        return DispatchAdmission(
+            epoch=self._recognition_epoch,
+            session_id=session.session_id,
+            generation=session.generation,
+            admitted_at=self._clock(),
+        )
+
     def _final_admission(self, session: ListeningSession) -> bool:
         """Final admission revalidation at the dispatch boundary (item F).
 
@@ -947,18 +997,19 @@ class VoiceService:
             # answer when no model operation was opened.
             operation_id = None
             with self._dispatch_lock:
-                admitted = self._final_admission(session)
+                admission = self._admit_dispatch(session)
                 if (
-                    admitted
+                    admission is not None
                     and routed.intent.kind in _INFORMATIONAL_CONVERSATION_KINDS
                     and self._conversation_submit is not None
                 ):
+                    # Validation and model enqueue are indivisible here.
                     operation_id = self._conversation_submit(
                         routed.intent.utterance[:2000],
                         session.session_id,
                         session.generation,
                     )
-            if not admitted:
+            if admission is None:
                 self._record(
                     "dispatch_refused",
                     "conversation dispatch refused at the final admission",
@@ -980,8 +1031,8 @@ class VoiceService:
             self._transition(VoiceLifecycleState.IDLE)
         self._transition(VoiceLifecycleState.PROCESSING)
         with self._dispatch_lock:
-            admitted = self._final_admission(session)
-        if not admitted:
+            admission = self._admit_dispatch(session)
+        if admission is None:
             self._record(
                 "dispatch_refused",
                 "task dispatch refused at the final admission",
@@ -989,6 +1040,10 @@ class VoiceService:
             )
             self._to_idle()
             return
+        # Already-admitted work (bounded admission record, item 3): the
+        # dispatch decision was made indivisibly under the authority lock;
+        # execution runs outside it with safe-checkpoint and receipt
+        # semantics.  Result speech re-admits at the scheduling boundary.
         result = self._gateway.route(routed.intent)
         self._last_route = result
         self._record(
@@ -1124,19 +1179,6 @@ class VoiceService:
         and the shared model inference loop are never blocked by TTS or
         device I/O (item 1).  Typed output always remains.
         """
-        # Final admission at the speech scheduling boundary (item F): exact
-        # session/generation identity, cancellation and consent are
-        # revalidated atomically against revocation/replacement.
-        with self._dispatch_lock:
-            admitted = self._final_admission(session)
-        if not admitted:
-            self._record(
-                "speech_refused",
-                "speech not admitted at the dispatch boundary",
-                session.session_id,
-            )
-            return
-        self._last_presented_text = text
         job_id = str(uuid4())
         speech_generation = session.generation
 
@@ -1217,8 +1259,22 @@ class VoiceService:
                     break
             self._play_next_chunks(session)
 
-        _, future = self._synthesis_stage.submit(job_id, speech_generation, run)
-        self._last_speech_future = future
+        # Final admission and enqueue form ONE indivisible dispatch decision
+        # relative to cancellation (item 3): validation is never released
+        # before the effectful enqueue.  The lock is not held across
+        # inference or device I/O - those run on the owned worker - and the
+        # bounded wait below runs outside the lock.
+        with self._dispatch_lock:
+            if not self._final_admission(session):
+                self._record(
+                    "speech_refused",
+                    "speech not admitted at the dispatch boundary",
+                    session.session_id,
+                )
+                return
+            self._last_presented_text = text
+            _, future = self._synthesis_stage.submit(job_id, speech_generation, run)
+            self._last_speech_future = future
         if wait:
             with contextlib.suppress(Exception):
                 future.result(timeout=RECOGNITION_WAIT_SECONDS)
@@ -1306,9 +1362,11 @@ class VoiceService:
         one (capture stopped, no owned recognition job remains).
         """
         requested = self._clock()
-        # 1. Invalidate capture/recognition authority first.
-        self._recognition_epoch += 1
-        self._segmenter = None
+        # 1. Invalidate capture/recognition authority first, inside the
+        #    same authority protocol as dispatch (item 3).
+        with self._dispatch_lock:
+            self._recognition_epoch += 1
+            self._segmenter = None
         # 2. Signal cooperative cancellation to owned workers, then wait
         #    bounded for capture settlement and release the device.
         self._recognition_stage.cancel_all()

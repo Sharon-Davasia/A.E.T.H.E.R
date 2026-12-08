@@ -145,7 +145,12 @@ def _owned_port(gateway: object) -> VerifiedModelPort:
 
 
 def _voice(
-    *, stt: SyntheticSTT | None = None, model: _CountingModel | None = None, microphone=None
+    *,
+    stt: SyntheticSTT | None = None,
+    model: _CountingModel | None = None,
+    microphone=None,
+    tts=None,
+    output=None,
 ):
     clock_now = lambda: _NOW  # noqa: E731
     service = VoiceService(
@@ -153,8 +158,8 @@ def _voice(
         microphone=microphone if microphone is not None else DisabledMicrophone(),
         wake_word=DisabledWakeWord(),
         stt=stt if stt is not None else SyntheticSTT(default_transcript="what time is it"),
-        tts=SyntheticTTS(),
-        playback=PlaybackEngine(output=RecordingOutput()),
+        tts=tts if tts is not None else SyntheticTTS(),
+        playback=PlaybackEngine(output=output if output is not None else RecordingOutput()),
         permissions=MicrophonePermissionController(clock=clock_now),
         gateway=VoiceActionGateway(VoiceActionPorts()),
         acquire_frames=False,
@@ -355,4 +360,170 @@ def test_stale_session_completion_never_speaks_after_replacement() -> None:
     bridge._on_conversation_settled("op-stale", settled)  # type: ignore[attr-defined]
     entry = bridge._conversation_results.get("op-stale")  # type: ignore[attr-defined]
     assert entry is None or entry.get("state") != "completed"
+    service.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Item 3: authority protocol linearization at the dispatch boundary.
+# Deterministic barrier-controlled races that revoke authority between the
+# last validation and dispatch.
+# ---------------------------------------------------------------------------
+
+
+class _GatedTTS(SyntheticTTS):
+    """TTS that blocks inside synthesis until released (deterministic)."""
+
+    def __init__(self, started: threading.Event, release: threading.Event) -> None:
+        super().__init__()
+        self.started = started
+        self.release = release
+
+    def synthesize(self, request):  # type: ignore[no-untyped-def]
+        self.started.set()
+        self.release.wait(timeout=10.0)
+        return super().synthesize(request)
+
+
+def _informational_route(session) -> object:
+    from aether.voice.contracts import VoiceIntent, VoiceIntentKind
+    from aether.voice.intent import IntentDisposition, RoutedIntent
+
+    intent = VoiceIntent(
+        intent_id="i-barrier-1",
+        session_id=session.session_id,
+        source_result_id="r-barrier-1",
+        kind=VoiceIntentKind.STATUS,
+        utterance="what time is it",
+        created_at=_NOW,
+        expires_at=_NOW + timedelta(minutes=5),
+    )
+    return RoutedIntent(disposition=IntentDisposition.INFORMATIONAL, intent=intent)
+
+
+def test_revocation_before_dispatch_refuses_the_effect() -> None:
+    model = _CountingModel()
+    service = _voice(model=model)
+    service.start()
+    session = service.enable_microphone("s-1")
+    service.revoke_consent()
+    spoke: list[str] = []
+    service._speak = lambda text, session_, **kwargs: spoke.append(text)  # type: ignore[attr-defined]
+    service._apply_routing(session, _informational_route(session))  # type: ignore[attr-defined]
+    assert model.submit_calls == [], "revoked request dispatched model work"
+    assert spoke == [], "revoked request scheduled speech"
+    service.shutdown()
+
+
+def test_revocation_cannot_slip_between_validation_and_enqueue() -> None:
+    """Revocation attempted while validation->dispatch runs is linearized:
+    the dispatch decision is indivisible (already-admitted), never a
+    dispatch that revocation already ruled out."""
+    service = _voice()
+    service.start()
+    session = service.enable_microphone("s-1")
+    entered = threading.Event()
+    revoke_attempted = threading.Event()
+    calls: list[tuple[str, int]] = []
+
+    def blocking_submit(text, session_id, generation):  # type: ignore[no-untyped-def]
+        # Runs INSIDE the dispatch critical section (the authority lock is
+        # held across validation and this enqueue, item 3).
+        calls.append((session_id, generation))
+        entered.set()
+        assert revoke_attempted.wait(timeout=5.0)
+        return "op-1"
+
+    service._conversation_submit = blocking_submit  # type: ignore[attr-defined]
+
+    def attempt_revocation() -> None:
+        revoke_attempted.set()
+        service.revoke_consent()
+
+    revocation = threading.Thread(target=attempt_revocation, daemon=True)
+    dispatch = threading.Thread(
+        target=lambda: service._apply_routing(session, _informational_route(session)),  # type: ignore[attr-defined]
+        daemon=True,
+    )
+    dispatch.start()
+    assert entered.wait(timeout=5.0), "dispatch never entered the critical section"
+    revocation.start()
+    dispatch.join(timeout=5.0)
+    revocation.join(timeout=5.0)
+    assert not dispatch.is_alive() and not revocation.is_alive()
+    # The dispatch decision was indivisible: it landed exactly once, before
+    # the revocation flip (already-admitted work).
+    assert calls == [(session.session_id, session.generation)]
+    # The revocation is effective afterwards: no new effect can be admitted.
+    assert service._final_admission(session) is False  # type: ignore[attr-defined]
+    service._apply_routing(session, _informational_route(session))  # type: ignore[attr-defined]
+    assert calls == [(session.session_id, session.generation)], "post-revocation dispatch leaked"
+    service.shutdown()
+
+
+def test_cancel_listening_participates_in_the_authority_protocol() -> None:
+    service = _voice()
+    service.start()
+    session = service.enable_microphone("s-1")
+    stale_epoch = service._recognition_epoch  # type: ignore[attr-defined]
+    entered = threading.Event()
+    cancel_attempted = threading.Event()
+    calls: list[tuple[str, int]] = []
+
+    def blocking_submit(text, session_id, generation):  # type: ignore[no-untyped-def]
+        calls.append((session_id, generation))
+        entered.set()
+        assert cancel_attempted.wait(timeout=5.0)
+        return "op-1"
+
+    service._conversation_submit = blocking_submit  # type: ignore[attr-defined]
+
+    def attempt_cancel() -> None:
+        cancel_attempted.set()
+        service.cancel_listening()
+
+    cancel = threading.Thread(target=attempt_cancel, daemon=True)
+    dispatch = threading.Thread(
+        target=lambda: service._apply_routing(session, _informational_route(session)),  # type: ignore[attr-defined]
+        daemon=True,
+    )
+    dispatch.start()
+    assert entered.wait(timeout=5.0)
+    cancel.start()
+    dispatch.join(timeout=5.0)
+    cancel.join(timeout=5.0)
+    assert not dispatch.is_alive() and not cancel.is_alive()
+    assert calls == [(session.session_id, session.generation)]
+    # Cancellation invalidated recognition authority in the SAME protocol.
+    assert service._recognition_epoch != stale_epoch  # type: ignore[attr-defined]
+    from aether.voice.workers import CancelledToken
+
+    token = CancelledToken()
+    assert (
+        service._recognition_authority_valid(  # type: ignore[attr-defined]
+            session, stale_epoch, token, consent_expected=True
+        )
+        is False
+    )
+    service.shutdown()
+
+
+def test_admitted_speech_job_dispatches_no_stale_speech_after_revocation() -> None:
+    """An already-admitted synthesis job settles with safe-checkpoint
+    semantics when revocation lands mid-synthesis, and never plays stale
+    speech."""
+    from aether.voice.audio.playback import RecordingOutput
+
+    synth_started = threading.Event()
+    synth_release = threading.Event()
+    output = RecordingOutput()
+    service = _voice(tts=_GatedTTS(synth_started, synth_release), output=output)
+    service.start()
+    session = service.enable_microphone("s-1")
+    service._speak("Yes, Sir. the local answer", session)  # type: ignore[attr-defined]
+    assert synth_started.wait(timeout=5.0), "admitted synthesis job never started"
+    # Revocation lands while the already-admitted job is mid-synthesis.
+    service.revoke_consent()
+    synth_release.set()
+    assert service.await_speech(timeout_seconds=5.0)
+    assert output.played == [], "revoked request played stale speech"
     service.shutdown()
