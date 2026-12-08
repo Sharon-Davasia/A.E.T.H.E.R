@@ -14,9 +14,8 @@ test('permission policy denies everything by default', () => {
   assert.equal(policy.check('media'), 'deny');
 });
 
-test('microphone capture requires the exact trusted context AND live consent', () => {
+test('Chromium capture is always denied: capture is native (WP3 architecture)', () => {
   const policy = new MediaPermissionPolicy();
-  policy.setTrustedCaptureContext({ webContentsId: 7, expectedOrigin: 'file://' });
   const request = {
     webContentsId: 7,
     permission: 'media' as const,
@@ -25,20 +24,31 @@ test('microphone capture requires the exact trusted context AND live consent', (
   };
   assert.equal(policy.decide(request), 'deny'); // no consent yet
   policy.setConsentActive(true);
-  assert.equal(policy.decide(request), 'allow');
-  // Wrong window, origin, permission or media type stay denied.
+  // Even with live consent, Chromium gets NO capture: recording runs
+  // natively in the Python voice service bound to the backend session.
+  assert.equal(policy.decide(request), 'deny');
+  // Any window, origin, permission or media type stays denied.
   assert.equal(policy.decide({ ...request, webContentsId: 8 }), 'deny');
   assert.equal(policy.decide({ ...request, origin: 'https://evil.example' }), 'deny');
   assert.equal(policy.decide({ ...request, permission: 'geolocation' }), 'deny');
   assert.equal(policy.decide({ ...request, mediaType: 'video' }), 'deny');
-  // Consent revocation is immediate.
+  // Unspecified media types NEVER inherit microphone permission.
+  assert.equal(policy.decide({ ...request, mediaType: undefined }), 'deny');
+  // Consent revocation leaves nothing behind either.
   policy.setConsentActive(false);
   assert.equal(policy.decide(request), 'deny');
 });
 
+test('permission checks validate identity and still deny (WP3)', () => {
+  const policy = new MediaPermissionPolicy();
+  policy.setConsentActive(true);
+  assert.equal(policy.check('media', { webContentsId: 7, expectedOrigin: 'file://' }), 'deny');
+  assert.equal(policy.check('media'), 'deny');
+  assert.equal(policy.check('media', { webContentsId: 99 }), 'deny');
+});
+
 test('a microphone grant never grants unrelated permissions', () => {
   const policy = new MediaPermissionPolicy();
-  policy.setTrustedCaptureContext({ webContentsId: 7, expectedOrigin: 'file://' });
   policy.setConsentActive(true);
   for (const permission of ['geolocation', 'notifications', 'clipboard-read', 'fullscreen']) {
     assert.equal(

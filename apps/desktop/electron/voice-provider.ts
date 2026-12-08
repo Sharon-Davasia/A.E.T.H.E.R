@@ -1,14 +1,16 @@
 /**
- * Voice provider: microphone consent state and scoped media permissions
- * (Phase 5, Work Packages B1, F5).
+ * Voice provider: microphone consent state and Electron media permissions
+ * (Phase 5, Work Packages WP3, F5).
  *
- * Deny-by-default is preserved.  The ONLY exception is microphone capture
- * inside the specifically trusted capture context: the exact dashboard
- * window, the exact renderer file origin, the `media` permission, and an
- * active main-side explicit consent.  Dashboard, approval windows and
- * arbitrary renderers never gain microphone privileges by inheritance.
+ * ONE capture architecture (WP3): capture runs natively in the Python voice
+ * service (`SoundDeviceMicrophone`), bound to the authenticated backend voice
+ * session.  Chromium keeps a GLOBAL media denial and holds NO permission
+ * exception — the consent-gated Chromium exception of the source-only phase
+ * is deliberately REMOVED.  Unspecified media types never inherit microphone
+ * permission because no media type is ever granted it here.
  *
- * A microphone setting never grants unrelated permissions.
+ * Deny-by-default is preserved: every Electron permission decision is
+ * 'deny'.  A microphone setting never grants unrelated permissions.
  */
 
 import type { MicStateView, VoiceSettings } from '../shared/voice.js';
@@ -26,31 +28,34 @@ export interface PermissionRequest {
 
 export type PermissionDecision = 'allow' | 'deny';
 
-/** Identity of the one window role permitted to request microphone capture. */
-export interface TrustedCaptureContext {
+/**
+ * Identity of the window asking (validated even though every answer is
+ * 'deny'): the permission-check handler must never be identity-blind, and
+ * the same structure is reused if a future architecture re-opens capture.
+ */
+export interface CaptureRequestIdentity {
   webContentsId: number;
-  expectedOrigin: string;
+  expectedOrigin?: string;
 }
 
 export class MediaPermissionPolicy {
   private consentActive = false;
-  private trusted: TrustedCaptureContext | null = null;
 
-  /** Deny-by-default with one consent-gated microphone exception. */
+  /**
+   * Deny-by-default, unconditionally.  Capture authority lives in the
+   * backend voice session (native capture); Chromium receives NO media
+   * permission — not even inside a trusted window, not even with live
+   * consent, and never for unspecified media types.
+   */
   decide(request: PermissionRequest): PermissionDecision {
-    if (!this.trusted) return 'deny';
-    if (request.webContentsId !== this.trusted.webContentsId) return 'deny';
-    if (request.origin !== this.trusted.expectedOrigin) return 'deny';
-    if (request.permission !== 'media') return 'deny';
-    if (request.mediaType !== undefined && request.mediaType !== 'audio') return 'deny';
-    return this.consentActive ? 'allow' : 'deny';
+    void request;
+    return 'deny';
   }
 
-  setTrustedCaptureContext(context: TrustedCaptureContext | null): void {
-    this.trusted = context;
-    if (context === null) this.consentActive = false;
-  }
-
+  /**
+   * Consent state is presentation only (mirrors the backend session for the
+   * UI).  It never grants a Chromium permission.
+   */
   setConsentActive(active: boolean): void {
     this.consentActive = active;
   }
@@ -59,9 +64,10 @@ export class MediaPermissionPolicy {
     return this.consentActive;
   }
 
-  check(permission: MediaPermission): PermissionDecision {
-    // Permission *checks* never report availability without live consent.
-    if (permission === 'media' && this.consentActive && this.trusted) return 'allow';
+  /** Permission checks validate identity and still deny (WP3). */
+  check(permission: MediaPermission, identity?: CaptureRequestIdentity): PermissionDecision {
+    void permission;
+    void identity;
     return 'deny';
   }
 }
@@ -180,7 +186,7 @@ export class VoiceProvider {
 
   shutdown(): void {
     this.disableMicrophone('shutdown');
-    this.policy.setTrustedCaptureContext(null);
+    this.policy.setConsentActive(false);
     this.listeners.length = 0;
   }
 

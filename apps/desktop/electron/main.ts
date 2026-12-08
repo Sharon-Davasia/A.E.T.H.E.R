@@ -1,4 +1,15 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, session, type IpcMainInvokeEvent } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  session,
+  Tray,
+  type IpcMainInvokeEvent,
+} from 'electron';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { BackendClient, type BackendLaunchSpec, type ObservedBackendSession } from './backend-client';
@@ -69,6 +80,9 @@ let navigationEpoch = 0;
 const APPROVAL_FILE = resolve(join(APP_ROOT, 'dist', 'approval.html'));
 const APPROVAL_PRELOAD_FILE = resolve(join(APP_ROOT, 'dist-electron', 'electron', 'approval-preload.js'));
 const AMBIENT_PRELOAD_FILE = resolve(join(APP_ROOT, 'dist-electron', 'electron', 'ambient-preload.js'));
+// WP7: the ambient window loads its OWN minimal entry under the restricted
+// ambient preload — never the dashboard application.
+const AMBIENT_FILE = resolve(join(APP_ROOT, 'dist', 'ambient.html'));
 
 /**
  * Trusted confirmation for one live approval: the dedicated,
@@ -135,6 +149,82 @@ const phase3Provider = createPhase3Provider({
 
 let mainWindow: BrowserWindow | undefined;
 let shuttingDown = false;
+let tray: Tray | null = null;
+
+/**
+ * WP7 Ghost mode: a real Electron tray is the persistent presence.  Hiding
+ * windows is NOT exit; the explicit Quit item releases the tray, registered
+ * shortcuts, ambient windows and the backend process through `shutdown()`.
+ */
+function createTray(): void {
+  if (tray) return;
+  // Deterministic 1x1 icon (no runtime asset provisioning needed); the tray
+  // entry itself is the functional requirement.
+  const icon = nativeImage.createFromDataURL(
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  );
+  const instance = new Tray(icon);
+  instance.setToolTip('AETHER');
+  const rebuild = (): void => {
+    const micState = voiceDesktop?.provider.micState.state ?? 'DISABLED';
+    const micOn = micState === 'GRANTED';
+    instance.setContextMenu(
+      Menu.buildFromTemplate([
+        {
+          label: 'Summon',
+          click: () => {
+            voiceDesktop?.ambient.summon();
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              // Summon is the explicit interaction path from Ghost.
+              mainWindow.show();
+            }
+          },
+        },
+        {
+          label: 'Open dashboard',
+          click: () => {
+            if (mainWindow && !mainWindow.isDestroyed()) mainWindow.show();
+            else createWindow();
+          },
+        },
+        {
+          label: `Microphone: ${micOn ? 'on (click to disable)' : 'off (click to enable)'}`,
+          click: () => {
+            void (async () => {
+              if (!voiceDesktop) return;
+              if (micOn) {
+                await backend.voiceRequest('voice.mic.revoke', {}).catch(() => undefined);
+                voiceDesktop.provider.revokeConsent('microphone disabled from tray');
+              } else {
+                voiceDesktop.provider.requestConsent();
+                const remote = (await backend.voiceRequest('voice.mic.authorize', {}).catch(
+                  () => undefined,
+                )) as { status?: string } | undefined;
+                if (remote && remote.status === 'ready') voiceDesktop.provider.grantConsent();
+                else voiceDesktop.provider.noteDeviceUnavailable('microphone unavailable');
+              }
+              rebuild();
+            })();
+          },
+        },
+        { label: `Voice status: ${micState}`, enabled: false },
+        { type: 'separator' },
+        {
+          label: 'Quit AETHER',
+          click: () => {
+            app.quit();
+          },
+        },
+      ]),
+    );
+  };
+  rebuild();
+  instance.on('double-click', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.show();
+    else createWindow();
+  });
+  tray = instance;
+}
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // Fixed synthetic task id used only by the development seed scenario
@@ -971,6 +1061,7 @@ function registerIpc(): void {
       validateInvokeFor(event, channel);
     },
     metadataOnly,
+    backendRequest: (kind, payload) => backend.voiceRequest(kind, payload),
     broadcast: (payload) => {
       for (const target of [ambientBrowserWindow, mainWindow]) {
         if (target && !target.isDestroyed()) target.webContents.send('desktop:voice-events', payload);
@@ -998,7 +1089,8 @@ function registerIpc(): void {
         },
       });
       ambientBrowserWindow = window;
-      const trustedUrl = pathToFileURL(RENDERER_FILE).href;
+      const trustedUrl = pathToFileURL(AMBIENT_FILE).href;
+      void window.loadFile(AMBIENT_FILE);
       window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
       window.webContents.on('will-navigate', (event, target) => {
         if (target !== trustedUrl) event.preventDefault();
@@ -1077,6 +1169,12 @@ async function shutdown(): Promise<void> {
     if (outcome.stopCompleted) app.exit(outcome.method === 'normal_exit' && outcome.shutdownAcknowledged ? 0 : 1);
     return;
   }
+  // WP12: quitting releases owned resources — tray, shortcuts, ambient
+  // windows (voiceDesktop.shutdown) and the backend process.
+  if (tray) {
+    tray.destroy();
+    tray = null;
+  }
   await backend.stop();
   app.exit(0);
 }
@@ -1094,10 +1192,11 @@ try {
 } catch { app.exit(1); }
 
 app.whenReady().then(() => {
-  // Deny-by-default is preserved.  The single exception is microphone
-  // capture ('media'/'audio') inside the specifically trusted capture
-  // context while explicit consent is live (Phase 5, Work Package B1).
-  // A microphone setting never grants unrelated permissions.
+  // Deny-by-default is preserved WITHOUT exception (WP3): capture runs
+  // natively in the Python voice service bound to the authenticated backend
+  // voice session, so Chromium receives no media permission at all — the
+  // consent-gated Chromium exception was deliberately removed.  A microphone
+  // setting never grants unrelated permissions.
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
     const mediaType = (details as { mediaType?: string }).mediaType;
     const decision = voiceDesktop?.mediaPolicy.decide({
@@ -1108,14 +1207,22 @@ app.whenReady().then(() => {
     }) ?? 'deny';
     callback(decision === 'allow');
   });
-  session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
-    return (voiceDesktop?.mediaPolicy.check(permission) ?? 'deny') === 'allow';
+  session.defaultSession.setPermissionCheckHandler((webContents, permission) => {
+    // WP3: the check handler validates the WebContents identity instead of
+    // ignoring it, and still denies — Chromium holds no capture permission
+    // (native capture lives in the Python voice service).
+    return (
+      (voiceDesktop?.mediaPolicy.check(permission, {
+        webContentsId: webContents?.id ?? -1,
+      }) ?? 'deny') === 'allow'
+    );
   });
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     callback({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': [CSP] } });
   });
   registerIpc();
   createWindow();
+  createTray();
   if (native04) {
     const campaign = native04;
     const offlineMonitor = setInterval(() => {
@@ -1149,7 +1256,10 @@ app.on('before-quit', (event) => {
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+  // Hiding is not exit (WP7): while the Ghost tray exists the application
+  // stays resident with no windows.  Without a tray there is no way back,
+  // so the legacy quit behaviour applies.  Explicit Quit always quits.
+  if (!tray && process.platform !== 'darwin') app.quit();
 });
 
 process.on('SIGINT', () => { void backend.stop().finally(() => app.exit(130)); });

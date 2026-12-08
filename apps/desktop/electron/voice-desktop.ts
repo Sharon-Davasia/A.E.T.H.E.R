@@ -26,6 +26,13 @@ export interface VoiceDesktopDeps {
   metadataOnly: boolean;
   /** Broadcast a voice event to the ambient surface. */
   broadcast: (payload: unknown) => void;
+  /**
+   * The REAL authenticated request path: one signed request over the trusted
+   * channel to the backend voice service.  Typed/summon input, microphone
+   * consent, health and task state all travel through this boundary — there
+   * is no auxiliary unauthenticated server (WP1).
+   */
+  backendRequest: (kind: string, payload: Record<string, unknown>) => Promise<unknown>;
   registrar: ShortcutRegistrar;
   createAmbientShell: (options: AmbientWindowOptions) => AmbientShell;
   now?: () => number;
@@ -40,10 +47,33 @@ export interface VoiceDesktop {
   shutdown(): void;
 }
 
+/**
+ * Wire push-to-talk events to the backend recording lifecycle (WP4).
+ * A missed release is bounded by PushToTalkManager itself and surfaces as a
+ * cancellation — the backend never records indefinitely.
+ */
+function ptWireBackend(
+  ptt: PushToTalkManager,
+  backendRequest: (kind: string, payload: Record<string, unknown>) => Promise<unknown>,
+): void {
+  const safe = (kind: string): void => {
+    void backendRequest(kind, {}).catch(() => undefined);
+  };
+  ptt.onEvent((event) => {
+    if (event.type === 'press') safe('voice.ptt.press');
+    else if (event.type === 'release') safe('voice.ptt.release');
+    else safe('voice.ptt.cancel');
+  });
+}
+
 export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
   const mediaPolicy = new MediaPermissionPolicy();
   const provider = new VoiceProvider(mediaPolicy);
   const ptt = new PushToTalkManager(deps.registrar);
+  // Push-to-talk drives the ACTUAL recording lifecycle in the backend voice
+  // service (native capture): press starts capture, release closes and
+  // transcribes the segment, cancellation discards it (WP4).
+  ptWireBackend(ptt, deps.backendRequest);
   const notifications = new NotificationPolicyView();
   const ambient = new AmbientWindowManager(deps.createAmbientShell, deps.now);
 
@@ -64,9 +94,10 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     return { settings: provider.currentSettings, mic: provider.micState };
   });
 
-  ipcMain.handle('desktop:voice-health', (event) => {
+  ipcMain.handle('desktop:voice-health', async (event) => {
     guard(event, 'desktop:voice-health');
-    return { status: 'reported_by_backend_bridge', components: [] };
+    // Real component health from the composed backend voice service.
+    return deps.backendRequest('voice.health', {});
   });
 
   ipcMain.handle('desktop:voice-settings', (event, raw: unknown) => {
@@ -74,20 +105,35 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     return provider.applySettings(raw);
   });
 
-  ipcMain.handle('desktop:voice-mic-enable', (event) => {
+  ipcMain.handle('desktop:voice-mic-enable', async (event) => {
     guard(event, 'desktop:voice-mic-enable');
     provider.requestConsent();
-    return provider.grantConsent();
+    // Capture authority lives in the backend voice session: the local view
+    // mirrors the authoritative result and never invents success.
+    const remote = (await deps.backendRequest('voice.mic.authorize', {})) as
+      | { status?: string; reason?: string }
+      | undefined;
+    if (remote && remote.status === 'ready') {
+      return { ...provider.grantConsent(), backend: remote };
+    }
+    const failure = provider.noteDeviceUnavailable(
+      String(remote?.reason ?? 'microphone authorization unavailable'),
+    );
+    return { ...failure, backend: remote ?? { status: 'unavailable' } };
   });
 
-  ipcMain.handle('desktop:voice-mic-disable', (event) => {
+  ipcMain.handle('desktop:voice-mic-disable', async (event) => {
     guard(event, 'desktop:voice-mic-disable');
-    return provider.disableMicrophone();
+    const remote = await deps.backendRequest('voice.mic.revoke', {}).catch(() => undefined);
+    return { ...provider.disableMicrophone(), backend: remote };
   });
 
-  ipcMain.handle('desktop:voice-mic-revoke', (event) => {
+  ipcMain.handle('desktop:voice-mic-revoke', async (event) => {
     guard(event, 'desktop:voice-mic-revoke');
-    return provider.revokeConsent();
+    // Revocation reaches the active capture adapter in the backend session:
+    // stream stopped, pending buffers discarded, playback stopped.
+    const remote = await deps.backendRequest('voice.mic.revoke', {}).catch(() => undefined);
+    return { ...provider.revokeConsent(), backend: remote };
   });
 
   ipcMain.handle('desktop:voice-ptt-configure', (event, raw: unknown) => {
@@ -103,19 +149,57 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     return ptt.state;
   });
 
-  ipcMain.handle('desktop:voice-notification', (event, raw: unknown) => {
+  ipcMain.handle('desktop:voice-notification', async (event, raw: unknown) => {
     guard(event, 'desktop:voice-notification');
-    return handleNotification(notifications, raw);
+    // WP8: the AUTHENTICATIVE presentation decision lives in the backend
+    // notification policy (bound to trusted task events and user settings).
+    // Renderer focus observations are never authoritative; the local view is
+    // only an explicitly-marked fallback when the backend is unreachable.
+    const request = parseNotificationRequest(raw);
+    const remote = (await deps
+      .backendRequest('voice.notify', {
+        level: request.level,
+        title: request.title,
+        body: request.body,
+        dedupeKey: request.dedupeKey,
+      })
+      .catch(() => undefined)) as { presentation?: string; reason?: string } | undefined;
+    if (remote && typeof remote.presentation === 'string') {
+      return {
+        presentation: remote.presentation,
+        reason: remote.reason ?? 'decided by authoritative backend policy',
+        source: 'backend',
+      };
+    }
+    return { ...handleNotification(notifications, raw), source: 'local-fallback' };
   });
 
-  ipcMain.handle('desktop:voice-notification-state', (event) => {
+  ipcMain.handle('desktop:voice-notification-state', async (event) => {
     guard(event, 'desktop:voice-notification-state');
-    return { dnd: notifications.dndEnabled, quiet: notifications.quietEnabled, queued: notifications.queuedCount };
+    const remote = (await deps.backendRequest('voice.config.get', {}).catch(() => undefined)) as
+      | { config?: { doNotDisturb?: boolean; quietMode?: boolean } }
+      | undefined;
+    if (remote?.config) {
+      return {
+        dnd: remote.config.doNotDisturb === true,
+        quiet: remote.config.quietMode === true,
+        queued: notifications.queuedCount,
+        source: 'backend',
+      };
+    }
+    return {
+      dnd: notifications.dndEnabled,
+      quiet: notifications.quietEnabled,
+      queued: notifications.queuedCount,
+      source: 'local-fallback',
+    };
   });
 
-  ipcMain.handle('desktop:voice-task-pulse', (event) => {
+  ipcMain.handle('desktop:voice-task-pulse', async (event) => {
     guard(event, 'desktop:voice-task-pulse');
-    return { task: null, note: 'task pulse is fed by verified backend events only' };
+    // Bound to authoritative backend task events — never a placeholder timer
+    // or invented completion (WP7).
+    return deps.backendRequest('voice.task.pulse', {});
   });
 
   ipcMain.handle('desktop:voice-summon-show', (event) => {
@@ -130,14 +214,20 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     return { mode: ambient.current };
   });
 
-  ipcMain.handle('desktop:voice-summon-submit', (event, raw: unknown) => {
+  ipcMain.handle('desktop:voice-summon-submit', async (event, raw: unknown) => {
     guard(event, 'desktop:voice-summon-submit');
     const text = typeof raw === 'string' ? raw.slice(0, 2000) : '';
     if (!text.trim()) return { status: 'unavailable', reason: 'empty_request' };
-    // Typed input enters the same validated intent boundary as voice (the
-    // backend service owns routing).  This surface only forwards text.
-    deps.broadcast({ kind: 'summon-submit', text });
-    return { status: 'forwarded' };
+    // The real authenticated request path (WP2): typed/summon input enters
+    // the SAME validated intent boundary as voice transcripts, routed by the
+    // backend service.  The result is authoritative and is also surfaced to
+    // the ambient UI.
+    const response = await deps.backendRequest('voice.request.submit', {
+      text,
+      source: 'summon',
+    });
+    deps.broadcast({ kind: 'summon-submit', text, response });
+    return response;
   });
 
   ipcMain.handle('desktop:voice-cancel', (event) => {
@@ -165,13 +255,10 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
   };
 }
 
-function handleNotification(
-  policy: NotificationPolicyView,
-  raw: unknown,
-): unknown {
+function parseNotificationRequest(raw: unknown): NotificationRequestView {
   if (typeof raw !== 'object' || raw === null) throw new Error('notification must be an object');
   const record = raw as Record<string, unknown>;
-  const request: NotificationRequestView = {
+  return {
     level: (record.level as NotificationRequestView['level']) ?? 'NORMAL',
     title: typeof record.title === 'string' ? record.title.slice(0, 200) : '',
     body: typeof record.body === 'string' ? record.body.slice(0, 1000) : '',
@@ -179,8 +266,18 @@ function handleNotification(
     createdAt: typeof record.createdAt === 'number' ? record.createdAt : Date.now(),
     expiresAt: typeof record.expiresAt === 'number' ? record.expiresAt : Date.now() + 600_000,
   };
-  const focus = (record.focus as FocusObservationView | undefined) ?? null;
-  return policy.decide(request, focus);
+}
+
+function handleNotification(
+  policy: NotificationPolicyView,
+  raw: unknown,
+): Record<string, unknown> {
+  const request = parseNotificationRequest(raw);
+  const focus =
+    (typeof raw === 'object' && raw !== null
+      ? ((raw as Record<string, unknown>).focus as FocusObservationView | undefined)
+      : undefined) ?? null;
+  return { ...policy.decide(request, focus) };
 }
 
 export type { MicStateView, VoiceSettings };
