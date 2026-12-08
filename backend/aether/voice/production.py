@@ -49,7 +49,7 @@ from aether.voice.audio.tts import KokoroTTS, PiperTTS, SpeechSynthesizer, synth
 from aether.voice.audio.wake_word import DisabledWakeWord, EnergyWakeWord, OpenWakeWordDetector
 from aether.voice.contracts import TtsEngine, VadEngine, VoiceConfig, WakeWordEngine
 from aether.voice.followup import FollowUpWindowManager
-from aether.voice.manifests import VerifiedAsset, load_voice_asset_manifest
+from aether.voice.manifests import VerifiedAsset, load_pinned_manifest
 from aether.voice.notifications import NotificationPolicy
 from aether.voice.permissions import MicrophonePermissionController
 from aether.voice.service import VoiceService
@@ -60,19 +60,33 @@ __all__ = ["ProductionVoiceRuntime", "build_production_voice_service"]
 def _manifest_asset(
     env: dict[str, str], prefix: str, path_key: str
 ) -> tuple[VerifiedAsset | None, str]:
-    """Load (manifest, pinned sha) for one asset; fail closed to (None, path)."""
+    """Load one asset under the corrected trust model (WP1.5); fail closed.
+
+    * the MANIFEST must be pinned by its independently approved SHA-256 byte
+      pin (``{prefix}_MANIFEST_SHA256``) — an absent or mismatched pin is an
+      explicit unavailable state, never silently trusted;
+    * the asset hash lives INSIDE the manifest and is checked against the
+      asset file by :func:`verify_asset` at every use;
+    * the asset must sit at a canonical reviewed runtime path: strictly under
+      the approved root (``AETHER_VOICE_RUNTIME_ROOT``);
+    * no pin is ever created automatically here.
+    """
     raw_path = env.get(path_key, "")
     if not raw_path:
         return None, ""
     manifest_path = env.get(f"{prefix}_MANIFEST", "")
-    pinned = env.get(f"{prefix}_MANIFEST_SHA256", "").lower()
-    if not manifest_path:
+    pinned = env.get(f"{prefix}_MANIFEST_SHA256", "").strip()
+    approved_root = env.get("AETHER_VOICE_RUNTIME_ROOT", "").strip()
+    if not manifest_path or not pinned or not approved_root:
+        # Required pin or canonical root absent: explicit unavailable state.
         return None, raw_path
     try:
-        manifest = load_voice_asset_manifest(Path(manifest_path))
-        if pinned and manifest.sha256.lower() != pinned:
-            # Pinned identity does not match the reviewed manifest: refuse.
+        root = Path(approved_root).resolve()
+        resolved = Path(raw_path).resolve()
+        if resolved == root or root not in resolved.parents:
+            # Unreviewed dependency substitution: refuse.
             return None, raw_path
+        manifest = load_pinned_manifest(Path(manifest_path), pinned)
         return VerifiedAsset(manifest, Path(raw_path)), raw_path
     except Exception:
         return None, raw_path

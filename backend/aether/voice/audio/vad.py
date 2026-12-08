@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import importlib.util
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Protocol, runtime_checkable
@@ -66,23 +67,110 @@ class EnergyVAD:
         )
 
 
+#: Real Silero inference: s16le PCM frame -> speech probability in [0, 1].
+SileroInference = Callable[[bytes], float]
+
+#: Silero ONNX chunk size at 16 kHz (v4/v5 window).
+SILERO_WINDOW_SAMPLES = 512
+
+
+def _silero_onnx_bridge(model_path: str) -> SileroInference:
+    """Real Silero VAD inference through ``onnxruntime``.
+
+    The session is created lazily at activation and keeps the model's LSTM
+    state across frames (stateful windowed inference — the supported Silero
+    ONNX contract).  A missing runtime or model fails closed; energy
+    detection is NEVER substituted while this adapter is selected.
+    """
+    import numpy as np  # type: ignore[import-not-found]  # optional numeric dependency
+
+    state_holder: dict[str, object] = {}
+
+    def infer(pcm: bytes) -> float:
+        try:
+            import onnxruntime as ort  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise VadError(
+                VoiceFailure(
+                    code=VoiceFailureCode.RUNTIME_UNAVAILABLE,
+                    message="onnxruntime is not provisioned",
+                    component="vad.silero",
+                )
+            ) from exc
+        session = state_holder.get("session")
+        if session is None:
+            try:
+                session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+            except Exception as exc:
+                raise VadError(
+                    VoiceFailure(
+                        code=VoiceFailureCode.ASSET_INTEGRITY_FAILED,
+                        message="silero model could not be loaded",
+                        component="vad.silero",
+                        detail=type(exc).__name__,
+                    )
+                ) from exc
+            state_holder["session"] = session
+            state_holder["state"] = np.zeros((2, 1, 128), dtype=np.float32)
+        samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        window = SILERO_WINDOW_SAMPLES
+        if samples.size == 0:
+            return 0.0
+        if samples.size < window:
+            samples = np.pad(samples, (0, window - samples.size))
+        elif samples.size > window:
+            samples = samples[:window]
+        audio = samples[np.newaxis, :]
+        sr = np.array(16_000, dtype=np.int64)
+        state = state_holder["state"]
+        try:
+            outputs = session.run(  # type: ignore[attr-defined]
+                None,
+                {"input": audio, "sr": sr, "state": state},
+            )
+        except Exception as exc:
+            raise VadError(
+                VoiceFailure(
+                    code=VoiceFailureCode.RUNTIME_UNAVAILABLE,
+                    message="silero inference failed",
+                    component="vad.silero",
+                    detail=type(exc).__name__,
+                )
+            ) from exc
+        probability, new_state = outputs[0], outputs[1]
+        state_holder["state"] = new_state
+        return float(np.asarray(probability).reshape(-1).mean())
+
+    return infer
+
+
 class SileroVAD:
-    """Silero VAD via onnxruntime with verified model asset gating."""
+    """Silero VAD through the supported onnxruntime interface (WP1.4).
+
+    Probabilities come ONLY from real model inference (or an explicitly
+    injected inference seam for deterministic tests).  Energy detection is
+    never substituted while Silero is selected — an unprovisioned runtime or
+    model is an explicit UNAVAILABLE state and the service falls back to
+    push-to-talk, not to a different detector pretending to be Silero.
+    """
 
     def __init__(
         self,
         *,
         model_asset_verified: bool = False,
-        energy_fallback_threshold: float = 0.02,
+        model_path: str = "",
+        inference: SileroInference | None = None,
     ) -> None:
         self._model_asset_verified = model_asset_verified
-        self._fallback = EnergyVAD(energy_threshold=energy_fallback_threshold)
+        self._model_path = model_path
+        self._inference = inference
 
     @staticmethod
     def _runtime_available() -> bool:
         return importlib.util.find_spec("onnxruntime") is not None
 
-    def is_speech(self, frame: AudioFrame) -> bool:
+    def speech_probability(self, frame: AudioFrame) -> float:
+        """Real model speech probability for one frame."""
         health = self.health()
         if health.state is not RuntimeComponentState.AVAILABLE:
             raise VadError(
@@ -92,20 +180,42 @@ class SileroVAD:
                     component="vad.silero",
                 )
             )
-        # Real inference runs here once the verified asset is provisioned.
-        # Deterministic energy detection keeps behaviour testable until then.
-        return self._fallback.is_speech(frame)
+        infer = self._inference or _silero_onnx_bridge(self._model_path)
+        try:
+            probability = infer(frame.pcm)
+        except VadError:
+            raise
+        except Exception as exc:
+            raise VadError(
+                VoiceFailure(
+                    code=VoiceFailureCode.RUNTIME_UNAVAILABLE,
+                    message="silero inference raised unexpectedly",
+                    component="vad.silero",
+                    detail=type(exc).__name__,
+                )
+            ) from exc
+        return max(0.0, min(1.0, float(probability)))
+
+    def is_speech(self, frame: AudioFrame) -> bool:
+        return self.speech_probability(frame) >= 0.5
 
     def health(self) -> RuntimeHealth:
+        if self._inference is not None:
+            return RuntimeHealth(
+                component="vad.silero",
+                state=RuntimeComponentState.AVAILABLE,
+                detail="injected inference seam (explicitly synthetic in tests)",
+                checked_at=datetime.now(UTC),
+            )
         if not self._runtime_available():
             return RuntimeHealth(
                 component="vad.silero",
                 state=RuntimeComponentState.UNAVAILABLE,
                 reason=VoiceFailureCode.RUNTIME_UNAVAILABLE,
-                detail="onnxruntime is not provisioned; energy VAD fallback active",
+                detail="onnxruntime is not provisioned",
                 checked_at=datetime.now(UTC),
             )
-        if not self._model_asset_verified:
+        if not self._model_asset_verified or not self._model_path:
             return RuntimeHealth(
                 component="vad.silero",
                 state=RuntimeComponentState.UNAVAILABLE,
@@ -116,8 +226,45 @@ class SileroVAD:
         return RuntimeHealth(
             component="vad.silero",
             state=RuntimeComponentState.AVAILABLE,
+            detail="silero model verified; inference through onnxruntime",
             checked_at=datetime.now(UTC),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class EndpointProfile:
+    """Adaptive endpointing configuration (WP3).
+
+    Engineering starting points, not validated acoustic thresholds:
+
+    * ``pre_roll_ms`` — bounded audio retained before the speech onset
+      trigger (200-300 ms) so the first syllable is never cut;
+    * ``onset_probability`` / ``offset_probability`` — Silero hysteresis:
+      speech must exceed the onset threshold to start and may dip to the
+      offset threshold without ending, so brief thinking pauses inside a
+      phrase do not cut the utterance;
+    * ``min_speech_ms`` — minimum speech before an endpoint is honoured;
+    * ``trailing_silence_ms`` — silence after the offset that completes the
+      utterance (short commands ~350-500 ms; conversational ~600-900 ms);
+    * ``max_utterance_ms`` — hard utterance cap.
+    """
+
+    pre_roll_ms: int = 250
+    onset_probability: float = 0.5
+    offset_probability: float = 0.35
+    min_speech_ms: int = 250
+    trailing_silence_ms: int = 500
+    max_utterance_ms: int = 30_000
+
+    @classmethod
+    def command(cls) -> EndpointProfile:
+        """Short imperative commands: faster endpoint."""
+        return cls(trailing_silence_ms=400)
+
+    @classmethod
+    def conversational(cls) -> EndpointProfile:
+        """Conversational speech: tolerate thinking pauses, numbers, paths."""
+        return cls(trailing_silence_ms=750)
 
 
 class SegmentationState(StrEnum):
@@ -148,6 +295,7 @@ class SpeechSegmenter:
         max_utterance_ms: int,
         silence_endpoint_ms: int,
         max_recording_ms: int,
+        profile: EndpointProfile | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._detector = detector
@@ -158,6 +306,11 @@ class SpeechSegmenter:
         self._max_utterance_ms = max_utterance_ms
         self._silence_endpoint_ms = silence_endpoint_ms
         self._max_recording_ms = max_recording_ms
+        self._profile = profile or EndpointProfile(
+            min_speech_ms=min_utterance_ms,
+            trailing_silence_ms=silence_endpoint_ms,
+            max_utterance_ms=max_utterance_ms,
+        )
         self._clock = clock or (lambda: datetime.now(UTC))
         self._state = SegmentationState.IDLE
         self._segment: AudioSegment | None = None
@@ -165,6 +318,12 @@ class SpeechSegmenter:
         self._started_at: datetime | None = None
         self._speech_ms = 0
         self._silence_ms = 0
+        self._onset_pending_ms = 0
+        self._in_speech_active = False
+        # Bounded pre-roll (WP3): retain onset frames so the first syllable
+        # is never lost when the trigger fires a frame or two late.
+        self._pre_roll: list[AudioFrame] = []
+        self._pre_roll_ms = 0
 
     @property
     def state(self) -> SegmentationState:
@@ -215,8 +374,14 @@ class SpeechSegmenter:
                     component="vad.segmenter",
                 )
             )
-        if self._state is SegmentationState.IDLE and not self._detector.is_speech(frame):
-            # Waiting for speech start; leading silence is discarded.
+        speaking = self._is_active_speech(frame)
+        if self._state is SegmentationState.IDLE and not speaking:
+            # Waiting for onset; keep the bounded pre-roll, drop older frames.
+            self._pre_roll.append(frame)
+            self._pre_roll_ms += frame.duration_ms
+            while self._pre_roll_ms > self._profile.pre_roll_ms and len(self._pre_roll) > 1:
+                dropped = self._pre_roll.pop(0)
+                self._pre_roll_ms -= dropped.duration_ms
             return None
         if self._state is SegmentationState.IDLE:
             self._state = SegmentationState.IN_SPEECH
@@ -226,6 +391,13 @@ class SpeechSegmenter:
                 sample_rate_hz=self._sample_rate_hz,
                 started_at=now,
             )
+            for prior in self._pre_roll:
+                try:
+                    self._segment.append(prior)
+                except MalformedAudioError:
+                    continue
+            self._pre_roll.clear()
+            self._pre_roll_ms = 0
         assert self._segment is not None
         try:
             self._segment.append(frame)
@@ -233,8 +405,9 @@ class SpeechSegmenter:
             self._state = SegmentationState.COMPLETE
             raise VadError(exc.failure) from exc
 
-        if self._detector.is_speech(frame):
+        if speaking:
             self._state = SegmentationState.IN_SPEECH
+            self._in_speech_active = True
             self._speech_ms += frame.duration_ms
             self._silence_ms = 0
             if self._speech_ms > self._max_utterance_ms:
@@ -246,6 +419,22 @@ class SpeechSegmenter:
         if self._silence_ms >= self._silence_endpoint_ms:
             return self._finish(now)
         return None
+
+    def _is_active_speech(self, frame: AudioFrame) -> bool:
+        """Onset/offset hysteresis over real speech probabilities (WP3).
+
+        A detector exposing ``speech_probability`` (Silero) uses probability
+        hysteresis: onset requires ``onset_probability``; once active, speech
+        may dip to ``offset_probability`` without ending the utterance, so
+        brief thinking pauses do not cut numbers, filenames or phrases.
+        """
+        probability_fn = getattr(self._detector, "speech_probability", None)
+        if callable(probability_fn):
+            probability = float(probability_fn(frame))
+            if self._in_speech_active:
+                return probability >= self._profile.offset_probability
+            return probability >= self._profile.onset_probability
+        return bool(self._detector.is_speech(frame))
 
     def _finish(self, ended_at: datetime) -> AudioSegmentMeta:
         segment = self._segment
@@ -267,7 +456,7 @@ class SpeechSegmenter:
         self._last_segment = segment
         self._segment = None
         duration_ms = (ended_at - meta.started_at).total_seconds() * 1000.0
-        if duration_ms < self._min_utterance_ms:
+        if duration_ms < max(self._min_utterance_ms, self._profile.min_speech_ms):
             raise VadError(
                 VoiceFailure(
                     code=VoiceFailureCode.UTTERANCE_TOO_SHORT,

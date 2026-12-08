@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from aether.voice.audio.payload import AudioPayload, SynthesizedChunk
 from aether.voice.audio.playback import PlaybackEngine, PlaybackError, RecordingOutput
 from aether.voice.contracts import (
     CancellationOutcome,
@@ -45,8 +46,9 @@ def _chunk(
     session_id: str = "s-1",
     generation: int = 1,
     state: SpeechChunkState = SpeechChunkState.QUEUED,
-) -> SpeechChunk:
-    return SpeechChunk(
+    pcm: bytes | None = None,
+) -> SynthesizedChunk:
+    event = SpeechChunk(
         chunk_id=chunk_id,
         request_id="req-1",
         session_id=session_id,
@@ -57,6 +59,10 @@ def _chunk(
         created_at=_NOW,
         duration_ms=200,
     )
+    audio = AudioPayload.from_s16le(
+        pcm if pcm is not None else b"\x01\x00" * 160, sample_rate_hz=16_000
+    )
+    return SynthesizedChunk(event=event, audio=audio)
 
 
 # ---------------------------------------------------------------------------
@@ -138,8 +144,8 @@ def test_playback_plays_and_marks_played() -> None:
     engine.enqueue(_chunk("c-2"))
     first = engine.play_next()
     second = engine.play_next()
-    assert first is not None and first.state is SpeechChunkState.PLAYED
-    assert second is not None and second.state is SpeechChunkState.PLAYED
+    assert first is not None and first.event.state is SpeechChunkState.PLAYED
+    assert second is not None and second.event.state is SpeechChunkState.PLAYED
     assert len(output.played) == 2
     assert engine.play_next() is None
     assert engine.progress().state is SpeechPlaybackState.IDLE

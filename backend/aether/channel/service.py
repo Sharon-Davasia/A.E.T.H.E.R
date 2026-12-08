@@ -2011,9 +2011,7 @@ def main(env_override: dict[str, str] | None = None) -> int:
         task_store = composition.store if composition is not None else app_store
         task_port = AuthoritativeTaskPort(phase3_bridge, task_store)
         navigation = (
-            TrustedNavigationPort(
-                live_bridge, registry, on_task=task_port.observe_task
-            )
+            TrustedNavigationPort(live_bridge, registry, on_task=task_port.observe_task)
             if live_bridge is not None and registry is not None
             else None
         )

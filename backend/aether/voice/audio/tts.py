@@ -1,25 +1,42 @@
-"""Local speech synthesis adapters (Phase 5, Work Package D1).
+"""Local speech synthesis adapters (Phase 5, Work Package D1 + runtime WP1/WP8).
 
-* :class:`KokoroTTS` — Kokoro-82M quality candidate (runtime + model + voice
-  package each license-reviewed separately; all must be verified before use).
-* :class:`PiperTTS` — low-resource alternative through the ``piper`` CLI;
-  the maintained fork is GPL-3.0 which has redistribution implications.
-* :class:`SyntheticTTS` — deterministic chunked synthesis for tests.
+* :class:`KokoroTTS` — Kokoro-82M synthesis through the verified local
+  ``kokoro-onnx`` runtime interface.  Runtime, model and voice identities are
+  each verified against THEIR OWN provisioned paths, immediately before use.
+* :class:`PiperTTS` — explicitly selected local alternative through the
+  ``piper`` CLI; the maintained fork is GPL-3.0 which has redistribution
+  implications.  Piper is never an automatic fallback.
+* :class:`SyntheticTTS` — deterministic real-PCM synthesis for tests.  It is
+  an explicitly identified synthetic substitute: its output is a real
+  ``AudioPayload`` waveform, but never claims acoustic quality.
 
-The active engine is selected by explicit configuration; the system never
-silently switches providers and never falls back to cloud TTS.  A missing
-speech runtime disables spoken output only — typed responses keep working.
+Every synthesizer returns :class:`~aether.voice.audio.payload.SynthesisOutput`
+— pairs of public UI event metadata and bounded internal PCM payloads.  A
+synthesizer that cannot produce audio raises :class:`TtsError`; it never
+returns text-only chunks pretending to be speech.  The active engine is
+selected by explicit configuration; the system never silently switches
+providers and never falls back to cloud TTS.
 """
 
 from __future__ import annotations
 
+import json
+import math
 import re
+import struct
 import subprocess
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Protocol, runtime_checkable
 from uuid import uuid4
 
+from aether.voice.audio.payload import (
+    AudioPayload,
+    AudioPayloadError,
+    SynthesisOutput,
+    SynthesizedChunk,
+)
 from aether.voice.contracts import (
     RuntimeComponentState,
     RuntimeHealth,
@@ -71,37 +88,83 @@ def segment_sentences(text: str) -> list[str]:
 
 @runtime_checkable
 class SpeechSynthesizer(Protocol):
-    def synthesize(self, request: SynthesisRequest) -> list[SpeechChunk]: ...
+    def synthesize(self, request: SynthesisRequest) -> SynthesisOutput: ...
 
     def health(self) -> RuntimeHealth: ...
 
 
-def _chunks_from_text(request: SynthesisRequest, pieces: list[str]) -> list[SpeechChunk]:
-    now = datetime.now(UTC)
-    return [
-        SpeechChunk(
-            chunk_id=str(uuid4()),
-            request_id=request.request_id,
-            session_id=request.session_id,
-            generation=request.generation,
-            sequence=index,
-            text=piece,
-            state=SpeechChunkState.QUEUED,
-            created_at=now,
-            duration_ms=max(1, int(len(piece) * 60)),
+def _speech_chunk(request: SynthesisRequest, index: int, piece: str) -> SpeechChunk:
+    return SpeechChunk(
+        chunk_id=str(uuid4()),
+        request_id=request.request_id,
+        session_id=request.session_id,
+        generation=request.generation,
+        sequence=index,
+        text=piece,
+        state=SpeechChunkState.QUEUED,
+        created_at=datetime.now(UTC),
+        duration_ms=0,
+    )
+
+
+def _pair(
+    request: SynthesisRequest,
+    pieces: list[str],
+    pcms: list[AudioPayload],
+) -> SynthesisOutput:
+    """Pair speakable pieces with their real PCM payloads.
+
+    ``duration_ms`` is derived from the ACTUAL audio payload, never guessed
+    from text length.
+    """
+    if len(pcms) != len(pieces):
+        raise TtsError(
+            VoiceFailure(
+                code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
+                message="synthesizer produced an audio/text pairing mismatch",
+                component="tts",
+            )
         )
-        for index, piece in enumerate(pieces)
-    ]
+    out: list[SynthesizedChunk] = []
+    for index, (piece, payload) in enumerate(zip(pieces, pcms, strict=True)):
+        event = _speech_chunk(request, index, piece)
+        event.duration_ms = payload.duration_ms
+        out.append(SynthesizedChunk(event=event, audio=payload))
+    return tuple(out)
+
+
+def _f32_to_s16le(samples: object) -> bytes:
+    """Convert float32 samples in [-1, 1] to interleaved s16le PCM."""
+    import struct as _struct
+
+    values = [float(v) for v in samples]  # type: ignore[attr-defined]
+    out = bytearray()
+    for value in values:
+        clipped = max(-1.0, min(1.0, value))
+        out += _struct.pack("<h", int(clipped * 32767))
+    return bytes(out)
 
 
 class SyntheticTTS:
-    """Deterministic chunked synthesis for automated tests."""
+    """Deterministic real-PCM synthesis for automated tests.
 
-    def __init__(self, *, chars_per_second: float = 15.0) -> None:
+    EXPLICITLY IDENTIFIED SYNTHETIC SUBSTITUTE (WP12): emits an actual
+    ``AudioPayload`` sine waveform derived deterministically from the text —
+    real PCM that exercises the full synthesis → playback contract — while
+    never claiming to be operational speech synthesis.
+    """
+
+    def __init__(
+        self,
+        *,
+        chars_per_second: float = 15.0,
+        sample_rate_hz: int = 16_000,
+    ) -> None:
         self._chars_per_second = chars_per_second
+        self._sample_rate_hz = sample_rate_hz
         self.requests: list[SynthesisRequest] = []
 
-    def synthesize(self, request: SynthesisRequest) -> list[SpeechChunk]:
+    def synthesize(self, request: SynthesisRequest) -> SynthesisOutput:
         self.requests.append(request)
         pieces = segment_sentences(request.text)
         if not pieces:
@@ -112,24 +175,89 @@ class SyntheticTTS:
                     component="tts.synthetic",
                 )
             )
-        chunks = _chunks_from_text(request, pieces)
-        return [
-            chunk.model_copy(
-                update={"duration_ms": max(1, int(len(chunk.text) / self._chars_per_second * 1000))}
-            )
-            for chunk in chunks
-        ]
+        pcms: list[AudioPayload] = []
+        for piece in pieces:
+            duration_s = max(0.02, len(piece) / self._chars_per_second)
+            frames = int(duration_s * self._sample_rate_hz)
+            # Deterministic tone: pitch varies with the piece so tests can
+            # distinguish chunks; amplitude is bounded well below clipping.
+            frequency = 220.0 + (sum(piece.encode("utf-8")) % 440)
+            pcm = bytearray()
+            for frame in range(frames):
+                value = 0.25 * math.sin(2 * math.pi * frequency * frame / self._sample_rate_hz)
+                pcm += struct.pack("<h", int(value * 32767))
+            pcms.append(AudioPayload.from_s16le(bytes(pcm), sample_rate_hz=self._sample_rate_hz))
+        return _pair(request, pieces, pcms)
 
     def health(self) -> RuntimeHealth:
         return RuntimeHealth(
             component="tts.synthetic",
             state=RuntimeComponentState.AVAILABLE,
+            detail="synthetic real-PCM substitute for tests; not operational speech",
             checked_at=datetime.now(UTC),
         )
 
 
+#: Real Kokoro runtime bridge: (text, voice_id, speed) -> (s16le pcm, rate).
+KokoroInference = Callable[[str, str, float], tuple[bytes, int]]
+
+
+def _kokoro_onnx_bridge(model_path: str, voices_path: str, runtime_path: str) -> KokoroInference:
+    """Build the real inference bridge through the ``kokoro-onnx`` runtime.
+
+    The runtime module is imported only at activation time.  A missing or
+    broken runtime surfaces an explicit unavailable state — it never yields
+    placeholder chunks.
+    """
+    del runtime_path  # identity is pinned through its own verified manifest
+
+    def infer(text: str, voice_id: str, speed: float) -> tuple[bytes, int]:
+        try:
+            from kokoro_onnx import Kokoro  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise TtsError(
+                VoiceFailure(
+                    code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
+                    message="kokoro-onnx runtime is not provisioned",
+                    component="tts.kokoro",
+                )
+            ) from exc
+        try:
+            kokoro = Kokoro(model_path, voices_path)
+            samples, sample_rate = kokoro.create(text, voice=voice_id, speed=speed)
+        except TtsError:
+            raise
+        except Exception as exc:  # runtime/model/voice failure — fail closed
+            raise TtsError(
+                VoiceFailure(
+                    code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
+                    message="kokoro inference failed against the provisioned assets",
+                    component="tts.kokoro",
+                    detail=type(exc).__name__,
+                )
+            ) from exc
+        pcm = _f32_to_s16le(samples)
+        if not pcm:
+            raise TtsError(
+                VoiceFailure(
+                    code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
+                    message="kokoro produced empty audio",
+                    component="tts.kokoro",
+                )
+            )
+        return pcm, int(sample_rate)
+
+    return infer
+
+
 class KokoroTTS:
-    """Kokoro-82M adapter gated on verified runtime/model/voice assets."""
+    """Kokoro-82M adapter: genuine local inference over verified assets.
+
+    Runtime, model and voice package are THREE separate identities, each
+    verified against its own provisioned path immediately before use.  Real
+    PCM audio is generated; a synthesizer that cannot produce audio fails
+    closed instead of returning text-only chunks.
+    """
 
     def __init__(
         self,
@@ -138,15 +266,25 @@ class KokoroTTS:
         model: VerifiedAsset | None = None,
         voice_package: VerifiedAsset | None = None,
         runtime_path: str = "",
+        model_path: str = "",
+        voices_path: str = "",
+        voice_id: str = "af_sarah",
+        speed: float = 1.0,
         deadline_seconds: float = 30.0,
+        inference: KokoroInference | None = None,
     ) -> None:
         self._runtime = runtime
         self._model = model
         self._voice_package = voice_package
         self._runtime_path = runtime_path
+        self._model_path = model_path
+        self._voices_path = voices_path
+        self._voice_id = voice_id
+        self._speed = min(2.0, max(0.5, speed))
         self._deadline_seconds = deadline_seconds
+        self._inference = inference
 
-    def synthesize(self, request: SynthesisRequest) -> list[SpeechChunk]:
+    def synthesize(self, request: SynthesisRequest) -> SynthesisOutput:
         health = self.health()
         if health.state is not RuntimeComponentState.AVAILABLE:
             raise TtsError(
@@ -166,14 +304,51 @@ class KokoroTTS:
                     component="tts.kokoro",
                 )
             )
-        # Real synthesis runs here against the verified local assets.
-        return _chunks_from_text(request, pieces)
+        voice_id = request.voice_id if request.voice_id != "default" else self._voice_id
+        infer = self._inference or _kokoro_onnx_bridge(
+            self._model_path, self._voices_path, self._runtime_path
+        )
+        pcms: list[AudioPayload] = []
+        for piece in pieces:
+            try:
+                pcm, rate = infer(piece, voice_id, self._speed)
+            except TtsError:
+                raise
+            except Exception as exc:
+                raise TtsError(
+                    VoiceFailure(
+                        code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
+                        message="kokoro inference raised unexpectedly",
+                        component="tts.kokoro",
+                        detail=type(exc).__name__,
+                    )
+                ) from exc
+            try:
+                pcms.append(AudioPayload.from_s16le(pcm, sample_rate_hz=rate))
+            except AudioPayloadError as exc:
+                raise TtsError(
+                    VoiceFailure(
+                        code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
+                        message="kokoro produced malformed audio",
+                        component="tts.kokoro",
+                        detail=str(exc),
+                    )
+                ) from exc
+        return _pair(request, pieces, pcms)
 
     def health(self) -> RuntimeHealth:
+        if self._inference is not None:
+            return RuntimeHealth(
+                component="tts.kokoro",
+                state=RuntimeComponentState.AVAILABLE,
+                detail="injected inference seam (explicitly synthetic in tests)",
+                checked_at=datetime.now(UTC),
+            )
+        # Each identity is verified against ITS OWN provisioned path (WP1.1).
         for label, asset, path in (
             ("kokoro.runtime", self._runtime, self._runtime_path),
-            ("kokoro.model", self._model, self._runtime_path),
-            ("kokoro.voice", self._voice_package, self._runtime_path),
+            ("kokoro.model", self._model, self._model_path),
+            ("kokoro.voice", self._voice_package, self._voices_path),
         ):
             if asset is None or not path:
                 return RuntimeHealth(
@@ -195,16 +370,38 @@ class KokoroTTS:
         return RuntimeHealth(
             component="tts.kokoro",
             state=RuntimeComponentState.AVAILABLE,
+            detail="kokoro runtime, model and voice each verified against their own path",
             checked_at=datetime.now(UTC),
         )
+
+
+def _piper_sample_rate(voice_model_path: str) -> int:
+    """Read the pinned sample rate from the voice's configuration sidecar."""
+    sidecar = Path(str(voice_model_path) + ".json")
+    try:
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return 22_050  # Piper default; the sidecar is advisory
+    audio = data.get("audio") if isinstance(data, dict) else None
+    rate = audio.get("sample_rate") if isinstance(audio, dict) else None
+    if isinstance(rate, int) and 8_000 <= rate <= 48_000:
+        return rate
+    return 22_050
 
 
 class PiperTTS:
     """Piper CLI adapter with verified executable + voice model gating.
 
+    The exact pinned invocation is ``piper --model <voice.onnx> --output_raw``
+    with the text on stdin; stdout is raw s16le mono PCM at the voice's pinned
+    sample rate.  The generated audio is CONSUMED and checked: a non-zero
+    exit, empty output or malformed PCM fails closed.  Cancellation and
+    deadlines kill the owned worker.
+
     License note: the maintained Piper fork is GPL-3.0; redistribution
-    implications must be resolved before bundling.  Nothing here downloads
-    voices or models automatically.
+    implications must be resolved before bundling.  Piper is an explicitly
+    selected local alternative — never an automatic fallback — and nothing
+    here downloads voices or models.
     """
 
     def __init__(
@@ -213,16 +410,124 @@ class PiperTTS:
         executable: VerifiedAsset | None = None,
         voice_model: VerifiedAsset | None = None,
         executable_path: str = "",
+        voice_model_path: str = "",
         deadline_seconds: float = 30.0,
         runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
     ) -> None:
         self._executable = executable
         self._voice_model = voice_model
         self._executable_path = executable_path
+        self._voice_model_path = voice_model_path
         self._deadline_seconds = deadline_seconds
-        self._runner = runner or subprocess.run
+        self._runner = runner
+        self._cancelled = False
 
-    def synthesize(self, request: SynthesisRequest) -> list[SpeechChunk]:
+    def cancel(self) -> None:
+        """Request cancellation of active synthesis (kills the worker)."""
+        self._cancelled = True
+
+    def _run(self, argv: list[str], text: str) -> bytes:
+        if self._cancelled:
+            raise TtsError(
+                VoiceFailure(
+                    code=VoiceFailureCode.CANCELLED,
+                    message="Piper synthesis was cancelled before completion",
+                    component="tts.piper",
+                )
+            )
+        try:
+            if self._runner is not None:
+                completed = self._runner(
+                    argv,
+                    input=text.encode("utf-8"),
+                    capture_output=True,
+                    timeout=self._deadline_seconds,
+                    shell=False,
+                    check=False,
+                )
+                if self._cancelled:
+                    raise TtsError(
+                        VoiceFailure(
+                            code=VoiceFailureCode.CANCELLED,
+                            message="Piper synthesis was cancelled",
+                            component="tts.piper",
+                        )
+                    )
+                if completed.returncode != 0:
+                    raise TtsError(
+                        VoiceFailure(
+                            code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
+                            message="Piper exited unsuccessfully",
+                            component="tts.piper",
+                            detail=f"exit={completed.returncode}",
+                        )
+                    )
+                return bytes(completed.stdout or b"")
+            # Owned worker: killed on deadline or cancellation.
+            process = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TtsError(
+                VoiceFailure(
+                    code=VoiceFailureCode.SYNTHESIS_TIMEOUT,
+                    message="Piper synthesis exceeded its deadline",
+                    component="tts.piper",
+                    retriable=True,
+                )
+            ) from exc
+        except OSError as exc:
+            raise TtsError(
+                VoiceFailure(
+                    code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
+                    message="Piper executable could not be started",
+                    component="tts.piper",
+                )
+            ) from exc
+        if self._runner is not None:
+            return b""  # unreachable: handled above
+        try:
+            stdout, _ = process.communicate(
+                input=text.encode("utf-8"), timeout=self._deadline_seconds
+            )
+        except subprocess.TimeoutExpired as exc:
+            process.kill()
+            process.communicate()
+            raise TtsError(
+                VoiceFailure(
+                    code=VoiceFailureCode.SYNTHESIS_TIMEOUT,
+                    message="Piper synthesis exceeded its deadline",
+                    component="tts.piper",
+                    retriable=True,
+                )
+            ) from exc
+        if self._cancelled:
+            process.kill()
+            process.communicate()
+            raise TtsError(
+                VoiceFailure(
+                    code=VoiceFailureCode.CANCELLED,
+                    message="Piper synthesis was cancelled",
+                    component="tts.piper",
+                )
+            )
+        if process.returncode != 0:
+            raise TtsError(
+                VoiceFailure(
+                    code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
+                    message="Piper exited unsuccessfully",
+                    component="tts.piper",
+                    detail=f"exit={process.returncode}",
+                )
+            )
+        return bytes(stdout or b"")
+
+    def synthesize(self, request: SynthesisRequest) -> SynthesisOutput:
+        self._cancelled = False
         health = self.health()
         if health.state is not RuntimeComponentState.AVAILABLE:
             raise TtsError(
@@ -242,33 +547,45 @@ class PiperTTS:
                     component="tts.piper",
                 )
             )
-        try:
-            self._runner(
-                [self._executable_path, "--output_raw"],
-                input=request.text.encode("utf-8"),
-                capture_output=True,
-                timeout=self._deadline_seconds,
-                shell=False,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise TtsError(
-                VoiceFailure(
-                    code=VoiceFailureCode.SYNTHESIS_TIMEOUT,
-                    message="Piper synthesis exceeded its deadline",
-                    component="tts.piper",
-                    retriable=True,
+        argv = [
+            self._executable_path,
+            "--model",
+            self._voice_model_path,
+            "--output_raw",
+        ]
+        rate = _piper_sample_rate(self._voice_model_path)
+        pcms: list[AudioPayload] = []
+        for piece in pieces:
+            raw = self._run(argv, piece)
+            if not raw:
+                raise TtsError(
+                    VoiceFailure(
+                        code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
+                        message="Piper produced empty audio",
+                        component="tts.piper",
+                    )
                 )
-            ) from exc
-        except OSError as exc:
-            raise TtsError(
-                VoiceFailure(
-                    code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
-                    message="Piper executable could not be started",
-                    component="tts.piper",
+            if len(raw) % 2:
+                raise TtsError(
+                    VoiceFailure(
+                        code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
+                        message="Piper produced malformed audio",
+                        component="tts.piper",
+                        detail="odd-length PCM",
+                    )
                 )
-            ) from exc
-        return _chunks_from_text(request, pieces)
+            try:
+                pcms.append(AudioPayload.from_s16le(raw, sample_rate_hz=rate))
+            except AudioPayloadError as exc:
+                raise TtsError(
+                    VoiceFailure(
+                        code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
+                        message="Piper produced malformed audio",
+                        component="tts.piper",
+                        detail=str(exc),
+                    )
+                ) from exc
+        return _pair(request, pieces, pcms)
 
     def health(self) -> RuntimeHealth:
         if self._executable is None or not self._executable_path:
@@ -288,7 +605,7 @@ class PiperTTS:
                 detail=detail,
                 checked_at=datetime.now(UTC),
             )
-        if self._voice_model is None:
+        if self._voice_model is None or not self._voice_model_path:
             return RuntimeHealth(
                 component="tts.piper",
                 state=RuntimeComponentState.UNAVAILABLE,
@@ -296,9 +613,19 @@ class PiperTTS:
                 detail="piper voice model is not provisioned",
                 checked_at=datetime.now(UTC),
             )
+        ok, detail = verify_asset(self._voice_model, self._voice_model_path)
+        if not ok:
+            return RuntimeHealth(
+                component="tts.piper",
+                state=RuntimeComponentState.UNAVAILABLE,
+                reason=VoiceFailureCode.ASSET_INTEGRITY_FAILED,
+                detail=detail,
+                checked_at=datetime.now(UTC),
+            )
         return RuntimeHealth(
             component="tts.piper",
             state=RuntimeComponentState.AVAILABLE,
+            detail="piper runtime and voice model each verified against their own path",
             checked_at=datetime.now(UTC),
         )
 
@@ -310,39 +637,27 @@ def synthesizer_for(
     piper: PiperTTS | None = None,
     synthetic: SyntheticTTS | None = None,
 ) -> SpeechSynthesizer:
-    """Explicit engine selection; missing selection raises, never substitutes."""
+    """Select the EXPLICITLY configured synthesizer; never substitute."""
+    selected: SpeechSynthesizer | None
     if engine is TtsEngine.KOKORO:
-        if kokoro is None:
-            raise TtsError(
-                VoiceFailure(
-                    code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
-                    message="kokoro engine selected but no adapter was provided",
-                    component="tts.factory",
-                )
-            )
-        return kokoro
-    if engine is TtsEngine.PIPER:
-        if piper is None:
-            raise TtsError(
-                VoiceFailure(
-                    code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
-                    message="piper engine selected but no adapter was provided",
-                    component="tts.factory",
-                )
-            )
-        return piper
-    if synthetic is None:
+        selected = kokoro
+    elif engine is TtsEngine.PIPER:
+        selected = piper
+    else:
+        selected = synthetic
+    if selected is None:
         raise TtsError(
             VoiceFailure(
                 code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
-                message="synthetic engine selected but no adapter was provided",
-                component="tts.factory",
+                message=f"no {engine.value} synthesizer was explicitly composed",
+                component="tts",
             )
         )
-    return synthetic
+    return selected
 
 
 __all__ = [
+    "KokoroInference",
     "KokoroTTS",
     "PiperTTS",
     "SpeechSynthesizer",

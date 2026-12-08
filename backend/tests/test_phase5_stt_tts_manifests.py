@@ -224,8 +224,11 @@ def test_whispercpp_uses_fixed_argv_without_shell(tmp_path: Path) -> None:
     assert wav[22:24] == b"\x01\x00"  # mono
     assert segment.pcm in wav
     assert not Path(runner.wav_paths[0]).exists(), "ephemeral WAV must be deleted"
-    assert result.confidence.value is not None
-    assert result.confidence.source == "runtime"
+    # WP6: raw decoder metrics keep their actual meanings; no calibrated
+    # probability is fabricated from an arbitrary mapping.
+    assert result.confidence.value is None
+    assert result.confidence.source == "none"
+    assert result.confidence.decoder_metrics["avg_logprob"] == -0.2
 
 
 def test_whispercpp_never_fabricates_confidence(tmp_path: Path) -> None:

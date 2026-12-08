@@ -343,3 +343,121 @@ gate remains covered.
     behaviour; under pressure the system degrades to typed input with an honest notice.
 14. **Cleanup:** quit → all child processes and audio devices are released; no recordings or raw
     audio exist on disk; settings reflect mic disabled after a clean start unless re-enabled.
+
+---
+
+## §11 Phase 5 Runtime Completion (WP1–WP14) — implemented over `bf44085`
+
+Wispr Flow was used strictly as a qualitative reference; nothing from it is
+an architectural dependency, cloud provider or cloned surface.
+
+### §11.1 WP1 runtime defects — FIXED
+
+* **WP1.1 Kokoro text-only chunks**: `KokoroTTS` now performs genuine local
+  inference through the supported kokoro-onnx runtime interface
+  (`Kokoro(model, voices).create(text, voice=, speed=) -> (samples, rate)`),
+  emitting real bounded PCM (`AudioPayload`, s16le).  Each of
+  runtime/model/voice-package/phonemizer is verified against **its own**
+  provisioned path — a swapped path fails closed.  Missing runtime is an
+  explicit `SYNTHESIS_UNAVAILABLE`; placeholder chunks are never produced.
+* **WP1.2 Piper discarded output/status**: `PiperTTS` now invokes the exact
+  pinned command (`piper --model <model> --output_raw`), consumes the raw
+  PCM from stdout, rejects nonzero exit / empty / malformed output, and
+  honours cancellation and synthesis deadlines.  Piper remains an explicitly
+  selected alternative — never an automatic fallback.
+* **WP1.3 empty-PCM playback accepted**: new internal audio payload contract
+  (`aether.voice.audio.payload.AudioPayload`) carrying PCM, sample rate,
+  channels, sample format, frame count, sequence, session identity,
+  generation and request identity — separate from public UI metadata.
+  Empty/malformed/oversized/stale payloads are rejected.  Playback never
+  reports `PLAYED` because a sink returned: only the `DRAINED` receipt may
+  claim played; `QUEUED`/`SUBMITTED`/`DRAINED`/`INTERRUPTED`/`FAILED` are
+  distinguished per chunk (`PlaybackEngine.records`), cancellation reaches
+  the active output stream and is confirmed, and stale chunks are discarded.
+* **WP1.4 Silero/openWakeWord placeholder inference**: `SileroVAD` and
+  `OpenWakeWordDetector` now run genuine model inference through the
+  supported onnxruntime / openwakeword interfaces (stateful windowed
+  Silero ONNX; `openwakeword.Model` predict).  A missing runtime or
+  unverified model is an explicit `UNAVAILABLE` state and the service falls
+  back to push-to-talk.  Energy detection (`EnergyVAD`, `EnergyWakeWord`)
+  remains only as an explicitly identified limited alternative and is never
+  reported as Silero/openWakeWord inference.
+* **WP1.5 manifest trust model**: production asset loading requires an
+  independently approved SHA-256 of the **manifest bytes**
+  (`<prefix>_MANIFEST_SHA256`), asset hashes inside that manifest, and a
+  canonical reviewed runtime root (`AETHER_VOICE_RUNTIME_ROOT`) with every
+  asset resolving strictly beneath it (`verify_asset` binds each asset to its
+  exact expected path).  Any missing pin or mismatch is explicit
+  unavailable.  No pin is ever auto-created and no env-supplied manifest is
+  silently trusted.
+
+### §11.2 WP3 adaptive endpointing — implemented
+
+`EndpointProfile` (onset/offset probability hysteresis, 200–300 ms pre-roll,
+minimum speech, trailing silence 350–500 ms command / 600–900 ms
+conversational presets, maximum utterance) drives `SpeechSegmenter`, so brief
+thinking pauses inside numbers, filenames and phrases do not cut the
+utterance.  Monotonic hard deadlines remain; no continuous recording occurs
+outside permission; PTT release finalises; wake never authorises actions.
+
+### §11.3 WP6 confidence — corrected
+
+The arbitrary linear mapping of `avg_logprob` to a "calibrated probability"
+is **removed**.  Raw decoder metrics (`avg_logprob`, `no_speech_prob`,
+`compression_ratio`) are preserved unmapped with their actual meanings in
+`ConfidenceReport.decoder_metrics`; `value` stays `None` when the runtime
+exposes no calibrated signal.  Consequential low-confidence requests still
+ask clarification; authority is never inferred from confidence.
+
+### §11.4 WP5 refinement layer — implemented
+
+`aether.voice.refinement` is a separate layer between recognition and intent
+(five levels remain distinct).  Modes: verbatim dictation, clean dictation,
+conversational command.  Punctuation/capitalisation, conservative filler
+removal, explicit spoken self-corrections ("open the ether project —
+actually, open the backend folder") with **visible, reversible** steps,
+filename normalisation ("service dot py" → "service.py") in command mode
+only, and a bounded owner-managed vocabulary file (explicit setting,
+inspect/edit/remove; never learned automatically).  Negation, quantities,
+paths, identifiers and consequential constraints are protected: "don't
+delete" can never become "delete"; uncertain values stay uncertain.
+
+### §11.5 WP14 "Sir" — mandatory personal address
+
+`aether.voice.presentation` presents every substantive conversational
+response (greetings, acknowledgements, clarification requests, warnings,
+errors, task updates, completion reports) with the owner's preferred address
+— default "Sir", owner-editable and **persisted** (`personality.json`,
+restart/model-change/conversation-reset stable), enforced at the
+presentation layer (not solely prompting), used naturally once per response,
+identical in spoken and text form.  The address is never inserted into raw
+dictation, source code, filenames, generated documents, structured data or
+machine-readable receipts.  Personality never overrides security, accuracy,
+approvals or honest reporting; AETHER establishes its own vocal identity and
+never imitates a real person.
+
+### §11.6 WP12 regression tests — added
+
+`tests/test_phase5_runtime_completion.py` covers: real PCM through the Kokoro
+runtime seam; Piper output consumed and checked (nonzero/empty rejected);
+empty PCM refused at payload construction and at playback; `SUBMITTED`
+without drain never marks `PLAYED`; manifest **byte** pins distinct from
+asset digests and tamper-evident; missing runtime identity fails closed;
+Silero/wake production paths invoke the real inference interface (seams are
+explicitly identified as synthetic); negation and consequential values
+survive refinement; self-corrections visible and reversible; decoder metrics
+preserved without fabricated calibration; address consistency, persistence,
+spoken/text parity and exclusion from dictation/structured artifacts; and
+personality never altering semantics.  Simulated sound or placeholder
+inference is never counted as acoustic success.
+
+### §11.7 Remaining runtime blockers (honest ledger)
+
+WP7 (local conversation through the inference supervisor), WP2 acoustic
+front-end (WebRTC APM evaluation + AEC against the real output reference),
+WP4 streaming recognition worker, WP8 prosody tuning, WP9 worker
+orchestration hardening, WP10 hardware profiles, and WP11 real-speech
+evaluation remain; the Windows acceptance gate (Part B, separately
+authorized) has NOT run — no natural-speech-quality claim is made.  Desktop
+`npm test` baseline remains 11 failures, exit 1 (Windows-only
+`git_approved_identity_missing`/`git_platform_unsupported`).

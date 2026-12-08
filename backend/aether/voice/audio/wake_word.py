@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib.util
 from collections import deque
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Protocol, runtime_checkable
 from uuid import uuid4
@@ -187,8 +188,72 @@ class EnergyWakeWord:
         )
 
 
+#: Real wake-word inference: s16le PCM frame -> model confidence in [0, 1].
+WakeInference = Callable[[bytes], float]
+
+
+def _openwakeword_bridge(model_path: str) -> WakeInference:
+    """Real openWakeWord inference through its supported ONNX runtime.
+
+    The model is loaded once and reused across frames.  A missing runtime or
+    model fails closed; energy heuristics are NEVER substituted while
+    openWakeWord is selected.
+    """
+    holder: dict[str, object] = {}
+
+    def infer(pcm: bytes) -> float:
+        try:
+            from openwakeword.model import Model  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise WakeWordError(
+                VoiceFailure(
+                    code=VoiceFailureCode.RECOGNITION_UNAVAILABLE,
+                    message="openwakeword runtime is not provisioned",
+                    component="wake_word.openwakeword",
+                )
+            ) from exc
+        model = holder.get("model")
+        if model is None:
+            try:
+                model = Model(
+                    wakeword_models=[model_path],
+                    inference_framework="onnx",
+                )
+            except Exception as exc:
+                raise WakeWordError(
+                    VoiceFailure(
+                        code=VoiceFailureCode.ASSET_INTEGRITY_FAILED,
+                        message="openwakeword model could not be loaded",
+                        component="wake_word.openwakeword",
+                        detail=type(exc).__name__,
+                    )
+                ) from exc
+            holder["model"] = model
+        try:
+            import numpy as np  # type: ignore[import-not-found]  # optional numeric dependency
+
+            samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+            scores = model.predict(samples)  # type: ignore[attr-defined]
+        except WakeWordError:
+            raise
+        except Exception as exc:
+            raise WakeWordError(
+                VoiceFailure(
+                    code=VoiceFailureCode.RECOGNITION_UNAVAILABLE,
+                    message="openwakeword inference failed",
+                    component="wake_word.openwakeword",
+                    detail=type(exc).__name__,
+                )
+            ) from exc
+        if not scores:
+            return 0.0
+        return max(float(value) for value in scores.values())
+
+    return infer
+
+
 class OpenWakeWordDetector:
-    """openWakeWord-backed detector with verified-asset gating.
+    """openWakeWord-backed detector with verified-asset gating (WP1.4).
 
     Requires BOTH:
 
@@ -197,8 +262,9 @@ class OpenWakeWordDetector:
       pretrained weights are non-commercial-sharealike; the system must not
       assume redistribution eligibility).
 
-    Otherwise it reports UNAVAILABLE and the service falls back to
-    push-to-talk.  No automatic download, ever.
+    Scores come ONLY from real model inference (or an explicitly injected
+    seam in tests).  Otherwise it reports UNAVAILABLE and the service falls
+    back to push-to-talk.  No automatic download, ever.
     """
 
     def __init__(
@@ -211,6 +277,8 @@ class OpenWakeWordDetector:
         rolling_frames: int = 8,
         model_asset_verified: bool = False,
         model_license_recorded: bool = False,
+        model_path: str = "",
+        inference: WakeInference | None = None,
     ) -> None:
         self._phrase = phrase
         self._sensitivity = sensitivity
@@ -221,6 +289,8 @@ class OpenWakeWordDetector:
         self._buffer = RollingAudioBuffer(max_frames=rolling_frames)
         self._model_asset_verified = model_asset_verified
         self._model_license_recorded = model_license_recorded
+        self._model_path = model_path
+        self._inference = inference
 
     @staticmethod
     def _runtime_available() -> bool:
@@ -236,16 +306,47 @@ class OpenWakeWordDetector:
                     component="wake_word.openwakeword",
                 )
             )
-        # The real inference call would run here against the verified model.
-        # Until the runtime and asset are provisioned on this machine the
-        # health gate above keeps this path closed.
         self._buffer.push(frame)
-        return None
+        infer = self._inference or _openwakeword_bridge(self._model_path)
+        try:
+            score = float(infer(frame.pcm))
+        except WakeWordError:
+            raise
+        except Exception as exc:
+            raise WakeWordError(
+                VoiceFailure(
+                    code=VoiceFailureCode.RECOGNITION_UNAVAILABLE,
+                    message="openwakeword inference raised unexpectedly",
+                    component="wake_word.openwakeword",
+                    detail=type(exc).__name__,
+                )
+            ) from exc
+        if not self._suppression.allow(
+            frame.captured_at, score=score, sensitivity=self._sensitivity
+        ):
+            return None
+        return WakeEvent(
+            event_id=str(uuid4()),
+            session_id=frame.session_id,
+            phrase=self._phrase,
+            detected_at=frame.captured_at,
+            score=max(0.0, min(1.0, score)),
+            sensitivity=self._sensitivity,
+            source="wake_word",
+            suppressed_as_self_trigger=False,
+        )
 
     def mark_playback_active(self, active: bool) -> None:
         self._suppression.mark_playback_active(active)
 
     def health(self) -> RuntimeHealth:
+        if self._inference is not None:
+            return RuntimeHealth(
+                component="wake_word.openwakeword",
+                state=RuntimeComponentState.AVAILABLE,
+                detail="injected inference seam (explicitly synthetic in tests)",
+                checked_at=datetime.now(UTC),
+            )
         if not self._runtime_available():
             return RuntimeHealth(
                 component="wake_word.openwakeword",

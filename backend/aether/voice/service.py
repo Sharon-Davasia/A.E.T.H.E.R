@@ -496,9 +496,7 @@ class VoiceService:
         if routed.failure is not None:
             detail = routed.failure.message
         elif routed.clarification is not None:
-            detail = (
-                routed.clarification.clarification_prompt or "clarification required"
-            )
+            detail = routed.clarification.clarification_prompt or "clarification required"
         elif self._last_route is not None:
             detail = self._last_route.detail
         return TextSubmission(

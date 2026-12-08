@@ -84,7 +84,9 @@ def _write_ephemeral_wav(pcm: bytes, sample_rate_hz: int) -> str:
     return path
 
 
-def _parse_whisper_output(stdout: bytes, default_language: str) -> tuple[str, object, str]:
+def _parse_whisper_output(
+    stdout: bytes, default_language: str
+) -> tuple[str, dict[str, float], str]:
     """Parse the pinned runtime's stdout honestly.
 
     The verified contract is plain transcription text on stdout (whisper-cli
@@ -101,10 +103,14 @@ def _parse_whisper_output(stdout: bytes, default_language: str) -> tuple[str, ob
             payload = None
         if isinstance(payload, dict):
             text = str(payload.get("text", ""))
-            confidence = payload.get("avg_logprob")
+            metrics: dict[str, float] = {}
+            for key in ("avg_logprob", "no_speech_prob", "compression_ratio"):
+                value = payload.get(key)
+                if isinstance(value, int | float) and not isinstance(value, bool):
+                    metrics[key] = float(value)
             language = str(payload.get("language", default_language))
-            return text, confidence, language
-    return raw, None, default_language
+            return text, metrics, language
+    return raw, {}, default_language
 
 
 class SttError(Exception):
@@ -300,16 +306,15 @@ class WhisperCppSTT:
                     detail=f"exit status {returncode}: {stderr_tail[:200]}",
                 )
             )
-        raw_text, raw_confidence, detected_language = _parse_whisper_output(stdout, language)
+        raw_text, decoder_metrics, detected_language = _parse_whisper_output(stdout, language)
         text = _normalize_text(raw_text)
         if len(text) < MIN_TRANSCRIPT_CHARS:
             return self._refused(session_id, generation, mode, VoiceFailureCode.TRANSCRIPT_REFUSED)
-        confidence = ConfidenceReport()
-        if isinstance(raw_confidence, int | float):
-            # Pass through only a runtime-reported value, mapped to [0, 1];
-            # never fabricate one when the runtime omits it.
-            normalized = max(0.0, min(1.0, 1.0 + float(raw_confidence) / 5.0))
-            confidence = ConfidenceReport(value=normalized, source="runtime")
+        # WP6: raw decoder metrics keep their actual meanings.  The whisper.cpp
+        # CLI exposes NO calibrated probability, so ``value`` stays None — the
+        # former arbitrary linear mapping of avg_logprob is removed and never
+        # presented as calibrated confidence.
+        confidence = ConfidenceReport(decoder_metrics=dict(decoder_metrics))
         return TranscriptionResult(
             result_id=str(uuid4()),
             segment_id=segment.meta.segment_id if segment.meta else str(uuid4()),

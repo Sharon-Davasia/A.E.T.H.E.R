@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -36,6 +37,7 @@ from aether.voice.contracts import (
 
 MAX_MANIFEST_BYTES = 65_536
 _HEX_SHA256 = r"^[0-9a-fA-F]{64}$"
+_HEX_SHA256_PATTERN = re.compile(_HEX_SHA256)
 
 
 class AssetLicenseRecord(BaseModel):
@@ -80,6 +82,28 @@ class VerifiedAsset:
         self.path = path
 
 
+def load_pinned_manifest(path: Path, pinned_sha256: str) -> VoiceAssetManifest:
+    """Load a manifest ONLY under an independently approved byte pin.
+
+    ``pinned_sha256`` is the SHA-256 of the MANIFEST FILE BYTES — approved
+    out of band by the owner (runtime provisioning procedure).  It is
+    distinct from the asset digest recorded inside the manifest.  A missing
+    or mismatched pin is an explicit unavailable state: there is no automatic
+    pin creation and an environment-supplied manifest is never trusted on its
+    own.
+    """
+    if not pinned_sha256 or not _HEX_SHA256_PATTERN.fullmatch(pinned_sha256.strip()):
+        raise ValueError("manifest byte pin is absent or malformed")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise ValueError("voice asset manifest is missing") from exc
+    digest = hashlib.sha256(data).hexdigest()
+    if digest.lower() != pinned_sha256.strip().lower():
+        raise ValueError("manifest byte pin does not match the reviewed manifest")
+    return load_voice_asset_manifest(path)
+
+
 def load_voice_asset_manifest(path: Path) -> VoiceAssetManifest:
     """Load and validate a bounded manifest document."""
     try:
@@ -96,13 +120,31 @@ def load_voice_asset_manifest(path: Path) -> VoiceAssetManifest:
 
 
 def verify_asset(asset: VerifiedAsset, expected_path: str) -> tuple[bool, str]:
-    """Verify presence and SHA-256 of one provisioned asset.
+    """Verify presence, identity and SHA-256 of one provisioned asset.
+
+    The trust model (runtime completion, WP1.5):
+
+    * the asset file must live at the EXACT provisioned path the caller
+      expects — an asset cannot be verified against one path and used at
+      another, and multiple identities never share one runtime path;
+    * the asset's bytes must match the SHA-256 recorded INSIDE its reviewed
+      manifest;
+    * the manifest itself is trusted through an independent byte pin
+      (:func:`load_pinned_manifest`), not through this function.
 
     Returns ``(ok, detail)``; a missing or mismatched asset is an explicit
     unavailable state, never a download trigger.
     """
-    del expected_path  # identity is carried by the manifest component field
     target = asset.path
+    try:
+        expected = Path(expected_path)
+        if not expected_path or expected.resolve() != target.resolve():
+            return (
+                False,
+                f"{asset.manifest.component}: asset path does not match its reviewed location",
+            )
+    except OSError:
+        return False, f"{asset.manifest.component}: asset path could not be resolved"
     if not target.is_file():
         return False, f"{asset.manifest.component}: asset file is not provisioned"
     try:

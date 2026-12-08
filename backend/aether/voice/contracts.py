@@ -320,6 +320,31 @@ class ConfidenceReport(StrictContract):
     schema_version: str = VOICE_CONTRACT_VERSION
     value: float | None = Field(default=None, ge=0.0, le=1.0)
     source: Literal["runtime", "none"] = "none"
+    #: Raw decoder metrics with their ACTUAL meanings (WP6): avg_logprob is
+    #: an average log probability, no_speech_prob a per-segment probability,
+    #: compression_ratio a repetition anomaly indicator.  They are preserved
+    #: unmapped and are NEVER presented as calibrated confidence.
+    decoder_metrics: dict[str, float] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_metrics(self) -> ConfidenceReport:
+        allowed = {"avg_logprob", "no_speech_prob", "compression_ratio"}
+        for key, item in self.decoder_metrics.items():
+            if key not in allowed:
+                raise ValueError("decoder metric is not recognised")
+            if isinstance(item, bool) or not isinstance(item, int | float):
+                raise ValueError("decoder metric must be numeric")
+        if (
+            "avg_logprob" in self.decoder_metrics
+            and not -30.0 <= self.decoder_metrics["avg_logprob"] <= 1.0
+        ):
+            raise ValueError("avg_logprob is out of its decoder range")
+        if (
+            "no_speech_prob" in self.decoder_metrics
+            and not 0.0 <= self.decoder_metrics["no_speech_prob"] <= 1.0
+        ):
+            raise ValueError("no_speech_prob is out of range")
+        return self
 
     @model_validator(mode="after")
     def _check_source(self) -> ConfidenceReport:
