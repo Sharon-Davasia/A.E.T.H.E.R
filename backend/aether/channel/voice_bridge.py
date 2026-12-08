@@ -1,0 +1,1051 @@
+"""Authenticated production voice boundary for the trusted channel service.
+
+This module composes the real :class:`~aether.voice.service.VoiceService`
+inside the backend channel application and routes every voice request
+through the same persisted, authoritative workflow paths the typed desktop
+already uses.  It is the opposite of the synthetic scenario doubles in
+``aether.voice.scenarios``: every port here derives its result from an
+existing trusted capability and its verifier, or answers an honest
+``UNAVAILABLE``.
+
+Design rules enforced here:
+
+* No unauthenticated auxiliary server.  Voice requests arrive only as
+  HMAC-authenticated channel kinds (see ``aether.channel.service``), and
+  metadata-only launches refuse every voice kind before this module is
+  even constructed.
+* A transcript is untrusted evidence, never authorization.  Routing goes
+  through :class:`~aether.voice.intent.VoiceIntentRouter` and
+  :class:`~aether.voice.routing.VoiceActionGateway`; no voice path may
+  issue grants or bypass plan binding.
+* One consent authority: the backend voice session owns microphone
+  consent.  Consent revocation invalidates capture authority, stops the
+  active capture adapter, discards pending audio and stops playback.
+* Controlled shutdown: :meth:`VoiceBridge.shutdown` releases capture,
+  playback, workers and event subscriptions; the channel service calls it
+  from its exit stack.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any, Protocol, runtime_checkable
+from uuid import UUID, uuid4
+
+from aether.voice.contracts import (
+    CancellationAck,
+    CancellationOutcome,
+    CancellationScope,
+    RuntimeHealth,
+    VoiceIntentKind,
+)
+from aether.voice.routing import RouteResult, RouteStatus
+from aether.voice.service import TextSubmission, VoiceService, VoiceServiceError
+
+VOICE_BRIDGE_VERSION = "voice-bridge/1"
+
+_MAX_TEXT = 4000
+_MAX_EVENTS_PER_DRAIN = 32
+_MAX_QUEUE_EVENTS = 256
+_VALID_POLICIES = frozenset({"QUIET", "BALANCED", "PERFORMANCE"})
+
+
+class VoiceBridgeRefused(ValueError):
+    """One bounded, validated refusal reason for a malformed request."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+@runtime_checkable
+class RegisteredRootLike(Protocol):
+    @property
+    def root_id(self) -> UUID: ...
+
+    @property
+    def alias(self) -> str: ...
+
+    @property
+    def canonical_root(self) -> Any: ...
+
+
+@runtime_checkable
+class ResourceRegistryLike(Protocol):
+    def known_roots(self) -> tuple[RegisteredRootLike, ...]: ...
+
+
+@runtime_checkable
+class TaskStoreLike(Protocol):
+    """The persisted task store surface used for authoritative state."""
+
+    def get_task(self, task_id: UUID) -> Any: ...
+
+
+@runtime_checkable
+class Phase3TaskControlLike(Protocol):
+    def pause_task(self, payload: object) -> dict[str, object]: ...
+
+    def cancel_task(self, payload: object) -> dict[str, object]: ...
+
+    def resume_task(self, payload: object) -> dict[str, object]: ...
+
+
+# ---------------------------------------------------------------------------
+# Production ports (derived from existing trusted capabilities)
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class LiveNavigationCapability(Protocol):
+    """The LiveBridge surface used for registered-root navigation."""
+
+    def resolve_resource(self, payload: object) -> dict[str, object]: ...
+
+    def create_task(self, payload: object) -> dict[str, object]: ...
+
+    def plan_task(self, payload: object) -> dict[str, object]: ...
+
+    def execute_read(self, payload: object) -> dict[str, object]: ...
+
+
+class TrustedNavigationPort:
+    """Real ``fs.open_folder`` navigation through the trusted live workflow.
+
+    The result is derived from the existing navigation capability and its
+    postcondition verifier (:meth:`session.open` via ``execute_read``).
+    Nothing here fabricates success: an unregistered folder, a restricted
+    capability or a failed verifier all answer ``UNAVAILABLE``.
+    """
+
+    def __init__(
+        self,
+        live: LiveNavigationCapability,
+        registry: ResourceRegistryLike,
+        *,
+        on_task: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self._live = live
+        self._registry = registry
+        self._on_task = on_task
+
+    def open_registered_folder(self, query: str) -> RouteResult:
+        root = self._match_root(query)
+        if root is None:
+            return RouteResult(
+                intent_id="navigation",
+                kind=VoiceIntentKind.OPEN_REGISTERED_FOLDER,
+                status=RouteStatus.UNAVAILABLE,
+                detail="no registered root matches the request",
+            )
+        if isinstance(root, tuple):
+            # Ambiguous: never pick arbitrarily (Master Spec E-07).
+            names = ", ".join(sorted(root))
+            return RouteResult(
+                intent_id="navigation",
+                kind=VoiceIntentKind.OPEN_REGISTERED_FOLDER,
+                status=RouteStatus.CLARIFICATION_REQUIRED,
+                detail=f"multiple registered folders match: {names}",
+            )
+        try:
+            root_id = root.root_id
+            alias = root.alias
+            resolved = self._live.resolve_resource({"rootId": str(root_id), "relativePath": ""})
+            resource_id = resolved.get("resourceId")
+            if not isinstance(resource_id, str) or not resource_id:
+                raise VoiceBridgeRefused("navigation_resource_unresolvable")
+            created = self._live.create_task({"goal": f"Open folder {alias}"})
+            task_id = created.get("taskId")
+            if not isinstance(task_id, str) or not task_id:
+                raise VoiceBridgeRefused("navigation_task_unavailable")
+            if self._on_task is not None:
+                self._on_task(task_id, f"Open folder {alias}")
+            planned = self._live.plan_task(
+                {
+                    "taskId": task_id,
+                    "goal": "open_folder",
+                    "resourceId": resource_id,
+                    "arguments": {},
+                }
+            )
+            if "preview" not in planned:
+                raise VoiceBridgeRefused("navigation_plan_refused")
+            executed = self._live.execute_read({"taskId": task_id})
+        except VoiceBridgeRefused as exc:
+            return RouteResult(
+                intent_id="navigation",
+                kind=VoiceIntentKind.OPEN_REGISTERED_FOLDER,
+                status=RouteStatus.UNAVAILABLE,
+                detail=exc.reason,
+            )
+        except Exception:
+            return RouteResult(
+                intent_id="navigation",
+                kind=VoiceIntentKind.OPEN_REGISTERED_FOLDER,
+                status=RouteStatus.UNAVAILABLE,
+                detail="navigation capability unavailable",
+            )
+        if executed.get("succeeded") is True:
+            return RouteResult(
+                intent_id="navigation",
+                kind=VoiceIntentKind.OPEN_REGISTERED_FOLDER,
+                status=RouteStatus.COMPLETED,
+                detail=f"opened registered folder {alias}",
+                task_id=task_id if isinstance(task_id, str) else None,
+                evidence=("fs.open_folder verified",),
+            )
+        return RouteResult(
+            intent_id="navigation",
+            kind=VoiceIntentKind.OPEN_REGISTERED_FOLDER,
+            status=RouteStatus.UNAVAILABLE,
+            detail="navigation verifier did not confirm the folder opened",
+            task_id=task_id if isinstance(task_id, str) else None,
+        )
+
+    def _match_root(self, query: str) -> RegisteredRootLike | tuple[str, ...] | None:
+        """One registered root, an ambiguity tuple, or None.
+
+        Matching accepts an exact alias or an exact folder name.  It never
+        guesses: partial, fuzzy or substring matches are not enough to act.
+        """
+        text = query.strip().strip("\"'")
+        if not text:
+            return None
+        try:
+            roots = self._registry.known_roots()
+        except Exception:
+            return None
+        exact = [r for r in roots if getattr(r, "alias", "") == text]
+        if len(exact) == 1:
+            return exact[0]
+        if len(exact) > 1:
+            return tuple(str(getattr(r, "alias", "")) for r in exact)
+        named = [
+            r for r in roots if getattr(getattr(r, "canonical_root", None), "name", "") == text
+        ]
+        if len(named) == 1:
+            return named[0]
+        if len(named) > 1:
+            return tuple(
+                str(getattr(getattr(r, "canonical_root", None), "name", "")) for r in named
+            )
+        return None
+
+
+@runtime_checkable
+class CodingInspectionCapability(Protocol):
+    """The authenticated VS Code inspection surface (paired transport host)."""
+
+    def context_sessions(self) -> dict[str, object]: ...
+
+    def inspect_repository(self, session_id: str, root_id: str) -> dict[str, object]: ...
+
+
+class ScopedCodingReviewPort:
+    """Real code inspection through the scoped, consented review workflow.
+
+    The request enters the existing authenticated VS Code companion path
+    (pairing + explicit context authorization + reviewed evidence).  When
+    any of those prerequisites is restricted the result is ``UNAVAILABLE``
+    with the honest reason — never a fabricated inspection.
+    """
+
+    def __init__(self, coding: CodingInspectionCapability, registry: ResourceRegistryLike) -> None:
+        self._coding = coding
+        self._registry = registry
+
+    def request_code_inspection(self, subject: str) -> RouteResult:
+        kind = VoiceIntentKind.CODE_INSPECTION
+        root = self._match_registered_root(subject)
+        if root is None:
+            return RouteResult(
+                intent_id="code-inspection",
+                kind=kind,
+                status=RouteStatus.UNAVAILABLE,
+                detail="no registered project matches the request",
+            )
+        try:
+            sessions = self._coding.context_sessions()
+        except Exception:
+            sessions = {"status": "unavailable"}
+        session_id = self._first_session_id(sessions)
+        if session_id is None:
+            return RouteResult(
+                intent_id="code-inspection",
+                kind=kind,
+                status=RouteStatus.UNAVAILABLE,
+                detail="vscode_companion_not_paired",
+            )
+        root_id = str(root.root_id)
+        try:
+            evidence = self._coding.inspect_repository(session_id, root_id)
+        except Exception as exc:
+            reason = getattr(exc, "args", [None])[0]
+            detail = reason if isinstance(reason, str) else "inspection_unavailable"
+            return RouteResult(
+                intent_id="code-inspection",
+                kind=kind,
+                status=RouteStatus.UNAVAILABLE,
+                detail=str(detail)[:256],
+            )
+        if evidence.get("status") == "unavailable":
+            return RouteResult(
+                intent_id="code-inspection",
+                kind=kind,
+                status=RouteStatus.UNAVAILABLE,
+                detail=str(evidence.get("reason", "inspection_unavailable"))[:256],
+            )
+        return RouteResult(
+            intent_id="code-inspection",
+            kind=kind,
+            status=RouteStatus.COMPLETED,
+            detail="scoped repository inspection completed",
+            evidence=("coding.repository.inspect verified",),
+        )
+
+    def _match_registered_root(self, subject: str) -> RegisteredRootLike | None:
+        text = subject.strip().strip("\"'")
+        if not text:
+            return None
+        try:
+            roots = self._registry.known_roots()
+        except Exception:
+            return None
+        for root in roots:
+            name = str(getattr(root.canonical_root, "name", ""))
+            if text in {root.alias, name}:
+                return root
+        return None
+
+    @staticmethod
+    def _first_session_id(sessions: dict[str, object]) -> str | None:
+        listed = sessions.get("sessions")
+        if isinstance(listed, list):
+            for entry in listed:
+                if isinstance(entry, dict):
+                    candidate = entry.get("sessionId") or entry.get("session_id")
+                    if isinstance(candidate, str) and candidate:
+                        return candidate
+        return None
+
+
+class AuthoritativeTaskPort:
+    """Safe interruption through the authoritative persistent task owner.
+
+    Pause/stop/resume are delegated to the Phase 3 recovery mechanism (the
+    same one the trusted desktop uses) over the persisted task store.  A
+    missing task, an unavailable mechanism or an unverified outcome is
+    reported exactly as such — never as a successful pause — and
+    persistence failures are surfaced instead of suppressed.
+    """
+
+    #: Bounded registry of tasks observed through this channel.
+    MAX_OBSERVED = 32
+
+    def __init__(self, phase3: Phase3TaskControlLike, store: TaskStoreLike | None = None) -> None:
+        self._phase3 = phase3
+        self._store = store
+        self._observed: list[tuple[str, str]] = []
+
+    def observe_task(self, task_id: str, summary: str = "") -> None:
+        """Record an authoritative task identity seen on this channel."""
+        entry = (task_id, summary[:128])
+        if entry in self._observed:
+            return
+        self._observed.append(entry)
+        del self._observed[: -self.MAX_OBSERVED]
+
+    def pause_task(self, task_hint: str) -> CancellationAck:
+        return self._interrupt("pause", task_hint)
+
+    def stop_task(self, task_hint: str) -> CancellationAck:
+        return self._interrupt("stop", task_hint)
+
+    def resume_task(self, task_hint: str) -> RouteResult:
+        task_id = self._resolve_task_id(task_hint)
+        if task_id is None:
+            return RouteResult(
+                intent_id="task-resume",
+                kind=VoiceIntentKind.RESUME_TASK,
+                status=RouteStatus.UNAVAILABLE,
+                detail="no matching task",
+            )
+        try:
+            result = self._phase3.resume_task({"taskId": task_id})
+        except Exception:
+            return RouteResult(
+                intent_id="task-resume",
+                kind=VoiceIntentKind.RESUME_TASK,
+                status=RouteStatus.UNAVAILABLE,
+                detail="task resume mechanism unavailable",
+                task_id=task_id,
+            )
+        if isinstance(result, dict) and result.get("status") == "ready":
+            return RouteResult(
+                intent_id="task-resume",
+                kind=VoiceIntentKind.RESUME_TASK,
+                status=RouteStatus.COMPLETED,
+                detail="task resumed through fresh planning",
+                task_id=task_id,
+            )
+        reason = "resume_refused"
+        if isinstance(result, dict):
+            reason = str(result.get("reason", reason))[:256]
+        return RouteResult(
+            intent_id="task-resume",
+            kind=VoiceIntentKind.RESUME_TASK,
+            status=RouteStatus.UNAVAILABLE,
+            detail=reason,
+            task_id=task_id,
+        )
+
+    def _interrupt(self, action: str, task_hint: str) -> CancellationAck:
+        requested = datetime.now(UTC)
+        task_id = self._resolve_task_id(task_hint)
+        if task_id is None:
+            return self._ack(
+                requested,
+                CancellationOutcome.UNVERIFIED_OUTCOME,
+                "no matching task",
+            )
+        method = "pause_task" if action == "pause" else "cancel_task"
+        try:
+            result = getattr(self._phase3, method)({"taskId": task_id})
+        except Exception:
+            return self._ack(
+                requested,
+                CancellationOutcome.RECOVERY_REQUIRED,
+                "task interruption mechanism unavailable",
+                task_id,
+            )
+        if not isinstance(result, dict) or result.get("status") != "ready":
+            reason = "interruption_refused"
+            if isinstance(result, dict):
+                reason = str(result.get("reason", reason))[:256]
+            return self._ack(requested, CancellationOutcome.UNVERIFIED_OUTCOME, reason, task_id)
+        classification = str(result.get("classification", ""))
+        reason = str(result.get("reason", ""))[:256]
+        outcome = self._classify_outcome(classification, reason, action)
+        return self._ack(requested, outcome, reason or classification, task_id)
+
+    @staticmethod
+    def _classify_outcome(classification: str, reason: str, action: str) -> CancellationOutcome:
+        if classification == "SAFE_PRE_EFFECT_PAUSE" and reason in {"paused", ""}:
+            return CancellationOutcome.TASK_SAFELY_PAUSED
+        if classification == "SAFE_PRE_EFFECT_PAUSE" and action == "stop":
+            return CancellationOutcome.TASK_CANCELLED
+        if classification == "SAFE_PRE_EFFECT_PAUSE":
+            # Paused but not for the requested reason: do not claim success.
+            return CancellationOutcome.UNVERIFIED_OUTCOME
+        if "partial" in classification.lower():
+            return CancellationOutcome.PARTIAL_COMPLETION
+        if "intervention" in classification.lower() or "recovery" in classification.lower():
+            return CancellationOutcome.RECOVERY_REQUIRED
+        return CancellationOutcome.UNVERIFIED_OUTCOME
+
+    def _resolve_task_id(self, task_hint: str) -> str | None:
+        text = task_hint.strip()
+        if not text:
+            return None
+        for task_id, summary in self._observed:
+            if text == task_id or text.lower() in summary.lower():
+                return task_id
+        if text.lower() in {"latest", "current", "the task", "running task", "batch"}:
+            return self._observed[-1][0] if self._observed else None
+        # An exact identifier is authoritative only when the persisted store
+        # actually knows the task; anything else is honestly unresolvable.
+        if self._store is not None and len(text) <= 64:
+            try:
+                self._store.get_task(UUID(text))
+            except Exception:
+                return None
+            return text
+        return None
+
+    def newest_task(self) -> tuple[str, str] | None:
+        return self._observed[-1] if self._observed else None
+
+    def authoritative_state(self, task_id: str) -> dict[str, object] | None:
+        """Verified state from the persisted store, or None (never invented)."""
+        if self._store is None:
+            return None
+        try:
+            task = self._store.get_task(UUID(task_id))
+        except Exception:
+            return None
+        return {
+            "taskId": str(getattr(task, "task_id", task_id)),
+            "goal": str(getattr(task, "summary", ""))[:200],
+            "state": str(getattr(getattr(task, "state", ""), "value", getattr(task, "state", ""))),
+            "verified": True,
+        }
+
+    @staticmethod
+    def _ack(
+        requested: datetime,
+        outcome: CancellationOutcome,
+        detail: str,
+        task_id: str | None = None,
+    ) -> CancellationAck:
+        return CancellationAck(
+            ack_id=f"voice-task-{requested.strftime('%Y%m%d%H%M%S%f')}",
+            scope=CancellationScope.TASK,
+            outcome=outcome,
+            requested_at=requested,
+            acknowledged_at=datetime.now(UTC),
+            task_id=task_id,
+            detail=detail or None,
+        )
+
+
+class VerifiedModelPort:
+    """Conversational responses from the local model gateway.
+
+    A response is produced only when a verified gateway is bound.  When no
+    verified model runtime is configured the caller receives an honest
+    unavailable result — never fabricated reasoning.
+    """
+
+    def __init__(self, gateway: object | None) -> None:
+        self._gateway = gateway
+
+    @property
+    def available(self) -> bool:
+        return self._gateway is not None
+
+    def respond(self, text: str) -> str | None:
+        if self._gateway is None:
+            return None
+        generate = getattr(self._gateway, "generate_text", None)
+        if generate is None:
+            return None
+        try:
+            import asyncio
+
+            prompt = [
+                {
+                    "role": "system",
+                    "content": "AETHER local assistant. Answer briefly and factually.",
+                },
+                {"role": "user", "content": text[:_MAX_TEXT]},
+            ]
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None and loop.is_running():
+                # Channel service is synchronous; run in a private loop.
+                with contextlib.suppress(Exception):
+                    result = asyncio.new_event_loop().run_until_complete(
+                        generate(prompt, max_tokens=256)
+                    )
+                    return str(result)[:_MAX_TEXT] if result else None
+                return None
+            result = asyncio.new_event_loop().run_until_complete(generate(prompt, max_tokens=256))
+            return str(result)[:_MAX_TEXT] if result else None
+        except Exception:
+            return None
+
+
+# ---------------------------------------------------------------------------
+# The channel-facing voice boundary
+# ---------------------------------------------------------------------------
+
+
+class VoiceBridge:
+    """Validated, bounded voice operations for one authenticated channel."""
+
+    def __init__(
+        self,
+        service: VoiceService,
+        *,
+        navigation: TrustedNavigationPort | None = None,
+        coding: ScopedCodingReviewPort | None = None,
+        tasks: AuthoritativeTaskPort | None = None,
+        model: VerifiedModelPort | None = None,
+    ) -> None:
+        self._service = service
+        self._model = model if model is not None else VerifiedModelPort(None)
+        # Production composition must not fall back to synthetic doubles:
+        # absent ports mean honest UNAVAILABLE results inside the gateway.
+        from aether.voice.routing import VoiceActionGateway, VoiceActionPorts
+
+        self._service._gateway = VoiceActionGateway(
+            VoiceActionPorts(navigation=navigation, coding=coding, tasks=tasks)
+        )
+        self._navigation = navigation
+        self._coding = coding
+        self._tasks = tasks
+        self._event_cursor = 0
+        self._queued: list[dict[str, object]] = []
+        self._closed = False
+        self._session_id = f"voice-channel-{uuid4()}"
+
+    # -- lifecycle -----------------------------------------------------
+
+    def shutdown(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._queued.clear()
+        with contextlib.suppress(Exception):
+            self._service.shutdown()
+
+    # -- request surface ----------------------------------------------
+
+    def health(self, payload: object) -> dict[str, object]:
+        self._require(payload, set())
+        components: list[dict[str, object]] = []
+        for entry in self._service.runtime_health():
+            if isinstance(entry, RuntimeHealth):
+                components.append(
+                    {
+                        "component": entry.component,
+                        "status": entry.state.value,
+                        "detail": (entry.detail or "")[:256],
+                    }
+                )
+        components.append(
+            {
+                "component": "intent_routing",
+                "status": "AVAILABLE",
+                "detail": "typed and voice share one validated boundary",
+            }
+        )
+        components.append(
+            {
+                "component": "navigation_capability",
+                "status": "AVAILABLE" if self._navigation else "UNAVAILABLE",
+                "detail": "registered-root navigation via trusted verifier",
+            }
+        )
+        components.append(
+            {
+                "component": "coding_review",
+                "status": "AVAILABLE" if self._coding else "UNAVAILABLE",
+                "detail": "scoped VS Code review workflow",
+            }
+        )
+        components.append(
+            {
+                "component": "task_interruption",
+                "status": "AVAILABLE" if self._tasks else "UNAVAILABLE",
+                "detail": "authoritative persistent task lifecycle",
+            }
+        )
+        components.append(
+            {
+                "component": "local_model",
+                "status": "AVAILABLE" if self._model.available else "UNAVAILABLE",
+                "detail": "verified model gateway bound"
+                if self._model.available
+                else "no verified model runtime configured",
+            }
+        )
+        states = {str(c["status"]) for c in components}
+        overall = "AVAILABLE" if "AVAILABLE" in states else "UNAVAILABLE"
+        return {
+            "status": overall.lower(),
+            "components": components,
+            "lifecycle": self._service.state.value,
+            "microphone": self._service.permissions.state.value,
+        }
+
+    def config_get(self, payload: object) -> dict[str, object]:
+        self._require(payload, set())
+        config = self._service.config
+        return {
+            "status": "ready",
+            "config": {
+                "wakePhrase": config.wake_phrase,
+                "followUpWindowSeconds": config.follow_up_window_seconds,
+                "followUpEnabled": config.follow_up_enabled,
+                "resourcePolicy": config.resource_policy.value,
+                "microphonePermission": self._service.permissions.state.value,
+                "language": getattr(config, "stt_language", "en"),
+                "doNotDisturb": self._service.do_not_disturb,
+                "quietMode": self._service.quiet_mode,
+            },
+        }
+
+    def config_set(self, payload: object) -> dict[str, object]:
+        allowed = {
+            "wakePhrase",
+            "followUpWindowSeconds",
+            "followUpEnabled",
+            "resourcePolicy",
+            "quietMode",
+            "doNotDisturb",
+        }
+        data = self._require(payload, allowed, required=set())
+        applied: dict[str, object] = {}
+        wake = data.get("wakePhrase")
+        if wake is not None:
+            if not isinstance(wake, str) or not 2 <= len(wake) <= 64:
+                raise VoiceBridgeRefused("invalid_wake_phrase")
+            self._service.config = self._service.config.model_copy(update={"wake_phrase": wake})
+            applied["wakePhrase"] = wake
+        window = data.get("followUpWindowSeconds")
+        follow = data.get("followUpEnabled")
+        if window is not None and (
+            not isinstance(window, (int, float)) or not 0.5 <= float(window) <= 60
+        ):
+            raise VoiceBridgeRefused("invalid_follow_up_window")
+        if follow is not None and not isinstance(follow, bool):
+            raise VoiceBridgeRefused("invalid_follow_up_enabled")
+        if window is not None or follow is not None:
+            # The window manager owns live windows; reconfiguration closes
+            # the current window and the new bounds apply from the next one.
+            self._service.follow_up.close(reason="follow-up window reconfigured")
+            if window is not None:
+                self._service.config = self._service.config.model_copy(
+                    update={"follow_up_window_seconds": float(window)}
+                )
+                applied["followUpWindowSeconds"] = float(window)
+            if follow is not None:
+                self._service.config = self._service.config.model_copy(
+                    update={"follow_up_enabled": bool(follow)}
+                )
+                applied["followUpEnabled"] = bool(follow)
+        policy = data.get("resourcePolicy")
+        if policy is not None:
+            if not isinstance(policy, str) or policy not in _VALID_POLICIES:
+                raise VoiceBridgeRefused("invalid_resource_policy")
+            applied["resourcePolicy"] = policy
+        if data.get("quietMode") is not None:
+            self._service.set_quiet_mode(bool(data["quietMode"]))
+            applied["quietMode"] = bool(data["quietMode"])
+        if data.get("doNotDisturb") is not None:
+            self._service.set_do_not_disturb(bool(data["doNotDisturb"]))
+            applied["doNotDisturb"] = bool(data["doNotDisturb"])
+        return {"status": "ready", "applied": applied}
+
+    def mic_authorize(self, payload: object) -> dict[str, object]:
+        data = self._require(payload, {"scope", "deviceId"}, required=set())
+        scope = data.get("scope", "microphone_capture")
+        if scope != "microphone_capture":
+            raise VoiceBridgeRefused("unsupported_permission_scope")
+        device = data.get("deviceId")
+        if device is not None and not isinstance(device, str):
+            raise VoiceBridgeRefused("invalid_device")
+        try:
+            self._service.request_microphone_consent()
+            session = self._service.enable_microphone(self._session_id, device_id=device)
+        except VoiceServiceError as exc:
+            return {
+                "status": "unavailable",
+                "reason": exc.failure.code.value
+                if hasattr(exc.failure.code, "value")
+                else str(exc.failure.code),
+            }
+        return {
+            "status": "ready",
+            "state": self._service.permissions.state.value,
+            "sessionId": session.session_id,
+            "scope": "microphone_capture",
+        }
+
+    def mic_revoke(self, payload: object) -> dict[str, object]:
+        self._require(payload, set())
+        # Revocation invalidates capture authority, stops the active stream,
+        # discards pending audio and stops playback (VoiceService enforces
+        # all four); this is not a Boolean flip.
+        self._service.revoke_consent()
+        self._service.disable_microphone()
+        return {
+            "status": "ready",
+            "state": self._service.permissions.state.value,
+            "scope": "microphone_capture",
+        }
+
+    def session_start(self, payload: object) -> dict[str, object]:
+        data = self._require(payload, {"mode"}, required=set())
+        mode = data.get("mode")
+        if mode is not None and mode not in {"COMMAND", "DICTATION", "MIXED"}:
+            raise VoiceBridgeRefused("invalid_mode")
+        self._service.start()
+        # Session identity only: typed interaction and notifications run under
+        # it even with the microphone disabled.  Capture consent is a separate
+        # explicit opt-in (``voice.mic.authorize``).
+        session = self._service.open_session(self._session_id)
+        return {
+            "status": "ready",
+            "state": self._service.state.value,
+            "sessionId": str(session.session_id),
+            "generation": self._service.generation,
+        }
+
+    def session_stop(self, payload: object) -> dict[str, object]:
+        self._require(payload, set())
+        self._service.revoke_consent()
+        self._service.disable_microphone()
+        return {"status": "ready", "state": self._service.state.value}
+
+    def ptt_press(self, payload: object) -> dict[str, object]:
+        self._require(payload, set())
+        self._service.ptt_press()
+        return {"status": "ready", "state": self._service.state.value}
+
+    def ptt_release(self, payload: object) -> dict[str, object]:
+        self._require(payload, set())
+        result = self._service.ptt_release()
+        return {
+            "status": "ready",
+            "transcription": self._transcription_payload(result),
+            "route": self._route_payload(self._service.last_route),
+        }
+
+    def ptt_cancel(self, payload: object) -> dict[str, object]:
+        self._require(payload, set())
+        ack = self._service.interrupt_speech()
+        return {"status": "ready", "cancellation": self._ack_payload(ack)}
+
+    def request_submit(self, payload: object) -> dict[str, object]:
+        """Typed and voice requests enter the SAME validated boundary."""
+        data = self._require(payload, {"text", "mode", "source"}, required={"text"})
+        text = data["text"]
+        if not isinstance(text, str) or not text.strip() or len(text) > _MAX_TEXT:
+            raise VoiceBridgeRefused("invalid_text")
+        source = data.get("source", "typed")
+        if source not in {"typed", "voice", "summon"}:
+            raise VoiceBridgeRefused("invalid_source")
+        submission = self._submit_text(text, source=str(source))
+        payload_out = self._submission_payload(submission)
+        route = submission.route
+        if (
+            route is not None
+            and route.status is RouteStatus.INFORMATIONAL
+            and self._model.available
+        ):
+            answer = self._model.respond(text)
+            if answer:
+                payload_out["response"] = answer
+        elif route is not None and route.status is RouteStatus.INFORMATIONAL:
+            payload_out["response"] = (
+                "local model runtime is not configured; this request was handled deterministically"
+            )
+        return {"status": "ready", **payload_out}
+
+    def transcript_submit(self, payload: object) -> dict[str, object]:
+        """A transcript is untrusted evidence, never authorization."""
+        data = self._require(
+            payload,
+            {"text", "confidence", "sessionId", "language"},
+            required={"text"},
+        )
+        text = data["text"]
+        if not isinstance(text, str) or not text.strip() or len(text) > _MAX_TEXT:
+            raise VoiceBridgeRefused("invalid_text")
+        confidence = data.get("confidence")
+        if confidence is not None and (
+            not isinstance(confidence, (int, float)) or not 0 <= float(confidence) <= 1
+        ):
+            raise VoiceBridgeRefused("invalid_confidence")
+        submission = self._submit_text(text, source="voice", confidence=confidence)
+        return {"status": "ready", **self._submission_payload(submission)}
+
+    def speech_synthesize(self, payload: object) -> dict[str, object]:
+        data = self._require(payload, {"text"}, required={"text"})
+        text = data["text"]
+        if not isinstance(text, str) or not text.strip() or len(text) > _MAX_TEXT:
+            raise VoiceBridgeRefused("invalid_text")
+        session = self._service.session
+        if session is None:
+            state = self._service.start()
+            session = self._service.session
+            if session is None:
+                return {"status": "unavailable", "reason": f"voice_state_{state.value}"}
+        self._service._speak(text, session)
+        return {
+            "status": "ready",
+            "state": self._service.state.value,
+            "generation": self._service.generation,
+        }
+
+    def speech_cancel(self, payload: object) -> dict[str, object]:
+        self._require(payload, set())
+        ack = self._service.interrupt_speech()
+        return {"status": "ready", "cancellation": self._ack_payload(ack)}
+
+    def events_drain(self, payload: object) -> dict[str, object]:
+        data = self._require(payload, {"cursor"}, required=set())
+        cursor = data.get("cursor", self._event_cursor)
+        if not isinstance(cursor, int) or cursor < 0:
+            raise VoiceBridgeRefused("invalid_cursor")
+        events = self._service.events
+        selected = events[cursor : cursor + _MAX_EVENTS_PER_DRAIN]
+        wire = [
+            {
+                "seq": cursor + index,
+                "kind": event.kind,
+                "at": event.occurred_at.isoformat(),
+                "detail": str(getattr(event, "detail", ""))[:256],
+            }
+            for index, event in enumerate(selected)
+        ]
+        return {
+            "status": "ready",
+            "events": wire,
+            "cursor": cursor + len(wire),
+            "hasMore": cursor + len(wire) < len(events),
+        }
+
+    def notify(self, payload: object) -> dict[str, object]:
+        data = self._require(
+            payload,
+            {"level", "title", "body", "dedupeKey", "expiresInSeconds"},
+            required={"level", "title"},
+        )
+        level = data["level"]
+        if level not in {"SILENT", "NORMAL", "IMPORTANT", "CRITICAL"}:
+            raise VoiceBridgeRefused("invalid_level")
+        from aether.voice.notifications import NotificationLevel
+
+        title = str(data["title"])[:200]
+        body = str(data.get("body", ""))[:1000]
+        dedupe = data.get("dedupeKey")
+        decision = self._service.notify(
+            NotificationLevel(str(level)),
+            title,
+            body,
+            dedupe_key=str(dedupe)[:128] if dedupe is not None else title[:128],
+        )
+        return {
+            "status": "ready",
+            "presentation": decision.presentation.value,
+            "reason": decision.reason[:256],
+        }
+
+    def task_pulse(self, payload: object) -> dict[str, object]:
+        """Authoritative task state for the ambient Task Pulse surface.
+
+        State is read from the persisted task store (verified events only —
+        never invented percentages or timer-based completion).  A missing or
+        unknown task is reported as such instead of a fabricated pulse.
+        """
+        data = self._require(payload, {"taskId"}, required=set())
+        requested = data.get("taskId")
+        if self._tasks is None:
+            return {"status": "ready", "task": None, "note": "no task lifecycle bound"}
+        task_id: str | None
+        if isinstance(requested, str) and requested:
+            task_id = requested
+        else:
+            newest = self._tasks.newest_task()
+            task_id = newest[0] if newest else None
+        if task_id is None:
+            return {"status": "ready", "task": None, "note": "no tracked task"}
+        state = self._tasks.authoritative_state(task_id)
+        if state is None:
+            return {
+                "status": "ready",
+                "task": None,
+                "note": "task not found in the authoritative store",
+            }
+        return {"status": "ready", "task": {**state, "stale": False}}
+
+    # -- helpers -------------------------------------------------------
+
+    def _submit_text(
+        self, text: str, *, source: str, confidence: float | None = None
+    ) -> TextSubmission:
+        from aether.voice.contracts import CommandMode
+
+        try:
+            return self._service.submit_text(
+                text,
+                session_id=self._session_id,
+                source=source,
+                mode=CommandMode.COMMAND,
+                confidence=confidence,
+            )
+        except VoiceServiceError as exc:
+            raise VoiceBridgeRefused(
+                exc.failure.code.value
+                if hasattr(exc.failure.code, "value")
+                else str(exc.failure.code)
+            ) from exc
+
+    @staticmethod
+    def _submission_payload(submission: TextSubmission) -> dict[str, object]:
+        disposition = submission.disposition
+        route = submission.route
+        detail = str(submission.detail)[:256]
+        prompt = submission.clarification_prompt
+        out: dict[str, object] = {
+            "disposition": str(getattr(disposition, "value", disposition)),
+            "detail": detail,
+        }
+        if prompt:
+            out["clarificationPrompt"] = str(prompt)[:256]
+        if route is not None:
+            out["route"] = VoiceBridge._route_payload(route)["route"]
+        return out
+
+    @staticmethod
+    def _require(
+        payload: object,
+        allowed: set[str],
+        *,
+        required: set[str] | None = None,
+    ) -> dict[str, object]:
+        if not isinstance(payload, dict):
+            raise VoiceBridgeRefused("invalid_request")
+        if not set(payload) <= allowed:
+            raise VoiceBridgeRefused("invalid_request")
+        if required is not None and not required <= set(payload):
+            raise VoiceBridgeRefused("invalid_request")
+        return dict(payload)
+
+    @staticmethod
+    def _ack_payload(ack: CancellationAck | None) -> dict[str, object] | None:
+        if ack is None:
+            return None
+        return {
+            "ackId": ack.ack_id,
+            "scope": ack.scope.value,
+            "outcome": ack.outcome.value,
+            "taskId": ack.task_id,
+            "detail": (ack.detail or "")[:256],
+        }
+
+    @staticmethod
+    def _transcription_payload(result: object | None) -> dict[str, object] | None:
+        if result is None:
+            return None
+        text = getattr(result, "text", "")
+        return {
+            "text": str(text)[:_MAX_TEXT],
+            "confidence": getattr(result, "confidence", None),
+            "language": getattr(result, "language", None),
+        }
+
+    @staticmethod
+    def _route_payload(result: RouteResult | None) -> dict[str, object]:
+        if result is None:
+            return {"route": None}
+        return {
+            "route": {
+                "status": result.status.value,
+                "detail": result.detail[:256],
+                "taskId": result.task_id,
+                "requiresTrustedApproval": result.requires_trusted_approval,
+                "evidence": list(result.evidence)[:8],
+                "kind": result.kind.value,
+            }
+        }
+
+
+__all__ = [
+    "VOICE_BRIDGE_VERSION",
+    "AuthoritativeTaskPort",
+    "CodingInspectionCapability",
+    "LiveNavigationCapability",
+    "ScopedCodingReviewPort",
+    "TrustedNavigationPort",
+    "VerifiedModelPort",
+    "VoiceBridge",
+    "VoiceBridgeRefused",
+]

@@ -19,7 +19,6 @@ writes indiscriminately.
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -107,8 +106,15 @@ class PersistentTaskLifecyclePort:
             )
         if state in _ACTIVE_EFFECTFUL:
             # Effectful work stops only at the next safe checkpoint.  The
-            # executor (composed elsewhere) honours this at its boundary.
-            self._append(task_id, "TASK_PAUSE_REQUESTED", {"from_state": state.value})
+            # authoritative executor consumes this persisted request at its
+            # boundary (see the controlled-executor integration tests).
+            recorded = self._append(task_id, "TASK_PAUSE_REQUESTED", {"from_state": state.value})
+            if not recorded:
+                return self._unverified(
+                    requested,
+                    "interruption request could not be recorded; pause NOT claimed",
+                    task_id=task_id,
+                )
             return CancellationAck(
                 ack_id=str(uuid4()),
                 scope=CancellationScope.TASK,
@@ -138,6 +144,14 @@ class PersistentTaskLifecyclePort:
                 return self._unverified(
                     requested,
                     "task state advanced concurrently; pause not confirmed",
+                    task_id=task_id,
+                )
+            except Exception:
+                # WP6: a persistence failure must never become a success
+                # claim.  The pause is UNVERIFIED and recovery is required.
+                return self._unverified(
+                    requested,
+                    "pause could not be persisted; pause NOT claimed",
                     task_id=task_id,
                 )
             return CancellationAck(
@@ -177,7 +191,13 @@ class PersistentTaskLifecyclePort:
                 detail=f"task already terminal ({state.value})",
             )
         if state in _ACTIVE_EFFECTFUL:
-            self._append(task_id, "TASK_STOP_REQUESTED", {"from_state": state.value})
+            recorded = self._append(task_id, "TASK_STOP_REQUESTED", {"from_state": state.value})
+            if not recorded:
+                return self._unverified(
+                    requested,
+                    "interruption request could not be recorded; stop NOT claimed",
+                    task_id=task_id,
+                )
             return CancellationAck(
                 ack_id=str(uuid4()),
                 scope=CancellationScope.TASK,
@@ -206,6 +226,13 @@ class PersistentTaskLifecyclePort:
             return self._unverified(
                 requested,
                 "task state advanced concurrently; cancellation not confirmed",
+                task_id=task_id,
+            )
+        except Exception:
+            # WP6: persistence failure must never become a success claim.
+            return self._unverified(
+                requested,
+                "cancellation could not be persisted; stop NOT claimed",
                 task_id=task_id,
             )
         return CancellationAck(
@@ -289,10 +316,15 @@ class PersistentTaskLifecyclePort:
         task_id: UUID,
         event: str,
         values: dict[str, str | int | float | bool | None],
-    ) -> None:
-        # Recording must never break interruption itself.
-        with contextlib.suppress(Exception):
+    ) -> bool:
+        """Record one interruption event.  A persistence failure is NOT
+        suppressed into a success claim (WP6): the caller downgrades its
+        acknowledgement to ``UNVERIFIED_OUTCOME`` when recording fails."""
+        try:
             self._store.record_observation_event(task_id, event, values=values)
+        except Exception:
+            return False
+        return True
 
     @staticmethod
     def _unverified(

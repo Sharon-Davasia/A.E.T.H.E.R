@@ -15,9 +15,15 @@ transcription (older session generation) is rejected, never re-used.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import subprocess
+import tempfile
+import threading
+import time
+import wave
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Protocol, runtime_checkable
@@ -38,6 +44,67 @@ from aether.voice.manifests import VerifiedAsset, verify_asset
 # Segments below this post-normalization length are refused as empty/noisy.
 MIN_TRANSCRIPT_CHARS = 2
 NOISE_RMS_THRESHOLD = 0.002
+
+# Output is bounded *while* it is read, never only after accumulation.
+_MAX_STDOUT_BYTES = 256 * 1024
+_MAX_STDERR_TAIL = 4096
+_READ_CHUNK = 8192
+
+
+class _SttTimeout(Exception):
+    pass
+
+
+class _SttCancelled(Exception):
+    pass
+
+
+def _write_ephemeral_wav(pcm: bytes, sample_rate_hz: int) -> str:
+    """Write one explicitly ephemeral 16-bit mono WAV for the CLI.
+
+    Privacy contract (documented in PHASE5_VOICE_AMBIENT_ACCEPTANCE.md):
+    the file lives in the OS temporary directory with user-only
+    permissions, is never placed in the workspace, model root or any
+    persistent store, and the caller deletes it on every path.  It is a
+    transport format for the subprocess, not a recording.
+    """
+    fd, path = tempfile.mkstemp(prefix="aether-stt-", suffix=".wav")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.chmod(path, 0o600)
+            with wave.open(handle, "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(sample_rate_hz)
+                wav.writeframes(pcm)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+    return path
+
+
+def _parse_whisper_output(stdout: bytes, default_language: str) -> tuple[str, object, str]:
+    """Parse the pinned runtime's stdout honestly.
+
+    The verified contract is plain transcription text on stdout (whisper-cli
+    ``-nt -np``).  A JSON object carrying ``text`` is also accepted for
+    runtimes built with JSON stdout; a reported ``avg_logprob`` passes
+    through unmapped-but-bounded.  No confidence is ever fabricated when
+    the runtime omits one.
+    """
+    raw = stdout.decode("utf-8", "replace").strip()
+    if raw.startswith("{"):
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            text = str(payload.get("text", ""))
+            confidence = payload.get("avg_logprob")
+            language = str(payload.get("language", default_language))
+            return text, confidence, language
+    return raw, None, default_language
 
 
 class SttError(Exception):
@@ -81,6 +148,7 @@ class WhisperCppSTT:
         executable_path: str = "",
         model_path: str = "",
         deadline_seconds: float = 30.0,
+        sample_rate_hz: int = 16_000,
         runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
     ) -> None:
         self._executable = executable
@@ -88,22 +156,36 @@ class WhisperCppSTT:
         self._executable_path = executable_path
         self._model_path = model_path
         self._deadline_seconds = deadline_seconds
-        self._runner = runner or subprocess.run
+        self._sample_rate_hz = sample_rate_hz
+        # ``runner`` is an explicit test seam.  Production uses the bounded
+        # Popen path below; the seam is never selected implicitly.
+        self._runner = runner
+        self._active: subprocess.Popen[bytes] | None = None
+        self._cancel_requested = False
 
     def _argv(
         self,
-        segment: AudioSegment,
+        audio_path: str,
         *,
         language: str,
         detect_language: bool,
     ) -> list[str]:
-        # Fixed argument vector; no interpolation into a shell string.
+        """The verified whisper.cpp CLI contract.
+
+        whisper.cpp's CLI (``main``/``whisper-cli``) reads an audio *file*
+        via ``-f <path>`` (WAV, 16-bit PCM mono).  It does NOT accept raw
+        PCM on stdin, so segments are written to an explicitly ephemeral
+        WAV file (see :meth:`transcribe`).  ``-nt`` suppresses timestamps
+        and ``-np`` suppresses progress prints; the result is the plain
+        transcription text on stdout.  A fixed argument vector is used;
+        nothing is interpolated into a shell string.
+        """
         argv = [
             self._executable_path,
             "-m",
             self._model_path,
             "-f",
-            "-",
+            audio_path,
             "-nt",
             "-np",
             "-t",
@@ -113,7 +195,6 @@ class WhisperCppSTT:
             argv += ["-dl"]
         else:
             argv += ["-l", language]
-        del segment  # bytes are provided on stdin, not via argv
         return argv
 
     def transcribe(
@@ -146,57 +227,80 @@ class WhisperCppSTT:
             )
         if pcm_rms(segment.pcm) < NOISE_RMS_THRESHOLD:
             return self._refused(session_id, generation, mode, VoiceFailureCode.TRANSCRIPT_REFUSED)
+        # Integrity is re-verified immediately before the spawn so an asset
+        # swapped after health() cannot run (supply-chain TOCTOU, WP9).
+        for asset, path, label in (
+            (self._executable, self._executable_path, "runtime"),
+            (self._model, self._model_path, "model"),
+        ):
+            if asset is None or not path:
+                raise SttError(
+                    VoiceFailure(
+                        code=VoiceFailureCode.RUNTIME_UNAVAILABLE,
+                        message=f"whisper.cpp {label} asset is not provisioned",
+                        component="stt.whisper_cpp",
+                    )
+                )
+            ok, detail = verify_asset(asset, path)
+            if not ok:
+                raise SttError(
+                    VoiceFailure(
+                        code=VoiceFailureCode.ASSET_INTEGRITY_FAILED,
+                        message=f"whisper.cpp {label} asset failed re-verification",
+                        component="stt.whisper_cpp",
+                        detail=detail,
+                    )
+                )
+        # Privacy: raw audio touches disk only as an explicitly ephemeral
+        # WAV file (user-only permissions, OS temp directory, never inside
+        # the workspace or model root) and is deleted in the ``finally``
+        # below on every path including cancellation and timeout.  Raw-audio
+        # persistence remains disabled; this file is not a recording.
+        audio_path = _write_ephemeral_wav(segment.pcm, self._sample_rate_hz)
         try:
-            completed = self._runner(
-                self._argv(segment, language=language, detect_language=detect_language),
-                input=segment.pcm,
-                capture_output=True,
-                text=False,
-                timeout=self._deadline_seconds,
-                shell=False,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise SttError(
-                VoiceFailure(
-                    code=VoiceFailureCode.RECOGNITION_TIMEOUT,
-                    message="whisper.cpp transcription exceeded its deadline",
-                    component="stt.whisper_cpp",
-                    retriable=True,
+            try:
+                returncode, stdout, stderr_tail = self._invoke(
+                    self._argv(audio_path, language=language, detect_language=detect_language)
                 )
-            ) from exc
-        except OSError as exc:
-            raise SttError(
-                VoiceFailure(
-                    code=VoiceFailureCode.RUNTIME_UNAVAILABLE,
-                    message="whisper.cpp executable could not be started",
-                    component="stt.whisper_cpp",
-                )
-            ) from exc
-        if completed.returncode != 0:
+            except _SttTimeout as exc:
+                raise SttError(
+                    VoiceFailure(
+                        code=VoiceFailureCode.RECOGNITION_TIMEOUT,
+                        message="whisper.cpp transcription exceeded its deadline",
+                        component="stt.whisper_cpp",
+                        retriable=True,
+                    )
+                ) from exc
+            except _SttCancelled as exc:
+                raise SttError(
+                    VoiceFailure(
+                        code=VoiceFailureCode.CANCELLED,
+                        message="whisper.cpp transcription was cancelled",
+                        component="stt.whisper_cpp",
+                    )
+                ) from exc
+            except OSError as exc:
+                raise SttError(
+                    VoiceFailure(
+                        code=VoiceFailureCode.RUNTIME_UNAVAILABLE,
+                        message="whisper.cpp executable could not be started",
+                        component="stt.whisper_cpp",
+                    )
+                ) from exc
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(audio_path)
+        if returncode != 0:
             raise SttError(
                 VoiceFailure(
                     code=VoiceFailureCode.INTERNAL_ERROR,
                     message="whisper.cpp exited with a failure status",
                     component="stt.whisper_cpp",
                     retriable=True,
-                    detail=f"exit status {completed.returncode}",
+                    detail=f"exit status {returncode}: {stderr_tail[:200]}",
                 )
             )
-        try:
-            raw_output: bytes = completed.stdout or b""
-            payload = json.loads(raw_output.decode("utf-8"))
-            raw_text = str(payload.get("text", ""))
-            raw_confidence = payload.get("avg_logprob")
-            detected_language = str(payload.get("language", language))
-        except (UnicodeError, json.JSONDecodeError, AttributeError) as exc:
-            raise SttError(
-                VoiceFailure(
-                    code=VoiceFailureCode.INTERNAL_ERROR,
-                    message="whisper.cpp produced an unreadable result",
-                    component="stt.whisper_cpp",
-                )
-            ) from exc
+        raw_text, raw_confidence, detected_language = _parse_whisper_output(stdout, language)
         text = _normalize_text(raw_text)
         if len(text) < MIN_TRANSCRIPT_CHARS:
             return self._refused(session_id, generation, mode, VoiceFailureCode.TRANSCRIPT_REFUSED)
@@ -219,6 +323,101 @@ class WhisperCppSTT:
             confidence=confidence,
             created_at=datetime.now(UTC),
         )
+
+    def _invoke(self, argv: list[str]) -> tuple[int, bytes, str]:
+        if self._runner is not None:
+            try:
+                completed = self._runner(
+                    argv,
+                    capture_output=True,
+                    text=False,
+                    timeout=self._deadline_seconds,
+                    shell=False,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise _SttTimeout() from exc
+            stderr = completed.stderr or b""
+            return (
+                completed.returncode,
+                completed.stdout or b"",
+                stderr.decode("utf-8", "replace")[-_MAX_STDERR_TAIL:],
+            )
+        return self._run_bounded(argv)
+
+    def _run_bounded(self, argv: list[str]) -> tuple[int, bytes, str]:
+        """Spawn whisper.cpp with bounded reads, a deadline and kill-on-cancel."""
+        self._cancel_requested = False
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                shell=False,
+            )
+        except OSError:
+            raise
+        self._active = proc
+        stdout = bytearray()
+        stderr = bytearray()
+
+        def drain(stream: object, sink: bytearray, cap: int) -> None:
+            try:
+                while True:
+                    chunk = stream.read(_READ_CHUNK)  # type: ignore[attr-defined]
+                    if not chunk:
+                        break
+                    if len(sink) < cap:
+                        sink.extend(chunk[: cap - len(sink)])
+            except Exception:
+                pass
+
+        readers = [
+            threading.Thread(
+                target=drain, args=(proc.stdout, stdout, _MAX_STDOUT_BYTES), daemon=True
+            ),
+            threading.Thread(
+                target=drain, args=(proc.stderr, stderr, _MAX_STDERR_TAIL), daemon=True
+            ),
+        ]
+        for thread in readers:
+            thread.start()
+        deadline = time.monotonic() + self._deadline_seconds
+        try:
+            while proc.poll() is None:
+                if self._cancel_requested:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    raise _SttCancelled()
+                if time.monotonic() > deadline:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    raise _SttTimeout()
+                time.sleep(0.02)
+            for thread in readers:
+                thread.join(timeout=2.0)
+        finally:
+            self._active = None
+            if proc.poll() is None:  # pragma: no cover - defensive
+                with contextlib.suppress(Exception):
+                    proc.kill()
+        return (
+            proc.returncode,
+            bytes(stdout),
+            bytes(stderr).decode("utf-8", "replace")[-_MAX_STDERR_TAIL:],
+        )
+
+    def cancel(self) -> None:
+        """Cancel the owned active worker; bounded cleanup, no orphan process."""
+        self._cancel_requested = True
+        active = self._active
+        if active is not None and active.poll() is None:
+            with contextlib.suppress(Exception):
+                active.kill()
+
+    def shutdown(self) -> None:
+        self.cancel()
 
     def _refused(
         self,
@@ -278,6 +477,38 @@ class WhisperCppSTT:
         return RuntimeHealth(
             component="stt.whisper_cpp",
             state=RuntimeComponentState.AVAILABLE,
+            checked_at=datetime.now(UTC),
+        )
+
+
+class DisabledSTT:
+    """Speech recognition explicitly disabled; typed input is unaffected."""
+
+    def transcribe(
+        self,
+        segment: AudioSegment,
+        *,
+        session_id: str,
+        generation: int,
+        mode: CommandMode,
+        language: str,
+        detect_language: bool,
+    ) -> TranscriptionResult:
+        del segment, session_id, generation, mode, language, detect_language
+        raise SttError(
+            VoiceFailure(
+                code=VoiceFailureCode.RECOGNITION_UNAVAILABLE,
+                message="speech recognition is disabled by configuration",
+                component="stt.disabled",
+            )
+        )
+
+    def health(self) -> RuntimeHealth:
+        return RuntimeHealth(
+            component="stt.disabled",
+            state=RuntimeComponentState.UNAVAILABLE,
+            reason=VoiceFailureCode.RECOGNITION_UNAVAILABLE,
+            detail="speech recognition is disabled by configuration",
             checked_at=datetime.now(UTC),
         )
 

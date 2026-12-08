@@ -82,6 +82,14 @@ from aether.channel.app_storage import (
 from aether.channel.live_bridge import LiveBridge
 from aether.channel.protocol import canonical
 from aether.channel.review_bridge import ReviewBridge
+from aether.channel.voice_bridge import (
+    AuthoritativeTaskPort,
+    ScopedCodingReviewPort,
+    TrustedNavigationPort,
+    VerifiedModelPort,
+    VoiceBridge,
+    VoiceBridgeRefused,
+)
 from aether.coding.assistant import CodingAssistantError, CodingAssistantService
 from aether.coding.bridge import CodingBridge, ContextObservation
 from aether.coding.contracts import RepositoryInspectionEvidence
@@ -193,6 +201,33 @@ _LIVE_KINDS = {
     "edit.execute": ("execute_edit", "edit.executed"),
     "coding.approval.cancel": ("cancel_coding_approvals", "coding.approval.cancelled"),
     "edit.receipt": ("get_receipt", "edit.receipt"),
+}
+
+# Voice kinds (Phase 5 operational integration), served by the composed
+# VoiceService inside one authenticated channel session.  They are NOT on
+# METADATA_ONLY_ALLOWED_KINDS, and the dispatch additionally refuses them
+# in every controlled launch mode, so Phase 5 capabilities cannot activate
+# through Native-04 metadata-only or acceptance-fixture launches at the
+# backend authority boundary (Work Package WP1).  Unknown kinds still
+# terminate the session.
+_VOICE_KINDS = {
+    "voice.health": ("health", "voice.health"),
+    "voice.config.get": ("config_get", "voice.config"),
+    "voice.config.set": ("config_set", "voice.config"),
+    "voice.mic.authorize": ("mic_authorize", "voice.mic"),
+    "voice.mic.revoke": ("mic_revoke", "voice.mic"),
+    "voice.session.start": ("session_start", "voice.session"),
+    "voice.session.stop": ("session_stop", "voice.session"),
+    "voice.ptt.press": ("ptt_press", "voice.ptt"),
+    "voice.ptt.release": ("ptt_release", "voice.ptt"),
+    "voice.ptt.cancel": ("ptt_cancel", "voice.cancellation"),
+    "voice.request.submit": ("request_submit", "voice.route"),
+    "voice.transcript.submit": ("transcript_submit", "voice.route"),
+    "voice.speech.synthesize": ("speech_synthesize", "voice.speech"),
+    "voice.speech.cancel": ("speech_cancel", "voice.cancellation"),
+    "voice.events.drain": ("events_drain", "voice.events"),
+    "voice.notify": ("notify", "voice.notification"),
+    "voice.task.pulse": ("task_pulse", "voice.task_pulse"),
 }
 
 
@@ -1953,6 +1988,48 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 _emit_bounded(_error_payload("campaign_composition_unavailable"))
                 return 4
 
+    # Phase 5 operational voice composition (WP1).  Ordinary launches only:
+    # metadata-only and controlled launch modes refuse every voice kind at
+    # the backend authority boundary below, and the runtime is never
+    # composed for them at all.
+    voice_bridge: VoiceBridge | None = None
+    voice_operations_allowed = (
+        metadata_only_root is None
+        and env.get("_CONTROLLED_ENTRY") != "acceptance"
+        and env.get(ACCEPTANCE_MODE_ENV) != "fixture"
+    )
+    if voice_operations_allowed:
+        from aether.voice.production import build_production_voice_service
+
+        voice_runtime = build_production_voice_service(env)
+        registry = composition.registry if composition is not None else None
+        coding_port = (
+            ScopedCodingReviewPort(coding_host, registry)
+            if coding_host is not None and registry is not None
+            else None
+        )
+        task_store = composition.store if composition is not None else app_store
+        task_port = AuthoritativeTaskPort(phase3_bridge, task_store)
+        navigation = (
+            TrustedNavigationPort(
+                live_bridge, registry, on_task=task_port.observe_task
+            )
+            if live_bridge is not None and registry is not None
+            else None
+        )
+        voice_bridge = VoiceBridge(
+            voice_runtime.service,
+            navigation=navigation,
+            coding=coding_port,
+            tasks=task_port,
+            # Conversational answers come from the verified local model
+            # gateway when one is bound; until a manifest-verified runtime
+            # is composed here the port stays unbound and the request path
+            # returns an honest deterministic response instead of
+            # fabricated reasoning (Work Package WP2).
+            model=VerifiedModelPort(None),
+        )
+
     # Hello is emitted here, and only here: after the pre-composition
     # freshness and history gates, after the composition has been built, and
     # after its own freshness verdict has been confirmed. Every refusal that
@@ -2373,6 +2450,37 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     "coding.operation.result": "coding.operation.result",
                 }[kind]
                 response_payload = operation_result
+            elif kind in _VOICE_KINDS:
+                method_name, success_kind = _VOICE_KINDS[kind]
+                if not voice_operations_allowed:
+                    # Controlled launches (metadata-only, Native-04,
+                    # acceptance fixture) refuse voice at the authority
+                    # boundary — not merely in Electron.
+                    response_kind = "voice.error"
+                    response_payload = _error_payload(
+                        "voice_operations_refused_in_controlled_launch"
+                    )
+                elif voice_bridge is None:
+                    response_kind = "voice.error"
+                    response_payload = _error_payload("voice_unavailable")
+                else:
+                    try:
+                        result = getattr(voice_bridge, method_name)(payload)
+                    except VoiceBridgeRefused as exc:
+                        response_kind = "voice.error"
+                        response_payload = _error_payload(exc.reason)
+                    except Exception:
+                        response_kind = "voice.error"
+                        response_payload = _error_payload("voice_operation_failed")
+                    else:
+                        if result.get("status") == "unavailable":
+                            response_kind = "voice.error"
+                            response_payload = _error_payload(
+                                str(result.get("reason", "voice_unavailable"))
+                            )
+                        else:
+                            response_kind = success_kind
+                            response_payload = result
             else:
                 raise ValueError("unsupported channel message")
 
@@ -2416,6 +2524,11 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     cleanup.callback(coding_host.close)
                 else:
                     cleanup.callback(coding_host.close, require_closed=True)
+            if voice_bridge is not None:
+                # Voice workers, consent, capture, playback and event
+                # subscriptions are owned by the channel session and
+                # released with it (WP1/WP10-12).
+                cleanup.callback(voice_bridge.shutdown)
     if shutdown_request_id is not None:
         _emit_bounded(
             _response(

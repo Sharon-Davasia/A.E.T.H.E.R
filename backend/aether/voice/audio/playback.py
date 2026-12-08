@@ -32,6 +32,49 @@ class PlaybackError(Exception):
         self.failure = failure
 
 
+class SoundDevicePlaybackSink:
+    """Production speech output through the local audio device.
+
+    This is the *playback* counterpart of the capture adapter: chunks of
+    16-bit mono PCM are written to the selected output device through the
+    optional ``sounddevice`` dependency.  It is never the recording-only
+    test sink.  Device failures raise so :class:`PlaybackEngine` can mark
+    the state truthfully (``DEVICE_FAILED``) instead of pretending speech
+    was spoken.  No output device is held open across chunks, so a
+    disconnect between chunks cannot wedge the pipeline.
+    """
+
+    def __init__(self, *, enabled: bool = True, sample_rate_hz: int = 16_000) -> None:
+        self._enabled = enabled
+        self._sample_rate_hz = sample_rate_hz
+
+    @staticmethod
+    def _module() -> object | None:
+        try:
+            import importlib
+
+            return importlib.import_module("sounddevice")
+        except ImportError:
+            return None
+
+    def play(self, chunk: SpeechChunk) -> None:
+        if not self._enabled:
+            raise RuntimeError("speech output is disabled by configuration")
+        module = self._module()
+        if module is None:
+            raise RuntimeError("sounddevice runtime dependency is not provisioned")
+        pcm = chunk.pcm if hasattr(chunk, "pcm") else b""
+        if not pcm:
+            return
+        stream = module.RawOutputStream(  # type: ignore[attr-defined]
+            samplerate=self._sample_rate_hz,
+            channels=1,
+            dtype="int16",
+        )
+        with stream:
+            stream.write(pcm)
+
+
 class PlaybackEngine:
     """Bounded ring-buffer speech playback.
 

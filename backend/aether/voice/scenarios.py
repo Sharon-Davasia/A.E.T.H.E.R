@@ -1,6 +1,6 @@
 """Phase 5 canonical scenario vertical slices (Work Package C2).
 
-Complete synthetic slices exercised end-to-end in tests:
+Complete slices exercised end-to-end in tests:
 
 1. opening a known registered folder through a voice request;
 2. requesting authorized VS Code code inspection;
@@ -17,6 +17,12 @@ Rules honoured by every slice:
 * ambiguous project references request clarification, never guess;
 * restricted capabilities return honest unavailable results — an unfinished
   Phase 3/4 capability is never activated to make a scenario pass.
+
+The harness runs against *injected ports* only.  Synthetic doubles that
+simulate success live in the test boundary (``tests/voice_scenario_doubles``)
+and are never selected by production composition; the production ports in
+``aether.channel.voice_bridge`` derive real results from the authoritative
+workflows or answer honest UNAVAILABLE.
 """
 
 from __future__ import annotations
@@ -41,7 +47,13 @@ from aether.voice.notifications import (
     NotificationPolicy,
     NotificationRequest,
 )
-from aether.voice.routing import RouteResult, RouteStatus, VoiceActionGateway, VoiceActionPorts
+from aether.voice.routing import (
+    CodingContextPort,
+    NavigationPort,
+    RouteStatus,
+    VoiceActionGateway,
+    VoiceActionPorts,
+)
 
 
 class ScenarioStatus(StrEnum):
@@ -68,135 +80,6 @@ class ScenarioReport:
     honesty_notes: tuple[str, ...] = field(default_factory=tuple)
 
 
-# ---------------------------------------------------------------------------
-# Reference ports with honest behaviour
-# ---------------------------------------------------------------------------
-
-
-class RegisteredRootsNavigation:
-    """Permitted navigation workflow over *registered* roots only.
-
-    Resolution is exact against the registered names; unknown or ambiguous
-    targets never fall through to filesystem search.
-    """
-
-    def __init__(self, registered: dict[str, str], *, allow_open: bool = True) -> None:
-        self._registered = dict(registered)
-        self._allow_open = allow_open
-        self.opened: list[str] = []
-
-    def open_registered_folder(self, query: str) -> RouteResult:
-        if not self._allow_open:
-            return RouteResult(
-                intent_id=str(uuid4()),
-                kind=VoiceIntentKind.OPEN_REGISTERED_FOLDER,
-                status=RouteStatus.UNAVAILABLE,
-                detail="folder navigation capability is restricted in this configuration",
-            )
-        normalized = query.strip().lower()
-        matches = [
-            (name, path)
-            for name, path in self._registered.items()
-            if name.lower() == normalized or name.lower().endswith(normalized)
-        ]
-        if not matches:
-            return RouteResult(
-                intent_id=str(uuid4()),
-                kind=VoiceIntentKind.OPEN_REGISTERED_FOLDER,
-                status=RouteStatus.UNAVAILABLE,
-                detail=f"no registered root matches '{query[:64]}'",
-            )
-        if len(matches) > 1:
-            names = ", ".join(name for name, _ in matches[:4])
-            return RouteResult(
-                intent_id=str(uuid4()),
-                kind=VoiceIntentKind.OPEN_REGISTERED_FOLDER,
-                status=RouteStatus.CLARIFICATION_REQUIRED,
-                detail=f"ambiguous request; candidates: {names}",
-            )
-        name, path = matches[0]
-        self.opened.append(path)
-        return RouteResult(
-            intent_id=str(uuid4()),
-            kind=VoiceIntentKind.OPEN_REGISTERED_FOLDER,
-            status=RouteStatus.COMPLETED,
-            detail=f"opened registered folder '{name}' at {path}",
-            evidence=(f"registered:{name}",),
-        )
-
-
-class ScopedCodingContext:
-    """Scoped coding-context + trusted review workflow.
-
-    Ambiguous project references require clarification.  Source or
-    diagnostics disclosure requires *separate* consent — asking for an
-    inspection never silently discloses source text.
-    """
-
-    def __init__(
-        self,
-        projects: dict[str, str],
-        *,
-        authorized: bool = True,
-        source_disclosure_consent: bool = False,
-    ) -> None:
-        self._projects = dict(projects)
-        self._authorized = authorized
-        self._source_disclosure_consent = source_disclosure_consent
-
-    def request_code_inspection(self, subject: str) -> RouteResult:
-        if not self._authorized:
-            return RouteResult(
-                intent_id=str(uuid4()),
-                kind=VoiceIntentKind.CODE_INSPECTION,
-                status=RouteStatus.UNAVAILABLE,
-                detail="code inspection capability is restricted in this configuration",
-            )
-        normalized = subject.strip().lower()
-        matches = [
-            name
-            for name in self._projects
-            if name.lower() == normalized or normalized in name.lower()
-        ]
-        if not matches:
-            return RouteResult(
-                intent_id=str(uuid4()),
-                kind=VoiceIntentKind.CODE_INSPECTION,
-                status=RouteStatus.CLARIFICATION_REQUIRED,
-                detail=f"no known project matches '{subject[:64]}'; please name it explicitly",
-            )
-        if len(matches) > 1:
-            names = ", ".join(matches[:4])
-            return RouteResult(
-                intent_id=str(uuid4()),
-                kind=VoiceIntentKind.CODE_INSPECTION,
-                status=RouteStatus.CLARIFICATION_REQUIRED,
-                detail=f"ambiguous project reference; candidates: {names}",
-            )
-        project = matches[0]
-        disclosure = (
-            "source excerpt included (disclosure consent on)"
-            if self._source_disclosure_consent
-            else "metadata summary only (source disclosure consent absent)"
-        )
-        return RouteResult(
-            intent_id=str(uuid4()),
-            kind=VoiceIntentKind.CODE_INSPECTION,
-            status=RouteStatus.PROPOSED,
-            detail=(
-                f"inspection plan prepared for project '{project}' through the "
-                f"trusted review workflow; {disclosure}"
-            ),
-            requires_trusted_approval=True,
-            evidence=(f"project:{project}",),
-        )
-
-
-# ---------------------------------------------------------------------------
-# Scenario harness
-# ---------------------------------------------------------------------------
-
-
 def _intent(kind: VoiceIntentKind, utterance: str, **parameters: str) -> VoiceIntent:
     now = datetime.now(UTC)
     return VoiceIntent(
@@ -217,8 +100,8 @@ class CanonicalScenarioHarness:
     def __init__(
         self,
         *,
-        navigation: RegisteredRootsNavigation,
-        coding: ScopedCodingContext,
+        navigation: NavigationPort | None = None,
+        coding: CodingContextPort | None = None,
         playback: PlaybackEngine | None = None,
     ) -> None:
         self._gateway = VoiceActionGateway(
@@ -320,12 +203,17 @@ class CanonicalScenarioHarness:
         steps: list[ScenarioStep] = []
         ack = pause("current batch")
         steps.append(ScenarioStep("pause_request", ack.detail or "", evidence=ack.ack_id))
-        ok = ack.outcome in {
-            CancellationOutcome.CANCELLATION_REQUESTED,
-            CancellationOutcome.TASK_SAFELY_PAUSED,
-            CancellationOutcome.CANCELLATION_ACKNOWLEDGED,
-            CancellationOutcome.UNVERIFIED_OUTCOME,
-        }
+        # WP6: only a confirmed safe pause counts as passing.  A request that
+        # was merely recorded, an unverified outcome or a recovery-required
+        # state must NOT be reported as a successful pause.
+        ok = ack.outcome is CancellationOutcome.TASK_SAFELY_PAUSED
+        if not ok:
+            steps.append(
+                ScenarioStep(
+                    "not_confirmed",
+                    f"outcome {ack.outcome.value} is not a confirmed safe pause",
+                )
+            )
         steps.append(
             ScenarioStep(
                 "checkpoint_semantics",
@@ -337,7 +225,10 @@ class CanonicalScenarioHarness:
             status=ScenarioStatus.PASSED if ok else ScenarioStatus.FAILED,
             steps=tuple(steps),
             detail=ack.detail or "",
-            honesty_notes=("cancellation vocabulary reported exactly; no blind process kills",),
+            honesty_notes=(
+                "cancellation vocabulary reported exactly; no blind process kills",
+                "UNVERIFIED_OUTCOME and RECOVERY_REQUIRED never count as paused",
+            ),
         )
 
     # 5. Suppress notifications during DND or fullscreen use.
@@ -395,9 +286,7 @@ class CanonicalScenarioHarness:
 
 __all__ = [
     "CanonicalScenarioHarness",
-    "RegisteredRootsNavigation",
     "ScenarioReport",
     "ScenarioStatus",
     "ScenarioStep",
-    "ScopedCodingContext",
 ]

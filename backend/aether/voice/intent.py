@@ -322,6 +322,9 @@ class VoiceIntentRouter:
                 if marker in remainder:
                     remainder = remainder.split(marker, 1)[-1]
             stripped = remainder.strip(" .!?,")
+            for prefix in ("the code in ", "code in ", "the ", "project ", "in "):
+                if stripped.startswith(prefix):
+                    stripped = stripped[len(prefix) :].strip()
             if stripped:
                 parameters["subject"] = stripped[:256]
         return parameters

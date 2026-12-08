@@ -57,6 +57,38 @@ class MicrophoneAdapter(Protocol):
     def health(self) -> RuntimeHealth: ...
 
 
+class DisabledMicrophone:
+    """Capture disabled by configuration; typed interaction is unaffected."""
+
+    def __init__(self, *, reason: str = "microphone capture is disabled") -> None:
+        self._reason = reason
+
+    def open(self, session_id: str, generation: int, *, device_id: str | None = None) -> None:
+        del session_id, generation, device_id
+        raise MicrophoneError(
+            VoiceFailure(
+                code=VoiceFailureCode.MICROPHONE_PERMISSION_DENIED,
+                message=self._reason,
+                component="voice.microphone.disabled",
+            )
+        )
+
+    def read(self) -> AudioFrame | None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    def health(self) -> RuntimeHealth:
+        return RuntimeHealth(
+            component="voice.microphone.disabled",
+            state=RuntimeComponentState.UNAVAILABLE,
+            reason=VoiceFailureCode.MICROPHONE_PERMISSION_DENIED,
+            detail=self._reason,
+            checked_at=datetime.now(UTC),
+        )
+
+
 class SyntheticMicrophone:
     """Scripted microphone producing deterministic frames.
 

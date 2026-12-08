@@ -35,6 +35,7 @@ from aether.voice.contracts import (
     AudioSegmentMeta,
     CancellationAck,
     CommandMode,
+    ConfidenceReport,
     ListeningSession,
     RuntimeHealth,
     SynthesisRequest,
@@ -65,7 +66,7 @@ from aether.voice.permissions import (
     MicrophonePermissionError,
 )
 from aether.voice.resources import AdmissionDenied, ResourceGovernor
-from aether.voice.routing import RouteResult, VoiceActionGateway, VoiceActionPorts
+from aether.voice.routing import RouteResult, RouteStatus, VoiceActionGateway, VoiceActionPorts
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +87,29 @@ class VoiceServiceError(Exception):
         self.failure = failure
 
 
+_SERVICE_SCOPED_KINDS = frozenset(
+    {
+        VoiceIntentKind.INTERRUPT_SPEECH,
+        VoiceIntentKind.DND_ENABLE,
+        VoiceIntentKind.DND_DISABLE,
+        VoiceIntentKind.NOTIFICATION_SUPPRESS,
+        VoiceIntentKind.HELP,
+        VoiceIntentKind.STATUS,
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class TextSubmission:
+    """Honest outcome of one typed or transcript text submission."""
+
+    disposition: IntentDisposition
+    route: RouteResult | None
+    detail: str
+    clarification_prompt: str | None = None
+    session_id: str | None = None
+
+
 class VoiceService:
     """Injected, deterministic voice pipeline orchestrator."""
 
@@ -104,6 +128,7 @@ class VoiceService:
         follow_up: FollowUpWindowManager | None = None,
         notifications: NotificationPolicy | None = None,
         governor: ResourceGovernor | None = None,
+        vad_model_verified: bool = False,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.config = config
@@ -125,6 +150,7 @@ class VoiceService:
         )
         self._notifications = notifications or NotificationPolicy()
         self._governor = governor or ResourceGovernor(config.resource_policy)
+        self._vad_model_verified = vad_model_verified
         self._clock = clock or (lambda: datetime.now(UTC))
         self._lifecycle = VoiceLifecycle(clock=self._clock)
         self._session: ListeningSession | None = None
@@ -223,6 +249,26 @@ class VoiceService:
         self._follow_up.close(reason="consent revoked")
         self._lifecycle.force(VoiceLifecycleState.DISABLED)
         self._record("privacy_revoke", "microphone consent revoked immediately")
+
+    @property
+    def do_not_disturb(self) -> bool:
+        return self._notifications.dnd_enabled
+
+    @property
+    def quiet_mode(self) -> bool:
+        return self._notifications.quiet_enabled
+
+    def open_session(self, session_id: str) -> ListeningSession:
+        """Open the session *identity* without granting capture consent.
+
+        Typed interaction, notifications and routing run under this identity
+        with the microphone disabled — WP10-14: a disabled microphone leaves
+        typed interaction fully functional.  Capture authorization remains a
+        separate, explicit opt-in (:meth:`enable_microphone`).
+        """
+        if self._session is not None and self._session.session_id == session_id:
+            return self._session
+        return self._begin_session(session_id)
 
     def _begin_session(self, session_id: str) -> ListeningSession:
         now = self._clock()
@@ -348,6 +394,7 @@ class VoiceService:
             max_utterance_ms=self.config.max_utterance_ms,
             silence_endpoint_ms=self.config.silence_endpoint_ms,
             max_recording_ms=self.config.max_recording_ms,
+            model_asset_verified=self._vad_model_verified,
             clock=self._clock,
         )
         if self._lifecycle.state is VoiceLifecycleState.IDLE:
@@ -404,6 +451,67 @@ class VoiceService:
         if len(self._processed_segments) > 4_096:
             raise self._fail(VoiceFailureCode.BOUND_EXCEEDED, "processed-segment bound exceeded")
         return self._transcribe_and_route(session, meta, segment, mode=mode)
+
+    def submit_text(
+        self,
+        text: str,
+        *,
+        session_id: str,
+        source: str = "typed",
+        mode: CommandMode = CommandMode.COMMAND,
+        confidence: float | None = None,
+    ) -> TextSubmission:
+        """Typed and transcript text enter the SAME validated intent boundary.
+
+        ``source="voice"`` text is wrapped as untrusted evidence
+        (:class:`TranscriptionResult`) and routed through
+        ``route_transcript`` — dictation/command separation, injection
+        refusal and ambiguity detection all apply exactly as for captured
+        audio.  Text can never carry authorization weight.
+        """
+        session = self._session if self._session is not None else self._begin_session(session_id)
+        if source == "voice":
+            report = ConfidenceReport()
+            if isinstance(confidence, int | float):
+                report = ConfidenceReport(
+                    value=max(0.0, min(1.0, float(confidence))), source="runtime"
+                )
+            transcript = TranscriptionResult(
+                result_id=str(uuid4()),
+                segment_id=str(uuid4()),
+                session_id=session.session_id,
+                generation=session.generation,
+                text=text,
+                mode=mode,
+                is_final=True,
+                confidence=report,
+                created_at=self._clock(),
+            )
+            routed = self._router.route_transcript(transcript)
+        else:
+            routed = self._router.route_typed(text, session_id=session.session_id)
+        self._last_route = None
+        self._apply_routing(session, routed)
+        detail = ""
+        if routed.failure is not None:
+            detail = routed.failure.message
+        elif routed.clarification is not None:
+            detail = (
+                routed.clarification.clarification_prompt or "clarification required"
+            )
+        elif self._last_route is not None:
+            detail = self._last_route.detail
+        return TextSubmission(
+            disposition=routed.disposition,
+            route=self._last_route,
+            detail=detail,
+            clarification_prompt=(
+                routed.clarification.clarification_prompt
+                if routed.clarification is not None
+                else None
+            ),
+            session_id=session.session_id,
+        )
 
     def _transcribe_and_route(
         self,
@@ -500,6 +608,25 @@ class VoiceService:
         if routed.intent is None:
             self._to_idle()
             return
+        if routed.intent.kind in _SERVICE_SCOPED_KINDS:
+            result = self._service_scoped(routed.intent)
+            self._last_route = result
+            self._record(
+                "route",
+                f"{result.status.value}: {result.detail}",
+                session.session_id,
+                {"intent_id": result.intent_id, "kind": result.kind.value},
+            )
+            self._speak(result.detail, session)
+            return
+        if self._lifecycle.state in (
+            VoiceLifecycleState.LISTENING,
+            VoiceLifecycleState.FOLLOW_UP_LISTENING,
+        ):
+            # Text input while (follow-up) listening: pause listening first —
+            # the lifecycle requires an explicit path to PROCESSING, and typed
+            # interaction must remain functional with the microphone disabled.
+            self._transition(VoiceLifecycleState.IDLE)
         self._transition(VoiceLifecycleState.PROCESSING)
         result = self._gateway.route(routed.intent)
         self._last_route = result
@@ -513,6 +640,42 @@ class VoiceService:
         # receipts in the authoritative workflow are the only success source.
         self._task_success_claimed = False
         self._speak(self._response_text(result), session)
+
+    def _service_scoped(self, intent: VoiceIntent) -> RouteResult:
+        """Speech/notification-scoped intents execute inside this service.
+
+        These change the authoritative voice/notification state (DND, quiet,
+        speech interruption) and never touch task execution or grant any
+        authority.  ``STATUS``/``HELP`` are deterministic informational
+        answers — never fabricated model reasoning.
+        """
+        kind = intent.kind
+        detail = "handled inside the voice pipeline; no task authority involved"
+        if kind is VoiceIntentKind.INTERRUPT_SPEECH:
+            ack = self.interrupt_speech()
+            detail = ack.detail or "speech interrupted"
+        elif kind is VoiceIntentKind.DND_ENABLE:
+            self.set_do_not_disturb(True)
+            detail = "do-not-disturb enabled"
+        elif kind is VoiceIntentKind.DND_DISABLE:
+            self.set_do_not_disturb(False)
+            detail = "do-not-disturb disabled"
+        elif kind is VoiceIntentKind.NOTIFICATION_SUPPRESS:
+            self.set_quiet_mode(True)
+            detail = "notifications suppressed (quiet mode)"
+        elif kind is VoiceIntentKind.STATUS:
+            detail = f"voice pipeline is {self._lifecycle.state.value}"
+        elif kind is VoiceIntentKind.HELP:
+            detail = (
+                "voice commands: open a registered folder, inspect code, "
+                "pause/stop/resume a task, do not disturb, status, help"
+            )
+        return RouteResult(
+            intent_id=intent.intent_id,
+            kind=kind,
+            status=RouteStatus.INFORMATIONAL,
+            detail=detail,
+        )
 
     def _response_text(self, result: RouteResult) -> str:
         if result.status.value == "COMPLETED":
