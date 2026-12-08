@@ -1,11 +1,14 @@
 # Phase 5 — Local Voice + Ambient Desktop UX: Acceptance and Traceability
 
-**Status: source-complete, Linux/synthetic verified; native Windows acceptance NOT run.** This
-document is the Phase 5 status ledger, requirement→test traceability, permission/privacy model,
-runtime and licence review, and the consolidated Windows acceptance procedure. Per `STATUS.md`
-policy, no latency, acoustic, memory or benchmark numbers are reported: none were measured on
-authorized hardware. Phase 5 acceptance is **not claimed** until the Windows gate below is
-executed and recorded.
+**Status: operational integration (WP1–WP11) implemented over the Phase 5 source build;
+Linux/synthetic verified end-to-end through the real authenticated channel; native Windows
+acceptance NOT run.** Phase 5 is no longer described as "source-complete": the earlier claim was
+premature because production integration was missing. This document is the Phase 5 status ledger,
+requirement→test traceability, permission/privacy model, runtime and licence review, and the
+candidate-specific Windows procedure (synthetic regression, then a separately authorized
+runtime/acoustic acceptance). Per `STATUS.md` policy, no latency, acoustic, memory or benchmark
+numbers are reported: none were measured on authorized hardware. Phase 5 acceptance is **not
+claimed** until the Windows gate below is executed and recorded.
 
 Baseline: `9214f9e19970b7363c4d724ce55fba8680ae80e2` (PR #38 merge). Branch:
 `arena/433f20ee-a-e-t-h-e-r`. Owner Windows regression bar: 2,042 tests / 34 skipped.
@@ -25,28 +28,102 @@ Baseline: `9214f9e19970b7363c4d724ce55fba8680ae80e2` (PR #38 merge). Branch:
 | I | Security/regression hardening + negative tests + recheck of Phase 1–4 boundaries | Implemented; full regression suite green below |
 | J | Docs, traceability, Windows acceptance procedure | This document |
 
+## 1a. Operational integration ledger (Work Packages WP1–WP11)
+
+The source build above is the foundation; these work packages made it production-integrated.
+States are exact: "integrated" means the composed production path runs and is test-covered over
+the real channel, not that a native acceptance gate has been passed.
+
+| WP | Scope | State |
+|---|---|---|
+| WP1 | Voice service composed into the authenticated backend lifecycle (`channel/service.py` + `voice_bridge.py`): typed voice request/event kinds over the trusted channel, session-bound workers/consent/events/resources, metadata-only/controlled launches refuse all voice kinds at the backend boundary, shutdown releases voice resources, real component health | Integrated; wire-proven (`test_phase5_channel_voice.py`) |
+| WP2 | Typed + voice share ONE validated routing boundary; production navigation via registered roots + `fs.open_folder` verifier evidence; coding inspection via the authenticated VS Code review workflow (`vscode_companion_not_paired` honest UNAVAILABLE when unpaired); scenario doubles quarantined to `backend/tests/voice_scenario_doubles.py` (production never imports them); unverified pause no longer passes the pause scenario (strict: only `TASK_SAFELY_PAUSED`); local model honest-unavailable when unconfigured | Integrated; wire-proven |
+| WP3 | ONE capture architecture: native capture in the Python voice service (`SoundDeviceMicrophone`) bound to the authenticated backend voice session; Chromium keeps global media denial and the consent-gated Chromium exception is REMOVED; permission checks validate WebContents identity and still deny; unspecified media types never inherit mic permission; revocation reaches the capture authority | Integrated (desktop + backend); wire-proven |
+| WP4 | Push-to-talk drives the actual backend recording lifecycle (`voice.ptt.press/release/cancel`); whisper.cpp CLI contract corrected to WAV-file input (`-f <wav> -nt -np`), ephemeral 0600 temp WAV with explicit deletion, bounded output reads while parsing, owned-worker cancellation and verified cleanup | Integrated; synthetic-runner verified |
+| WP5 | Speech synthesis → real playback adapter (`SoundDevicePlaybackSink`); Kokoro/Piper invocation contracts verified; bounded queues + cancellation + generation checks; speech cancel reaches the live playback adapter (`scope: SPEECH`) | Integrated (runtime assets unavailable — honest UNAVAILABLE health) |
+| WP6 | Safe interruption: `TASK_PAUSE/STOP_REQUESTED` recorded without suppression; persistence failures return `UNVERIFIED_OUTCOME` and never claim success; a controlled executor consumes the interruption signal at a safe checkpoint with receipts preserved; strict scenario semantics | Integrated; controlled-executor tested |
+| WP7 | Dedicated ambient renderer entry (`dist/ambient.html` + `src/ambient.ts`) under the restricted ambient preload — the dashboard is no longer loaded there; real Electron tray (Summon, Open dashboard, mic privacy toggle, voice status, explicit Quit); hiding ≠ quit; quit releases tray/shortcuts/ambient windows/backend; Task Pulse bound to authoritative backend task events (`voice.task.pulse`, verified state or honest null); Task Pulse click-through with explicit interaction path; role-based focus/mouse policy | Integrated; build-output + allowlist proven |
+| WP8 | Notification presentation decided by the AUTHENTICATIVE backend policy (DND/quiet change authoritative state; renderer focus observations never authoritative; local view is an explicitly-marked fallback); bounded queues/levels/expiry validated at the contract | Integrated; wire-proven (DND test) |
+| WP9 | Runtime/model assets stay out of version control; verification is at use time via verified-asset manifests (file existence alone ≠ availability); owner-approved provisioning documented (`MODEL_INSTALLATION.md`); future Windows provisioning root `D:\AETHER-Phase5-Runtimes`; `D:\A.E.T.H.E.R` is never modified; local-first/offline/no-auto-RSI preserved | Documented; no unreviewed assets committed |
+| WP10 | End-to-end synthetic proofs through the real application: 11 channel proofs + controlled-executor proof + strict scenario proofs (see §2a) | Executed on Linux; must re-run on Windows |
+| WP11 | Full backend/desktop/extension suites green (modulo the 11 baseline Windows-only failures, enumerated below); mypy/ruff/tsc/eslint clean; this document + `STATUS.md` updated; PR #39 updated on the Phase 5 branch | This revision |
+
 ## 2. Test evidence (Linux synthetic; commands verbatim)
 
 Backend (`backend/`, `uv run --no-sync python -m pytest --deselect tests/test_model_integration.py`):
 
-* Full suite: **2205 passed, 11 skipped, 1 deselected, 1 warning** — baseline 2065 + 140 new.
-* New Phase 5 files (140 tests): `test_phase5_voice_contracts.py`, `test_phase5_voice_lifecycle.py`,
+* Full suite: **2229 tests, 0 failed, 10 skipped** (`--deselect tests/test_model_integration.py`;
+  junit-verified) — baseline 2065 + 153 Phase 5 tests + 11 integration tests.
+* Phase 5 files: `test_phase5_voice_contracts.py`, `test_phase5_voice_lifecycle.py`,
   `test_phase5_wake_vad.py`, `test_phase5_stt_tts_manifests.py`, `test_phase5_playback_followup_notifications.py`,
-  `test_phase5_intent_boundary.py`, `test_phase5_task_interruption.py`, `test_phase5_resource_policy.py`,
-  `test_phase5_voice_service.py` (21 end-to-end pipeline tests).
-* `ruff check`, `ruff format --check`, `mypy`: clean (188 source files).
+  `test_phase5_intent_boundary.py`, `test_phase5_task_interruption.py` (incl. controlled-executor
+  consumption + persistence-failure honesty), `test_phase5_resource_policy.py`,
+  `test_phase5_voice_service.py`, and — new in the integration phase —
+  `test_phase5_channel_voice.py` (11 end-to-end proofs over the REAL channel subprocess).
+* Scenario doubles live in `tests/voice_scenario_doubles.py`; production modules never import them.
+* `ruff check`, `ruff format --check`, `mypy`: clean (187 source files).
 
 Desktop (`apps/desktop/`, `npm run lint`, `npm run typecheck`, `npm run build`, `npm test`):
 
-* Lint/typecheck/build clean. `npm test`: **259 passed, 2 skipped, 11 failed** — the 11 failures are
-  the pre-existing Windows-only native gates (`coding-execution-crash.integration`,
-  `coding-execution.integration`, `launch-spec.metadata-only` real-backend cases) which fail
-  identically at the pristine baseline in this Linux sandbox (`git_approved_identity_missing`,
-  `git_platform_unsupported`, backend launch environment). Not Phase 5 regressions.
-* New Phase 5 files (35 tests, all passing): `tests/voice-contracts.test.ts`,
+* Lint/typecheck/build clean; `dist/` contains `index.html`, `approval.html` and the dedicated
+  `ambient.html` entry with its assets. `npm test`: **260 passed, 2 skipped, 11 failed** — the
+  same 11 pre-existing Windows-only failures as the pristine baseline (identical test numbers
+  67–72, 74, 91–94; no new failures):
+  `real backend-child crash/restart: consumed before File A mutation`,
+  `real backend-child crash/restart: replaced before File A verification`,
+  `real backend-child crash/restart: verified File A receipt`,
+  `real backend-child crash/restart: consumed before File B mutation`,
+  `real backend-child crash/restart: replaced before File B verification`,
+  `real backend-child crash/restart: verified File B receipt`,
+  `supplemental development-interpreter coding flow: authenticated proposal, approval, receipts and Undo`,
+  `the real backend reaches authenticated readiness on the resolver spec`,
+  `a metadata-only launch permits observation and refuses mutation`,
+  `the complete metadata-only observation workflow`,
+  `metadata-only refuses disclosure, unrelated registration and proposals`.
+  Platform-specific reason: these spawn the real backend child, whose authenticated identity path
+  requires the Windows platform identity gates (`git_approved_identity_missing`,
+  `git_platform_unsupported`, `backend/client/service.py` Windows-only platform checks) and a live
+  backend protocol pipe; in the Linux sandbox the child refuses/close the pipe. They are baseline
+  failures, are NOT skipped or weakened, and must pass on the owner's Windows machine.
+* Phase 5 TS files (36 tests, all passing): `tests/voice-contracts.test.ts`,
   `tests/notification-policy.test.ts`, `tests/push-to-talk.test.ts`, `tests/ambient-window.test.ts`,
-  `tests/voice-provider.test.ts`.
+  `tests/voice-provider.test.ts` (incl. the tightened WP3 native-capture policy tests).
 * `npm run test:python` (desktop): 22 passed, 2 skipped. VS Code extension compile + 15/15 tests pass.
+
+## 2a. WP10 end-to-end proofs (synthetic environment; real application)
+
+Each proof ran against the actual `aether.channel.service` subprocess over the authenticated
+channel protocol (or the actual persistent task store), not against source inspection. Synthetic
+substitutes are limited to disabled audio devices and provisioned-free runtimes; every adapter has
+its own unit suite with injected seams and is explicitly distinguishable from operational adapters.
+
+1. Trusted desktop request → authenticated backend voice composition (real component health over
+   the wire: microphone/wake/vad/stt/tts/navigation/coding/task components reported with states).
+2. Metadata-only backend launch refuses every voice kind at the backend boundary
+   (`metadata_only_launch_refused` over the wire; voice kinds absent from the metadata-only
+   allowlist; source-disclosure payloads refused).
+3. Typed and voice intents share one validated routing boundary (identical route decisions for the
+   same semantics; DND toggled through both paths changes the authoritative notification state).
+4. Registered-folder navigation reaches the trusted navigation capability and verifier
+   (`fs.open_folder verified` evidence, real task id) or reports honest UNAVAILABLE.
+5. Coding inspection reaches the scoped review workflow (`vscode_companion_not_paired` honest
+   unavailable when unpaired) or reports unavailable — never a fabricated inspection.
+6/14. Consent revocation reaches the capture authority (authoritative state reported); with the
+   microphone disabled, typed interaction remains fully functional.
+7. Speech cancellation reaches the live playback adapter (`scope: SPEECH`, acknowledged/requested).
+8. Task interruption consumed by an authoritative controlled executor at a safe checkpoint
+   (consumption event + preserved receipts), and a persistence failure yields
+   `UNVERIFIED_OUTCOME` with no success claim and no paused state.
+9. Task Pulse reports verified authoritative state and honest nulls — never invented completion.
+11. Voice operations cannot obtain approval authority (no approval/grant kinds in the voice
+   surface; voice kinds disjoint from metadata-only).
+12. Shutdown releases voice resources: the backend exits cleanly (exit 0) after voice operations.
+13. DND changes the authoritative notification presentation (normal queued/suppressed, critical
+   visible).
+
+Proof 10 (ambient content under restricted preload) and the renderer half of proof 11 are
+desktop-side: `dist/ambient.html` is a dedicated entry loaded under `ambient-preload.js`, and the
+ambient channel allowlist admits no approval/grant channel (`ambient-window.test.ts`).
 
 ## 3. Components and boundaries
 
@@ -154,12 +231,83 @@ introduced by this phase.
   downloaded; adapters are exercised against synthetic fixtures and verified-asset manifests only.
 * Native-04 metadata-only mode: unchanged and blocked; Phase 5 capabilities cannot activate there
   (`voiceAllowedInMetadataOnly` always false; negative-tested).
+* Microphone device access on headless infrastructure: the integration proofs run with
+  `AETHER_VOICE_MIC=disabled` (honest unavailable health); real device capture is exercised only
+  in the owner-authorized Windows procedure below.
+* Local model conversation: no verified model runtime is configured, so requests are answered
+  deterministically with an explicit "local model runtime is not configured" notice — never
+  fabricated model reasoning.
+* AEC / wake-word self-trigger behaviour: explicitly UNVERIFIED until acoustic measurements
+  (Part B below).
 
-## 10. Consolidated Windows acceptance procedure (owner-run; record results)
+## 10. Candidate-specific Windows procedure (owner-run; record results)
 
-Prereqs: Windows 11 on the target machine, backend pinned deps installed, `D:\A.E.T.H.E.R`
-workspace, real runtime assets provisioned per `MODEL_INSTALLATION.md` and the Phase 5 manifests,
-approved git identity configured, and the full backend suite green (2,042 / 34 skipped bar).
+Two stages. **Part A is the synthetic regression** for this candidate and is sufficient for the
+engineering gate. **Part B is a subsequent, separately authorized runtime/acoustic acceptance** —
+it needs the owner's explicit go-ahead, real hardware and provisioned runtimes, and its results
+are recorded separately; nothing in Part A claims to substitute for it.
+
+Prereqs (both parts): Windows 11 on the target machine (i7-14650HX/16 GB/RTX 4050 6 GB), backend
+pinned deps installed, approved git identity configured. Part A additionally: the full backend
+suite green (owner bar: 2,042 tests / 34 skipped) and the 11 baseline desktop failures listed in
+§2 passing on Windows. Part B additionally: real runtime assets provisioned under
+`D:\AETHER-Phase5-Runtimes` per `MODEL_INSTALLATION.md` and the Phase 5 verified-asset manifests.
+**Never modify `D:\A.E.T.H.E.R` during provisioning.**
+
+### Part A — synthetic regression (this candidate)
+
+1. Re-run the backend, desktop (`npm test`, `npm run test:python`) and extension suites in full;
+   record counts. The 11 previously-failing desktop cases (§2) must pass — they are the real
+   backend-child gates.
+2. Re-run the WP10 proofs (§2a) on Windows: metadata-only launch refuses voice over the wire;
+   typed+voice share the routing boundary; navigation reaches the verifier; coding inspection
+   reports `vscode_companion_not_paired` when unpaired; revocation reaches the capture authority;
+   typed works with the mic disabled; shutdown exits 0.
+3. Mic disabled / typed fallback (E-22): launch with microphone off → no capture device is
+   opened (observe OS mic indicator); typed dashboard input fully functional.
+4. Consent and revocation: enable microphone (explicit consent dialog) → capture starts only
+   after consent; revoke mid-session → capture stops immediately, playback stops, no audio is
+   written to disk anywhere.
+5. Push-to-talk: configure the shortcut; press/hold to dictate, release to submit; a missed
+   release never records indefinitely (bounded fallback); invalid or conflicting shortcut is
+   refused with the conflict reported; Escape cancels the current utterance.
+6. Folder navigation and code inspection through the trusted workflows (registered roots only;
+   VS Code paired → scoped read-only inspection; unregistered/unpaired → honest unavailable).
+7. Batch interruption: start the safe batch fixture; "pause the batch" → the authoritative
+   executor consumes the pause at a safe checkpoint with receipts preserved; a persistence
+   failure reports UNVERIFIED, never success; cancel speech ≠ cancel task; physical Stop works;
+   resume requires fresh plan + consent.
+8. DND/focus: enable DND → normal notifications queue non-audio (authoritative backend state);
+   critical approval remains visually accessible; fullscreen (consented observation) suppresses
+   audio; unknown focus state stays conservative; meeting state never inferred from mic activity.
+9. Window separation and ambient: `dist/ambient.html` loads under the restricted preload; the
+   ambient surface cannot invoke any approval channel (attempt each from the ambient window and
+   observe refusal); Task Pulse shows verified events or an honest idle; Task Pulse is
+   click-through with an explicit interaction path; Summon↔Task Pulse never steals focus;
+   the tray shows Summon/Open dashboard/mic privacy toggle/voice status/explicit Quit;
+   hiding is not exit; explicit Quit releases tray, shortcuts, ambient windows and the backend.
+10. Offline: disable networking → the entire voice path works; no outbound request is attempted.
+11. Cleanup: quit → all child processes and audio devices are released; no recordings or raw
+    audio exist on disk; settings reflect mic disabled after a clean start unless re-enabled.
+
+### Part B — runtime/acoustic acceptance (SEPARATELY AUTHORIZED; not run here)
+
+Only with the owner's explicit authorization and provisioned runtimes under
+`D:\AETHER-Phase5-Runtimes`:
+
+1. Provision and verify runtime identity immediately before use (whisper.cpp, Kokoro, Silero VAD,
+   openWakeWord if licensed for the use) per `MODEL_INSTALLATION.md`; record manifest hashes.
+2. Wake word: false accepts/misses over 30 minutes of normal conversation (record counts only);
+   self-trigger inside a response → no new session; cooldown debounce behaviour.
+3. Noisy STT: dictation with background noise/conversation; transcripts remain untrusted evidence.
+4. TTS + barge-in: measure p50/p95 synthesis start and barge-in stop latency; physical Stop
+   confirmed-stopped vs cancellation-requested distinction recorded.
+5. Resource behaviour: Quiet/Balanced/Performance measured CPU/RAM/VRAM/thermal; degradation to
+   typed under pressure with an honest notice.
+6. AEC / acoustic echo self-trigger: measured or explicitly left UNVERIFIED; never claimed.
+
+The historical single-block procedure (14 gates) is superseded by Parts A+B above; every original
+gate remains covered.
 
 1. **Mic disabled / typed fallback (E-22):** launch with microphone off → no capture device is
    opened (observe OS mic indicator); typed dashboard input fully functional.

@@ -163,28 +163,41 @@ launched, and no UI interaction exists. See
 `docs/engineering/PHASE3_PLAN.md` and
 `docs/engineering/PHASE3_R1_DESIGN.md`.
 
-**Phase 5 (local voice + ambient desktop UX) is source-complete on
-`arena/433f20ee-a-e-t-h-e-r`** atop the PR #38 baseline
-(`9214f9e19970b7363c4d724ce55fba8680ae80e2`): the offline voice
-pipeline with typed versioned contracts and an 11-state lifecycle,
-session-bound microphone permission (disabled by default; deny-by-default
-Electron media policy with a single scoped exception), wake-word and
-push-to-talk adapters, Silero VAD and whisper.cpp STT adapters behind
-verified-asset manifests, Kokoro/Piper TTS with cancellable bounded
-playback and barge-in, safe task interruption at authoritative safe
-checkpoints, the 6 s follow-up window with short-lived context
-references, the ambient Ghost/Summon/Task Pulse surface with per-role
-validated IPC senders and no approval authority, and the
-SILENT/NORMAL/IMPORTANT/CRITICAL notification policy with explicit
-DND/quiet and conservative focus handling. Verification is Linux
-synthetic only: the backend suite runs 2205 passed / 11 skipped /
-1 deselected (140 new Phase 5 tests), desktop tests 259 passed with the
-pre-existing Windows-only native gates unchanged, lint/typecheck/mypy
-clean. No latency, acoustic or resource numbers are reported, no model
-weights were downloaded, and Phase 5 acceptance is **not claimed**
-pending the consolidated Windows procedure in
-`docs/engineering/PHASE5_VOICE_AMBIENT_ACCEPTANCE.md` §10. The
-complete status ledger, requirement→test traceability, licence review
+**Phase 5 (local voice + ambient desktop UX) is operationally
+integrated (WP1–WP11) on `arena/433f20ee-a-e-t-h-e-r`** atop the PR #38
+baseline (`9214f9e19970b7363c4d724ce55fba8680ae80e2`). The earlier
+"source-complete" claim was premature — production integration was
+missing — and is replaced by the exact state below. The offline voice
+pipeline (typed versioned contracts, 11-state lifecycle, session-bound
+microphone permission, wake-word/PTT, Silero VAD and whisper.cpp STT
+behind verified-asset manifests, Kokoro/Piper TTS with cancellable
+bounded playback and barge-in, safe task interruption, 6 s follow-up
+window) is now composed into the authenticated backend lifecycle: voice
+request/event kinds travel over the trusted channel with metadata-only
+and controlled launches refusing every voice kind at the backend
+authority boundary; typed and voice input share one validated routing
+boundary; navigation runs through registered roots and the trusted
+verifier; code inspection runs through the authenticated VS Code review
+workflow or reports honest unavailable; capture is native (Python
+`SoundDeviceMicrophone`) and Chromium keeps a global media denial with
+the consent-gated Chromium exception removed; push-to-talk drives the
+actual recording lifecycle and whisper.cpp takes ephemeral WAV files
+(never raw stdin); the ambient surface has its own renderer entry under
+the restricted preload with a real Electron tray (Summon, dashboard, mic
+privacy toggle, voice status, explicit Quit; hiding ≠ quit), a Task
+Pulse bound to authoritative backend task events, and notification
+presentation decided by the authoritative backend policy. Verification
+is Linux synthetic end-to-end through the real channel subprocess:
+backend 2229 tests / 0 failed / 10 skipped (164 Phase 5 + integration
+tests), desktop 260 passed with exactly the 11 pre-existing Windows-only
+baseline failures unchanged (enumerated in the acceptance doc), VS Code
+extension 15/15, lint/typecheck/mypy clean. No latency, acoustic or
+resource numbers are reported, no model weights were downloaded, and
+Phase 5 acceptance is **not claimed** pending the candidate-specific
+Windows procedure (synthetic regression, then a separately authorized
+runtime/acoustic acceptance) in
+`docs/engineering/PHASE5_VOICE_AMBIENT_ACCEPTANCE.md` §10. The complete
+status ledger (WP1–WP11), requirement→test traceability, licence review
 and unavailable states are in that document.
 
 Everything below this section that describes PR #14 or earlier stage
