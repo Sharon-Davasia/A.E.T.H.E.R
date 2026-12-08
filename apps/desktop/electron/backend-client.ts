@@ -238,6 +238,9 @@ const VOICE_REPLY_KINDS: Record<string, string> = {
   'voice.events.drain': 'voice.events',
   'voice.notify': 'voice.notification',
   'voice.task.pulse': 'voice.task_pulse',
+  'voice.conversation.status': 'voice.conversation.status',
+  'voice.conversation.result': 'voice.conversation.result',
+  'voice.conversation.cancel': 'voice.conversation.cancelled',
 };
 
 export class BackendClient {

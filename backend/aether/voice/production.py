@@ -295,6 +295,7 @@ def build_production_voice_service(
         vad_detector_factory=vad_detector_factory,
         vocabulary=vocabulary,
         presentation=PresentationLayer(personality),
+        acquire_frames=True,
         clock=now,
     )
     return ProductionVoiceRuntime(service, clock=now)

@@ -228,6 +228,9 @@ _VOICE_KINDS = {
     "voice.events.drain": ("events_drain", "voice.events"),
     "voice.notify": ("notify", "voice.notification"),
     "voice.task.pulse": ("task_pulse", "voice.task_pulse"),
+    "voice.conversation.status": ("conversation_status", "voice.conversation.status"),
+    "voice.conversation.result": ("conversation_result", "voice.conversation.result"),
+    "voice.conversation.cancel": ("conversation_cancel", "voice.conversation.cancelled"),
 }
 
 
@@ -548,6 +551,16 @@ class _CodingTransportHost:
         self._thread.start()
         if not self._ready.wait(5):
             self._startup_error = "coding_transport_start_timeout"
+
+    @property
+    def model_runtime(self) -> Any:
+        """The ONE supervised model runtime shared with voice inference."""
+        return self._model_runtime
+
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop | None:
+        """The managed inference event loop (one scheduling boundary)."""
+        return self._loop
 
     def _thread_main(self) -> None:
         loop = asyncio.new_event_loop()
@@ -1748,6 +1761,27 @@ class _CodingTransportHost:
             ) from self._transport_shutdown_error
 
 
+def _build_model_port(
+    coding_host: object | None, fixture_gateway: ModelGateway | None
+) -> VerifiedModelPort:
+    """Bind voice conversation to the shared supervised production runtime.
+
+    Ordinary operation: the port uses ``coding_host.model_runtime`` (the
+    verified lazy runtime) and ``coding_host.loop`` (the one managed
+    scheduling boundary).  A fixture gateway is accepted only when explicitly
+    composed (acceptance fixtures) and still runs on the shared loop.  With
+    no transport host the port stays unbound: honest deterministic answers,
+    never fabricated reasoning or a fallback provider.
+    """
+    runtime = getattr(coding_host, "model_runtime", None)
+    loop = getattr(coding_host, "loop", None)
+    return VerifiedModelPort(
+        fixture_gateway,
+        runtime=None if fixture_gateway is not None else runtime,
+        loop=loop,
+    )
+
+
 def main(env_override: dict[str, str] | None = None) -> int:
     fixture_gateway: ModelGateway | None = None
     # Bootstrap (private stdin pipe, written once by Electron main):
@@ -2021,12 +2055,10 @@ def main(env_override: dict[str, str] | None = None) -> int:
             coding=coding_port,
             tasks=task_port,
             # Conversational answers come from the verified local model
-            # gateway (WP7/E): the SAME verified gateway that serves coding
-            # inference is bound here, executed on the port's managed
-            # inference loop.  With no verified gateway the port stays
-            # unbound and the request path returns an honest deterministic
-            # response instead of fabricated reasoning — never a fallback.
-            model=VerifiedModelPort(fixture_gateway),
+            # runtime (blocker 1): the SAME supervised runtime and managed
+            # inference loop that serve coding — never a fixture gateway in
+            # ordinary mode, never a second server or a second loop.
+            model=_build_model_port(coding_host, fixture_gateway),
         )
 
     # Hello is emitted here, and only here: after the pre-composition

@@ -33,6 +33,7 @@ import concurrent.futures
 import contextlib
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
 from uuid import UUID, uuid4
@@ -503,61 +504,101 @@ class AuthoritativeTaskPort:
         )
 
 
+#: Bounded inline wait for a conversational answer on the command path.
+CONVERSATION_INLINE_WAIT_SECONDS = 2.5
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationOperation:
+    """One in-flight conversational inference operation (pollable)."""
+
+    operation_id: str
+    state: str  # "pending" | "completed" | "unavailable" | "cancelled"
+    answer: str | None = None
+    detail: str = ""
+
+
 class VerifiedModelPort:
-    """Conversational responses from the local model gateway (WP7/E).
+    """Conversational responses from the shared supervised model runtime.
 
-    Uses the established managed asynchronous inference architecture: ONE
-    owned inference event-loop thread for the port lifetime; every request is
-    submitted with ``run_coroutine_threadsafe`` — no unmanaged per-request
-    event loops.  The gateway contract is the REAL async
-    ``ModelGateway.generate_text(messages, *, max_tokens)``; no synthetic
-    ``generate_text`` API is invented.
+    Production binding (blocker 1): voice and coding share ONE supervised
+    model runtime (:class:`CodingModelRuntime` — a single llama.cpp server,
+    lazily started under its verified manifest pin) and ONE inference
+    ownership boundary: the transport host's managed event loop.  No second
+    server, no unrelated event loops.  An injected gateway is accepted only
+    for explicitly identified fixture/testing use.
 
-    Conversational context is bounded (short session window).  Local model
-    output is UNTRUSTED INPUT to deterministic validation: it can answer
-    questions but can never grant permissions or claim action completion.
-    When no verified gateway is bound the caller receives an honest
-    unavailable result — never fabricated reasoning and no provider fallback.
+    Execution: ``submit`` schedules inference on the shared loop and returns
+    an operation id immediately; ``respond`` waits BOUNDED inline and the
+    caller may then poll ``operation_result``.  A timeout RETAINS ownership
+    of the pending future (it can still be cancelled) instead of silently
+    dropping it.  Conversational context is bounded; ``cancel`` and
+    ``reset_context`` are generation-safe.  Local model output is untrusted
+    input: it is presented, never executed, and can never grant permissions
+    or claim action completion.  With no verified gateway the port reports
+    honest unavailable results and no provider/RSI fallback ever runs.
     """
 
     def __init__(
         self,
-        gateway: object | None,
+        gateway: object | None = None,
         *,
+        runtime: object | None = None,
+        loop: asyncio.AbstractEventLoop | None = None,
         max_context_messages: int = 8,
         timeout_seconds: float = 20.0,
         max_tokens: int = 256,
     ) -> None:
         self._gateway = gateway
+        self._runtime = runtime
         self._max_context = max(2, max_context_messages)
         self._timeout = timeout_seconds
         self._max_tokens = min(max_tokens, 512)
         self._context: list[dict[str, str]] = []
-        self._pending: set[concurrent.futures.Future[Any]] = set()
         self._lock = threading.Lock()
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._thread: threading.Thread | None = None
+        self._ops: dict[str, ConversationOperation] = {}
+        self._futures: dict[str, concurrent.futures.Future[Any]] = {}
+        self._pending: set[concurrent.futures.Future[Any]] = set()
         self._closed = False
+        self._owns_loop = False
+        self._on_response: Callable[[str, ConversationOperation], None] | None = None
         self._ready = threading.Event()
-        if gateway is not None:
+        if loop is not None:
+            self._loop: asyncio.AbstractEventLoop | None = loop
+            self._thread: threading.Thread | None = None
+            self._ready.set()
+        elif gateway is not None or runtime is not None:
             self._thread = threading.Thread(
                 target=self._thread_main, name="aether-inference-loop", daemon=True
             )
             self._thread.start()
             self._ready.wait(timeout=5.0)
+        else:
+            self._loop = None
+            self._thread = None
 
     def _thread_main(self) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         self._loop = loop
+        self._owns_loop = True
         self._ready.set()
         loop.run_forever()
         for task in asyncio.all_tasks(loop):
             task.cancel()
 
     @property
+    def source(self) -> str:
+        """Identity of the bound model source (never guessed)."""
+        if self._gateway is not None:
+            return "injected-fixture"
+        if self._runtime is not None:
+            return "production-runtime"
+        return "unbound"
+
+    @property
     def available(self) -> bool:
-        return self._gateway is not None and not self._closed
+        return (self._gateway is not None or self._runtime is not None) and not self._closed
 
     def reset_context(self) -> None:
         """Bounded conversational context reset (session replacement)."""
@@ -565,33 +606,42 @@ class VerifiedModelPort:
             self._context.clear()
 
     def cancel(self) -> None:
-        """Cancel outstanding inference (generation-bound cancellation)."""
+        """Cancel every outstanding inference operation (retained ownership)."""
         with self._lock:
-            pending, self._pending = self._pending, set()
-        for future in pending:
+            futures = list(self._pending)
+            op_ids = [k for k, f in self._futures.items() if f in self._pending]
+        for future in futures:
             future.cancel()
+        with self._lock:
+            for op_id in op_ids:
+                if op_id in self._ops:
+                    self._ops[op_id] = ConversationOperation(
+                        operation_id=op_id, state="cancelled", detail="cancelled by request"
+                    )
 
     def close(self) -> None:
-        """Verified worker shutdown."""
+        """Verified worker shutdown (owned loop only; shared loop is untouched)."""
         self._closed = True
         self.cancel()
-        loop = self._loop
-        if loop is not None:
-            loop.call_soon_threadsafe(loop.stop)
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-        self._loop = None
+        if self._owns_loop:
+            loop = self._loop
+            if loop is not None:
+                loop.call_soon_threadsafe(loop.stop)
+            if self._thread is not None:
+                self._thread.join(timeout=2.0)
+            self._loop = None
 
-    def respond(self, text: str) -> str | None:
-        """Bounded conversational response from the verified local gateway."""
-        if self._gateway is None or self._closed:
-            return None
-        generate = getattr(self._gateway, "generate_text", None)
-        if not callable(generate):
+    def submit(self, text: str) -> str | None:
+        """Schedule conversational inference; return the operation id.
+
+        Returns None when no verified gateway is bound (honest unavailable).
+        """
+        if not self.available:
             return None
         loop = self._loop
         if loop is None or not loop.is_running():
             return None
+        operation_id = str(uuid4())
         with self._lock:
             history = list(self._context[-self._max_context :])
         messages = [
@@ -605,28 +655,105 @@ class VerifiedModelPort:
             *history,
             {"role": "user", "content": text[:_MAX_TEXT]},
         ]
+        with self._lock:
+            self._ops[operation_id] = ConversationOperation(
+                operation_id=operation_id, state="pending"
+            )
 
         async def run() -> str:
-            return str(await generate(messages, max_tokens=self._max_tokens))
+            gateway = self._gateway
+            if gateway is None and self._runtime is not None:
+                gateway = await self._runtime.gateway()  # type: ignore[attr-defined]
+            if gateway is None:
+                raise RuntimeError("verified model runtime is not bound")
+            generate = getattr(gateway, "generate_text", None)
+            if not callable(generate):
+                raise RuntimeError("gateway does not provide generate_text")
+            return str(await generate(messages, max_tokens=self._max_tokens) or "")
 
         future = asyncio.run_coroutine_threadsafe(run(), loop)
         with self._lock:
             self._pending.add(future)
-        try:
-            result = str(future.result(timeout=self._timeout) or "")
-        except Exception:
+            self._futures[operation_id] = future
+
+        def _settle(done: concurrent.futures.Future[Any]) -> None:
+            with self._lock:
+                self._pending.discard(done)
+                self._futures.pop(operation_id, None)
+                current = self._ops.get(operation_id)
+            if current is None or current.state == "cancelled":
+                return
+            if done.cancelled():
+                settled: ConversationOperation = ConversationOperation(
+                    operation_id=operation_id, state="cancelled", detail="cancelled"
+                )
+            elif done.exception() is not None:
+                settled = ConversationOperation(
+                    operation_id=operation_id,
+                    state="unavailable",
+                    detail="verified model inference failed",
+                )
+            else:
+                answer = str(done.result() or "")[:_MAX_TEXT]
+                settled = ConversationOperation(
+                    operation_id=operation_id,
+                    state="completed" if answer else "unavailable",
+                    answer=answer or None,
+                    detail="" if answer else "model returned no answer",
+                )
+                if answer:
+                    with self._lock:
+                        self._context.append({"role": "user", "content": text[:_MAX_TEXT]})
+                        self._context.append({"role": "assistant", "content": answer})
+                        if len(self._context) > self._max_context:
+                            self._context = self._context[-self._max_context :]
+            with self._lock:
+                self._ops[operation_id] = settled
+            if self._on_response is not None:
+                with contextlib.suppress(Exception):
+                    self._on_response(operation_id, settled)
+
+        future.add_done_callback(_settle)
+        return operation_id
+
+    def set_response_listener(
+        self, listener: Callable[[str, ConversationOperation], None] | None
+    ) -> None:
+        """Register the async completion listener (display + synthesis)."""
+        self._on_response = listener
+
+    def operation_result(
+        self, operation_id: str, *, wait_seconds: float = 0.0
+    ) -> ConversationOperation | None:
+        """Poll one operation; optionally wait bounded for its completion."""
+        future: concurrent.futures.Future[Any] | None
+        with self._lock:
+            current = self._ops.get(operation_id)
+            future = self._futures.get(operation_id)
+        if current is None:
             return None
-        finally:
+        if current.state == "pending" and future is not None and wait_seconds > 0:
+            with contextlib.suppress(Exception):
+                future.result(timeout=wait_seconds)
             with self._lock:
-                self._pending.discard(future)
-        answer = result[:_MAX_TEXT] if result else None
-        if answer:
-            with self._lock:
-                self._context.append({"role": "user", "content": text[:_MAX_TEXT]})
-                self._context.append({"role": "assistant", "content": answer})
-                if len(self._context) > self._max_context:
-                    self._context = self._context[-self._max_context :]
-        return answer
+                current = self._ops.get(operation_id)
+        return current
+
+    def respond(
+        self, text: str, *, wait_seconds: float = CONVERSATION_INLINE_WAIT_SECONDS
+    ) -> str | None:
+        """Bounded conversational response; None keeps the caller responsive.
+
+        Timeout does NOT drop the inference: ownership is retained in the
+        operation registry and it can be cancelled or polled later.
+        """
+        operation_id = self.submit(text)
+        if operation_id is None:
+            return None
+        outcome = self.operation_result(operation_id, wait_seconds=wait_seconds)
+        if outcome is not None and outcome.state == "completed":
+            return outcome.answer
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -648,6 +775,11 @@ class VoiceBridge:
     ) -> None:
         self._service = service
         self._model = model if model is not None else VerifiedModelPort(None)
+        # Async conversational answers: presented ONCE (Sir), spoken through
+        # the service, and retained for polling (blocker 4/5).
+        self._model.set_response_listener(self._on_conversation_settled)
+        self._conversation_results: dict[str, dict[str, object]] = {}
+        self._conversation_lock = threading.Lock()
         # Production composition must not fall back to synthetic doubles:
         # absent ports mean honest UNAVAILABLE results inside the gateway.
         from aether.voice.routing import VoiceActionGateway, VoiceActionPorts
@@ -882,6 +1014,79 @@ class VoiceBridge:
         ack = self._service.interrupt_speech()
         return {"status": "ready", "cancellation": self._ack_payload(ack)}
 
+    def _on_conversation_settled(self, operation_id: str, outcome: object) -> None:
+        """Completion of one conversational inference operation.
+
+        The answer is untrusted input: presented (canonical "Sir" form) and
+        spoken as conversational speech; it never executes anything.
+        """
+        answer = getattr(outcome, "answer", None)
+        state = getattr(outcome, "state", "")
+        if answer and state == "completed":
+            presented = self._service.present_conversational(str(answer))
+            # Genuine conversational responses reach speech synthesis
+            # (blocker 5), not only deterministic route messages.
+            with contextlib.suppress(Exception):
+                self._service.speak_presented(presented)
+            with self._conversation_lock:
+                self._conversation_results[operation_id] = {
+                    "status": "ready",
+                    "state": "completed",
+                    "response": presented,
+                }
+        else:
+            with self._conversation_lock:
+                self._conversation_results[operation_id] = {
+                    "status": "unavailable",
+                    "state": state or "unavailable",
+                    "response": self._service.present_conversational(
+                        "the local model did not produce a conversational answer"
+                    ),
+                }
+
+    def conversation_status(self, payload: object) -> dict[str, object]:
+        data = self._require(payload, {"operationId"}, required={"operationId"})
+        operation_id = data["operationId"]
+        if not isinstance(operation_id, str):
+            raise VoiceBridgeRefused("invalid_operation")
+        outcome = self._model.operation_result(operation_id)
+        if outcome is None:
+            raise VoiceBridgeRefused("unknown_operation")
+        return {"status": "ready", "operationId": operation_id, "state": outcome.state}
+
+    def conversation_result(self, payload: object) -> dict[str, object]:
+        data = self._require(payload, {"operationId"}, required={"operationId"})
+        operation_id = data["operationId"]
+        if not isinstance(operation_id, str):
+            raise VoiceBridgeRefused("invalid_operation")
+        with self._conversation_lock:
+            settled = self._conversation_results.get(operation_id)
+        if settled is not None:
+            return dict(settled)
+        outcome = self._model.operation_result(operation_id)
+        if outcome is None:
+            raise VoiceBridgeRefused("unknown_operation")
+        return {"status": "ready", "operationId": operation_id, "state": outcome.state}
+
+    def conversation_cancel(self, payload: object) -> dict[str, object]:
+        data = self._require(payload, {"operationId"}, required={"operationId"})
+        operation_id = data["operationId"]
+        if not isinstance(operation_id, str):
+            raise VoiceBridgeRefused("invalid_operation")
+        self._model.cancel()
+        with self._conversation_lock:
+            self._conversation_results.pop(operation_id, None)
+        return {
+            "status": "ready",
+            "cancellation": {
+                "ackId": str(uuid4()),
+                "scope": "conversation",
+                "outcome": "CANCELLATION_REQUESTED",
+                "taskId": None,
+                "detail": "conversational inference cancellation requested",
+            },
+        }
+
     def request_submit(self, payload: object) -> dict[str, object]:
         """Typed and voice requests enter the SAME validated boundary."""
         data = self._require(payload, {"text", "mode", "source"}, required={"text"})
@@ -899,11 +1104,17 @@ class VoiceBridge:
             and route.status is RouteStatus.INFORMATIONAL
             and self._model.available
         ):
-            answer = self._model.respond(text)
-            if answer:
-                # Untrusted model text is presented (never executed); the
-                # canonical personalised form is produced exactly once (WP-F).
-                payload_out["response"] = self._service.present_conversational(answer)
+            # Non-blocking (blocker 4): inference runs on the shared managed
+            # loop; the command loop returns immediately and the answer is
+            # polled via voice.conversation.result and spoken on arrival.
+            operation_id = self._model.submit(text)
+            if operation_id is not None:
+                payload_out["responsePending"] = True
+                payload_out["operationId"] = operation_id
+            else:
+                payload_out["response"] = self._service.present_conversational(
+                    "local model runtime is not configured; this request was handled deterministically"
+                )
         elif route is not None and route.status is RouteStatus.INFORMATIONAL:
             # Runtime-unavailable responses preserve the address too (WP-F).
             payload_out["response"] = self._service.present_conversational(

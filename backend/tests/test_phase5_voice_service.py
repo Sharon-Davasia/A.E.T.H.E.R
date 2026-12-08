@@ -128,6 +128,10 @@ def _service(
             clock=clock,
         ),
         notifications=NotificationPolicy(clock=clock),
+        # Deterministic unit tests drive the explicit push_frame seam; the
+        # owned capture worker is exercised by the pipeline integration
+        # tests against the real adapter interface.
+        acquire_frames=False,
         clock=clock,
     )
     return service, clock, output

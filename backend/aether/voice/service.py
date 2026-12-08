@@ -71,6 +71,7 @@ from aether.voice.presentation import PresentationLayer, ResponseKind
 from aether.voice.refinement import RefinementMode, RefinementResult, Vocabulary, refine
 from aether.voice.resources import AdmissionDenied, ResourceGovernor
 from aether.voice.routing import RouteResult, RouteStatus, VoiceActionGateway, VoiceActionPorts
+from aether.voice.workers import CaptureWorker, StageExecutor
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +137,7 @@ class VoiceService:
         vad_detector_factory: Callable[[], object] | None = None,
         vocabulary: Vocabulary | None = None,
         presentation: PresentationLayer | None = None,
+        acquire_frames: bool = True,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.config = config
@@ -163,6 +165,16 @@ class VoiceService:
         self._presentation = presentation or PresentationLayer()
         self._last_refinement: RefinementResult | None = None
         self._last_presented_text: str | None = None
+        # Owned pipeline workers (blocker 3/4): real capture acquisition and
+        # bounded recognition stage execution with cancellation + shutdown.
+        self._capture: CaptureWorker | None = None
+        self._recognition_stage = StageExecutor(name="recognition")
+        # Production acquires frames from the REAL adapter on the owned
+        # capture worker.  Deterministic unit tests may set
+        # ``acquire_frames=False`` to drive the explicit ``push_frame`` seam
+        # instead; production composition never does.
+        self._acquire_frames = acquire_frames
+        self._capture_errors = 0
         self._clock = clock or (lambda: datetime.now(UTC))
         self._lifecycle = VoiceLifecycle(clock=self._clock)
         self._session: ListeningSession | None = None
@@ -210,7 +222,8 @@ class VoiceService:
             self._playback.shutdown()
         finally:
             try:
-                self._microphone.close()
+                self._stop_capture()
+                self._recognition_stage.shutdown(timeout_seconds=2.0)
             finally:
                 self._permissions.disable()
                 self._session = None
@@ -258,7 +271,7 @@ class VoiceService:
         # Consent revocation closes the ACTUAL capture stream immediately and
         # clears buffered audio; nothing may restart it afterwards (WP-I).
         with contextlib.suppress(Exception):
-            self._microphone.close()
+            self._stop_capture()
         self._permissions.revoke()
         self._session = None
         self._segmenter = None
@@ -349,7 +362,7 @@ class VoiceService:
             meta = segmenter.offer(frame)
         except VadError as exc:
             self._segmenter = None
-            self._microphone.close()
+            self._stop_capture()
             self._to_idle()
             if exc.failure.code in {
                 VoiceFailureCode.UTTERANCE_TOO_SHORT,
@@ -359,7 +372,7 @@ class VoiceService:
                 return None
             raise VoiceServiceError(exc.failure) from exc
         self._segmenter = None
-        self._microphone.close()
+        self._stop_capture()
         if meta is None:
             self._to_idle()
             return None
@@ -391,6 +404,32 @@ class VoiceService:
         self._open_capture(session)
         return wake
 
+    def _start_capture_worker(self) -> None:
+        """Start the owned capture worker over the REAL adapter (blocker 3)."""
+        if not self._acquire_frames:
+            return
+        if self._capture is not None and self._capture.running:
+            return
+
+        def on_error(exc: Exception) -> None:
+            self._capture_errors += 1
+            self._record(
+                "capture_error", str(exc)[:200], self._session.session_id if self._session else ""
+            )
+
+        self._capture = CaptureWorker(self._microphone, on_frame=self.push_frame, on_error=on_error)
+        self._capture.start()
+
+    def _stop_capture(self) -> None:
+        """Stop the capture worker and close the actual capture stream."""
+        capture = self._capture
+        self._capture = None
+        if capture is not None:
+            capture.stop()
+        self._recognition_stage.cancel_all()
+        with contextlib.suppress(Exception):
+            self._microphone.close()
+
     def _open_capture(self, session: ListeningSession) -> None:
         self._authorize(session)
         try:
@@ -416,6 +455,9 @@ class VoiceService:
         )
         if self._lifecycle.state is VoiceLifecycleState.IDLE:
             self._transition(VoiceLifecycleState.LISTENING)
+        # Production frame acquisition runs on the owned capture worker
+        # (blocker 3) — never through manually injected push_frame calls.
+        self._start_capture_worker()
 
     def _offer_frame(self, frame: AudioFrame) -> None:
         session = self._require_session()
@@ -429,7 +471,7 @@ class VoiceService:
             meta = segmenter.offer(frame)
         except VadError as exc:
             self._segmenter = None
-            self._microphone.close()
+            self._stop_capture()
             if exc.failure.code is VoiceFailureCode.UTTERANCE_TOO_LONG:
                 self._record("segment_rejected", exc.failure.message, session.session_id)
                 self._to_idle()
@@ -439,7 +481,7 @@ class VoiceService:
             return
         segment = _last_segment(segmenter)
         self._segmenter = None
-        self._microphone.close()
+        self._stop_capture()
         self._transcribe_and_route(session, meta, segment)
 
     # ------------------------------------------------------------------
@@ -758,6 +800,24 @@ class VoiceService:
         """Refinement operations of the most recent recognition (reversible)."""
         return self._last_refinement
 
+    def speak_presented(self, text: str) -> bool:
+        """Speak one ALREADY personalised conversational answer (WP-F).
+
+        Used when an asynchronous model answer arrives: personalization has
+        already happened exactly once in :meth:`present_conversational`, so
+        this path never personalizes a second time.  Without an active
+        session the typed/display path remains fully functional.
+        """
+        session = self._session
+        if session is None:
+            self._last_presented_text = text
+            return False
+        try:
+            self._speak(text, session)
+        except Exception:
+            return False
+        return True
+
     def _speak(self, text: str, session: ListeningSession) -> None:
         """Synthesize and play a bounded response; typed output always remains.
 
@@ -766,6 +826,16 @@ class VoiceService:
         never personalizes a second time.
         """
         self._last_presented_text = text
+        # Legal lifecycle entry for speech: asynchronous conversational
+        # answers may arrive while listening/idle; follow the established
+        # LISTENING -> IDLE -> PROCESSING -> SPEAKING path (never force).
+        if self._lifecycle.state in {
+            VoiceLifecycleState.LISTENING,
+            VoiceLifecycleState.FOLLOW_UP_LISTENING,
+            VoiceLifecycleState.IDLE,
+        }:
+            self._transition(VoiceLifecycleState.IDLE)
+            self._transition(VoiceLifecycleState.PROCESSING)
         # WP8/G: the DISPLAYED response keeps the canonical form; only the
         # spoken rendering is normalized (acronyms, units, filenames, IPs).
         # Substantive meaning is never changed.
