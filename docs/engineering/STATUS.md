@@ -514,3 +514,45 @@ files clean - all exit 0; zero warnings.  Awaiting owner Windows
 re-verification; Part B separately authorized and unrun; no readiness or
 speech-quality claims.  Forbidden scope untouched; `D:\A.E.T.H.E.R`
 untouched.
+
+**2026-12-08 (Phase 5 — Restricted Integration Acceptance Record):
+DOCUMENTATION-ONLY record of the owner's consolidated Windows regression
+verification of candidate `a1fd2196729966fd00c0cf9f41c961ecdd91ed3e`
+(acceptance §19).  Environment: Windows 11, CPython 3.12.10, Node 22.22.3,
+npm 10.9.8, separate clean checkout `D:\aether-p5-d6bbfec`.  Backend:
+2280 passed / 0 failed / 33 skipped / 1 deselected; settlement suite 20/20
+in each of three consecutive runs; zero unawaited-coroutine warnings; Ruff
+lint and formatting passed (340 files compliant); mypy clean across 198
+source files.  Desktop (consolidated runs - NOT a single 289/289 run):
+full regression 284 passed / 5 failed due to
+`git_runtime_verification_timeout`, all five within the six-case coding
+crash/recovery suite; targeted recheck of all six cases 6 passed / 0 failed
+/ 0 skipped / exit 0 (24613.4154 ms) on the exact same candidate and
+independently reviewed MinGit test manifest, with no timeout changes,
+source changes or security relaxation between runs; desktop Python 22/22;
+every desktop test passed across the consolidated runs.  Previous Windows
+candidate `7343b80` achieved 289/289 desktop tests, desktop build, lint,
+typecheck and extension 15/15; source and dependency inventories unchanged.
+Git test runtime: official MinGit 2.56.0.4 x64 archive (SHA-256
+e3bf78351fe777fba47ddee5950082f8a98bb0f02604fdc7ba3ee2cb68ffa877),
+test manifest SHA-256
+3e48698dcbfd0d042385db6368694de79a00ada3eec8ed829d36913f134a6db5, 68
+files, valid Authenticode; test-only provenance, NOT production runtime
+approval.  Evidence: `D:\p5-check-a1fd219\verification.txt`,
+`D:\p5-check-a1fd219\backend-results.xml`,
+`D:\p5-check-a1fd219\git-crash-recheck\verification.txt`.  Acceptance
+disposition: architect recommendation - eligible for owner-approved
+RESTRICTED Phase 5 integration using consolidated Windows evidence; owner
+approval of the restricted merge follows separately.  Explicit limitations
+(all recorded, none waived): full single-run desktop regression reliability
+not established on the final candidate; Git verification timeout
+sensitivity remains an operational limitation; Native Part B unrun; Master
+Specification Phase 5 full operational acceptance outstanding; real
+microphone capture, local model inference, STT/TTS and acoustic quality
+unverified; persistent streaming Whisper and full-duplex AEC unavailable;
+submission registry retains settled records without demonstrated bounded
+pruning (resolve before unrestricted runtime acceptance); Native-04 and
+AppContainer blocked; no production runtime identity changes.  No
+implementation, test, dependency, runtime-configuration or approved-pin
+change; `D:\A.E.T.H.E.R` untouched; no main merge, no Phase 6, no hosted
+CI.

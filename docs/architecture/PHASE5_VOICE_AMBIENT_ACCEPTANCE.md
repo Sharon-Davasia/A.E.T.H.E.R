@@ -1253,3 +1253,84 @@ procedure; pinned CPython 3.12.10; the reviewed Git test runtime of §16;
 clean rebuild at `D:\A.E.T.H.E.R`).  Part B remains separately authorized
 and unrun; no readiness or speech-quality claims.  All §16.4 preserved
 guarantees remain preserved.
+
+## 19. Phase 5 restricted integration acceptance record (2026-12-08) — consolidated Windows verification at `a1fd219`
+
+**DOCUMENTATION-ONLY record** of the owner's consolidated Windows regression
+verification.  No implementation, test, dependency, runtime-configuration
+or approved-pin change accompanies this section.  Candidate:
+`a1fd2196729966fd00c0cf9f41c961ecdd91ed3e` (the §18 candidate).
+
+### 19.1 Environment
+
+- Windows 11
+- CPython 3.12.10
+- Node 22.22.3
+- npm 10.9.8
+- Separate clean checkout: `D:\aether-p5-d6bbfec`
+
+### 19.2 Backend results (actual)
+
+- **2280 passed, 0 failed, 33 skipped, 1 deselected.**
+- Settlement suite: **20/20 in each of three consecutive runs.**
+- **Zero unawaited-coroutine warnings.**
+- Ruff lint and formatting passed; **340 files formatting-compliant**;
+  **mypy clean across 198 source files**.
+
+### 19.3 Desktop results (actual — consolidated runs; not a single 289/289 run)
+
+- Full regression: **284 passed, 5 failed due to
+  `git_runtime_verification_timeout`.**
+- The five failures were within the six-case coding crash/recovery suite.
+- Targeted recheck of all six cases: **6 passed, 0 failed, 0 skipped,
+  exit 0**.  Targeted recheck duration: **24613.4154 ms**.
+- The recheck used the exact same candidate and the independently reviewed
+  MinGit test manifest, with **no timeout changes, source changes or
+  security relaxation between runs**.
+- Desktop Python: **22/22 passed.**
+- **Every desktop test passed across the consolidated runs.**  The
+  full-suite result on this candidate is explicitly NOT a single 289/289
+  passing run: the full run is **284 passed with 5
+  `git_runtime_verification_timeout` failures**, and each of those five
+  cases passed in the targeted recheck of the same six-case suite.
+- Previous Windows candidate `7343b80` achieved **289/289 desktop tests**,
+  desktop build, lint, typecheck and extension **15/15**.  Their source and
+  dependency inventories remain unchanged.
+
+### 19.4 Git test runtime (test-only provenance; NOT production runtime approval)
+
+- Official MinGit 2.56.0.4 x64 archive.
+- Archive SHA-256:
+  `e3bf78351fe777fba47ddee5950082f8a98bb0f02604fdc7ba3ee2cb68ffa877`.
+- Test manifest SHA-256:
+  `3e48698dcbfd0d042385db6368694de79a00ada3eec8ed829d36913f134a6db5`.
+- 68 files; valid Authenticode signature.
+- Test-only provenance; not production runtime approval.
+
+### 19.5 Evidence paths (exact)
+
+- `D:\p5-check-a1fd219\verification.txt`
+- `D:\p5-check-a1fd219\backend-results.xml`
+- `D:\p5-check-a1fd219\git-crash-recheck\verification.txt`
+
+### 19.6 Acceptance disposition
+
+Architect recommendation: **eligible for owner-approved RESTRICTED Phase 5
+integration using consolidated Windows evidence.**  Owner approval of the
+restricted merge will follow separately.
+
+Explicit limitations — all recorded, none waived:
+
+1. Full single-run desktop regression reliability is not established on the
+   final candidate.
+2. Git verification timeout sensitivity remains an operational limitation.
+3. Native Part B is unrun.
+4. Master Specification Phase 5 full operational acceptance remains
+   outstanding.
+5. Real microphone capture, local model inference, STT/TTS and acoustic
+   quality remain unverified.
+6. Persistent streaming Whisper and full-duplex AEC remain unavailable.
+7. Submission registry retains settled records without demonstrated bounded
+   pruning; resolve before unrestricted runtime acceptance.
+8. Native-04 and AppContainer remain blocked.
+9. No production runtime identity changes.
