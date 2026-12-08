@@ -3,28 +3,28 @@
   "model_id": "Qwen3.5-4B-Q4_K_M",
   "publisher": "ggml-org",
   "source_repository": "ggml-org/Qwen3.5-4B-GGUF",
-  "source_revision": "<PENDING_OWNER_REVIEW_40_HEX>",
+  "source_revision": "8d43d974efc48399cb58957ad49c8b26bf5a109c",
   "conversion_repository": "ggml-org/Qwen3.5-4B-GGUF",
-  "conversion_revision": "<PENDING_OWNER_REVIEW_40_HEX>",
+  "conversion_revision": "8d43d974efc48399cb58957ad49c8b26bf5a109c",
   "architecture": "qwen3",
   "quantisation": "Q4_K_M",
   "files": [
     {
       "filename": "Qwen3.5-4B-Q4_K_M.gguf",
       "role": "weights",
-      "size_bytes": 1,
-      "sha256": "<PENDING_OWNER_REVIEW_64_HEX>"
+      "size_bytes": 3032091584,
+      "sha256": "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14"
     }
   ],
-  "license": "<PENDING_OWNER_REVIEW_SPDX_AND_LOCAL_USE>",
-  "local_install_path": "models/Qwen3.5-4B-Q4_K_M.gguf",
+  "license": "Apache-2.0 (ggml-org/Qwen3.5-4B-GGUF repository license; artifact-repository revision 8d43d974... - NOT an upstream/conversion provenance claim; upstream commit not invented)",
+  "local_install_path": "qwen35-4b-q4_k_m",
   "context_length": 4096,
   "chat_template": "qwen3",
   "runtime": {
     "project": "llama.cpp",
     "version": "b13071",
     "build_id": "b13071",
-    "executable_sha256": "__MEASURED_BY_PREPARATION_SCRIPT__",
+    "executable_sha256": "MEASURED_AT_PREPARE_TIME_BY_phase5_provision_PLACE_LlamaServer_EXE_HERE",
     "cuda_required": true
   },
   "text_generation": true

@@ -449,7 +449,18 @@ def test_synthetic_tts_rejects_empty_text() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_verify_private_directory_enforces_owner_only_access(tmp_path: Path) -> None:
+USER_SID = "s-1-5-21-1000-2000-3000-1001"
+SYSTEM_SID = "s-1-5-18"
+ADMIN_SID = "s-1-5-32-544"
+
+
+def _acl(*principals: str, owner: str = USER_SID, protected: bool = True):
+    from aether.voice.audio.stt import _DirectoryAcl
+
+    return _DirectoryAcl(principals=tuple(principals), owner=owner, protected=protected)
+
+
+def test_verify_private_directory_enforces_exact_sid_identity(tmp_path: Path) -> None:
     owner_only = tmp_path / "owner-only"
     owner_only.mkdir()
     os.chmod(owner_only, 0o700)
@@ -461,41 +472,91 @@ def test_verify_private_directory_enforces_owner_only_access(tmp_path: Path) -> 
     reason = verify_private_directory(str(shared), windows=False)
     assert reason is not None and "other users" in reason
 
-    # Windows: chmod is not ACL enforcement - every ACL principal must be
-    # the current user, SYSTEM or Administrators.  Anything else is refused
-    # fail-closed, and an ACL that cannot be established is also refused.
+    # Windows: exact SID comparison - never account-name suffix matching.
+    # The current user, SYSTEM and Administrators are permitted; anything
+    # else (localized names cannot confuse this) is refused fail-closed.
+    good = _acl(USER_SID, SYSTEM_SID, ADMIN_SID)
     assert (
         verify_private_directory(
             str(owner_only),
             windows=True,
-            username="alice",
-            principals_provider=lambda _p: ["nt authority\\system", "builtin\\users"],
-        )
-        is not None
-    )
-    assert (
-        verify_private_directory(
-            str(owner_only),
-            windows=True,
-            username="alice",
-            principals_provider=lambda _p: [
-                "nt authority\\system",
-                "builtin\\administrators",
-                "desktop-x\\alice",
-            ],
+            user_sid=USER_SID,
+            acl_provider=lambda _p: good,
+            reparse_checker=lambda _p: False,
         )
         is None
     )
+    everyone = _acl(USER_SID, "s-1-1-0")
+    reason = verify_private_directory(
+        str(owner_only),
+        windows=True,
+        user_sid=USER_SID,
+        acl_provider=lambda _p: everyone,
+        reparse_checker=lambda _p: False,
+    )
+    assert reason is not None and "s-1-1-0" in reason
+
+    # Ownership must be the current user (or SYSTEM/Administrators).
+    reason = verify_private_directory(
+        str(owner_only),
+        windows=True,
+        user_sid=USER_SID,
+        acl_provider=lambda _p: _acl(USER_SID, owner="s-1-5-21-9-9-9-500"),
+        reparse_checker=lambda _p: False,
+    )
+    assert reason is not None and "owner" in reason
+
+    # Inheritance must be disabled (explicit ACEs only).
+    reason = verify_private_directory(
+        str(owner_only),
+        windows=True,
+        user_sid=USER_SID,
+        acl_provider=lambda _p: _acl(USER_SID, protected=False),
+        reparse_checker=lambda _p: False,
+    )
+    assert reason is not None and "inherits" in reason
+
+    # A reparse point is refused before any ACL reading.
+    reason = verify_private_directory(
+        str(owner_only),
+        windows=True,
+        user_sid=USER_SID,
+        acl_provider=lambda _p: good,
+        reparse_checker=lambda _p: True,
+    )
+    assert reason is not None and "reparse" in reason
+
+    # An ACL that cannot be established fails closed.
     assert (
         verify_private_directory(
             str(owner_only),
             windows=True,
-            username="alice",
-            principals_provider=lambda _p: None,
+            user_sid=USER_SID,
+            acl_provider=lambda _p: None,
+            reparse_checker=lambda _p: False,
+        )
+        is not None
+    )
+    # An unestablishable current-user SID fails closed.
+    assert (
+        verify_private_directory(
+            str(owner_only),
+            windows=True,
+            user_sid="",
+            acl_provider=lambda _p: good,
+            reparse_checker=lambda _p: False,
         )
         is not None
     )
     assert verify_private_directory(str(tmp_path / "missing"), windows=False) is not None
+    assert (
+        verify_private_directory(
+            str(owner_only),
+            windows=False,
+            reparse_checker=lambda _p: True,
+        )
+        is not None
+    )
 
 
 def test_whispercpp_refuses_unverified_private_directory(
@@ -504,7 +565,7 @@ def test_whispercpp_refuses_unverified_private_directory(
     from aether.voice.audio import stt as stt_module
 
     monkeypatch.setattr(stt_module, "_WINDOWS", True)
-    monkeypatch.setattr(stt_module, "_current_username", lambda: "alice")
+    monkeypatch.setattr(stt_module, "_current_user_sid", lambda: USER_SID)
     private = tmp_path / "stt-private"
     private.mkdir()
     with pytest.raises(ValueError, match="required on Windows"):
@@ -512,16 +573,16 @@ def test_whispercpp_refuses_unverified_private_directory(
     with pytest.raises(ValueError, match="ACL grants access"):
         stt_module.WhisperCppSTT(
             wav_dir=str(private),
-            directory_principals=lambda _p: ["everyone"],
+            acl_provider=lambda _p: _acl(USER_SID, "s-1-1-0"),
         )
     with pytest.raises(ValueError, match="ACL could not be established"):
-        stt_module.WhisperCppSTT(wav_dir=str(private), directory_principals=lambda _p: None)
+        stt_module.WhisperCppSTT(wav_dir=str(private), acl_provider=lambda _p: None)
     stt = stt_module.WhisperCppSTT(
         wav_dir=str(private),
-        directory_principals=lambda _p: ["desktop-x\\alice"],
+        acl_provider=lambda _p: _acl(USER_SID, SYSTEM_SID, ADMIN_SID),
     )
     assert stt._wav_dir == str(private)
-
+    assert stt.owned_temporary_resources() == ()
 
 def test_whispercpp_ephemeral_wav_stays_in_the_private_directory_and_is_deleted(
     tmp_path: Path,
@@ -545,3 +606,6 @@ def test_whispercpp_ephemeral_wav_stays_in_the_private_directory_and_is_deleted(
     # ... and deleted by exact path afterwards: nothing lingers, and no
     # wildcard cleanup is ever involved.
     assert list(private.iterdir()) == []
+
+    # Owned ephemeral resources are tracked and drain on settlement.
+    assert stt.owned_temporary_resources() == ()

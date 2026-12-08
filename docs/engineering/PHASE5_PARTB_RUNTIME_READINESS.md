@@ -322,3 +322,96 @@ reviewed identities per the independent review; PyPI/GitHub published digests
 boundary, native privacy enforcement) and the remaining prerequisites are
 owner-side only: stage the six assets, review Qwen identity, approve pins,
 run the procedure.
+
+## E. Exact executable provisioning, approval, launch and shutdown commands
+
+All commands below are **owner-executed on Windows 11** in PowerShell 5.1+
+(`powershell.exe` or `pwsh`). The trust decisions (expected identities,
+destination freshness, reparse refusal, inventory binding, approval digest)
+are executed by `scripts\phase5_provision.py` — the same core that was run and
+demonstrated under Linux in `scripts/tests/provisioning_sequence_demo.py`
+(27/27 checks: full prepare -> proposal -> approval sequence plus refusal of
+modified assets, modified manifests, drifted dependency identities, reparse
+points (including inside a layout) and pre-populated destinations). The Linux
+demonstration covers the Python trust core ONLY; the Windows mechanics below
+were NOT executed in the Linux environment and are the owner's commands.
+
+### E.1 Preparation (fresh runtime root; refuses pre-existing proposals)
+
+```powershell
+cd <AETHER repo>
+Set-ExecutionPolicy -Scope Process Bypass
+.\scripts\Prepare-AetherPhase5Runtimes.ps1 -Mode Prepare `
+  -AssetsDir D:\AETHER-Phase5-Runtimes\reviewed-downloads `
+  -PythonExe C:\Python312\python.exe `
+  -ElectronArchive D:\AETHER-Phase5-Runtimes\reviewed-downloads\electron-v44.11.5-win32-x64.zip
+```
+
+This verifies every asset against the INDEPENDENT identities (Qwen: published
+SHA-256 `217002fa...89c14`, 3 032 091 584 bytes — checked both before accepting
+the read-only source copy from `D:\A.E.T.H.E.R` and again on the destination
+copy), places the archives into fresh bounded destinations, provisions the
+complete pinned Python 3.12.10 environment (`phase5-win-py312.lock` =
+uv.lock closure + voice closure + controlled build dependencies + aether
+itself, all `--require-hashes`), proves `import aether.channel.service` etc.
+under `-P -I -B -u`, establishes the fresh private STT directory with exact
+SID ACLs, emits and backend-schema-validates six manifests, and writes
+`D:\AETHER-Phase5-Runtimes\manifests\inventory.proposed.json` +
+`env.proposed.ps1` (MIC and WAKE disabled).
+
+### E.2 Independent proposal verification (zero writes)
+
+```powershell
+.\scripts\Prepare-AetherPhase5Runtimes.ps1 -Mode VerifyProposal -AssetsDir ... -PythonExe ...
+Get-FileHash D:\AETHER-Phase5-Runtimes\manifests\inventory.proposed.json -Algorithm SHA256
+```
+
+### E.3 Separate approval (consumes the reviewed proposal; no re-extraction,
+### no dependency installation, no manifest regeneration)
+
+```powershell
+.\scripts\Prepare-AetherPhase5Runtimes.ps1 -Mode Approve -AssetsDir ... -PythonExe ... `
+  -ProposalDigest <the digest printed in E.1 and independently verified in E.2>
+# -> writes manifests\inventory.json (bound to that digest) + env.ps1
+```
+
+### E.4 Output-only first launch (no microphone device is opened)
+
+```powershell
+. D:\AETHER-Phase5-Runtimes\manifests\env.ps1        # MIC=disabled, WAKE=disabled
+& $env:AETHER_DEV_PYTHON -P -I -B -u -m aether.channel.service   # ports 9931/9932
+# second terminal (no Electron npm lifecycle):
+cd <AETHER repo>\apps\desktop
+$env:NODE_ENV='production'; $env:AETHER_WS_URL='ws://127.0.0.1:9932'
+$env:AETHER_FIXTURE_DB='D:\AETHER-Phase5-Runtimes\dev-storage\tasks.sqlite3'
+npx electron .
+```
+
+Type a request in the typed conversation route and confirm the FIRST genuine
+audible response (real Qwen reply, real Kokoro speech through the physical
+output device). The model server is started LAZILY by the first operation —
+nothing gates on model-server health before that.
+
+### E.5 Microphone procedure (only after the first spoken response is verified,
+### separate explicit consent)
+
+```powershell
+# fresh console, after owner consent to activate the microphone:
+. D:\AETHER-Phase5-Runtimes\manifests\env.ps1
+$env:AETHER_VOICE_MIC='enabled'          # push-to-talk only (VAD=energy; no wake)
+$env:AETHER_VOICE_WAKE='disabled'
+& $env:AETHER_DEV_PYTHON -P -I -B -u -m aether.channel.service
+```
+
+### E.6 Cleanup and shutdown verification
+
+```powershell
+# after the app is closed and the service stops:
+Get-Process -Name python,llama-server,whisper-cli -ErrorAction SilentlyContinue
+Get-ChildItem $env:AETHER_VOICE_STT_TMPDIR       # must be empty (exact-path WAV deletion)
+Remove-Item -LiteralPath $env:AETHER_VOICE_STT_TMPDIR      # exact path only, never a wildcard
+```
+
+The recording device must be confirmed absent from the active application
+audio path before shutdown completes (Stop/ack semantics: requested vs
+verified completion stay distinct).
