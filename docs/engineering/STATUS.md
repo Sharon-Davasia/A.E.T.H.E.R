@@ -399,7 +399,8 @@ separately authorized and unrun.  `D:\A.E.T.H.E.R` untouched; no readiness
 or speech-quality claims.
 
 **2026-12-08 (Phase 5 — Final Authority Preservation and Test Integrity):**
-one bounded correction over published checkpoint `449b100`, five items:
+one bounded correction over published checkpoint `449b100`, commit
+`56725a16ae3966a570da694c43cacbfb3f873642`, five items:
 (1) Phase 4 production platform restriction restored in
 `CodingTransportHost.inspect_repository` (`git_platform_unsupported` refusal
 on non-Windows); the only Linux testing permit is an explicitly injected

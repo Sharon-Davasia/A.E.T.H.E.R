@@ -987,8 +987,10 @@ controls, security checks and refused capabilities are unchanged.
    removed; if verification fails the fixture is PRESERVED and the failure
    reported with its path.  No unrelated process is ever terminated.
 
-5. **This checkpoint.**  Results below; exact commit provenance is recorded
-   in the PR #39 body and the execution ledger.
+5. **This checkpoint.**  Commit `56725a16ae3966a570da694c43cacbfb3f873642`
+   (parent `449b100eb8d23f69a7bc427b75856515ddef5f45`, tree
+   `753ddb8817f7d33cb178270a471e7cd629e257cd`), branch
+   `arena/433f20ee-a-e-t-h-e-r`, PR #39 head.  Results below.
 
 ### 16.2 Results — LINUX SYNTHETIC RUN (test evidence; separate from Windows acceptance)
 
