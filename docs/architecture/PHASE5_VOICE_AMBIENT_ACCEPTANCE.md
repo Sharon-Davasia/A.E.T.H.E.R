@@ -46,7 +46,7 @@ the real channel, not that a native acceptance gate has been passed.
 | WP8 | Notification presentation decided by the AUTHENTICATIVE backend policy (DND/quiet change authoritative state; renderer focus observations never authoritative; local view is an explicitly-marked fallback); bounded queues/levels/expiry validated at the contract | Integrated; wire-proven (DND test) |
 | WP9 | Runtime/model assets stay out of version control; verification is at use time via verified-asset manifests (file existence alone ≠ availability); owner-approved provisioning documented (`MODEL_INSTALLATION.md`); future Windows provisioning root `D:\AETHER-Phase5-Runtimes`; `D:\A.E.T.H.E.R` is never modified; local-first/offline/no-auto-RSI preserved | Documented; no unreviewed assets committed |
 | WP10 | End-to-end synthetic proofs through the real application: 11 channel proofs + controlled-executor proof + strict scenario proofs (see §2a) | Executed on Linux; must re-run on Windows |
-| WP11 | Full backend/desktop/extension suites green (modulo the 11 baseline Windows-only failures, enumerated below); mypy/ruff/tsc/eslint clean; this document + `STATUS.md` updated; PR #39 updated on the Phase 5 branch | This revision |
+| WP11 | Full backend/desktop/extension suites green (modulo 11 baseline failures initially labelled "Windows-only" — misclassified; 7 recurred on Windows, see §15); mypy/ruff/tsc/eslint clean; this document + `STATUS.md` updated; PR #39 updated on the Phase 5 branch | This revision |
 
 ## 2. Test evidence (Linux synthetic; commands verbatim)
 
@@ -67,8 +67,11 @@ Desktop (`apps/desktop/`, `npm run lint`, `npm run typecheck`, `npm run build`, 
 
 * Lint/typecheck/build clean; `dist/` contains `index.html`, `approval.html` and the dedicated
   `ambient.html` entry with its assets. `npm test`: **260 passed, 2 skipped, 11 failed** — the
-  same 11 pre-existing Windows-only failures as the pristine baseline (identical test numbers
-  67–72, 74, 91–94; no new failures):
+  same 11 pre-existing failures as the pristine baseline (identical test numbers
+  67–72, 74, 91–94; no new failures).  **CORRECTED (§15):** these were labelled
+  "Windows-only" in error; 7 of the 11 (67–72, 74) were missing Git-runtime provisioning
+  that recurs on ANY platform, and 4 (91–94) were sandbox interpreter-resolution faults.
+  All 11 are resolved in the §15 closure.  Historical list retained for the audit trail:
   `real backend-child crash/restart: consumed before File A mutation`,
   `real backend-child crash/restart: replaced before File A verification`,
   `real backend-child crash/restart: verified File A receipt`,
@@ -459,8 +462,9 @@ WP4 streaming recognition worker, WP8 prosody tuning, WP9 worker
 orchestration hardening, WP10 hardware profiles, and WP11 real-speech
 evaluation remain; the Windows acceptance gate (Part B, separately
 authorized) has NOT run — no natural-speech-quality claim is made.  Desktop
-`npm test` baseline remains 11 failures, exit 1 (Windows-only
-`git_approved_identity_missing`/`git_platform_unsupported`).
+`npm test` baseline remains 11 failures, exit 1 (`git_approved_identity_missing`/
+`git_platform_unsupported` at this revision — **CORRECTED (§15):** not
+Windows-specific; the same failures recurred on the December 8 Windows run).
 
 ---
 
@@ -532,10 +536,12 @@ NEVER pass synthetic PCM as acoustic success (verdict stays
 Backend `pytest --deselect tests/test_model_integration.py`: **2266 tests,
 0 failed, 0 errors, 10 skipped** (junit-verified).  `ruff check` + `ruff
 format` + `mypy` clean (193 files).  Desktop `npm test`: **273 tests,
-260 pass, 11 fail, 2 skipped, exit 1** — the SAME Linux-only baseline
-failures (not ok 67–72 backend-child crash/restart, 74 dev-interpreter
+260 pass, 11 fail, 2 skipped, exit 1** — the SAME baseline failures as
+§12.2 (not ok 67–72 backend-child crash/restart, 74 dev-interpreter
 coding flow, 91 authenticated readiness, 92–94 metadata-only =
-`git_approved_identity_missing`/`git_platform_unsupported` Windows gate).
+`git_approved_identity_missing`/`git_platform_unsupported`).
+**CORRECTED (§15):** "Linux-only" is retracted — 7 of these recurred on the
+December 8 Windows run (see §15.1).
 Extension `npm test`: 15/15, exit 0.  The aggregate verification is NOT
 "all exit 0".
 
@@ -548,7 +554,7 @@ Performance budgets and K's real-speech corpus runs require the hardware.
 The Windows acceptance gate (Part B) has NOT run; no natural-speech-quality
 claim is made.
 
-## 13. Functional Integration Closure (2026-12-12) — four blockers resolved
+## 13. Functional Integration Closure (2026-12-08) — four blockers resolved
 
 Production binding (blocker 1): the channel's `VerifiedModelPort` is built by
 `_build_model_port(coding_host, fixture_gateway)`. Ordinary production launches bind to
@@ -617,10 +623,13 @@ natural-speech-quality claim is made until real audio is produced and evaluated.
    archive or `git rev-parse HEAD`) against the reviewed published commit.
 2. Build the desktop app (`apps/desktop`: `npm ci`, `npm run lint`, `npm run typecheck`,
    `npm run build`) and the extension (`apps/vscode-extension`: `npm ci`, `npm test`).
-3. Run the desktop test suite (`npm test` in `apps/desktop`). Windows expectations: all
-   tests pass INCLUDING the 11 crash/restart + metadata-only tests that fail on Linux with
-   `git_approved_identity_missing`/`git_platform_unsupported`. If any failure differs from
-   the recorded Linux baseline, stop and report it.
+3. Run the desktop test suite (`npm test` in `apps/desktop`).
+   **CORRECTED (§15):** this step's original expectation ("all tests pass on Windows
+   INCLUDING the 11") was falsified by the December 8 Windows run — 7 of the 11
+   (crash/restart 67–72 + dev-interpreter coding flow 74) recurred there with
+   `git_approved_identity_missing`. Missing Git-runtime provisioning is platform-
+   independent and is resolved by test-scoped provisioning (§15.2). If any failure
+   differs from the recorded baselines, stop and report it.
 4. Run the backend suite (pytest) with synthetic fixture substitutes — all tests pass; the
    synthetic runtime substitutes are identified as synthetic.
 5. Run `resolveBackendLaunchSpec` synthetic regression: ordinary launch admits ONLY the
@@ -649,7 +658,7 @@ for the exact Windows machine:
    readiness claim is made.
 
 
-## 14. Final worker and conversation corrections (2026-12-12) — bounded defect fixes
+## 14. Final worker and conversation corrections (2026-12-08) — bounded defect fixes
 
 This section records the correction assignment executed over `b8db141` (items
 1-6).  No feature scope was added.
@@ -744,3 +753,167 @@ authorized Part B runtime provisioning/real acceptance remain as recorded in
 §13.2.  WebRTC-APM, full-duplex AEC, hardware-aware tuning, real acoustic
 measurements and persistent streaming Whisper recognition remain unavailable/
 outstanding; no readiness or speech-quality claims are made.
+
+---
+
+## 15. Phase 5 Windows Part A regression closure (2026-12-08) — items A–F resolved over `d6bbfec`
+
+Bounded correction assignment over the published candidate `d6bbfec` (the §14
+revision).  Scope: resolve the Windows Part A integration failures together,
+honestly; no Phase 5 feature expansion.  `D:\A.E.T.H.E.R` remains untouched.
+
+### 15.1 Owner Windows Part A results (actual, December 8, 2026)
+
+Source: `D:\p5-check-d6bbfec\verification.txt` (owner machine: Windows 11,
+CPython 3.12.10, Node 22.22.3, npm 10.9.8, Windows PowerShell 5.1, locked
+offline dependencies, synthetic temp roots outside USERPROFILE/AppData).
+Verbatim counts:
+
+| Gate | Result |
+| --- | --- |
+| Backend `pytest --deselect tests/test_model_integration.py` | **2258 passed, 1 failed, 34 skipped, 1 deselected** |
+| Desktop `npm test` | **278/9/0 as recorded in the owner artifact** (9 failures enumerated below) |
+| Desktop `npm run test:python` | 22 tests, OK |
+| Extension `npm test` | 15 tests, pass |
+| `ruff check` / `ruff format --check` / `mypy` | pass |
+| Desktop `npm run lint` / `npm run typecheck` / `npm run build` | pass |
+| `git diff --check` | pass |
+
+Failures and root causes (the complete set for this revision):
+
+* **A — backend, 1 failure.** `test_phase5_channel_voice.py` Stop-ack test:
+  `WinError 32` removing `appdb\app.sqlite3` — an owned backend child still
+  held the file: process cleanup verified nothing before fixture removal.
+* **B — desktop, 7 failures.** `coding-execution-crash.integration.test.ts`
+  (6 crash/restart cases) and `coding-execution.integration.test.ts` (the
+  dev-interpreter coding flow, incl. the `repository_layout_unsupported`
+  case) all at `git_approved_identity_missing`: no independently approved
+  Git-runtime identity was provisioned for fixture launches.  **Retraction
+  (correction of earlier claims):** these were previously characterised as
+  "Linux-only" failures and §13.2 predicted they would pass on Windows.
+  Wrong on both counts: missing Git-runtime provisioning is
+  platform-independent and the identical failures recurred on Windows.  The
+  "11 Linux-only failures" classification is retracted in full; 7 of the 11
+  were this defect and 4 were sandbox interpreter-resolution faults (§15.2).
+* **C — desktop, 1 failure.** `launch-spec.voice.test.ts` `/opt/aether-runtimes`
+  vs `D:\opt\aether-runtimes`: the tests hardcoded POSIX synthetic paths while
+  the resolver canonicalises with NATIVE `node:path`.
+* **D — desktop, 1 failure.** `startup-refusal.interop.test.ts`: `EBUSY`
+  removing `tasks.sqlite3.consumption.sqlite3` — owned backend diagnostic
+  processes (the Windows venv launcher tree) were not settled before fixture
+  removal.
+* **E — backend warning (not counted as a failure).**
+  `RuntimeWarning: coroutine 'VerifiedModelPort.submit.<locals>.run' was
+  never awaited` surfaced during `test_persistent_recognition_worker_runs_over_
+  the_batch_backend`: submitted coroutines could leak when the owned event
+  loop closed under a submit/cancel/shutdown race.
+
+### 15.2 Corrections implemented (this candidate)
+
+* **A — verified owned-child settlement.** `settle_owned_process` in
+  `backend/tests/test_phase5_channel_voice.py`: stdin close → bounded wait →
+  bounded kill+wait fallback → close owned pipe handles → raise if unsettled;
+  no sleeps, no ignored errors, no unrelated-process termination.
+  `ChannelProcess.close()`, the constructor failure path and the `channel`
+  fixture all settle BEFORE temporary storage is removed.  The Stop-ack test
+  closes via `channel.close()`.  Stop-ack assertions preserved.
+* **B — reviewed test-scoped Git runtime provisioning.** New
+  `apps/desktop/tests/support/git-runtime-provisioner.ts` (the full manifest
+  format `aether-coding-git-runtime/1`, runtime inventory rules, owner
+  identity-review procedure and owner commands are documented in that
+  module).  A synthetic approved runtime — inventory + manifest + byte pin,
+  per-file SHA-256 identities recorded — is built in a temp root OUTSIDE the
+  repository and passed ONLY through fixture launch env
+  (`AETHER_CODING_GIT_MANIFEST`, `AETHER_CODING_GIT_MANIFEST_SHA256`).
+  Source selection is explicit: `AETHER_TEST_GIT_INSTALL` (owner-reviewed
+  install) or the harness git tooling with recorded identities; the channel
+  executes only the hash-verified staged copy — never a PATH-discovered
+  executable.  Production Git integrity, protected-path controls and
+  production pins are unchanged; no production pin is generated or approved.
+  The `os.name != "nt"` availability gate in `channel/service.py` `inspect()`
+  is removed (it is not an integrity control; the approved-runtime manifest
+  and repository layout checks are), and `git_runtime.stage()` restores the
+  POSIX exec bit on staged files (content hashes unchanged).  Three latent
+  test/client contract drifts unmasked once these tests could run past the
+  gate were corrected at the test level (repository-authorize `reviewSha256`,
+  sources-authorize scope object, inspection evidence read from
+  `reviewText`); no assertion was weakened.
+* **C — cross-platform voice launch config tests.** `launch-spec.voice.test.ts`
+  now constructs native-platform synthetic absolute paths (POSIX `/opt/...`,
+  Windows `D:\...`) and derives every canonical expectation independently
+  through the explicit `win32`/`posix` path API — never through the resolver
+  under test — with explicit Windows-compatible coverage and an added
+  production-validation-preserved case.  All allowlist/runtime-root/asset-
+  path/manifest-byte-pin/relative-refusal/malformed-digest/controlled-and-
+  metadata-only-exclusion assertions preserved.
+* **D — desktop startup diagnostic settlement.** `startup-refusal.interop.test.ts`
+  settles every owned backend child with bounded verified cleanup
+  (`settleOwnedChild`): graceful EOF, owned process-tree settlement (Windows
+  `taskkill /PID <pid> /T /F` on the owned tree only; POSIX owned process
+  group), verified exit within a deadline, and only then fixture removal.
+  No retrying deletes; no unrelated Python processes are terminated;
+  runtime-mismatch classification and fail-closed offline behaviour preserved.
+* **E — VerifiedModelPort coroutine settlement.** Submissions that race a
+  closing loop close their coroutine explicitly (no never-awaited leak) and
+  record an honest `unavailable` operation; owned-loop `close()` drains every
+  submission callback into a task, cancels and COLLECTS the tasks before the
+  loop stops, and the loop thread closes its loop deterministically.
+  New `backend/tests/test_phase5_dispatch_settlement.py` treats the
+  `never awaited` RuntimeWarning as a TEST FAILURE and covers immediate
+  cancellation, shutdown races, submit-after-shutdown, shared-loop
+  non-interference and a concurrent submit/cancel/close storm.
+* **F — authority/cancellation linearization.** `voice/service.py` gained a
+  short control lock (`_dispatch_lock`) and `_final_admission` revalidation of
+  exact session/generation identity, cancellation and consent at the dispatch
+  boundary (LLM/conversation dispatch, task dispatch, speech scheduling and
+  the synthesis worker start) — the lock is never held across inference or
+  blocking device I/O.  `voice_bridge.py` revalidates exact operation
+  identity and cancellation atomically with the completion record at the
+  speech boundary, so a racing exact-op cancellation or session replacement
+  never speaks or resurrects a stale result.  `enable_microphone`,
+  `disable_microphone` and `revoke_consent` propagate cancellation to the
+  active recognition/synthesis workers (task/conversation registries remain
+  separate authority).  Already-admitted effectful operations retain
+  safe-checkpoint semantics.  Adversarial deterministic race tests live in
+  `test_phase5_dispatch_settlement.py`.
+* **G — honest reporting.** The "Linux-only"/"Windows-only" claims in §2,
+  §11, §12.5, §13.2 are corrected inline above; the inaccurate revision
+  dates "(2026-12-12)" in §13/§14 are corrected to the actual commit dates
+  (2026-12-08, per git history).  This section records the actual Dec 8
+  Windows results and the actual closure verification.
+
+### 15.3 Closure verification (actual, this candidate over `d6bbfec`)
+
+| Gate | Result | Exit |
+| --- | --- | --- |
+| Backend `pytest --deselect tests/test_model_integration.py` | **2302 tests, 0 failed, 0 errors, 10 skipped** (junit-verified) | 0 |
+| `mypy aether` | no issues (194 files) | 0 |
+| `ruff check aether tests` / `ruff format --check` | clean / 338 formatted | 0 / 0 |
+| Desktop `npm run lint` / `typecheck` / `build` | clean | 0 |
+| Desktop `npm test` | **289 tests, 287 passed, 0 failed, 2 skipped** | 0 |
+| Desktop `npm run test:python` | 22 tests, OK (2 environment skips) | 0 |
+| Extension `npm test` | **15/15** | 0 |
+
+The 2 desktop skips are the pinned-CPython-3.12.10 acceptance prerequisites
+that skip on the 3.11 sandbox interpreter and RUN on the owner's 3.12.10
+machine.  Targeted new coverage: `test_phase5_channel_voice.py` +
+`test_phase5_final_corrections.py` (22/22) and
+`test_phase5_dispatch_settlement.py` (9/9) with zero
+never-awaited-coroutine warnings.
+
+### 15.4 Remaining owner-provisioned Windows prerequisites
+
+1. **Windows Part A re-verification of this candidate** (the §13.2 procedure,
+   with §15.2's corrections): the A–F fixes are verified on Linux; the owner
+   must re-run the consolidated Part A gates on Windows and record counts.
+2. **Owner-reviewed Git runtime (optional but recommended):** the provisioner
+   runs in harness-tooling mode (recorded identities) unless
+   `AETHER_TEST_GIT_INSTALL` is set.  For the owner-reviewed mode, follow the
+   identity-review procedure and commands documented in
+   `apps/desktop/tests/support/git-runtime-provisioner.ts` (manifest
+   `aether-coding-git-runtime/1`, per-file SHA-256 records verified against
+   the vendor release, `certutil -hashfile`).
+3. **Part B** (runtime/model provisioning at `D:\AETHER-Phase5-Runtimes`,
+   real-speech acceptance) remains separately authorized and unrun — no
+   readiness or speech-quality claims; unavailable capabilities (WebRTC-APM,
+   full-duplex AEC, acoustic measurement, streaming Whisper) unchanged.

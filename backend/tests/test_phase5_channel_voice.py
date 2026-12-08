@@ -87,6 +87,41 @@ def _write_frame(stream: Any, envelope: dict[str, Any]) -> None:
     stream.flush()
 
 
+def settle_owned_process(process: subprocess.Popen[bytes], *, timeout: float = 30.0) -> int:
+    """Release every owned child resource with VERIFIED settlement (item A).
+
+    Closes stdin and allows bounded natural backend shutdown, waits for
+    actual process settlement, closes all owned pipe handles, and falls back
+    to bounded exceptional termination only when the child did not settle.
+    Raises when the child could not be settled - cleanup is never claimed
+    while an owned process is still active.  No sleeps, no ignored errors.
+    """
+    first_error: BaseException | None = None
+    try:
+        if process.stdin is not None and not process.stdin.closed:
+            process.stdin.close()
+    except BaseException as exc:
+        first_error = exc
+    try:
+        code = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        try:
+            code = process.wait(timeout=10.0)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("owned backend child did not settle") from exc
+    for stream in (process.stdout, process.stderr, process.stdin):
+        if stream is not None and not stream.closed:
+            try:
+                stream.close()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+    if first_error is not None:
+        raise first_error
+    return code
+
+
 class ChannelProcess:
     """Real authenticated channel to a freshly started backend process.
 
@@ -135,7 +170,14 @@ class ChannelProcess:
             hello = _read_frame(self.process.stdout)
         except AssertionError:
             code = self.process.poll()
-            err = self.process.stderr.read() if self.process.stderr is not None else b""
+            err = b""
+            try:
+                if self.process.stderr is not None:
+                    err = self.process.stderr.read()
+            finally:
+                # Constructor failure must release every owned resource
+                # before temporary storage can be removed (item A).
+                settle_owned_process(self.process)
             raise AssertionError(
                 f"voice channel child produced no hello (exit={code}); "
                 f"stderr={err.decode('utf-8', 'replace')[-1200:]!r}"
@@ -161,17 +203,18 @@ class ChannelProcess:
         return _read_frame(self.process.stdout)
 
     def close(self) -> int:
-        assert self.process.stdin is not None
-        self.process.stdin.close()
-        return self.process.wait(timeout=30)
+        """Close the channel and verify the owned child settled (item A)."""
+        return settle_owned_process(self.process)
 
 
 @pytest.fixture()
 def channel(tmp_path: Path) -> Iterator[ChannelProcess]:
     proc = ChannelProcess(tmp_path)
-    yield proc
-    if proc.process.poll() is None:
-        proc.process.kill()
+    try:
+        yield proc
+    finally:
+        # Verified settlement BEFORE pytest removes tmp_path storage (item A).
+        settle_owned_process(proc.process)
 
 
 # ---------------------------------------------------------------------------
@@ -287,8 +330,7 @@ def test_metadata_only_launch_refuses_voice_operations(tmp_path: Path) -> None:
                 campaign_root=root,
             )
     finally:
-        if process.poll() is None:
-            process.kill()
+        settle_owned_process(process)
 
 
 # ---------------------------------------------------------------------------

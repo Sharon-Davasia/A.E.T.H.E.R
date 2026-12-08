@@ -459,8 +459,8 @@ def test_authenticated_channel_stop_ack_is_accurate() -> None:
             refused = channel.request("voice.conversation.cancel", {"operationId": "nope"})
             assert refused["kind"] == "voice.error"
         finally:
-            if channel.process.poll() is None:
-                channel.process.kill()
+            # Verified settlement BEFORE temporary storage removal (item A).
+            channel.close()
 
 
 def test_task_cancellation_authority_stays_separate_from_stop() -> None:

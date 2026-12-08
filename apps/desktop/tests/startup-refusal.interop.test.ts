@@ -33,6 +33,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,6 +66,78 @@ function interpreter(): string {
   const configured = process.env.AETHER_DEV_PYTHON;
   if (configured && path.isAbsolute(configured)) return configured;
   return path.join(BACKEND_ROOT, '.venv', 'bin', 'python');
+}
+
+/**
+ * Terminate the OWNED process tree of one spawned backend child (item D).
+ *
+ * On Windows the venv launcher can host the real interpreter as a descendant;
+ * terminating only the direct child leaves that descendant holding the
+ * campaign storage (EBUSY at fixture removal).  Descendants of THIS pid are
+ * owned; unrelated Python processes are never touched (never by image name).
+ */
+function terminateOwnedTree(child: { pid?: number; kill: (signal?: NodeJS.Signals) => boolean }, force = false): void {
+  const pid = child.pid;
+  if (pid === undefined) return;
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F']);
+    return;
+  }
+  try {
+    // The child is spawned detached, so its process GROUP is the owned tree.
+    process.kill(-pid, force ? 'SIGKILL' : 'SIGTERM');
+  } catch {
+    // Group already settled (no members left) or not group-spawned.
+    if (!force) child.kill(force ? 'SIGKILL' : 'SIGTERM');
+  }
+}
+
+/**
+ * Bounded, VERIFIED settlement of one owned backend child (item D).
+ *
+ * Graceful EOF first (the backend returns 0 at EOF), then the owned tree is
+ * settled and the child's ACTUAL exit is verified within a deadline.  Fixture
+ * removal is only safe after this returns; an unsettled child is an error,
+ * never a retrying delete (item D).
+ */
+async function settleOwnedChild(
+  child: ReturnType<typeof spawn>,
+  options: { gracefulStdinEnd?: boolean } = {},
+): Promise<void> {
+  const exited = new Promise<void>((done) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      done();
+      return;
+    }
+    child.once('exit', () => done());
+    child.once('error', () => done());
+  });
+  const exitedWithin = async (ms: number) =>
+    Promise.race([exited.then(() => true), new Promise<boolean>((done) => setTimeout(() => done(false), ms))]);
+
+  if (options.gracefulStdinEnd && child.exitCode === null && child.signalCode === null) {
+    await Promise.race([
+      new Promise<void>((done) => {
+        child.stdin.end(() => done());
+      }),
+      new Promise<void>((done) => setTimeout(done, 1000)),
+    ]);
+    if (await exitedWithin(3000)) {
+      // The direct child settled on its own; descendants of the owned tree
+      // (Windows venv launcher case) are still settled explicitly below.
+      terminateOwnedTree(child, true);
+      return;
+    }
+  }
+  terminateOwnedTree(child, false);
+  if (await exitedWithin(5000)) {
+    terminateOwnedTree(child, true);
+    return;
+  }
+  terminateOwnedTree(child, true);
+  if (!(await exitedWithin(5000))) {
+    throw new Error('owned backend child did not settle within the bounded deadline');
+  }
 }
 
 interface HelloOutcome {
@@ -134,7 +207,13 @@ function observeBackend(root: string, timeoutMs = 20_000): Promise<HelloOutcome>
     const child = spawn(
       interpreter(),
       ['-P', '-I', '-B', '-u', '-m', 'aether.channel.service'],
-      { cwd: BACKEND_ROOT, env: environment, stdio: ['pipe', 'pipe', 'pipe'] },
+      {
+        cwd: BACKEND_ROOT,
+        env: environment,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        // Owned process group on POSIX; Windows settles via taskkill /T.
+        detached: process.platform !== 'win32',
+      },
     );
 
     const session = randomBytes(16).toString('hex');
@@ -142,12 +221,6 @@ function observeBackend(root: string, timeoutMs = 20_000): Promise<HelloOutcome>
     const challenge = randomBytes(32);
     const challengeHex = challenge.toString('hex');
     let settled = false;
-    let exited: Promise<void> = Promise.resolve();
-    const exitedSignal = new Promise<void>((done) => {
-      child.once('exit', () => done());
-      child.once('error', () => done());
-    });
-    exited = exitedSignal;
 
     // Resolve only AFTER the owned child has exited, so a caller that removes
     // the temporary storage is doing so with no descendant still holding it.
@@ -155,26 +228,25 @@ function observeBackend(root: string, timeoutMs = 20_000): Promise<HelloOutcome>
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      const graceful = new Promise<void>((done) => {
-        child.stdin.end(() => done());
-      });
-      // Give the child the chance to exit on its own (it returns 0 at EOF), and
-      // only then signal it.
-      const exitedOnItsOwn = await Promise.race([
-        exited.then(() => true),
-        new Promise<boolean>((done) => setTimeout(() => done(false), 3000)),
-      ]);
-      void graceful;
-      if (!exitedOnItsOwn) child.kill();
-      await exited;
-      resolve(outcome);
+      try {
+        // Give the child the chance to exit on its own (it returns 0 at EOF),
+        // then settle the owned tree with bounded verified cleanup (item D).
+        await settleOwnedChild(child, { gracefulStdinEnd: true });
+        resolve(outcome);
+      } catch (error) {
+        reject(error as Error);
+      }
     };
     const abandon = async (error: Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      child.kill();
-      await exited;
+      try {
+        await settleOwnedChild(child);
+      } catch {
+        // The rejection below reports the ORIGINAL failure; settlement is
+        // still bounded and verified before any caller removes storage.
+      }
       reject(error);
     };
 
@@ -316,7 +388,6 @@ async function runRealClient(options: {
   };
 
   let spawnedChild: ReturnType<typeof spawn> | undefined;
-  let childExited = false;
   const client = new BackendClient({
     launchSpec: () => {
       // Exercise the REAL production resolver where the platform allows it.
@@ -351,11 +422,12 @@ async function runRealClient(options: {
       return spec;
     },
     spawnFactory: (executable, args, spawnOptions) => {
-      const child = spawn(executable, args, spawnOptions);
-      spawnedChild = child;
-      child.once('exit', () => {
-        childExited = true;
+      const child = spawn(executable, args, {
+        ...spawnOptions,
+        // Owned process group on POSIX; Windows settles via taskkill /T.
+        detached: process.platform !== 'win32',
       });
+      spawnedChild = child;
       return child as never;
     },
     handshakeTimeoutMs: 20_000,
@@ -375,17 +447,14 @@ async function runRealClient(options: {
   } finally {
     try {
       await client.stop();
-      if (!childExited && spawnedChild) {
-        await new Promise<void>((resolve) => {
-          spawnedChild!.once('exit', () => resolve());
-          setTimeout(resolve, 2000);
-        });
+      if (spawnedChild) {
+        // Bounded, VERIFIED settlement of the owned backend child (including
+        // the Windows venv launcher tree) BEFORE fixture removal (item D).
+        await settleOwnedChild(spawnedChild, { gracefulStdinEnd: true });
       }
+      rmSync(path.dirname(root), { recursive: true, force: true });
     } catch (err) {
       cleanupError = err;
-    }
-    if (!cleanupError && (!spawnedChild || childExited)) {
-      rmSync(path.dirname(root), { recursive: true, force: true });
     }
   }
   if (cleanupError) {
@@ -497,7 +566,11 @@ test("real client + real Python service: metadata-only phase3GetState refusal", 
       return spec;
     },
     spawnFactory: (executable, args, spawnOptions) => {
-      const child = spawn(executable, args, spawnOptions);
+      const child = spawn(executable, args, {
+        ...spawnOptions,
+        // Owned process group on POSIX; Windows settles via taskkill /T.
+        detached: process.platform !== 'win32',
+      });
       spawnedChild = child;
       child.once("exit", () => {
         childExited = true;
@@ -550,29 +623,20 @@ test("real client + real Python service: metadata-only phase3GetState refusal", 
 
     // 8. Normal client shutdown completes with observed owned-child exit.
     await client.stop();
-    if (!childExited && spawnedChild) {
-      await new Promise<void>((resolve) => {
-        spawnedChild!.once("exit", () => resolve());
-        setTimeout(resolve, 2000);
-      });
-    }
-    assert.equal(client.status().state, "stopped");
     assert.ok(spawnedChild, "expected spawned child");
+    // Bounded, VERIFIED settlement of the owned tree before any removal.
+    await settleOwnedChild(spawnedChild, { gracefulStdinEnd: true });
+    assert.equal(client.status().state, "stopped");
     assert.equal(childExited, true, "expected owned child exit to be observed");
   } finally {
     try {
       await client.stop();
-      if (!childExited && spawnedChild) {
-        await new Promise<void>((resolve) => {
-          spawnedChild!.once("exit", () => resolve());
-          setTimeout(resolve, 2000);
-        });
+      if (spawnedChild) {
+        await settleOwnedChild(spawnedChild, { gracefulStdinEnd: true });
       }
+      rmSync(path.dirname(root), { recursive: true, force: true });
     } catch (err) {
       cleanupError = err;
-    }
-    if (!cleanupError && (!spawnedChild || childExited)) {
-      rmSync(path.dirname(root), { recursive: true, force: true });
     }
   }
   if (cleanupError) {

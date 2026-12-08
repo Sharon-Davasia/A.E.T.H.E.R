@@ -3,10 +3,17 @@
  * blocker 2).  The typed allowlist forwards exactly the approved voice
  * configuration — never arbitrary environment — and restricted launches
  * (metadata-only, controlled, acceptance-fixture) carry none of it.
+ *
+ * The resolver validates and canonicalizes paths with NATIVE `node:path`
+ * normalization.  Synthetic absolute paths are therefore constructed for the
+ * running platform (POSIX `/opt/...` or Windows `D:\...`), and every expected
+ * value is derived independently through the explicit `win32`/`posix` path
+ * API — never through the resolver under test.  On Windows hosts these are
+ * the explicit Windows-compatible coverage.
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { join } from 'node:path';
+import { posix, win32 } from 'node:path';
 
 import {
   resolveBackendLaunchSpec,
@@ -14,37 +21,78 @@ import {
   VOICE_ASSET_PREFIXES,
 } from '../electron/launch-spec';
 
+
+const WINDOWS = process.platform === 'win32';
+const pathApi = WINDOWS ? win32 : posix;
+const NATIVE_PLATFORM = WINDOWS ? 'win32' : 'linux';
+
+// Native-canonical synthetic absolute inputs: `resolve()` is idempotent on
+// them, so canonical expected values equal the independently joined forms.
+const RUNTIME_ROOT = WINDOWS ? 'D:\\aether-runtimes' : '/opt/aether-runtimes';
+const KOKORO_MODEL = pathApi.join(RUNTIME_ROOT, 'kokoro', 'model.onnx');
+const KOKORO_MANIFEST = pathApi.join(RUNTIME_ROOT, 'kokoro', 'manifest.json');
+const APP_ROOT = WINDOWS ? 'D:\\app\\apps\\desktop' : pathApi.join('/app', 'apps', 'desktop');
+const RESOURCES = WINDOWS ? 'D:\\resources' : '/resources';
+const USER_DATA = WINDOWS ? 'D:\\user' : '/user';
+const METADATA_DB = WINDOWS
+  ? 'D:\\data\\AETHER-Phase2-MetadataOnly-x\\storage\\app.sqlite3'
+  : '/data/AETHER-Phase2-MetadataOnly-x/storage/app.sqlite3';
+const FIXTURE_DB = WINDOWS
+  ? 'D:\\data\\AETHER-Phase2-Fixture-x\\storage\\app.sqlite3'
+  : '/data/AETHER-Phase2-Fixture-x/storage/app.sqlite3';
+const DEV_PYTHON = WINDOWS ? 'D:\\usr\\bin\\python3.exe' : '/usr/bin/python3';
+const AUTH_GRANT = WINDOWS ? 'D:\\auth\\grant.json' : '/auth/grant.json';
+
 const ENV_BASE = {
   SystemRoot: 'C:\\Windows',
-  AETHER_DEV_PYTHON: '/usr/bin/python3',
+  AETHER_DEV_PYTHON: DEV_PYTHON,
 } as Record<string, string | undefined>;
 
 function ordinary(extra: Record<string, string | undefined>) {
   return resolveBackendLaunchSpec({
     packaged: false,
-    platform: 'linux',
-    appRoot: join('/app', 'apps', 'desktop'),
-    resourcesPath: '/resources',
-    userDataPath: '/user',
+    platform: NATIVE_PLATFORM,
+    appRoot: APP_ROOT,
+    resourcesPath: RESOURCES,
+    userDataPath: USER_DATA,
     env: { ...ENV_BASE, ...extra },
   });
 }
 
 test('approved voice configuration reaches an ordinary backend launch', () => {
   const spec = ordinary({
-    AETHER_VOICE_RUNTIME_ROOT: '/opt/aether-runtimes',
+    AETHER_VOICE_RUNTIME_ROOT: RUNTIME_ROOT,
     AETHER_VOICE_WAKE: 'openwakeword',
     AETHER_VOICE_VAD: 'silero',
     AETHER_VOICE_TTS: 'kokoro',
-    AETHER_VOICE_KOKORO_MODEL_PATH: '/opt/aether-runtimes/kokoro/model.onnx',
-    AETHER_VOICE_KOKORO_MODEL_MANIFEST: '/opt/aether-runtimes/kokoro/manifest.json',
+    AETHER_VOICE_KOKORO_MODEL_PATH: KOKORO_MODEL,
+    AETHER_VOICE_KOKORO_MODEL_MANIFEST: KOKORO_MANIFEST,
     AETHER_VOICE_KOKORO_MODEL_MANIFEST_SHA256: 'A'.repeat(64),
   });
-  assert.equal(spec.env.AETHER_VOICE_RUNTIME_ROOT, '/opt/aether-runtimes');
+  // Exact voice environment allowlist, runtime root and individual asset
+  // paths: canonical values equal the independently derived forms.
+  assert.equal(spec.env.AETHER_VOICE_RUNTIME_ROOT, RUNTIME_ROOT);
   assert.equal(spec.env.AETHER_VOICE_WAKE, 'openwakeword');
   assert.equal(spec.env.AETHER_VOICE_VAD, 'silero');
-  assert.equal(spec.env.AETHER_VOICE_KOKORO_MODEL_PATH, '/opt/aether-runtimes/kokoro/model.onnx');
+  assert.equal(spec.env.AETHER_VOICE_KOKORO_MODEL_PATH, KOKORO_MODEL);
+  // Manifest byte pins are normalized to lowercase hex exactly.
   assert.equal(spec.env.AETHER_VOICE_KOKORO_MODEL_MANIFEST_SHA256, 'a'.repeat(64));
+});
+
+test('every individual model/runtime/voice path and manifest reaches the launch', () => {
+  const pins: Record<string, string | undefined> = {};
+  const paths: Record<string, string | undefined> = {};
+  for (const prefix of VOICE_ASSET_PREFIXES) {
+    paths[`${prefix}_PATH`] = pathApi.join(RUNTIME_ROOT, prefix.toLowerCase(), 'asset.bin');
+    paths[`${prefix}_MANIFEST`] = pathApi.join(RUNTIME_ROOT, prefix.toLowerCase(), 'manifest.json');
+    pins[`${prefix}_MANIFEST_SHA256`] = String(Number(prefix.length)).padStart(64, '0');
+  }
+  const spec = ordinary({ AETHER_VOICE_RUNTIME_ROOT: RUNTIME_ROOT, ...paths, ...pins });
+  for (const prefix of VOICE_ASSET_PREFIXES) {
+    assert.equal(spec.env[`${prefix}_PATH`], paths[`${prefix}_PATH`]);
+    assert.equal(spec.env[`${prefix}_MANIFEST`], paths[`${prefix}_MANIFEST`]);
+    assert.equal(spec.env[`${prefix}_MANIFEST_SHA256`], pins[`${prefix}_MANIFEST_SHA256`]);
+  }
 });
 
 test('unknown engine selections refuse the launch', () => {
@@ -61,6 +109,10 @@ test('relative asset paths and malformed pins refuse the launch', () => {
     () => ordinary({ AETHER_VOICE_PIPER_VOICE_MANIFEST_SHA256: 'not-a-digest' }),
     /Invalid voice manifest pin/,
   );
+  assert.throws(
+    () => ordinary({ AETHER_VOICE_PIPER_VOICE_MANIFEST_SHA256: 'A'.repeat(63) }),
+    /Invalid voice manifest pin/,
+  );
 });
 
 test('arbitrary environment is never forwarded by prefix', () => {
@@ -75,31 +127,32 @@ test('arbitrary environment is never forwarded by prefix', () => {
 test('metadata-only launches carry no voice configuration', () => {
   const spec = resolveBackendLaunchSpec({
     packaged: false,
-    platform: 'linux',
-    appRoot: join('/app', 'apps', 'desktop'),
-    resourcesPath: '/resources',
-    userDataPath: '/user',
+    platform: NATIVE_PLATFORM,
+    appRoot: APP_ROOT,
+    resourcesPath: RESOURCES,
+    userDataPath: USER_DATA,
     env: {
       ...ENV_BASE,
       AETHER_METADATA_ONLY_LAUNCH: '1',
-      AETHER_APP_DB: '/data/AETHER-Phase2-MetadataOnly-x/storage/app.sqlite3',
+      AETHER_APP_DB: METADATA_DB,
       AETHER_VOICE_TTS: 'kokoro',
     },
   });
   assert.equal(spec.env.AETHER_VOICE_TTS, undefined);
+  assert.equal(spec.env.AETHER_VOICE_RUNTIME_ROOT, undefined);
 });
 
 test('acceptance-fixture launches carry no voice configuration', () => {
   const spec = resolveBackendLaunchSpec({
     packaged: false,
-    platform: 'linux',
-    appRoot: join('/app', 'apps', 'desktop'),
-    resourcesPath: '/resources',
-    userDataPath: '/user',
+    platform: NATIVE_PLATFORM,
+    appRoot: APP_ROOT,
+    resourcesPath: RESOURCES,
+    userDataPath: USER_DATA,
     env: {
       ...ENV_BASE,
       AETHER_ACCEPTANCE_MODE: 'fixture',
-      AETHER_FIXTURE_DB: '/data/AETHER-Phase2-Fixture-x/storage/app.sqlite3',
+      AETHER_FIXTURE_DB: FIXTURE_DB,
       AETHER_VOICE_TTS: 'kokoro',
     },
   });
@@ -109,13 +162,13 @@ test('acceptance-fixture launches carry no voice configuration', () => {
 test('controlled entry carries no voice configuration', () => {
   const spec = resolveBackendLaunchSpec({
     packaged: false,
-    platform: 'linux',
-    appRoot: join('/app', 'apps', 'desktop'),
-    resourcesPath: '/resources',
-    userDataPath: '/user',
+    platform: NATIVE_PLATFORM,
+    appRoot: APP_ROOT,
+    resourcesPath: RESOURCES,
+    userDataPath: USER_DATA,
     env: {
       ...ENV_BASE,
-      AETHER_PHASE3_AUTHORIZATION: '/auth/grant.json',
+      AETHER_PHASE3_AUTHORIZATION: AUTH_GRANT,
       AETHER_VOICE_WAKE: 'openwakeword',
     },
   });
@@ -126,4 +179,13 @@ test('the allowlist covers every approved identity and engine', () => {
   assert.equal(VOICE_ENGINE_SELECTIONS.AETHER_VOICE_TTS.length, 2);
   assert.ok(VOICE_ASSET_PREFIXES.includes('AETHER_VOICE_STT_RUNTIME'));
   assert.ok(VOICE_ASSET_PREFIXES.includes('AETHER_VOICE_KOKORO_VOICE'));
+});
+
+test('production path validation is not weakened: non-absolute roots still refuse', () => {
+  // Windows-style drive-relative and UNC roots must refuse on the running
+  // platform's absolute rules; the production validator is unchanged.
+  assert.throws(
+    () => ordinary({ AETHER_VOICE_RUNTIME_ROOT: WINDOWS ? 'C:relative\\root' : 'opt/aether' }),
+    /Invalid voice runtime root/,
+  );
 });

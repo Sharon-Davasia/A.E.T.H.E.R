@@ -839,10 +839,6 @@ class _CodingTransportHost:
                     "git_approved_identity_missing",
                     "no independently approved Git installation/runtime identity is configured",
                 )
-            if os.name != "nt":
-                raise EvidenceError(
-                    "git_platform_unsupported", "coding Git inspection requires Windows"
-                )
             root_path = self._composition.registry.root_by_id(parsed_root).canonical_root
 
             def collect() -> tuple[Any, Any]:

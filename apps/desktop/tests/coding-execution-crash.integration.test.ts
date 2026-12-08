@@ -25,6 +25,8 @@ interface CompanionRpc {
   disconnect(): Promise<void>;
 }
 type CompanionHandler = { handle(method: string, params: Record<string, unknown>): Promise<unknown> };
+import { provisionGitRuntime } from './support/git-runtime-provisioner';
+
 const require = createRequire(import.meta.url);
 const { RpcClient } = require('../../vscode-extension/src/rpcClient.ts') as {
   RpcClient: new (handler: CompanionHandler) => CompanionRpc;
@@ -126,6 +128,13 @@ async function runCrashCase(phase: 'consumed' | 'replaced' | 'verified', targetN
   execFileSync('git', ['add', 'answer.py', 'test_answer.py', 'context.md'], { cwd: project });
   execFileSync('git', ['commit', '--quiet', '-m', 'fixture baseline'], { cwd: project });
   writeFileSync(repoNote, 'approved local context evidence\n', 'utf8');
+  // Test-scoped approved Git runtime (item B): synthetic inventory + manifest
+  // + byte pin OUTSIDE the repository, passed ONLY through this fixture's
+  // launch env.  Production pins and production provisioning are untouched.
+  const gitRuntime = provisionGitRuntime({
+    provisionRoot: join(fixture, 'git-runtime-provision'),
+    repositoryRoot: project,
+  });
   const db = join(storage, 'tasks.sqlite3');
   const crashMarker = join(fixture, 'executor-crash.json');
   const startGate = join(fixture, 'hold-before-model-start');
@@ -147,6 +156,7 @@ async function runCrashCase(phase: 'consumed' | 'replaced' | 'verified', targetN
     AETHER_CODING_FIXTURE_CRASH_AFTER_PERSIST: crashAfterPersist,
     AETHER_CODING_FIXTURE_EXECUTOR_CRASH: crashMarker,
     AETHER_CODING_FIXTURE_RECOVERY_READ_AUDIT: join(fixture, 'recovery-target-read.audit'),
+    ...gitRuntime.env,
   }) });
   let sessionId = '';
   const documentVersion = 1;
@@ -231,10 +241,16 @@ async function runCrashCase(phase: 'consumed' | 'replaced' | 'verified', targetN
     assert.ok(projectState);
     const inspection = await client.codingInspectRepository(sessionId, projectState.rootId) as Record<string, unknown>;
     assert.equal(inspection.status, 'ready', JSON.stringify(inspection));
-    const repoConsent = await client.codingAuthorizeRepository(sessionId, String(inspection.inspectionRef)) as Record<string, unknown>;
+    const repoConsent = await client.codingAuthorizeRepository(sessionId, String(inspection.inspectionRef), String(inspection.reviewSha256)) as Record<string, unknown>;
     assert.equal(repoConsent.status, 'authorized');
     const secondary = await client.liveResolveResource(projectState.rootId, 'test_answer.py') as Record<string, unknown>;
-    const sourceConsent = await client.codingAuthorizeSources(sessionId, [String(secondary.resourceId)]) as Record<string, unknown>;
+    const sourceConsent = await client.codingAuthorizeSources({
+      sessionId,
+      observationId: String(context.observationId),
+      observationRevision: Number(context.observationRevision),
+      observationDigest: String(context.observationDigest),
+      resourceIds: [String(secondary.resourceId)],
+    }) as Record<string, unknown>;
     assert.equal(sourceConsent.status, 'authorized');
     const sourceEntry = (sourceConsent.sources as Array<Record<string, unknown>>)[0]!;
     const proposed = await client.codingPropose({

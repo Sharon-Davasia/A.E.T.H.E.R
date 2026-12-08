@@ -599,8 +599,15 @@ class VerifiedModelPort:
         self._owns_loop = True
         self._ready.set()
         loop.run_forever()
-        for task in asyncio.all_tasks(loop):
+        # Backstop settlement (item E): the close() drain already collected
+        # every submitted coroutine; anything still pending is cancelled and
+        # collected here so the owned loop is CLOSED, not abandoned.
+        pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
+        for task in pending:
             task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        loop.close()
 
     @property
     def source(self) -> str:
@@ -683,12 +690,52 @@ class VerifiedModelPort:
             self.cancel_operation(op_id)
 
     def close(self) -> None:
-        """Verified worker shutdown (owned loop only; shared loop is untouched)."""
+        """Verified worker shutdown (owned loop only; shared loop is untouched).
+
+        Every submitted coroutine settles BEFORE the owned event loop is
+        closed: pending submission callbacks are drained into tasks, the
+        tasks are cancelled and collected, and only then does the loop stop
+        (item E - an un-drained queue leaks never-awaited coroutines).
+        """
         self._closed = True
         self.cancel()
         if self._owns_loop:
             loop = self._loop
-            if loop is not None:
+            if loop is not None and loop.is_running():
+
+                async def _drain_and_collect() -> None:
+                    # Captured INSIDE the coroutine: from another thread
+                    # ``current_task(loop)`` is None and the drain would
+                    # gather (and cancel) itself.
+                    current = asyncio.current_task()
+                    # Let every queued submission callback materialize its
+                    # coroutine as a task, then cancel and await them all.
+                    # Late submissions (racing the close) are drained too:
+                    # the loop repeats until no owned work remains.
+                    idle = 0
+                    while idle < 8:
+                        await asyncio.sleep(0)
+                        tasks = [
+                            task
+                            for task in asyncio.all_tasks(loop)
+                            if task is not current and not task.done()
+                        ]
+                        if tasks or self._pending:
+                            idle = 0
+                            for task in tasks:
+                                task.cancel()
+                            if tasks:
+                                await asyncio.gather(*tasks, return_exceptions=True)
+                        else:
+                            idle += 1
+
+                settle = asyncio.run_coroutine_threadsafe(_drain_and_collect(), loop)
+                try:
+                    settle.result(timeout=5.0)
+                except Exception:
+                    settle.cancel()
+                    with contextlib.suppress(Exception):
+                        settle.result(timeout=1.0)
                 loop.call_soon_threadsafe(loop.stop)
             if self._thread is not None:
                 self._thread.join(timeout=2.0)
@@ -754,7 +801,25 @@ class VerifiedModelPort:
                 raise RuntimeError("gateway does not provide generate_text")
             return str(await generate(messages, max_tokens=self._max_tokens) or "")
 
-        future = asyncio.run_coroutine_threadsafe(run(), loop)
+        coro = run()
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            # The loop closed between the availability check and submission:
+            # close the coroutine explicitly or Python warns it was never
+            # awaited (item E), and record an honest unavailable operation.
+            coro.close()
+            with self._lock:
+                self._ops[operation_id] = ConversationOperation(
+                    operation_id=operation_id,
+                    state="unavailable",
+                    detail="model loop is shutting down",
+                    session_id=session_id,
+                    generation=generation,
+                    source_text=text[:_MAX_TEXT],
+                )
+                self._op_times[operation_id] = time.monotonic()
+            return None
         with self._lock:
             self._pending.add(future)
             self._futures[operation_id] = future
@@ -1308,9 +1373,24 @@ class VoiceBridge:
         # Genuine conversational responses reach speech synthesis
         # (blocker 5), not only deterministic route messages.  Exactly ONE
         # canonical response string is displayed and spoken ("Sir").
-        with contextlib.suppress(Exception):
-            self._service.speak_presented(presented)
+        # Final admission at the speech scheduling boundary (item F): exact
+        # session identity, operation identity and cancellation are
+        # revalidated ATOMICALLY with the completion record, so a racing
+        # exact-op cancellation or session replacement never speaks or
+        # resurrects a stale result.
         with self._conversation_lock:
+            live_now = self._service.session
+            current = self._model.operation_result(operation_id)
+            if (
+                current is None
+                or current.state != "completed"
+                or live_now is None
+                or live_now.session_id != session_id
+                or live_now.generation != generation
+            ):
+                return
+            with contextlib.suppress(Exception):
+                self._service.speak_presented(presented)
             self._conversation_results[operation_id] = {
                 "status": "ready",
                 "state": "completed",

@@ -20,6 +20,7 @@ Hard rules enforced here:
 from __future__ import annotations
 
 import contextlib
+import threading
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -199,6 +200,7 @@ class VoiceService:
         # shared model inference loop (correction assignment, item 1).
         self._synthesis_stage = StageExecutor(name="synthesis", workers=1)
         self._recognition_epoch = 0
+        self._dispatch_lock = threading.RLock()
         self._last_recognition_future: Future[Any] | None = None
         self._last_speech_future: Future[Any] | None = None
         # Unified conversational boundary: typed AND captured informational
@@ -310,6 +312,10 @@ class VoiceService:
         """Explicit opt-in: grant session-bound consent and open a session."""
         if self._lifecycle.state is VoiceLifecycleState.DISABLED:
             self._transition(VoiceLifecycleState.IDLE)
+        # Propagate cancellation to active workers of the PREVIOUS
+        # microphone configuration before opening the fresh session (item F).
+        self._recognition_stage.cancel_all()
+        self._synthesis_stage.cancel_all()
         self._permissions.grant_consent(session_id, device_id=device_id, ttl_seconds=ttl_seconds)
         self._wake_word.mark_playback_active(False)
         return self._begin_session(session_id)
@@ -328,6 +334,11 @@ class VoiceService:
         self._segmenter = None
         self._follow_up.close(reason="microphone disabled")
         self._stop_capture()
+        # Propagate cancellation to the active voice workers (recognition
+        # and synthesis); task/conversation registries are separate authority
+        # and are never cancelled here (item F).
+        self._recognition_stage.cancel_all()
+        self._synthesis_stage.cancel_all()
         self._lifecycle.force(VoiceLifecycleState.DISABLED)
         self._record("mic_disabled", "microphone capture disabled; typed input unaffected")
 
@@ -343,6 +354,11 @@ class VoiceService:
         self._follow_up.close(reason="consent revoked")
         with contextlib.suppress(Exception):
             self._stop_capture()
+        # Propagate cancellation to active voice workers; already-admitted
+        # effectful operations retain safe-checkpoint semantics but their
+        # results are refused at every dispatch boundary (item F).
+        self._recognition_stage.cancel_all()
+        self._synthesis_stage.cancel_all()
         self._lifecycle.force(VoiceLifecycleState.DISABLED)
         self._record("privacy_revoke", "microphone consent revoked immediately")
 
@@ -380,7 +396,8 @@ class VoiceService:
             expires_at=now + timedelta(seconds=self.config.max_session_seconds),
             mode=self._mode,
         )
-        self._session = session
+        with self._dispatch_lock:
+            self._session = session
         # Session replacement invalidates every buffered speech chunk.
         self._playback.bind_session(session_id, generation)
         if self._lifecycle.state is VoiceLifecycleState.DISABLED:
@@ -807,6 +824,29 @@ class VoiceService:
         recognized: TranscriptionResult | None = future.result(timeout=RECOGNITION_WAIT_SECONDS)
         return recognized
 
+    def _final_admission(self, session: ListeningSession) -> bool:
+        """Final admission revalidation at the dispatch boundary (item F).
+
+        Re-reads the exact session/generation identity, cancellation and
+        consent state immediately before an effectful dispatch (LLM call,
+        task execution, speech scheduling).  Callers hold ``_dispatch_lock``
+        across THIS check and the effectful enqueue only - never across
+        expensive inference or blocking device I/O.
+        """
+        if self._permissions.state is MicrophonePermissionState.REVOKED:
+            return False
+        live = self._session
+        if (
+            live is None
+            or live.session_id != session.session_id
+            or live.generation != session.generation
+        ):
+            return False
+        return self._lifecycle.state not in {
+            VoiceLifecycleState.DISABLED,
+            VoiceLifecycleState.CANCELLING,
+        }
+
     def _recognition_authority_valid(
         self,
         session: ListeningSession,
@@ -906,15 +946,26 @@ class VoiceService:
             # spoken: the model answer on settle, or the deterministic
             # answer when no model operation was opened.
             operation_id = None
-            if (
-                routed.intent.kind in _INFORMATIONAL_CONVERSATION_KINDS
-                and self._conversation_submit is not None
-            ):
-                operation_id = self._conversation_submit(
-                    routed.intent.utterance[:2000],
+            with self._dispatch_lock:
+                admitted = self._final_admission(session)
+                if (
+                    admitted
+                    and routed.intent.kind in _INFORMATIONAL_CONVERSATION_KINDS
+                    and self._conversation_submit is not None
+                ):
+                    operation_id = self._conversation_submit(
+                        routed.intent.utterance[:2000],
+                        session.session_id,
+                        session.generation,
+                    )
+            if not admitted:
+                self._record(
+                    "dispatch_refused",
+                    "conversation dispatch refused at the final admission",
                     session.session_id,
-                    session.generation,
                 )
+                self._to_idle()
+                return
             self._last_conversation_operation = operation_id
             if operation_id is None:
                 self._speak(presented, session)
@@ -928,6 +979,16 @@ class VoiceService:
             # interaction must remain functional with the microphone disabled.
             self._transition(VoiceLifecycleState.IDLE)
         self._transition(VoiceLifecycleState.PROCESSING)
+        with self._dispatch_lock:
+            admitted = self._final_admission(session)
+        if not admitted:
+            self._record(
+                "dispatch_refused",
+                "task dispatch refused at the final admission",
+                session.session_id,
+            )
+            self._to_idle()
+            return
         result = self._gateway.route(routed.intent)
         self._last_route = result
         self._record(
@@ -1063,11 +1124,34 @@ class VoiceService:
         and the shared model inference loop are never blocked by TTS or
         device I/O (item 1).  Typed output always remains.
         """
+        # Final admission at the speech scheduling boundary (item F): exact
+        # session/generation identity, cancellation and consent are
+        # revalidated atomically against revocation/replacement.
+        with self._dispatch_lock:
+            admitted = self._final_admission(session)
+        if not admitted:
+            self._record(
+                "speech_refused",
+                "speech not admitted at the dispatch boundary",
+                session.session_id,
+            )
+            return
         self._last_presented_text = text
         job_id = str(uuid4())
         speech_generation = session.generation
 
         def run(token: CancelledToken) -> None:
+            # Re-validate admission when the worker starts: a cancellation or
+            # session replacement racing the enqueue dispatches no effectful
+            # synthesis or playback (item F).
+            with self._dispatch_lock:
+                if not self._final_admission(session):
+                    self._record(
+                        "speech_discarded",
+                        "speech job refused at the worker dispatch boundary",
+                        session.session_id,
+                    )
+                    return
             if token.cancelled:
                 self._record(
                     "speech_discarded", "speech job cancelled before synthesis", session.session_id

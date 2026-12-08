@@ -345,7 +345,7 @@ The official llama.cpp server README was inspected on GitHub for its HTTP API/au
 
 CI remains manual-only. Phase 2A is in the baseline after PR #5 and hotfix PR #6 were merged; PR #7, #8, #9 and #10 (Phase 2B-1 persistence and the Stage 1 desktop foundation) are merged. Stage 2 is on branch `arena/ac46d51a-a-e-t-h-e-r` awaiting independent review; Stage 3 is on branch `arena/bff0ea7b-a-e-t-h-e-r` awaiting independent re-review after the S3-1/S3-2/S3-3 corrections; `main` has not been modified by either. Automated secret scanning remains pending.
 
-## Phase 5 — final worker and conversation corrections (2026-12-12)
+## Phase 5 — final worker and conversation corrections (2026-12-08)
 
 The Phase 5 functional-integration candidate (PR #39, branch
 `arena/433f20ee-a-e-t-h-e-r`) received a bounded correction assignment over
@@ -357,8 +357,43 @@ registries, and explicit desktop Stop cancellation of speech + listening +
 exact conversation operations.  The authoritative acceptance/traceability
 ledger is `docs/architecture/PHASE5_VOICE_AMBIENT_ACCEPTANCE.md` (§13-§14);
 the engineering copy of that document is a pointer stub and must not be
-re-duplicated.  Verification: backend 2293/0/0/10 (mypy/ruff clean), desktop
-287 tests with the 11 pre-existing Linux-only failures (exit 1; lint/typecheck/
-build clean), extension 15/15.  Windows Part A/Part B procedures and the
-unavailable-capability list (WebRTC-APM, full-duplex AEC, acoustic
-measurement, streaming Whisper) are unchanged; no readiness claims.
+re-duplicated.  Verification at `d6bbfec`: backend 2293/0/0/10 (mypy/ruff
+clean), desktop 287 tests with 11 pre-existing failures (exit 1;
+lint/typecheck/build clean), extension 15/15.  **Correction:** those 11 were
+labelled "Linux-only" in error — 7 recurred on the December 8 Windows run
+(§15 of the acceptance document); the classification is retracted.  Windows
+Part A/Part B procedures and the unavailable-capability list (WebRTC-APM,
+full-duplex AEC, acoustic measurement, streaming Whisper) are unchanged; no
+readiness claims.
+
+## Phase 5 — Windows Part A regression closure (2026-12-08)
+
+Bounded correction assignment (items A-G) over `d6bbfec` on branch
+`arena/433f20ee-a-e-t-h-e-r` (PR #39).  Owner Windows Part A results
+(`D:\p5-check-d6bbfec\verification.txt`, Windows 11/CPython 3.12.10/Node
+22.22.3): backend 2258/1 failed/34 skipped/1 deselected; desktop 278/9/0;
+desktop python 22; extension 15; all lint/format/mypy/typecheck/build gates
+pass.  Root causes resolved together: (A) owned backend child settlement
+with verified cleanup before fixture removal; (B) reviewed test-scoped Git
+runtime provisioning (`apps/desktop/tests/support/git-runtime-provisioner.ts`
+carries the manifest format, inventory rules and owner identity-review
+procedure; production pins and integrity controls unchanged; the
+`os.name != "nt"` availability gate removed and POSIX exec bits restored in
+`stage()`); (C) cross-platform voice launch-config tests with independently
+derived canonical expectations; (D) bounded verified settlement of owned
+backend diagnostic processes (including the Windows venv launcher tree)
+before test-fixture removal; (E) VerifiedModelPort coroutine settlement with
+the unawaited-coroutine RuntimeWarning treated as a test failure; (F)
+authority/cancellation linearization at the dispatch boundary with
+adversarial deterministic race tests.  Closure verification (actual):
+backend 2302/0/0/10 exit 0 (junit), mypy/ruff clean exit 0, desktop
+lint/typecheck/build clean, `npm test` 289 tests/287 pass/0 fail/2 skipped
+exit 0, `test:python` 22 OK, extension 15/15 exit 0.  The "11 Linux-only
+failures" classification is retracted (7 were missing Git provisioning, 4
+were sandbox interpreter-resolution faults; all 11 now pass).  Inaccurate
+revision dates "(2026-12-12)" corrected to the actual commit date
+2026-12-08.  Remaining owner prerequisites: Windows Part A re-verification
+of this candidate; optional owner-reviewed `AETHER_TEST_GIT_INSTALL`
+provisioning (procedure in the provisioner module); Part B remains
+separately authorized and unrun.  `D:\A.E.T.H.E.R` untouched; no readiness
+or speech-quality claims.
