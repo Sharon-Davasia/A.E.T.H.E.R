@@ -658,6 +658,80 @@ def test_concurrent_submit_cancel_close_storm_leaks_no_coroutine() -> None:
     assert remaining == [], f"{len(remaining)} operation(s) left pending after close"
 
 
+async def _await_submission_task(task: object) -> None:
+    await asyncio.gather(task, return_exceptions=True)  # type: ignore[arg-type]
+
+
+def test_submission_registry_is_bounded_by_live_work_only() -> None:
+    """Phase 5 Part B WP3: the submission registry retains NO settled work.
+
+    A settled entry is removed the moment its coroutine stops - natural
+    completion, exception, or a late completion after the concurrent future
+    was cancelled - so a long-running port's ``_submissions`` is bounded by
+    LIVE owned work and never accumulates settled records.  Cancellation
+    alone does NOT prune: while the coroutine may still be alive the entry
+    stays registered (ownership), and only demonstrated completion removes
+    it.
+    """
+    with _no_unawaited_coroutines():
+        port = _owned_port(_InstantGateway())
+        try:
+            for index in range(6):
+                operation_id = port.submit(f"done-{index}", session_id="s", generation=1)
+                assert operation_id is not None
+                with port._lock:
+                    future = port._futures.get(operation_id)
+                if future is not None:
+                    assert future.result(timeout=5.0) == "an instant answer"
+                # The concurrent future resolves only after the coroutine's
+                # finally ran: the settled entry is provably already pruned.
+                with port._lock:
+                    assert operation_id not in port._submissions
+            with port._lock:
+                assert port._submissions == {}
+        finally:
+            port.close()
+        with port._lock:
+            assert port._submissions == {}
+
+        # A cancelled submission whose coroutine demonstrably completes LATE
+        # also self-prunes: ownership is held while the coroutine is alive and
+        # released exactly when it stops.
+        late = _LateCompletionGateway()
+        port = _owned_port(late)
+        try:
+            operation_id = port.submit("late", session_id="s", generation=1)
+            assert operation_id is not None
+            assert late.started.wait(timeout=5.0)
+            with port._lock:
+                entry = port._submissions.get(operation_id)
+                task = entry.task if entry is not None else None
+                future = port._futures.get(operation_id)
+            assert entry is not None and entry.settled is False
+            assert future is not None and future.cancel() is True
+            with port._lock:
+                # Cancellation proves nothing about the coroutine: the entry
+                # is RETAINED while the work may still be running.
+                assert operation_id in port._submissions
+                assert entry.settled is False
+            late.release.set()
+            assert late.completed.wait(timeout=5.0)
+            assert task is not None
+            joined = asyncio.run_coroutine_threadsafe(
+                _await_submission_task(task), port._loop
+            )
+            joined.result(timeout=5.0)
+            with port._lock:
+                # The late completion settled the coroutine: pruned, nothing
+                # retained.
+                assert port._submissions == {}
+                assert entry.settled is True
+        finally:
+            port.close()
+        with port._lock:
+            assert port._submissions == {}
+
+
 # ---------------------------------------------------------------------------
 # F: authority linearization at the dispatch boundary.
 # ---------------------------------------------------------------------------

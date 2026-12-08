@@ -877,15 +877,26 @@ class VerifiedModelPort:
             # Exact identity binding: the materialized task is recorded here,
             # on its first step, so settlement can await the REAL coroutine.
             submission.task = asyncio.current_task()
-            gateway = self._gateway
-            if gateway is None and self._runtime is not None:
-                gateway = await self._runtime.gateway()  # type: ignore[attr-defined]
-            if gateway is None:
-                raise RuntimeError("verified model runtime is not bound")
-            generate = getattr(gateway, "generate_text", None)
-            if not callable(generate):
-                raise RuntimeError("gateway does not provide generate_text")
-            return str(await generate(messages, max_tokens=self._max_tokens) or "")
+            try:
+                gateway = self._gateway
+                if gateway is None and self._runtime is not None:
+                    gateway = await self._runtime.gateway()  # type: ignore[attr-defined]
+                if gateway is None:
+                    raise RuntimeError("verified model runtime is not bound")
+                generate = getattr(gateway, "generate_text", None)
+                if not callable(generate):
+                    raise RuntimeError("gateway does not provide generate_text")
+                return str(await generate(messages, max_tokens=self._max_tokens) or "")
+            finally:
+                # The coroutine stops on every exit path (result, exception or
+                # late post-cancellation completion): its registry entry is
+                # settled and removed HERE, so ``_submissions`` is bounded by
+                # LIVE owned work only and retains nothing after completion
+                # (Phase 5 Part B WP3 - submission-registry retention).
+                submission.settled = True
+                with self._lock:
+                    if self._submissions.get(operation_id) is submission:
+                        self._submissions.pop(operation_id, None)
 
         # Atomic admission against shutdown: the submission is registered -
         # coroutine included - inside the SAME lock hold that checks the
