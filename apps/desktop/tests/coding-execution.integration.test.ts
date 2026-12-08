@@ -5,6 +5,7 @@
  * This does NOT establish local model or native Windows evidence.
  */
 import assert from 'node:assert/strict';
+import { provisionGitRuntime } from './support/git-runtime-provisioner';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -124,6 +125,13 @@ test('supplemental development-interpreter coding flow: authenticated proposal, 
   execFileSync('git', ['add', 'answer.py', 'test_answer.py', 'context.md'], { cwd: project });
   execFileSync('git', ['commit', '--quiet', '-m', 'fixture baseline'], { cwd: project });
   writeFileSync(repositoryNote, 'approved local context evidence\n', 'utf8');
+  // Test-scoped approved Git runtime (item B): synthetic inventory + manifest
+  // + byte pin OUTSIDE the repository, passed ONLY through this fixture's
+  // launch env.  Production pins and production provisioning are untouched.
+  const gitRuntime = provisionGitRuntime({
+    provisionRoot: join(fixture, 'git-runtime-provision'),
+    repositoryRoot: project,
+  });
   const database = join(storage, 'tasks.sqlite3');
   const startGate = join(fixture, 'hold-before-model-start');
   const delayNext = join(fixture, 'delay-next-model');
@@ -141,6 +149,7 @@ test('supplemental development-interpreter coding flow: authenticated proposal, 
     AETHER_CODING_FIXTURE_MODEL_CANCELLED: modelCancelled,
     AETHER_CODING_FIXTURE_PUBLISH_GATE: publishGate,
     AETHER_CODING_FIXTURE_CRASH_AFTER_PERSIST: crashAfterPersist,
+    ...gitRuntime.env,
   }) });
 
   let sessionId = '';
@@ -430,7 +439,7 @@ test('supplemental development-interpreter coding flow: authenticated proposal, 
     const inspectionRaw = await client.codingInspectRepository(sessionId, projectState.rootId) as Record<string, unknown>;
     assert.equal(inspectionRaw.status, 'ready', JSON.stringify(inspectionRaw));
     const inspectionRef = String(inspectionRaw.inspectionRef);
-    const repositoryEvidence = inspectionRaw.evidence as Record<string, unknown>;
+    const repositoryEvidence = JSON.parse(String(inspectionRaw.reviewText)) as Record<string, unknown>;
     assert.equal(repositoryEvidence.root_id, projectState.rootId);
     assert.match(String(repositoryEvidence.executable_sha256), /^[a-f0-9]{64}$/);
     assert.match(String(repositoryEvidence.status_text), /context\.md/);
@@ -444,13 +453,19 @@ test('supplemental development-interpreter coding flow: authenticated proposal, 
     assert.equal(poisonedInspection.reason, 'repository_configuration_unsupported');
     assert.equal(existsSync(helperMarker), false, 'repository-controlled external diff helper is never run');
     execFileSync('git', ['config', '--unset', 'diff.external'], { cwd: project });
-    const inclusion = await client.codingAuthorizeRepository(sessionId, inspectionRef) as Record<string, unknown>;
+    const inclusion = await client.codingAuthorizeRepository(sessionId, inspectionRef, String(inspectionRaw.reviewSha256)) as Record<string, unknown>;
     assert.equal(inclusion.status, 'authorized');
     repositoryRef = String(inclusion.repositoryRef);
     assert.match(repositoryRef, /^[a-f0-9]{32}$/);
     const resolvedSecondary = await client.liveResolveResource(projectState.rootId, 'test_answer.py') as Record<string, unknown>;
     assert.match(String(resolvedSecondary.resourceId), /^file:/);
-    const sourceConsent = await client.codingAuthorizeSources(sessionId, [String(resolvedSecondary.resourceId)]) as Record<string, unknown>;
+    const sourceConsent = await client.codingAuthorizeSources({
+      sessionId,
+      observationId: String(multiContext.observationId),
+      observationRevision: Number(multiContext.observationRevision),
+      observationDigest: String(multiContext.observationDigest),
+      resourceIds: [String(resolvedSecondary.resourceId)],
+    }) as Record<string, unknown>;
     assert.equal(sourceConsent.status, 'authorized', JSON.stringify(sourceConsent));
     assert.ok(Array.isArray(sourceConsent.sources));
     const authorizedSource = (sourceConsent.sources as Array<Record<string, unknown>>)[0]!;
@@ -617,16 +632,20 @@ test('supplemental development-interpreter coding flow: authenticated proposal, 
     const staleRepoInclusion = await client.codingAuthorizeRepository(
       sessionId,
       String(staleRepositoryInspection.inspectionRef),
+      String(staleRepositoryInspection.reviewSha256),
     ) as Record<string, unknown>;
     assert.equal(staleRepoInclusion.status, 'authorized');
     const staleResolvedSecondary = await client.liveResolveResource(
       projectState.rootId,
       'test_answer.py',
     ) as Record<string, unknown>;
-    const staleSecondaryConsent = await client.codingAuthorizeSources(
+    const staleSecondaryConsent = await client.codingAuthorizeSources({
       sessionId,
-      [String(staleResolvedSecondary.resourceId)],
-    ) as Record<string, unknown>;
+      observationId: String(staleCurrent.observationId),
+      observationRevision: Number(staleCurrent.observationRevision),
+      observationDigest: String(staleCurrent.observationDigest),
+      resourceIds: [String(staleResolvedSecondary.resourceId)],
+    }) as Record<string, unknown>;
     assert.equal(staleSecondaryConsent.status, 'authorized', JSON.stringify(staleSecondaryConsent));
     const staleSourceRef = String((staleSecondaryConsent.sources as Array<Record<string, unknown>>)[0]!.resourceRef);
     const staleProposal = await client.codingPropose({

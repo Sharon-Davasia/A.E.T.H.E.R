@@ -33,6 +33,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,6 +66,237 @@ function interpreter(): string {
   const configured = process.env.AETHER_DEV_PYTHON;
   if (configured && path.isAbsolute(configured)) return configured;
   return path.join(BACKEND_ROOT, '.venv', 'bin', 'python');
+}
+
+interface OwnedProcessIdentity {
+  pid: number;
+  /** Windows CreationDate (ISO 8601). null on POSIX (group ownership). */
+  createdAt: string | null;
+}
+
+const sleepMs = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
+
+/**
+ * Read-only snapshot of the owned live process tree (item 4).  Never kills.
+ *
+ * Windows: one bounded, read-only CIM table query walked by parentage from
+ * the owned root; each identity is (pid, creation date).  POSIX: the owned
+ * process GROUP (the child is spawned detached) is the ownership identity.
+ */
+function snapshotOwnedTree(rootPid: number): OwnedProcessIdentity[] {
+  if (process.platform !== 'win32') return [{ pid: rootPid, createdAt: null }];
+  const table = queryWindowsProcessTable();
+  const childrenOf = new Map<number, number[]>();
+  for (const row of table) {
+    const siblings = childrenOf.get(row.parentPid) ?? [];
+    siblings.push(row.pid);
+    childrenOf.set(row.parentPid, siblings);
+  }
+  const byPid = new Map(table.map((row) => [row.pid, row]));
+  const collected: OwnedProcessIdentity[] = [];
+  const queue = [rootPid];
+  const seen = new Set<number>();
+  while (queue.length > 0) {
+    const pid = queue.shift()!;
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    const row = byPid.get(pid);
+    if (!row) continue;
+    collected.push({ pid, createdAt: row.createdAt });
+    for (const child of childrenOf.get(pid) ?? []) queue.push(child);
+  }
+  return collected;
+}
+
+function queryWindowsProcessTable(): Array<{ pid: number; parentPid: number; createdAt: string }> {
+  const script =
+    "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,@{n='Start';e={$_.CreationDate.ToString('o')}} | ConvertTo-Json -Compress";
+  let out: string;
+  try {
+    out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8',
+      timeout: 10_000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  } catch (error) {
+    throw new Error(`owned process inventory query failed: ${(error as Error).message}`, {
+      cause: error,
+    });
+  }
+  if (!out) return [];
+  const parsed = JSON.parse(out) as Array<{ ProcessId: number; ParentProcessId: number; Start: string }> |
+    { ProcessId: number; ParentProcessId: number; Start: string };
+  const rows = Array.isArray(parsed) ? parsed : [parsed];
+  return rows.map((row) => ({
+    pid: Number(row.ProcessId),
+    parentPid: Number(row.ParentProcessId),
+    createdAt: String(row.Start),
+  }));
+}
+
+/**
+ * Read-only identity re-verification: does this EXACT process (pid AND
+ * creation date) still live?  A recycled pid is never treated as ours.
+ */
+function identityStillOwned(id: OwnedProcessIdentity): boolean {
+  if (process.platform !== 'win32' || id.createdAt === null) return false;
+  const row = queryWindowsProcessTable().find((candidate) => candidate.pid === id.pid);
+  return row !== undefined && row.createdAt === id.createdAt;
+}
+
+/**
+ * Bounded taskkill with its outcome inspected (item 4).  `tree` is used ONLY
+ * while the root is provably alive (Node still owns the ChildProcess), so a
+ * historical pid can never terminate anything unrelated.
+ */
+function runBoundedTaskkill(pid: number, options: { tree: boolean }): 'killed' | 'already-gone' | 'failed' {
+  try {
+    execFileSync(
+      'taskkill',
+      ['/PID', String(pid), ...(options.tree ? ['/T'] : []), '/F'],
+      { timeout: 10_000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    return 'killed';
+  } catch (error) {
+    const output = `${(error as { stdout?: string }).stdout ?? ''}${(error as { stderr?: string }).stderr ?? ''}`;
+    // "not found" (taskkill exit 128) means the process already exited:
+    // that IS settlement.  Any other outcome is surfaced, never ignored.
+    if (/not found/i.test(output)) return 'already-gone';
+    return 'failed';
+  }
+}
+
+/**
+ * Bounded, VERIFIED settlement of one owned backend child (item 4).
+ *
+ * Ownership is verified identity, never a historical pid: while the root is
+ * alive its pid is provably ours (Node owns the ChildProcess) and the tree
+ * is terminated as a unit; after the root exits, descendants are settled
+ * ONLY as individually re-verified identities (pid + creation date), never
+ * via taskkill on the dead root pid.  Actual descendant settlement is
+ * verified before fixture storage may be removed; if it cannot be verified
+ * this throws and the CALLER must preserve the fixture and report honestly.
+ */
+async function settleOwnedChild(
+  child: ReturnType<typeof spawn>,
+  options: { gracefulStdinEnd?: boolean } = {},
+): Promise<void> {
+  const rootPid = child.pid;
+  if (rootPid === undefined) {
+    throw new Error('owned backend child has no pid; settlement cannot be verified');
+  }
+  const exited = new Promise<void>((done) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      done();
+      return;
+    }
+    child.once('exit', () => done());
+    child.once('error', () => done());
+  });
+  const exitedWithin = async (ms: number) =>
+    Promise.race([
+      exited.then(() => true),
+      new Promise<boolean>((done) => setTimeout(() => done(false), ms)),
+    ]);
+
+  // Owned identities are captured while the root is provably ours.
+  const identities = snapshotOwnedTree(rootPid);
+
+  if (options.gracefulStdinEnd && child.exitCode === null && child.signalCode === null) {
+    await Promise.race([
+      new Promise<void>((done) => {
+        child.stdin.end(() => done());
+      }),
+      sleepMs(1000),
+    ]);
+    await exitedWithin(3000);
+  }
+
+  if (child.exitCode === null && child.signalCode === null) {
+    // Root still alive: pid reuse is impossible while Node owns it.  Adopt
+    // late descendants, then settle the tree as a unit (bounded).
+    for (const identity of snapshotOwnedTree(rootPid)) {
+      if (!identities.some((known) => known.pid === identity.pid)) identities.push(identity);
+    }
+    if (process.platform === 'win32') {
+      runBoundedTaskkill(rootPid, { tree: true });
+    } else {
+      try {
+        process.kill(-rootPid, 'SIGTERM');
+      } catch {
+        child.kill('SIGTERM');
+      }
+    }
+    if (!(await exitedWithin(5000))) {
+      if (process.platform === 'win32') {
+        runBoundedTaskkill(rootPid, { tree: true });
+      } else {
+        try {
+          process.kill(-rootPid, 'SIGKILL');
+        } catch {
+          child.kill('SIGKILL');
+        }
+      }
+      if (!(await exitedWithin(5000))) {
+        throw new Error(`owned backend child (pid ${rootPid}) did not settle within the bounded deadline`);
+      }
+    }
+  }
+
+  // Orphan settlement: descendants that outlived the root.
+  if (process.platform === 'win32') {
+    // The dead root pid is HISTORICAL and is never passed to taskkill again.
+    // Survivors are settled only as individually re-verified identities,
+    // without /T so nothing outside the verified set can be touched.
+    for (let round = 0; round < 3; round += 1) {
+      const alive = identities.filter((id) => id.pid !== rootPid && identityStillOwned(id));
+      if (alive.length === 0) break;
+      for (const identity of alive) {
+        runBoundedTaskkill(identity.pid, { tree: false });
+      }
+      await sleepMs(200);
+    }
+  } else {
+    // POSIX: the owned process GROUP is the ownership identity and cannot
+    // be reused while any member lives.
+    for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
+      try {
+        process.kill(-rootPid, signal);
+      } catch {
+        // empty group == settled
+      }
+      await sleepMs(200);
+      try {
+        process.kill(-rootPid, 0);
+      } catch {
+        return await verifyNoOwnedRemain([], rootPid);
+      }
+    }
+  }
+
+  await verifyNoOwnedRemain(identities, rootPid);
+}
+
+/** Final VERIFIED descendant settlement check (item 4). */
+async function verifyNoOwnedRemain(identities: OwnedProcessIdentity[], rootPid: number): Promise<void> {
+  if (process.platform === 'win32') {
+    const remaining = identities.filter((id) => identityStillOwned(id));
+    if (remaining.length > 0) {
+      throw new Error(
+        `owned backend descendant settlement unverifiable (pid(s) ${remaining.map((id) => id.pid).join(', ')} still live); the fixture must be preserved`,
+      );
+    }
+    return;
+  }
+  try {
+    process.kill(-rootPid, 0);
+  } catch {
+    return; // ESRCH: the owned group is fully settled
+  }
+  throw new Error(
+    `owned backend descendant settlement unverifiable (process group ${rootPid} still has members); the fixture must be preserved`,
+  );
 }
 
 interface HelloOutcome {
@@ -134,7 +366,13 @@ function observeBackend(root: string, timeoutMs = 20_000): Promise<HelloOutcome>
     const child = spawn(
       interpreter(),
       ['-P', '-I', '-B', '-u', '-m', 'aether.channel.service'],
-      { cwd: BACKEND_ROOT, env: environment, stdio: ['pipe', 'pipe', 'pipe'] },
+      {
+        cwd: BACKEND_ROOT,
+        env: environment,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        // Owned process group on POSIX; Windows settles via taskkill /T.
+        detached: process.platform !== 'win32',
+      },
     );
 
     const session = randomBytes(16).toString('hex');
@@ -142,12 +380,6 @@ function observeBackend(root: string, timeoutMs = 20_000): Promise<HelloOutcome>
     const challenge = randomBytes(32);
     const challengeHex = challenge.toString('hex');
     let settled = false;
-    let exited: Promise<void> = Promise.resolve();
-    const exitedSignal = new Promise<void>((done) => {
-      child.once('exit', () => done());
-      child.once('error', () => done());
-    });
-    exited = exitedSignal;
 
     // Resolve only AFTER the owned child has exited, so a caller that removes
     // the temporary storage is doing so with no descendant still holding it.
@@ -155,26 +387,44 @@ function observeBackend(root: string, timeoutMs = 20_000): Promise<HelloOutcome>
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      const graceful = new Promise<void>((done) => {
-        child.stdin.end(() => done());
-      });
-      // Give the child the chance to exit on its own (it returns 0 at EOF), and
-      // only then signal it.
-      const exitedOnItsOwn = await Promise.race([
-        exited.then(() => true),
-        new Promise<boolean>((done) => setTimeout(() => done(false), 3000)),
-      ]);
-      void graceful;
-      if (!exitedOnItsOwn) child.kill();
-      await exited;
-      resolve(outcome);
+      try {
+        // Give the child the chance to exit on its own (it returns 0 at EOF),
+        // then settle the owned tree with bounded verified cleanup (item 4).
+        await settleOwnedChild(child, { gracefulStdinEnd: true });
+        resolve(outcome);
+      } catch (error) {
+        // Settlement could NOT be verified: preserve the fixture and report
+        // that honestly (item 4) - the outcome never reaches a caller that
+        // would remove the fixture storage.
+        reject(
+          Object.assign(
+            new Error(
+              `owned backend settlement could not be verified; fixture preserved at ${path.dirname(root)}: ${(error as Error).message}`,
+            ),
+            { fixturePreserved: true },
+          ),
+        );
+      }
     };
     const abandon = async (error: Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      child.kill();
-      await exited;
+      try {
+        await settleOwnedChild(child);
+      } catch (settlementError) {
+        // Settlement could NOT be verified: preserve the fixture and report
+        // that honestly instead of the original failure alone (item 4).
+        reject(
+          Object.assign(
+            new Error(
+              `owned backend settlement could not be verified; fixture preserved at ${path.dirname(root)}: ${(settlementError as Error).message}`,
+            ),
+            { fixturePreserved: true },
+          ),
+        );
+        return;
+      }
       reject(error);
     };
 
@@ -254,6 +504,7 @@ function observeBackend(root: string, timeoutMs = 20_000): Promise<HelloOutcome>
 
 test('the real backend authenticates through the client verification path', async () => {
   const root = makeCampaignRoot();
+  let preserveFixture = false;
   try {
     const outcome = await observeBackend(root);
     assert.equal(outcome.classification, 'authenticated-hello',
@@ -261,8 +512,11 @@ test('the real backend authenticates through the client verification path', asyn
     assert.equal(outcome.challengeMatches, true, 'the hello did not echo this session challenge');
     assert.equal(outcome.protocolMatches, true, 'the hello did not name the expected protocol');
     assert.match(outcome.pythonVersion, /^\d+\.\d+\.\d+$/, 'the hello did not carry a runtime version');
+  } catch (err) {
+    if ((err as { fixturePreserved?: boolean }).fixturePreserved === true) preserveFixture = true;
+    throw err;
   } finally {
-    rmSync(path.dirname(root), { recursive: true, force: true });
+    if (!preserveFixture) rmSync(path.dirname(root), { recursive: true, force: true });
   }
 });
 
@@ -272,6 +526,7 @@ test('a backend refusal arrives as a well-formed frame, not a framing fault', as
   // as JSON with a length header -- i.e. the framing is sound and the fault the
   // native client reported was a MISCLASSIFICATION, not corruption.
   const root = makeCampaignRoot();
+  let preserveFixture = false;
   try {
     const { writeFileSync } = await import('node:fs');
     writeFileSync(path.join(root, 'storage', 'prior-artifact.sqlite3'), 'prior');
@@ -284,8 +539,11 @@ test('a backend refusal arrives as a well-formed frame, not a framing fault', as
     // The frame satisfied the 2..64KiB framing bounds, so an implementation
     // that reported it as malformed framing was describing the wrong fault.
     assert.ok(outcome.bodyBytes >= 2 && outcome.bodyBytes <= 64 * 1024);
+  } catch (err) {
+    if ((err as { fixturePreserved?: boolean }).fixturePreserved === true) preserveFixture = true;
+    throw err;
   } finally {
-    rmSync(path.dirname(root), { recursive: true, force: true });
+    if (!preserveFixture) rmSync(path.dirname(root), { recursive: true, force: true });
   }
 });
 
@@ -316,7 +574,6 @@ async function runRealClient(options: {
   };
 
   let spawnedChild: ReturnType<typeof spawn> | undefined;
-  let childExited = false;
   const client = new BackendClient({
     launchSpec: () => {
       // Exercise the REAL production resolver where the platform allows it.
@@ -351,11 +608,12 @@ async function runRealClient(options: {
       return spec;
     },
     spawnFactory: (executable, args, spawnOptions) => {
-      const child = spawn(executable, args, spawnOptions);
-      spawnedChild = child;
-      child.once('exit', () => {
-        childExited = true;
+      const child = spawn(executable, args, {
+        ...spawnOptions,
+        // Owned process group on POSIX; Windows settles via taskkill /T.
+        detached: process.platform !== 'win32',
       });
+      spawnedChild = child;
       return child as never;
     },
     handshakeTimeoutMs: 20_000,
@@ -375,16 +633,26 @@ async function runRealClient(options: {
   } finally {
     try {
       await client.stop();
-      if (!childExited && spawnedChild) {
-        await new Promise<void>((resolve) => {
-          spawnedChild!.once('exit', () => resolve());
-          setTimeout(resolve, 2000);
-        });
-      }
     } catch (err) {
       cleanupError = err;
     }
-    if (!cleanupError && (!spawnedChild || childExited)) {
+    if (!cleanupError && spawnedChild) {
+      try {
+        // Bounded, VERIFIED settlement of the owned backend child (including
+        // the Windows venv launcher tree) BEFORE fixture removal (item 4).
+        await settleOwnedChild(spawnedChild, { gracefulStdinEnd: true });
+      } catch (err) {
+        // Settlement could not be verified: the fixture is PRESERVED and the
+        // failure is reported honestly (no delete-as-cleanup, item 4).
+        cleanupError = Object.assign(
+          new Error(
+            `owned backend settlement could not be verified; fixture preserved at ${path.dirname(root)}: ${(err as Error).message}`,
+          ),
+          { fixturePreserved: true },
+        );
+      }
+    }
+    if (!cleanupError) {
       rmSync(path.dirname(root), { recursive: true, force: true });
     }
   }
@@ -497,7 +765,11 @@ test("real client + real Python service: metadata-only phase3GetState refusal", 
       return spec;
     },
     spawnFactory: (executable, args, spawnOptions) => {
-      const child = spawn(executable, args, spawnOptions);
+      const child = spawn(executable, args, {
+        ...spawnOptions,
+        // Owned process group on POSIX; Windows settles via taskkill /T.
+        detached: process.platform !== 'win32',
+      });
       spawnedChild = child;
       child.once("exit", () => {
         childExited = true;
@@ -550,28 +822,30 @@ test("real client + real Python service: metadata-only phase3GetState refusal", 
 
     // 8. Normal client shutdown completes with observed owned-child exit.
     await client.stop();
-    if (!childExited && spawnedChild) {
-      await new Promise<void>((resolve) => {
-        spawnedChild!.once("exit", () => resolve());
-        setTimeout(resolve, 2000);
-      });
-    }
-    assert.equal(client.status().state, "stopped");
     assert.ok(spawnedChild, "expected spawned child");
+    // Bounded, VERIFIED settlement of the owned tree before any removal.
+    await settleOwnedChild(spawnedChild, { gracefulStdinEnd: true });
+    assert.equal(client.status().state, "stopped");
     assert.equal(childExited, true, "expected owned child exit to be observed");
   } finally {
     try {
       await client.stop();
-      if (!childExited && spawnedChild) {
-        await new Promise<void>((resolve) => {
-          spawnedChild!.once("exit", () => resolve());
-          setTimeout(resolve, 2000);
-        });
-      }
     } catch (err) {
       cleanupError = err;
     }
-    if (!cleanupError && (!spawnedChild || childExited)) {
+    if (!cleanupError && spawnedChild) {
+      try {
+        await settleOwnedChild(spawnedChild, { gracefulStdinEnd: true });
+      } catch (err) {
+        cleanupError = Object.assign(
+          new Error(
+            `owned backend settlement could not be verified; fixture preserved at ${path.dirname(root)}: ${(err as Error).message}`,
+          ),
+          { fixturePreserved: true },
+        );
+      }
+    }
+    if (!cleanupError) {
       rmSync(path.dirname(root), { recursive: true, force: true });
     }
   }

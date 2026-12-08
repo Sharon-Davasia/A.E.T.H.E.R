@@ -82,6 +82,14 @@ from aether.channel.app_storage import (
 from aether.channel.live_bridge import LiveBridge
 from aether.channel.protocol import canonical
 from aether.channel.review_bridge import ReviewBridge
+from aether.channel.voice_bridge import (
+    AuthoritativeTaskPort,
+    ScopedCodingReviewPort,
+    TrustedNavigationPort,
+    VerifiedModelPort,
+    VoiceBridge,
+    VoiceBridgeRefused,
+)
 from aether.coding.assistant import CodingAssistantError, CodingAssistantService
 from aether.coding.bridge import CodingBridge, ContextObservation
 from aether.coding.contracts import RepositoryInspectionEvidence
@@ -193,6 +201,36 @@ _LIVE_KINDS = {
     "edit.execute": ("execute_edit", "edit.executed"),
     "coding.approval.cancel": ("cancel_coding_approvals", "coding.approval.cancelled"),
     "edit.receipt": ("get_receipt", "edit.receipt"),
+}
+
+# Voice kinds (Phase 5 operational integration), served by the composed
+# VoiceService inside one authenticated channel session.  They are NOT on
+# METADATA_ONLY_ALLOWED_KINDS, and the dispatch additionally refuses them
+# in every controlled launch mode, so Phase 5 capabilities cannot activate
+# through Native-04 metadata-only or acceptance-fixture launches at the
+# backend authority boundary (Work Package WP1).  Unknown kinds still
+# terminate the session.
+_VOICE_KINDS = {
+    "voice.health": ("health", "voice.health"),
+    "voice.config.get": ("config_get", "voice.config"),
+    "voice.config.set": ("config_set", "voice.config"),
+    "voice.mic.authorize": ("mic_authorize", "voice.mic"),
+    "voice.mic.revoke": ("mic_revoke", "voice.mic"),
+    "voice.session.start": ("session_start", "voice.session"),
+    "voice.session.stop": ("session_stop", "voice.session"),
+    "voice.ptt.press": ("ptt_press", "voice.ptt"),
+    "voice.ptt.release": ("ptt_release", "voice.ptt"),
+    "voice.ptt.cancel": ("ptt_cancel", "voice.cancellation"),
+    "voice.request.submit": ("request_submit", "voice.route"),
+    "voice.transcript.submit": ("transcript_submit", "voice.route"),
+    "voice.speech.synthesize": ("speech_synthesize", "voice.speech"),
+    "voice.speech.cancel": ("speech_cancel", "voice.cancellation"),
+    "voice.events.drain": ("events_drain", "voice.events"),
+    "voice.notify": ("notify", "voice.notification"),
+    "voice.task.pulse": ("task_pulse", "voice.task_pulse"),
+    "voice.conversation.status": ("conversation_status", "voice.conversation.status"),
+    "voice.conversation.result": ("conversation_result", "voice.conversation.result"),
+    "voice.conversation.cancel": ("conversation_cancel", "voice.conversation.cancelled"),
 }
 
 
@@ -476,6 +514,7 @@ class _CodingTransportHost:
         model_manifest_sha256: str | None = None,
         git_manifest: str | None = None,
         git_manifest_sha256: str | None = None,
+        git_platform_boundary: object | None = None,
     ) -> None:
         from aether.channel.coding_runtime import CodingModelRuntime
 
@@ -487,6 +526,12 @@ class _CodingTransportHost:
         self._fixture_model = model_gateway is not None
         self._git_manifest = git_manifest
         self._git_manifest_sha256 = git_manifest_sha256
+        # Explicitly injected synthetic TEST boundary only (item 1): when
+        # present it permits non-Windows Git inspection for acceptance-
+        # fixture runs.  Ordinary production startup passes nothing, and no
+        # environment switch exists; the production platform restriction is
+        # restored below.
+        self._git_platform_boundary = git_platform_boundary
         self._thread = threading.Thread(
             target=self._thread_main, name="aether-vscode-transport", daemon=True
         )
@@ -513,6 +558,16 @@ class _CodingTransportHost:
         self._thread.start()
         if not self._ready.wait(5):
             self._startup_error = "coding_transport_start_timeout"
+
+    @property
+    def model_runtime(self) -> Any:
+        """The ONE supervised model runtime shared with voice inference."""
+        return self._model_runtime
+
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop | None:
+        """The managed inference event loop (one scheduling boundary)."""
+        return self._loop
 
     def _thread_main(self) -> None:
         loop = asyncio.new_event_loop()
@@ -791,7 +846,12 @@ class _CodingTransportHost:
                     "git_approved_identity_missing",
                     "no independently approved Git installation/runtime identity is configured",
                 )
-            if os.name != "nt":
+            # Phase 4 production capability restriction (restored, item 1):
+            # coding Git inspection is Windows-only.  A Linux acceptance-
+            # fixture run proceeds ONLY behind an explicitly injected
+            # synthetic test boundary; there is no environment bypass and
+            # ordinary production platform support is not expanded.
+            if os.name != "nt" and getattr(self, "_git_platform_boundary", None) is None:
                 raise EvidenceError(
                     "git_platform_unsupported", "coding Git inspection requires Windows"
                 )
@@ -1713,7 +1773,29 @@ class _CodingTransportHost:
             ) from self._transport_shutdown_error
 
 
+def _build_model_port(
+    coding_host: object | None, fixture_gateway: ModelGateway | None
+) -> VerifiedModelPort:
+    """Bind voice conversation to the shared supervised production runtime.
+
+    Ordinary operation: the port uses ``coding_host.model_runtime`` (the
+    verified lazy runtime) and ``coding_host.loop`` (the one managed
+    scheduling boundary).  A fixture gateway is accepted only when explicitly
+    composed (acceptance fixtures) and still runs on the shared loop.  With
+    no transport host the port stays unbound: honest deterministic answers,
+    never fabricated reasoning or a fallback provider.
+    """
+    runtime = getattr(coding_host, "model_runtime", None)
+    loop = getattr(coding_host, "loop", None)
+    return VerifiedModelPort(
+        fixture_gateway,
+        runtime=None if fixture_gateway is not None else runtime,
+        loop=loop,
+    )
+
+
 def main(env_override: dict[str, str] | None = None) -> int:
+    fixture_gateway: ModelGateway | None = None
     # Bootstrap (private stdin pipe, written once by Electron main):
     # MAGIC | 16B session id | 32B channel HMAC key | 32B challenge |
     # 32B gesture key. The gesture key is an independent per-launch secret
@@ -1918,7 +2000,6 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     return 4
 
             live_bridge = LiveBridge(composition, metadata_only=metadata_only_root is not None)
-            fixture_gateway: ModelGateway | None = None
             if fixture_project_root is not None and env.get("AETHER_CODING_ACCEPTANCE_MODEL") in {
                 "fixed-answer-fixture-v1",
                 "delayed-answer-fixture-v1",
@@ -1931,6 +2012,16 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     from aether.coding.fixture_model import FixedAnswerFixtureGateway
 
                     fixture_gateway = FixedAnswerFixtureGateway()
+            git_platform_boundary: object | None = None
+            if fixture_gateway is not None:
+                # Explicitly injected synthetic test boundary (item 1): the
+                # acceptance-fixture composition is NOT ordinary production
+                # configuration, and this is its only injection point.
+                from aether.coding.synthetic_test_boundary import (
+                    SyntheticGitPlatformBoundary,
+                )
+
+                git_platform_boundary = SyntheticGitPlatformBoundary()
             coding_host = _CodingTransportHost(
                 CodingBridge(composition.registry),
                 composition,
@@ -1938,6 +2029,7 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 model_manifest_sha256=env.get("AETHER_CODING_MODEL_MANIFEST_SHA256"),
                 git_manifest=env.get("AETHER_CODING_GIT_MANIFEST"),
                 git_manifest_sha256=env.get("AETHER_CODING_GIT_MANIFEST_SHA256"),
+                git_platform_boundary=git_platform_boundary,
             )
         except CompositionUnavailable:
             # Fail closed for the trusted-execution tier only; the audit-only
@@ -1952,6 +2044,45 @@ def main(env_override: dict[str, str] | None = None) -> int:
                 # cannot serve a single metadata read.
                 _emit_bounded(_error_payload("campaign_composition_unavailable"))
                 return 4
+
+    # Phase 5 operational voice composition (WP1).  Ordinary launches only:
+    # metadata-only and controlled launch modes refuse every voice kind at
+    # the backend authority boundary below, and the runtime is never
+    # composed for them at all.
+    voice_bridge: VoiceBridge | None = None
+    voice_operations_allowed = (
+        metadata_only_root is None
+        and env.get("_CONTROLLED_ENTRY") != "acceptance"
+        and env.get(ACCEPTANCE_MODE_ENV) != "fixture"
+    )
+    if voice_operations_allowed:
+        from aether.voice.production import build_production_voice_service
+
+        voice_runtime = build_production_voice_service(env)
+        registry = composition.registry if composition is not None else None
+        coding_port = (
+            ScopedCodingReviewPort(coding_host, registry)
+            if coding_host is not None and registry is not None
+            else None
+        )
+        task_store = composition.store if composition is not None else app_store
+        task_port = AuthoritativeTaskPort(phase3_bridge, task_store)
+        navigation = (
+            TrustedNavigationPort(live_bridge, registry, on_task=task_port.observe_task)
+            if live_bridge is not None and registry is not None
+            else None
+        )
+        voice_bridge = VoiceBridge(
+            voice_runtime.service,
+            navigation=navigation,
+            coding=coding_port,
+            tasks=task_port,
+            # Conversational answers come from the verified local model
+            # runtime (blocker 1): the SAME supervised runtime and managed
+            # inference loop that serve coding — never a fixture gateway in
+            # ordinary mode, never a second server or a second loop.
+            model=_build_model_port(coding_host, fixture_gateway),
+        )
 
     # Hello is emitted here, and only here: after the pre-composition
     # freshness and history gates, after the composition has been built, and
@@ -2373,6 +2504,37 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     "coding.operation.result": "coding.operation.result",
                 }[kind]
                 response_payload = operation_result
+            elif kind in _VOICE_KINDS:
+                method_name, success_kind = _VOICE_KINDS[kind]
+                if not voice_operations_allowed:
+                    # Controlled launches (metadata-only, Native-04,
+                    # acceptance fixture) refuse voice at the authority
+                    # boundary — not merely in Electron.
+                    response_kind = "voice.error"
+                    response_payload = _error_payload(
+                        "voice_operations_refused_in_controlled_launch"
+                    )
+                elif voice_bridge is None:
+                    response_kind = "voice.error"
+                    response_payload = _error_payload("voice_unavailable")
+                else:
+                    try:
+                        result = getattr(voice_bridge, method_name)(payload)
+                    except VoiceBridgeRefused as exc:
+                        response_kind = "voice.error"
+                        response_payload = _error_payload(exc.reason)
+                    except Exception:
+                        response_kind = "voice.error"
+                        response_payload = _error_payload("voice_operation_failed")
+                    else:
+                        if result.get("status") == "unavailable":
+                            response_kind = "voice.error"
+                            response_payload = _error_payload(
+                                str(result.get("reason", "voice_unavailable"))
+                            )
+                        else:
+                            response_kind = success_kind
+                            response_payload = result
             else:
                 raise ValueError("unsupported channel message")
 
@@ -2416,6 +2578,11 @@ def main(env_override: dict[str, str] | None = None) -> int:
                     cleanup.callback(coding_host.close)
                 else:
                     cleanup.callback(coding_host.close, require_closed=True)
+            if voice_bridge is not None:
+                # Voice workers, consent, capture, playback and event
+                # subscriptions are owned by the channel session and
+                # released with it (WP1/WP10-12).
+                cleanup.callback(voice_bridge.shutdown)
     if shutdown_request_id is not None:
         _emit_bounded(
             _response(

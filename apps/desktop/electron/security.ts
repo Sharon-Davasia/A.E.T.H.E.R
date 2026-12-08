@@ -54,6 +54,14 @@ const READ_ONLY_IPC_CHANNELS: ReadonlySet<string> = new Set([
   'desktop:phase3-list-windows',
   'desktop:phase3-task',
   'desktop:phase3-receipt',
+  // Phase 5 read-only voice/ambient state queries.  Effectful voice
+  // commands (settings writes, consent changes, summon actions) remain in
+  // the focus-bound privileged class and fail closed.
+  'desktop:voice-state',
+  'desktop:voice-health',
+  'desktop:voice-task-pulse',
+  'desktop:voice-notification-state',
+  'desktop:voice-ambient-options',
 ]);
 
 export function requiresFocusedSender(channel: string): boolean {

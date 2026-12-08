@@ -163,6 +163,76 @@ function baseEnvironment(context: LaunchSpecContext, executable: string): NodeJS
  * backend at all, which is the correct response to a launch that cannot be
  * described honestly.
  */
+/**
+ * Typed voice runtime configuration allowlist (Phase 5, blocker 2).
+ *
+ * Exactly the fields the backend reads are forwarded — never arbitrary
+ * variables by prefix.  Engine selections are validated against their exact
+ * allowed values; paths must be absolute; manifest pins must be lowercase or
+ * uppercase 64-hex digests.  An invalid configured value refuses the launch
+ * (throws) instead of forwarding a lie; an absent value is simply not set.
+ */
+export const VOICE_ENGINE_SELECTIONS: Record<string, readonly string[]> = {
+  AETHER_VOICE_MIC: ['sounddevice', 'disabled'],
+  AETHER_VOICE_WAKE: ['disabled', 'energy', 'openwakeword'],
+  AETHER_VOICE_VAD: ['energy', 'silero'],
+  AETHER_VOICE_STT: ['whisper_cpp', 'disabled'],
+  AETHER_VOICE_TTS: ['kokoro', 'piper'],
+  AETHER_VOICE_OUTPUT: ['sounddevice', 'none'],
+};
+
+/** Approved asset identity prefixes: path + manifest + independently pinned SHA-256. */
+export const VOICE_ASSET_PREFIXES = [
+  'AETHER_VOICE_WAKE_MODEL',
+  'AETHER_VOICE_SILERO_MODEL',
+  'AETHER_VOICE_STT_RUNTIME',
+  'AETHER_VOICE_STT_MODEL',
+  'AETHER_VOICE_KOKORO_RUNTIME',
+  'AETHER_VOICE_KOKORO_MODEL',
+  'AETHER_VOICE_KOKORO_VOICE',
+  'AETHER_VOICE_PIPER_RUNTIME',
+  'AETHER_VOICE_PIPER_VOICE',
+] as const;
+
+const SHA256 = /^[a-f0-9]{64}$/i;
+
+export function voiceRuntimeEnvironment(
+  env: Record<string, string | undefined>,
+  target: NodeJS.ProcessEnv,
+): void {
+  const root = env.AETHER_VOICE_RUNTIME_ROOT;
+  if (root !== undefined) {
+    if (!isAbsolute(root)) throw new Error('Invalid voice runtime root');
+    target.AETHER_VOICE_RUNTIME_ROOT = resolve(root);
+  }
+  for (const [name, allowed] of Object.entries(VOICE_ENGINE_SELECTIONS)) {
+    const value = env[name];
+    if (value === undefined) continue;
+    if (!allowed.includes(value)) throw new Error(`Invalid voice engine selection: ${name}`);
+    target[name] = value;
+  }
+  for (const prefix of VOICE_ASSET_PREFIXES) {
+    const pathKey = `${prefix}_PATH`;
+    const manifestKey = `${prefix}_MANIFEST`;
+    const pinKey = `${prefix}_MANIFEST_SHA256`;
+    const path = env[pathKey];
+    if (path !== undefined) {
+      if (!isAbsolute(path)) throw new Error(`Invalid voice asset path: ${pathKey}`);
+      target[pathKey] = resolve(path);
+    }
+    const manifest = env[manifestKey];
+    if (manifest !== undefined) {
+      if (!isAbsolute(manifest)) throw new Error(`Invalid voice manifest path: ${manifestKey}`);
+      target[manifestKey] = resolve(manifest);
+    }
+    const pin = env[pinKey];
+    if (pin !== undefined) {
+      if (!SHA256.test(pin)) throw new Error(`Invalid voice manifest pin: ${pinKey}`);
+      target[pinKey] = pin.toLowerCase();
+    }
+  }
+}
+
 export function resolveBackendLaunchSpec(context: LaunchSpecContext): BackendLaunchSpec {
   const { packaged, env } = context;
   const executable = packaged
@@ -261,6 +331,13 @@ export function resolveBackendLaunchSpec(context: LaunchSpecContext): BackendLau
     for (const name of ['AETHER_CODING_GIT_MANIFEST_SHA256', 'AETHER_CODING_MODEL_MANIFEST_SHA256']) {
       const value = env[name];
       if (typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)) spec.env[name] = value;
+    }
+    // Voice runtime provisioning (blocker 2): typed allowlist only, and only
+    // for ordinary launches.  Metadata-only, controlled-entry and
+    // acceptance-fixture launches are restricted modes — they carry no voice
+    // configuration and the backend refuses voice operations there anyway.
+    if (!acceptanceFixture) {
+      voiceRuntimeEnvironment(env, spec.env);
     }
   }
 

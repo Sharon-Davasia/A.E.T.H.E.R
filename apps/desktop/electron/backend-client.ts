@@ -219,6 +219,30 @@ function classifyDecoderFailure(error: unknown): StartupRejection {
   return 'malformed-frame';
 }
 
+/** Backend voice dispatch reply kinds (one authenticated request path). */
+const VOICE_REPLY_KINDS: Record<string, string> = {
+  'voice.health': 'voice.health',
+  'voice.config.get': 'voice.config',
+  'voice.config.set': 'voice.config',
+  'voice.mic.authorize': 'voice.mic',
+  'voice.mic.revoke': 'voice.mic',
+  'voice.session.start': 'voice.session',
+  'voice.session.stop': 'voice.session',
+  'voice.ptt.press': 'voice.ptt',
+  'voice.ptt.release': 'voice.ptt',
+  'voice.ptt.cancel': 'voice.cancellation',
+  'voice.request.submit': 'voice.route',
+  'voice.transcript.submit': 'voice.route',
+  'voice.speech.synthesize': 'voice.speech',
+  'voice.speech.cancel': 'voice.cancellation',
+  'voice.events.drain': 'voice.events',
+  'voice.notify': 'voice.notification',
+  'voice.task.pulse': 'voice.task_pulse',
+  'voice.conversation.status': 'voice.conversation.status',
+  'voice.conversation.result': 'voice.conversation.result',
+  'voice.conversation.cancel': 'voice.conversation.cancelled',
+};
+
 export class BackendClient {
   private active: Session | undefined;
   private lastTermination: BackendTerminationMethod | undefined;
@@ -469,6 +493,23 @@ export class BackendClient {
       this.send(session, kind, requestId, payload)
         .catch(() => this.failSession(session, backendError('backend channel write failed')));
     });
+  }
+
+  /**
+   * Send one voice request over the trusted channel and return its payload
+   * (Phase 5, WP1).  Reply kinds follow the backend dispatch map; refusal
+   * replies (`voice.error` / `live.error`) resolve to their payload too, so
+   * callers can report honest unavailability without timeouts.
+   */
+  async voiceRequest(kind: string, payload: unknown): Promise<unknown> {
+    const replyKind = VOICE_REPLY_KINDS[kind];
+    if (!replyKind) throw backendError(`unknown voice request kind: ${kind}`);
+    const response = await this.request(this.reviewSession(), kind, payload, [
+      replyKind,
+      'voice.error',
+      'live.error',
+    ]);
+    return response;
   }
 
   private reviewSession(): Session {

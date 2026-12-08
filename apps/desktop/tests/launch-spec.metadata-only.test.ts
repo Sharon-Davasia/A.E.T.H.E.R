@@ -69,8 +69,10 @@ function context(overrides: Partial<LaunchSpecContext> = {}): LaunchSpecContext 
 
 function pythonExecutable(): string {
   const explicit = process.env.AETHER_DEV_PYTHON;
-  if (explicit) return explicit;
-  return execFileSync('sh', ['-c', 'command -v python3'], { encoding: 'utf8' }).trim();
+  if (explicit && isAbsolute(explicit)) return explicit;
+  // The backend development interpreter (venv) can import `aether`; a bare
+  // system python3 generally cannot.  Mirror the startup-refusal helper.
+  return resolve(APP_ROOT, '..', '..', 'backend', process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python');
 }
 
 function campaignDb(): string {

@@ -3,6 +3,19 @@
 **Status:** Development inventory; verify exact released versions and binaries before distribution.
 **Public-distribution project licence:** **PENDING user decision** (no `LICENSE` file).
 
+## Phase 5 voice/ambient additions (see PHASE5_VOICE_AMBIENT_ACCEPTANCE.md §7 for the full review)
+
+| Component | Role | Licence / attention |
+|---|---|---|
+| openWakeWord (code) | Wake-word adapter | Apache-2.0; usable |
+| openWakeWord (trained weights) | Wake-word models | Non-commercial/share-alike upstream terms: **not distributed, not committed**; final runtime choice deferred to owner |
+| whisper.cpp (runtime) | Local STT subprocess | MIT; bounded subprocess, verified assets only |
+| Whisper model weights | STT model | MIT per model card; provisioned locally, never committed |
+| Kokoro-82M (runtime + model + voices) | Primary TTS | Apache-2.0 per upstream; verify exact files at provisioning |
+| Piper TTS | Fallback TTS | AGPL-3.0/GPL-3.0 copyleft: local, unshipped fallback only; no fork vendored |
+| Silero VAD | Voice activity detection | MIT per upstream; not committed |
+| sounddevice (optional extra) | Real microphone capture | MIT; synthetic capture used in tests |
+
 ## Current Python runtime dependencies
 
 | Component | Role | Licence / attention |

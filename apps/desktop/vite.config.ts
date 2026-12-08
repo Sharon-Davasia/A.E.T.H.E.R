@@ -16,6 +16,7 @@ export default defineConfig({
         main: resolve(root, 'index.html'),
         // Dedicated trusted approval modal page (own window/preload).
         approval: resolve(root, 'approval.html'),
+        ambient: resolve(root, 'ambient.html'),
       },
     },
   },

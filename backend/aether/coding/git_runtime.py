@@ -138,6 +138,11 @@ class ApprovedGitRuntime:
                             or digest.hexdigest() != record.sha256
                         ):
                             raise GitRuntimeError("git_runtime_hash_mismatch")
+                    # Platform compatibility (item B): the staged runtime
+                    # must be executable.  POSIX mode bits do not change the
+                    # verified content hashes.
+                    if os.name != "nt":
+                        os.chmod(output_path, 0o700)
         except (OSError, PathSafetyError) as exc:
             raise GitRuntimeError("git_runtime_unavailable") from exc
         if expected:

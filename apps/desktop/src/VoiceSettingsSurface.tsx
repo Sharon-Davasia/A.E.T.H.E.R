@@ -1,0 +1,179 @@
+/**
+ * Dashboard voice settings and runtime health (Phase 5, Work Package F4).
+ *
+ * Adds Phase 5 controls to the existing dashboard without replacing any
+ * functioning interface: microphone consent (off by default), wake phrase,
+ * push-to-talk shortcut configuration, follow-up window, notification
+ * preferences (DND/quiet), resource policy and truthful runtime health.
+ */
+import React from 'react';
+import type {
+  MicStateView,
+  ResourcePolicy,
+  VoiceRuntimeHealthView,
+  VoiceSettings,
+} from '../shared/voice';
+import { defaultVoiceSettings } from '../shared/voice';
+
+interface VoiceSettingsSurfaceProps {
+  settings: VoiceSettings | null;
+  mic: MicStateView | null;
+  health: VoiceRuntimeHealthView[];
+  busy: boolean;
+  onApply: (update: Partial<VoiceSettings>) => void;
+  onEnableMicrophone: () => void;
+  onDisableMicrophone: () => void;
+  onRevokeConsent: () => void;
+}
+
+export function VoiceSettingsSurface(props: VoiceSettingsSurfaceProps): React.JSX.Element {
+  const settings = props.settings ?? defaultVoiceSettings();
+  const [shortcut, setShortcut] = React.useState(settings.pushToTalkShortcut);
+  const [wakePhrase, setWakePhrase] = React.useState(settings.wakePhrase);
+  const [followUp, setFollowUp] = React.useState(String(settings.followUpWindowSeconds));
+
+  return (
+    <section className="status" aria-label="Voice and ambient settings">
+      <div className="label">PHASE 5 · VOICE &amp; AMBIENT</div>
+
+      <div className="mic-block">
+        <div className="mic-state" aria-live="polite">
+          Microphone: {props.mic?.state ?? 'DISABLED'}
+          {props.mic?.reason ? ` (${props.mic.reason})` : ''}
+        </div>
+        <div className="row">
+          <button
+            type="button"
+            className="ping-button primary"
+            disabled={props.busy || !settings.microphoneEnabled}
+            onClick={props.onEnableMicrophone}
+          >
+            Enable microphone (explicit opt-in)
+          </button>
+          <button type="button" className="ping-button" disabled={props.busy} onClick={props.onDisableMicrophone}>
+            Disable microphone
+          </button>
+          <button type="button" className="ping-button danger" disabled={props.busy} onClick={props.onRevokeConsent}>
+            Revoke consent now
+          </button>
+        </div>
+        <label className="checkbox-row">
+          <input
+            type="checkbox"
+            checked={settings.microphoneEnabled}
+            onChange={(event) => props.onApply({ microphoneEnabled: event.target.checked })}
+          />
+          Allow microphone capture at all (off by default)
+        </label>
+      </div>
+
+      <div className="settings-grid">
+        <label>
+          Wake phrase (never authenticates)
+          <input
+            type="text"
+            value={wakePhrase}
+            maxLength={64}
+            onChange={(event) => setWakePhrase(event.target.value)}
+            onBlur={() => props.onApply({ wakePhrase })}
+          />
+        </label>
+        <label className="checkbox-row">
+          <input
+            type="checkbox"
+            checked={settings.wakeWordEnabled}
+            onChange={(event) => props.onApply({ wakeWordEnabled: event.target.checked })}
+          />
+          Wake-word detection (falls back to push-to-talk when unavailable)
+        </label>
+        <label>
+          Push-to-talk shortcut (registered only when configured)
+          <input
+            type="text"
+            value={shortcut}
+            maxLength={64}
+            placeholder="e.g. Ctrl+Shift+Space"
+            onChange={(event) => setShortcut(event.target.value)}
+            onBlur={() => props.onApply({ pushToTalkShortcut: shortcut })}
+          />
+        </label>
+        <label className="checkbox-row">
+          <input
+            type="checkbox"
+            checked={settings.pushToTalkEnabled}
+            onChange={(event) => props.onApply({ pushToTalkEnabled: event.target.checked })}
+          />
+          Enable push-to-talk
+        </label>
+        <label className="checkbox-row">
+          <input
+            type="checkbox"
+            checked={settings.followUpEnabled}
+            onChange={(event) => props.onApply({ followUpEnabled: event.target.checked })}
+          />
+          Follow-up listening window
+        </label>
+        <label>
+          Follow-up window (seconds, default 6)
+          <input
+            type="number"
+            min={0.5}
+            max={60}
+            step={0.5}
+            value={followUp}
+            onChange={(event) => setFollowUp(event.target.value)}
+            onBlur={() => {
+              const parsed = Number(followUp);
+              if (Number.isFinite(parsed)) props.onApply({ followUpWindowSeconds: parsed });
+            }}
+          />
+        </label>
+        <label className="checkbox-row">
+          <input
+            type="checkbox"
+            checked={settings.dndEnabled}
+            onChange={(event) => props.onApply({ dndEnabled: event.target.checked })}
+          />
+          Do Not Disturb
+        </label>
+        <label className="checkbox-row">
+          <input
+            type="checkbox"
+            checked={settings.quietMode}
+            onChange={(event) => props.onApply({ quietMode: event.target.checked })}
+          />
+          Quiet mode (no speech output)
+        </label>
+        <label>
+          Resource policy
+          <select
+            value={settings.resourcePolicy}
+            onChange={(event) => props.onApply({ resourcePolicy: event.target.value as ResourcePolicy })}
+          >
+            <option value="QUIET">Quiet</option>
+            <option value="BALANCED">Balanced</option>
+            <option value="PERFORMANCE">Performance</option>
+          </select>
+        </label>
+      </div>
+
+      <div className="runtime-health-block">
+        <div className="label">VOICE RUNTIME HEALTH</div>
+        <ul aria-live="polite">
+          {props.health.length === 0 ? <li>No runtime health reported yet.</li> : null}
+          {props.health.map((entry) => (
+            <li key={entry.component}>
+              <span className={`health-${entry.state.toLowerCase()}`}>{entry.state}</span>{' '}
+              {entry.component}
+              {entry.detail ? ` — ${entry.detail}` : ''}
+            </li>
+          ))}
+        </ul>
+        <p className="ambient-note">
+          Unavailable runtimes are reported honestly; nothing is downloaded automatically and typed
+          interaction keeps working without speech.
+        </p>
+      </div>
+    </section>
+  );
+}

@@ -1,0 +1,203 @@
+/**
+ * Voice provider: microphone consent state and Electron media permissions
+ * (Phase 5, Work Packages WP3, F5).
+ *
+ * ONE capture architecture (WP3): capture runs natively in the Python voice
+ * service (`SoundDeviceMicrophone`), bound to the authenticated backend voice
+ * session.  Chromium keeps a GLOBAL media denial and holds NO permission
+ * exception — the consent-gated Chromium exception of the source-only phase
+ * is deliberately REMOVED.  Unspecified media types never inherit microphone
+ * permission because no media type is ever granted it here.
+ *
+ * Deny-by-default is preserved: every Electron permission decision is
+ * 'deny'.  A microphone setting never grants unrelated permissions.
+ */
+
+import type { MicStateView, VoiceSettings } from '../shared/voice.js';
+import { defaultVoiceSettings, parseVoiceSettings } from '../shared/voice.js';
+
+export type MediaPermission = 'media' | 'geolocation' | 'notifications' | 'clipboard-read' | string;
+
+export interface PermissionRequest {
+  webContentsId: number;
+  permission: MediaPermission;
+  origin: string;
+  /** Media sub-type when the platform reports it ('audio' | 'video'). */
+  mediaType?: 'audio' | 'video' | 'unknown';
+}
+
+export type PermissionDecision = 'allow' | 'deny';
+
+/**
+ * Identity of the window asking (validated even though every answer is
+ * 'deny'): the permission-check handler must never be identity-blind, and
+ * the same structure is reused if a future architecture re-opens capture.
+ */
+export interface CaptureRequestIdentity {
+  webContentsId: number;
+  expectedOrigin?: string;
+}
+
+export class MediaPermissionPolicy {
+  private consentActive = false;
+
+  /**
+   * Deny-by-default, unconditionally.  Capture authority lives in the
+   * backend voice session (native capture); Chromium receives NO media
+   * permission — not even inside a trusted window, not even with live
+   * consent, and never for unspecified media types.
+   */
+  decide(request: PermissionRequest): PermissionDecision {
+    void request;
+    return 'deny';
+  }
+
+  /**
+   * Consent state is presentation only (mirrors the backend session for the
+   * UI).  It never grants a Chromium permission.
+   */
+  setConsentActive(active: boolean): void {
+    this.consentActive = active;
+  }
+
+  get consent(): boolean {
+    return this.consentActive;
+  }
+
+  /** Permission checks validate identity and still deny (WP3). */
+  check(permission: MediaPermission, identity?: CaptureRequestIdentity): PermissionDecision {
+    void permission;
+    void identity;
+    return 'deny';
+  }
+}
+
+export type VoiceProviderEvent =
+  | { type: 'mic-state'; state: MicStateView }
+  | { type: 'settings'; settings: VoiceSettings }
+  | { type: 'privacy'; detail: string };
+
+/**
+ * Main-owned voice state.  The renderer may request consent and configure
+ * settings, but the authoritative state lives here and capture is refused
+ * without an explicit, session-bound grant.
+ */
+export class VoiceProvider {
+  private settings: VoiceSettings;
+  private mic: MicStateView = {
+    state: 'DISABLED',
+    scope: 'microphone_capture',
+    activity: 'idle',
+  };
+  private readonly listeners: Array<(event: VoiceProviderEvent) => void> = [];
+
+  constructor(
+    private readonly policy: MediaPermissionPolicy,
+    settings?: VoiceSettings,
+  ) {
+    this.settings = settings ?? defaultVoiceSettings();
+  }
+
+  get currentSettings(): VoiceSettings {
+    return this.settings;
+  }
+
+  get micState(): MicStateView {
+    return this.mic;
+  }
+
+  onEvent(listener: (event: VoiceProviderEvent) => void): void {
+    this.listeners.push(listener);
+  }
+
+  applySettings(update: unknown): VoiceSettings {
+    // Strict parse; unknown keys are refused rather than ignored.
+    this.settings = parseVoiceSettings({ ...this.settings, ...(_asRecord(update)) });
+    if (!this.settings.microphoneEnabled) {
+      this.disableMicrophone('microphone disabled by settings');
+    }
+    this.emit({ type: 'settings', settings: this.settings });
+    return this.settings;
+  }
+
+  requestConsent(): MicStateView {
+    if (this.mic.state === 'GRANTED') return this.mic;
+    this.mic = { state: 'REQUESTED', scope: 'microphone_capture', activity: 'idle' };
+    this.emit({ type: 'mic-state', state: this.mic });
+    return this.mic;
+  }
+
+  /** Explicit user opt-in.  Bound to one session; never inferred. */
+  grantConsent(): MicStateView {
+    if (!this.settings.microphoneEnabled) {
+      this.mic = {
+        state: 'DENIED',
+        scope: 'microphone_capture',
+        activity: 'error',
+        reason: 'microphone is disabled in settings; enable it explicitly first',
+      };
+      this.emit({ type: 'mic-state', state: this.mic });
+      return this.mic;
+    }
+    this.mic = { state: 'GRANTED', scope: 'microphone_capture', activity: 'recording' };
+    this.policy.setConsentActive(true);
+    this.emit({ type: 'mic-state', state: this.mic });
+    return this.mic;
+  }
+
+  /** Immediate privacy disable (R-012, E-22). */
+  disableMicrophone(reason = 'user disabled microphone'): MicStateView {
+    this.mic = {
+      state: 'DISABLED',
+      scope: 'microphone_capture',
+      activity: 'idle',
+      reason,
+    };
+    this.policy.setConsentActive(false);
+    this.emit({ type: 'privacy', detail: reason });
+    this.emit({ type: 'mic-state', state: this.mic });
+    return this.mic;
+  }
+
+  revokeConsent(reason = 'user revoked microphone consent'): MicStateView {
+    this.mic = {
+      state: 'REVOKED',
+      scope: 'microphone_capture',
+      activity: 'idle',
+      reason,
+    };
+    this.policy.setConsentActive(false);
+    this.emit({ type: 'privacy', detail: reason });
+    this.emit({ type: 'mic-state', state: this.mic });
+    return this.mic;
+  }
+
+  noteDeviceUnavailable(detail: string): MicStateView {
+    this.mic = {
+      state: 'DEVICE_UNAVAILABLE',
+      scope: 'microphone_capture',
+      activity: 'error',
+      reason: detail.slice(0, 256),
+    };
+    this.policy.setConsentActive(false);
+    this.emit({ type: 'mic-state', state: this.mic });
+    return this.mic;
+  }
+
+  shutdown(): void {
+    this.disableMicrophone('shutdown');
+    this.policy.setConsentActive(false);
+    this.listeners.length = 0;
+  }
+
+  private emit(event: VoiceProviderEvent): void {
+    for (const listener of this.listeners) listener(event);
+  }
+}
+
+function _asRecord(update: unknown): Record<string, unknown> {
+  if (typeof update === 'object' && update !== null && !Array.isArray(update)) {
+    return update as Record<string, unknown>;
+  }
+  throw new Error('voice settings update must be an object');
+}

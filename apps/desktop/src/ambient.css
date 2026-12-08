@@ -1,0 +1,70 @@
+/* Ambient surface styling (Phase 5, WP7).  Kept separate from the shared
+ * stylesheet so the approval-style contract over style.css is untouched. */
+
+.ambient-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  font-family: system-ui, sans-serif;
+  font-size: 13px;
+  color: #14161a;
+  background: #f6f7f9;
+}
+
+:root[data-theme='dark'] .ambient-panel {
+  color: #e8eaed;
+  background: #16181d;
+}
+
+.ambient-status,
+.ambient-pulse {
+  min-height: 18px;
+}
+
+.ambient-summon {
+  display: flex;
+  gap: 8px;
+}
+
+.ambient-summon input {
+  flex: 1;
+  padding: 6px 8px;
+  border: 1px solid #c4c8cf;
+  border-radius: 6px;
+}
+
+.ambient-summon button,
+.ambient-controls button {
+  padding: 6px 10px;
+  border: 1px solid #c4c8cf;
+  border-radius: 6px;
+  background: #ffffff;
+  cursor: pointer;
+}
+
+:root[data-theme='dark'] .ambient-summon button,
+:root[data-theme='dark'] .ambient-controls button {
+  background: #23262c;
+  border-color: #3a3f47;
+}
+
+.ambient-reply {
+  min-height: 32px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ambient-controls {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Explicit reduced-motion control, in addition to the system preference. */
+:root.reduced-motion *,
+:root.reduced-motion *::before,
+:root.reduced-motion *::after {
+  animation: none !important;
+  transition: none !important;
+}

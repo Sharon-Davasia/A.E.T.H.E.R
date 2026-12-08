@@ -163,6 +163,43 @@ launched, and no UI interaction exists. See
 `docs/engineering/PHASE3_PLAN.md` and
 `docs/engineering/PHASE3_R1_DESIGN.md`.
 
+**Phase 5 (local voice + ambient desktop UX) is operationally
+integrated (WP1–WP11) on `arena/433f20ee-a-e-t-h-e-r`** atop the PR #38
+baseline (`9214f9e19970b7363c4d724ce55fba8680ae80e2`). The earlier
+"source-complete" claim was premature — production integration was
+missing — and is replaced by the exact state below. The offline voice
+pipeline (typed versioned contracts, 11-state lifecycle, session-bound
+microphone permission, wake-word/PTT, Silero VAD and whisper.cpp STT
+behind verified-asset manifests, Kokoro/Piper TTS with cancellable
+bounded playback and barge-in, safe task interruption, 6 s follow-up
+window) is now composed into the authenticated backend lifecycle: voice
+request/event kinds travel over the trusted channel with metadata-only
+and controlled launches refusing every voice kind at the backend
+authority boundary; typed and voice input share one validated routing
+boundary; navigation runs through registered roots and the trusted
+verifier; code inspection runs through the authenticated VS Code review
+workflow or reports honest unavailable; capture is native (Python
+`SoundDeviceMicrophone`) and Chromium keeps a global media denial with
+the consent-gated Chromium exception removed; push-to-talk drives the
+actual recording lifecycle and whisper.cpp takes ephemeral WAV files
+(never raw stdin); the ambient surface has its own renderer entry under
+the restricted preload with a real Electron tray (Summon, dashboard, mic
+privacy toggle, voice status, explicit Quit; hiding ≠ quit), a Task
+Pulse bound to authoritative backend task events, and notification
+presentation decided by the authoritative backend policy. Verification
+is Linux synthetic end-to-end through the real channel subprocess:
+backend 2229 tests / 0 failed / 10 skipped (164 Phase 5 + integration
+tests), desktop 260 passed with exactly the 11 pre-existing Windows-only
+baseline failures unchanged (enumerated in the acceptance doc), VS Code
+extension 15/15, lint/typecheck/mypy clean. No latency, acoustic or
+resource numbers are reported, no model weights were downloaded, and
+Phase 5 acceptance is **not claimed** pending the candidate-specific
+Windows procedure (synthetic regression, then a separately authorized
+runtime/acoustic acceptance) in
+`docs/engineering/PHASE5_VOICE_AMBIENT_ACCEPTANCE.md` §10. The complete
+status ledger (WP1–WP11), requirement→test traceability, licence review
+and unavailable states are in that document.
+
 Everything below this section that describes PR #14 or earlier stage
 branches as open/pending is **historical** and superseded by this section.
 
@@ -307,3 +344,215 @@ The official llama.cpp server README was inspected on GitHub for its HTTP API/au
 | V-01 RTX 4050 benchmark | Pending verified assets and target laptop |
 
 CI remains manual-only. Phase 2A is in the baseline after PR #5 and hotfix PR #6 were merged; PR #7, #8, #9 and #10 (Phase 2B-1 persistence and the Stage 1 desktop foundation) are merged. Stage 2 is on branch `arena/ac46d51a-a-e-t-h-e-r` awaiting independent review; Stage 3 is on branch `arena/bff0ea7b-a-e-t-h-e-r` awaiting independent re-review after the S3-1/S3-2/S3-3 corrections; `main` has not been modified by either. Automated secret scanning remains pending.
+
+## Phase 5 — final worker and conversation corrections (2026-12-08)
+
+The Phase 5 functional-integration candidate (PR #39, branch
+`arena/433f20ee-a-e-t-h-e-r`) received a bounded correction assignment over
+`b8db141`: owned recognition/synthesis worker execution, StageExecutor
+cancellation/generation/shutdown corrections, microphone privacy and stale
+result race closure (post-recognition revalidation), one unified spoken/typed
+conversational boundary with session/generation-bound bounded operation
+registries, and explicit desktop Stop cancellation of speech + listening +
+exact conversation operations.  The authoritative acceptance/traceability
+ledger is `docs/architecture/PHASE5_VOICE_AMBIENT_ACCEPTANCE.md` (§13-§14);
+the engineering copy of that document is a pointer stub and must not be
+re-duplicated.  Verification at `d6bbfec`: backend 2293/0/0/10 (mypy/ruff
+clean), desktop 287 tests with 11 pre-existing failures (exit 1;
+lint/typecheck/build clean), extension 15/15.  **Correction:** those 11 were
+labelled "Linux-only" in error — 7 recurred on the December 8 Windows run
+(§15 of the acceptance document); the classification is retracted.  Windows
+Part A/Part B procedures and the unavailable-capability list (WebRTC-APM,
+full-duplex AEC, acoustic measurement, streaming Whisper) are unchanged; no
+readiness claims.
+
+## Phase 5 — Windows Part A regression closure (2026-12-08)
+
+Bounded correction assignment (items A-G) over `d6bbfec` on branch
+`arena/433f20ee-a-e-t-h-e-r` (PR #39).  Owner Windows Part A results
+(`D:\p5-check-d6bbfec\verification.txt`, Windows 11/CPython 3.12.10/Node
+22.22.3): backend 2258/1 failed/34 skipped/1 deselected; desktop 278/9/0;
+desktop python 22; extension 15; all lint/format/mypy/typecheck/build gates
+pass.  Root causes resolved together: (A) owned backend child settlement
+with verified cleanup before fixture removal; (B) reviewed test-scoped Git
+runtime provisioning (`apps/desktop/tests/support/git-runtime-provisioner.ts`
+carries the manifest format, inventory rules and owner identity-review
+procedure; production pins and integrity controls unchanged; the
+`os.name != "nt"` availability gate removed and POSIX exec bits restored in
+`stage()`); (C) cross-platform voice launch-config tests with independently
+derived canonical expectations; (D) bounded verified settlement of owned
+backend diagnostic processes (including the Windows venv launcher tree)
+before test-fixture removal; (E) VerifiedModelPort coroutine settlement with
+the unawaited-coroutine RuntimeWarning treated as a test failure; (F)
+authority/cancellation linearization at the dispatch boundary with
+adversarial deterministic race tests.  Closure verification (actual):
+backend 2302/0/0/10 exit 0 (junit), mypy/ruff clean exit 0, desktop
+lint/typecheck/build clean, `npm test` 289 tests/287 pass/0 fail/2 skipped
+exit 0, `test:python` 22 OK, extension 15/15 exit 0.  The "11 Linux-only
+failures" classification is retracted (7 were missing Git provisioning, 4
+were sandbox interpreter-resolution faults; all 11 now pass).  Inaccurate
+revision dates "(2026-12-12)" corrected to the actual commit date
+2026-12-08.  Remaining owner prerequisites: Windows Part A re-verification
+of this candidate; optional owner-reviewed `AETHER_TEST_GIT_INSTALL`
+provisioning (procedure in the provisioner module); Part B remains
+separately authorized and unrun.  `D:\A.E.T.H.E.R` untouched; no readiness
+or speech-quality claims.
+
+**2026-12-08 (Phase 5 — Final Authority Preservation and Test Integrity):**
+one bounded correction over published checkpoint `449b100`, commit
+`56725a16ae3966a570da694c43cacbfb3f873642`, five items:
+(1) Phase 4 production platform restriction restored in
+`CodingTransportHost.inspect_repository` (`git_platform_unsupported` refusal
+on non-Windows); the only Linux testing permit is an explicitly injected
+`SyntheticGitPlatformBoundary` (`backend/aether/coding/synthetic_test_boundary.py`,
+provenance `synthetic-test-fixture`) at the acceptance-fixture composition;
+NO environment-variable bypass; production platform support not expanded.
+(2) Test Git runtime provenance corrected in `git-runtime-provisioner.ts`:
+`owner-reviewed-manifest` / `owner-reviewed-install` versus
+`synthetic-test-fixture` strictly distinguished; Windows provisioning is
+explicit-only (`AETHER_TEST_GIT_INSTALL` or reviewed manifest+digest) with
+the COMPLETE `git.exe` + `*.dll` inventory verified and `cmd\git.exe`
+launcher directories refused; owner read-only inventory command and reviewed
+provisioning procedure in the module header; no silent executable
+substitution; production pins never regenerated; `reviewSha256`, scope and
+`reviewText` contracts preserved.
+(3) Dispatch/cancellation synchronization completed in `voice/service.py`:
+all invalidation paths (`disable_microphone`, `revoke_consent`,
+`cancel_listening`, session replacement) run in the `_dispatch_lock`
+protocol; `DispatchAdmission` bounded records make final admission+enqueue
+indivisible vs cancellation (validation lock released before enqueue NEVER);
+already-admitted operations keep safe-checkpoint semantics; no lock held
+across inference or device I/O; 4 new barrier-controlled revocation tests
+(dispatch-settlement file now 13/13).
+(4) Windows test process settlement corrected in
+`startup-refusal.interop.test.ts`: no `taskkill` on a historical pid (root
+terminated only while alive; descendants only as pid+creation-date
+re-verified identities, without `/T`); bounded taskkill with inspected
+outcomes; actual descendant settlement VERIFIED before fixture removal, and
+an unverifiable settlement preserves the fixture with an honest failure; no
+unrelated processes touched.
+(5) Final bounded checkpoint published (acceptance §16).  Linux synthetic
+verification (separate from Windows acceptance): backend 2306/0/0/10 exit 0
+(incl. 4 barrier tests), mypy 195 clean, ruff clean, desktop 289/287/0/2
+exit 0, `test:python` 22 OK, extension 15/15.  Synthetic disclosure: the
+Linux Git runtime inventory is harness tooling (`synthetic-test-fixture`,
+not an operational approval); dispatch tests use deterministic port doubles;
+no speech-quality claims; batch recognition only.  Owner prerequisites:
+item-2 Git identity review (command/procedure in the provisioner), pinned
+CPython 3.12.10, `D:\A.E.T.H.E.R` clean rebuild, Part B separately
+authorized and unrun.  Forbidden scope untouched (no main merge, no hosted
+CI, no mic capture, no Native-04, no AppContainer, no Phase 6, no
+production pin changes).
+
+**2026-12-08 (Phase 5 — Final Coroutine Settlement Regression):** bounded
+BACKEND-only correction over checkpoint `7343b80`, after the owner's actual
+Windows verification at `D:\p5-check-7343b80\verification.txt` (backend
+2272 passed / 1 failed / 33 skipped / 1 deselected / 2 warnings; desktop
+289/0/0; desktop python 22/22; extension 15/15; ruff/mypy/desktop
+lint/typecheck/build/git-diff exit 0; ten of eleven verification commands
+passed; MinGit test archive SHA-256
+e3bf78351fe777fba47ddee5950082f8a98bb0f02604fdc7ba3ee2cb68ffa877;
+test-only Git manifest SHA-256
+3e48698dcbfd0d042385db6368694de79a00ada3eec8ed829d36913f134a6db5;
+68 runtime files, valid Authenticode; all previously failing desktop tests
+pass on actual Windows).  Four items: (1) `_HangingGateway` corrected to the
+real `ModelGateway` protocol (`messages` positional, `max_tokens` keyword -
+the `**kwargs` double raced an immediate TypeError that made
+`cancel_operation` return False); the test now establishes an actual
+cancellable pending generation via the gateway `started` event, with a
+separate deterministic test for cancellation before coroutine execution
+(loop-block barrier) and strengthened cancellation assertions; (2)
+`VerifiedModelPort` shared-loop coroutine settlement: atomic submission
+admission vs shutdown, queued-submission + materialized-task registry,
+FIFO-barrier `close()` settlement of this port's own work on owned AND
+shared loops (cancel AND await; never a cancelled-future-only proof; no
+sleep counting; never touches unrelated shared-loop tasks),
+`Future.cancel()` never under the lock its done callback acquires
+(expiry-deadlock fix in `_prune_ops`), late completions never overwrite
+cancellations, bounded settlement deadlines with honest
+`coroutine_settlement_unverified` reporting, `VoiceBridge.shutdown` settles
+the port before the shared loop closes, single supervised model runtime
+preserved; (3) deterministic regression coverage - 8 scenarios +
+honest-unverified test (dispatch-settlement now 20/20, stable across
+repeated runs), never-awaited and destroyed-pending warnings treated as
+test failures, all resources cleaned in finally blocks (shared-loop test
+teardowns now close their loops); (4) published (acceptance §17).  Linux
+synthetic verification (separate from Windows acceptance): backend
+2313/0/0/11 exit 0 (the +1 skip = WP03 VSIX-digest check, artifacts absent
+in this sandbox), targeted 88/88, mypy 195 clean, ruff clean.  Awaiting
+owner Windows Part A re-verification; Part B separately authorized and
+unrun; no readiness or speech-quality claims; batch recognition only.
+Forbidden scope untouched; `D:\A.E.T.H.E.R` untouched.
+
+**2026-12-08 (Phase 5 — Deterministic Expiry Test Correction):** isolated
+TEST-ONLY correction over checkpoint `59b946f`, after the owner's actual
+Windows verification at `D:\p5-check-59b946f\verification.txt` (backend
+2279 passed / 1 failed / 33 skipped / 1 deselected; settlement suite 19
+passed / 1 failed in EACH of three consecutive runs; ZERO unawaited-coroutine
+warnings - the §17 settlement fix confirmed effective; zero unraisable
+exceptions; ruff lint exit 0; ruff formatting 340 files compliant; mypy 198
+source files clean; git diff exit 0; desktop rerun deferred, previous
+Windows desktop evidence 289/289 at `7343b80`).  The failure
+(`test_expired_operation_cancellation_without_deadlock`, assert cancelled
+observed pending) was a TEST defect: the test monkeypatched
+`CONVERSATION_OP_TTL_SECONDS` to 0.0 and assumed monotonic-clock
+advancement, while production `_prune_ops()` correctly preserves pending
+operations while `age <= TTL` (age == 0, TTL == 0 -> correctly pending).
+Fix: deterministic fixture - the expired operation's recorded submission
+timestamp is backdated under the registry lock to strictly older than the
+ACTUAL configured TTL plus a positive margin (expiry decided by the
+fixture, never clock resolution), with all preserved properties kept
+exactly (protocol-conformant gateway, started-event sync, bounded polling
+join, exact cancelled/detail assertions, idempotent-cancel assertion,
+coroutine-warning enforcement, finally cleanup) plus the required
+complement: a second unexpired operation remains pending and undisturbed.
+Production expiry semantics UNCHANGED (no production defect found); no
+arbitrary sleeps; no weakened assertions.  Verification: settlement suite
+10 consecutive runs at 20/20 (plus 25 total repetitions of the corrected
+test), full backend 2313/0/0/11 exit 0, ruff lint/format clean, mypy 195
+files clean - all exit 0; zero warnings.  Awaiting owner Windows
+re-verification; Part B separately authorized and unrun; no readiness or
+speech-quality claims.  Forbidden scope untouched; `D:\A.E.T.H.E.R`
+untouched.
+
+**2026-12-08 (Phase 5 — Restricted Integration Acceptance Record):
+DOCUMENTATION-ONLY record of the owner's consolidated Windows regression
+verification of candidate `a1fd2196729966fd00c0cf9f41c961ecdd91ed3e`
+(acceptance §19).  Environment: Windows 11, CPython 3.12.10, Node 22.22.3,
+npm 10.9.8, separate clean checkout `D:\aether-p5-d6bbfec`.  Backend:
+2280 passed / 0 failed / 33 skipped / 1 deselected; settlement suite 20/20
+in each of three consecutive runs; zero unawaited-coroutine warnings; Ruff
+lint and formatting passed (340 files compliant); mypy clean across 198
+source files.  Desktop (consolidated runs - NOT a single 289/289 run):
+full regression 284 passed / 5 failed due to
+`git_runtime_verification_timeout`, all five within the six-case coding
+crash/recovery suite; targeted recheck of all six cases 6 passed / 0 failed
+/ 0 skipped / exit 0 (24613.4154 ms) on the exact same candidate and
+independently reviewed MinGit test manifest, with no timeout changes,
+source changes or security relaxation between runs; desktop Python 22/22;
+every desktop test passed across the consolidated runs.  Previous Windows
+candidate `7343b80` achieved 289/289 desktop tests, desktop build, lint,
+typecheck and extension 15/15; source and dependency inventories unchanged.
+Git test runtime: official MinGit 2.56.0.4 x64 archive (SHA-256
+e3bf78351fe777fba47ddee5950082f8a98bb0f02604fdc7ba3ee2cb68ffa877),
+test manifest SHA-256
+3e48698dcbfd0d042385db6368694de79a00ada3eec8ed829d36913f134a6db5, 68
+files, valid Authenticode; test-only provenance, NOT production runtime
+approval.  Evidence: `D:\p5-check-a1fd219\verification.txt`,
+`D:\p5-check-a1fd219\backend-results.xml`,
+`D:\p5-check-a1fd219\git-crash-recheck\verification.txt`.  Acceptance
+disposition: architect recommendation - eligible for owner-approved
+RESTRICTED Phase 5 integration using consolidated Windows evidence; owner
+approval of the restricted merge follows separately.  Explicit limitations
+(all recorded, none waived): full single-run desktop regression reliability
+not established on the final candidate; Git verification timeout
+sensitivity remains an operational limitation; Native Part B unrun; Master
+Specification Phase 5 full operational acceptance outstanding; real
+microphone capture, local model inference, STT/TTS and acoustic quality
+unverified; persistent streaming Whisper and full-duplex AEC unavailable;
+submission registry retains settled records without demonstrated bounded
+pruning (resolve before unrestricted runtime acceptance); Native-04 and
+AppContainer blocked; no production runtime identity changes.  No
+implementation, test, dependency, runtime-configuration or approved-pin
+change; `D:\A.E.T.H.E.R` untouched; no main merge, no Phase 6, no hosted
+CI.

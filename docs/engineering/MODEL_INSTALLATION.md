@@ -25,3 +25,30 @@ Do not obtain or install a similarly named file from another publisher. A model-
 6. The backend creates a random model-server API key in memory, passes it through the child process environment (not command-line arguments), and uses it only for protected inference/tokenization routes. The model server binds to numeric loopback on the configured model port. Its built-in `/health` endpoint is unauthenticated in llama.cpp and reports only readiness; access is restricted to loopback. No API key is printed or logged by AETHER.
 
 No specific file size, checksum, license conclusion, runtime version or successful installation is claimed in this pending state.
+
+## Phase 5 voice/runtime assets (same rules apply)
+
+Phase 5 adds voice runtime assets (whisper.cpp CLI + STT model, Kokoro-82M TTS model and voices,
+Piper fallback voices, Silero VAD model, optional openWakeWord weights). They are **not committed
+and not auto-downloaded**. Each asset is governed by a typed `RuntimeManifest` (version, SHA-256,
+provenance, platform, licence, compatibility, explicit unavailable state) that `verify_asset`
+checks immediately before use — verifying once and then launching later is not verification;
+file existence alone is never availability. Missing or mismatched assets fail closed into an
+explicit `UNAVAILABLE` health state with a documented typed fallback (no fabricated confidence or
+status).
+
+**Windows provisioning root (WP9):** future Phase 5 runtime provisioning lives under
+`D:\AETHER-Phase5-Runtimes` (e.g.
+`D:\AETHER-Phase5-Runtimes\whisper.cpp\`, `D:\AETHER-Phase5-Runtimes\kokoro\`, …), selected via
+the `AETHER_VOICE_*_PATH` environment keys. **Never modify `D:\A.E.T.H.E.R` during provisioning** —
+that workspace stays exactly as the owner left it. Provision the exact files named in the
+manifests only after reviewing the Phase 5 licence table in
+`PHASE5_VOICE_AMBIENT_ACCEPTANCE.md` §7 (note: openWakeWord trained weights are
+non-commercial/share-alike and must not be distributed; Piper is copyleft and is only an unshipped
+local fallback).
+
+**Audio-handling privacy contract:** the whisper.cpp CLI takes a WAV file (`-f <wav> -nt -np`), not
+raw PCM on stdin. AETHER writes that WAV as an explicitly ephemeral file (0600, inside a private
+temp directory), deletes it as soon as the bounded read completes, and never persists raw audio or
+recordings to the workspace. This mechanism is deliberate and documented here so no reviewer can
+mistake the temp file for silent raw-audio persistence.
