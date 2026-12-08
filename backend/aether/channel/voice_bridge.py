@@ -1196,6 +1196,21 @@ class VoiceBridge:
             "microphone": self._service.permissions.state.value,
         }
 
+    @staticmethod
+    def _follow_up_wire_value(value: float | int) -> float | int:
+        """Response-boundary serialisation of the follow-up duration.
+
+        The canonical JSON wire form of a whole-number duration is the JSON
+        integer (6.0 -> 6) so the production TypeScript parser, whose numbers
+        round-trip whole values as integers, verifies the frame byte-for-byte
+        in the established canonical-byte/MAC checks.  Supported fractional
+        durations are preserved (0.5 -> 0.5).  Internal duration semantics
+        stay floating-point; only the wire representation of the response is
+        normalised.
+        """
+        numeric = float(value)
+        return int(numeric) if numeric.is_integer() else numeric
+
     def config_get(self, payload: object) -> dict[str, object]:
         self._require(payload, set())
         config = self._service.config
@@ -1203,7 +1218,9 @@ class VoiceBridge:
             "status": "ready",
             "config": {
                 "wakePhrase": config.wake_phrase,
-                "followUpWindowSeconds": config.follow_up_window_seconds,
+                "followUpWindowSeconds": self._follow_up_wire_value(
+                    config.follow_up_window_seconds
+                ),
                 "followUpEnabled": config.follow_up_enabled,
                 "resourcePolicy": config.resource_policy.value,
                 "microphonePermission": self._service.permissions.state.value,
@@ -1246,7 +1263,7 @@ class VoiceBridge:
                 self._service.config = self._service.config.model_copy(
                     update={"follow_up_window_seconds": float(window)}
                 )
-                applied["followUpWindowSeconds"] = float(window)
+                applied["followUpWindowSeconds"] = self._follow_up_wire_value(window)
             if follow is not None:
                 self._service.config = self._service.config.model_copy(
                     update={"follow_up_enabled": bool(follow)}
