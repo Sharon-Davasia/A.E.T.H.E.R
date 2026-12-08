@@ -71,22 +71,108 @@ class _GatedSTT(SyntheticSTT):
         return super().transcribe(segment, **kwargs)
 
 
-class _HangingGateway:
-    """Cancellable hanging generation (await-based: cancellation is prompt)."""
+class _ReleaseGate:
+    """Thread-settable release gate awaited without polling (deterministic)."""
 
     def __init__(self) -> None:
-        self.calls: list[object] = []
-        self.release = threading.Event()
+        self._flag = threading.Event()
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+
+    def is_set(self) -> bool:
+        return self._flag.is_set()
+
+    def set(self) -> None:
+        self._flag.set()
+        for loop, wake in list(self._waiters):
+            loop.call_soon_threadsafe(wake.set)
+
+    def wait(self, timeout: float | None = None) -> bool:
+        return self._flag.wait(timeout=timeout)
+
+    async def wait_async(self) -> None:
+        if self._flag.is_set():
+            return
+        loop = asyncio.get_running_loop()
+        wake = asyncio.Event()
+        self._waiters.append((loop, wake))
+        try:
+            await wake.wait()
+        finally:
+            self._waiters.remove((loop, wake))
+
+
+class _HangingGateway:
+    """Protocol-CONFORMANT hanging generation with deterministic gates.
+
+    The REAL ``ModelGateway.generate_text`` receives ``messages`` as a
+    POSITIONAL argument and ``max_tokens`` as a KEYWORD argument; a double
+    accepting only ``**kwargs`` raises an immediate TypeError instead of
+    establishing a cancellable pending generation (the regression this file
+    guards).  Cancellation is prompt at the awaited gate.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[list[dict[str, str]], int]] = []
+        self.release = _ReleaseGate()
         self.started = threading.Event()
 
-    async def generate_text(self, **kwargs: object) -> str:
-        self.calls.append(kwargs)
+    async def generate_text(self, messages: list[dict[str, str]], *, max_tokens: int) -> str:
+        self.calls.append((list(messages), max_tokens))
         self.started.set()
-        for _ in range(400):
-            if self.release.is_set():
-                return "a model answer"
-            await asyncio.sleep(0.025)
+        await self.release.wait_async()
         return "a model answer"
+
+
+class _LateCompletionGateway(_HangingGateway):
+    """Generation that COMPLETES even after cancellation (late completion)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.completed = threading.Event()
+
+    async def generate_text(self, messages: list[dict[str, str]], *, max_tokens: int) -> str:
+        self.calls.append((list(messages), max_tokens))
+        self.started.set()
+        while not self.release.is_set():
+            try:
+                await self.release.wait_async()
+            except asyncio.CancelledError:
+                # Swallow cancellation deterministically: this coroutine
+                # demonstrably CONTINUES after its future was cancelled and
+                # completes late - a cancelled future is not proof it stopped.
+                continue
+        self.completed.set()
+        return "late answer"
+
+
+class _InstantGateway:
+    """Protocol-conformant immediate generation (completion-race half)."""
+
+    def __init__(self, answer: str = "an instant answer") -> None:
+        self.answer = answer
+        self.started = threading.Event()
+
+    async def generate_text(self, messages: list[dict[str, str]], *, max_tokens: int) -> str:
+        self.started.set()
+        return self.answer
+
+
+class _LoopBlock:
+    """Deterministic barrier: BLOCKS the loop thread until released.
+
+    While this task is entered, no queued callback on that loop can run, so
+    a submission made behind it is provably not yet materialized.  This is a
+    barrier, never a sleep count.
+    """
+
+    def __init__(self) -> None:
+        self.gate = threading.Event()
+        self.entered = threading.Event()
+
+    async def block(self) -> str:
+        self.entered.set()
+        self.gate.wait(timeout=10.0)
+        return "released"
 
 
 class _CountingModel:
@@ -125,7 +211,10 @@ def _no_unawaited_coroutines():
     leaked = [
         w
         for w in caught
-        if issubclass(w.category, RuntimeWarning) and "never awaited" in str(w.message)
+        if issubclass(w.category, RuntimeWarning)
+        and (
+            "never awaited" in str(w.message) or "was destroyed but it is pending" in str(w.message)
+        )
     ]
     assert leaked == [], f"coroutine leak detected: {[str(w.message) for w in leaked]}"
 
@@ -179,85 +268,370 @@ def _voice(
 # ---------------------------------------------------------------------------
 
 
+def _shared_loop() -> tuple[asyncio.AbstractEventLoop, threading.Thread]:
+    """A managed shared inference loop running in its own thread."""
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+
+    def _run() -> None:
+        asyncio.set_event_loop(loop)
+        ready.set()
+        loop.run_forever()
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=5.0)
+    return loop, thread
+
+
 def test_immediate_cancellation_settles_without_coroutine_warning() -> None:
+    # Regression (item 1): the double conforms to the REAL ModelGateway
+    # protocol and the test establishes an ACTUAL cancellable pending
+    # generation via the gateway's started event - never a racing TypeError.
     with _no_unawaited_coroutines():
-        port = _owned_port(_HangingGateway())
-        operation_id = port.submit("hello", session_id="s", generation=1)
-        assert operation_id is not None
-        assert port.cancel_operation(operation_id) is True
-        outcome = port.operation_result(operation_id)
-        assert outcome is not None and outcome.state == "cancelled"
-        port.close()
+        gateway = _HangingGateway()
+        port = _owned_port(gateway)
+        try:
+            operation_id = port.submit("hello", session_id="s", generation=1)
+            assert operation_id is not None
+            assert gateway.started.wait(timeout=5.0), "generation never began"
+            assert len(gateway.calls) == 1
+            messages, max_tokens = gateway.calls[0]
+            assert messages[-1]["content"] == "hello"
+            assert isinstance(max_tokens, int) and max_tokens > 0
+            assert port.cancel_operation(operation_id) is True
+            outcome = port.operation_result(operation_id)
+            assert outcome is not None and outcome.state == "cancelled"
+        finally:
+            port.close()
     assert port.available is False
+
+
+def test_cancellation_before_coroutine_execution_settles_cleanly() -> None:
+    # Scenario 1: cancellation BEFORE the coroutine begins execution - issued
+    # while the submission is provably still queued.  The loop thread is
+    # deterministically blocked, so the submission callback cannot run before
+    # the cancellation is recorded.  (CPython chains the task cancellation
+    # through call_soon_threadsafe, so the coroutine may reach its first
+    # suspension before the cancellation lands there; in every ordering the
+    # request settles CANCELLED with no answer and no completed record.)
+    with _no_unawaited_coroutines():
+        loop, thread = _shared_loop()
+        barrier = _LoopBlock()
+        gateway = _HangingGateway()
+        port: VerifiedModelPort | None = None
+        try:
+            blocker = asyncio.run_coroutine_threadsafe(barrier.block(), loop)
+            assert barrier.entered.wait(timeout=5.0), "loop barrier never engaged"
+            port = VerifiedModelPort(gateway, loop=loop)
+            operation_id = port.submit("hello", session_id="s", generation=1)
+            assert operation_id is not None
+            assert port.cancel_operation(operation_id) is True
+            outcome = port.operation_result(operation_id)
+            assert outcome is not None and outcome.state == "cancelled"
+            assert outcome.answer is None
+            assert outcome.detail == "cancelled by request"
+            # Only now may the loop process the queued submission callback.
+            barrier.gate.set()
+            assert blocker.result(timeout=5.0) == "released"
+            final = port.operation_result(operation_id, wait_seconds=2.0)
+            assert final is not None and final.state == "cancelled"
+            assert final.answer is None, "cancelled request produced an answer"
+            assert gateway.release.is_set() is False
+        finally:
+            barrier.gate.set()
+            if port is not None:
+                port.close()
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=5.0)
+            loop.close()
+
+
+def test_completion_racing_cancellation_never_overwrites_cancellation() -> None:
+    # Scenario 3: both deterministic orderings of the race.  (a) cancellation
+    # first: the LATE completion must never overwrite the cancelled record;
+    # (b) completion first: a later cancel is refused for the exact identity.
+    with _no_unawaited_coroutines():
+        gateway = _LateCompletionGateway()
+        instant = _InstantGateway()
+        port = _owned_port(gateway)
+        port2 = _owned_port(instant)
+        try:
+            operation_id = port.submit("hello", session_id="s", generation=1)
+            assert operation_id is not None and gateway.started.wait(timeout=5.0)
+            assert port.cancel_operation(operation_id) is True
+            gateway.release.set()
+            assert gateway.completed.wait(timeout=5.0), "late completion never landed"
+            outcome = port.operation_result(operation_id, wait_seconds=1.0)
+            assert outcome is not None and outcome.state == "cancelled", (
+                "late completion overwrote the cancellation record"
+            )
+            op2 = port2.submit("hi", session_id="s", generation=1)
+            assert op2 is not None
+            outcome2 = port2.operation_result(op2, wait_seconds=5.0)
+            assert outcome2 is not None and outcome2.state == "completed"
+            assert port2.cancel_operation(op2) is False
+        finally:
+            port.close()
+            port2.close()
 
 
 def test_shutdown_settles_submitted_coroutines_before_loop_close() -> None:
     with _no_unawaited_coroutines():
         port = _owned_port(_HangingGateway())
-        operation_id = port.submit("hello", session_id="s", generation=1)
-        assert operation_id is not None
-        # Shutdown races the in-flight generation deterministically.
-        port.close()
+        owned_loop = port._loop
+        try:
+            operation_id = port.submit("hello", session_id="s", generation=1)
+            assert operation_id is not None
+            # Shutdown races the in-flight generation deterministically.
+            port.close()
+            outcome = port.operation_result(operation_id)
+            assert outcome is None or outcome.state != "completed"
+            assert port._loop is None
+            assert owned_loop is not None and owned_loop.is_closed()
+        finally:
+            port.close()
     assert port.available is False
-    outcome = port.operation_result(operation_id)
-    assert outcome is None or outcome.state != "completed"
 
 
 def test_submit_after_shutdown_is_deterministically_unavailable() -> None:
     with _no_unawaited_coroutines():
         port = _owned_port(_HangingGateway())
-        port.close()
-        assert port.submit("hello", session_id="s", generation=1) is None
-        assert port.submit("hello", session_id="s", generation=1) is None
+        try:
+            port.close()
+            assert port.submit("hello", session_id="s", generation=1) is None
+            assert port.submit("hello", session_id="s", generation=1) is None
+        finally:
+            port.close()
+    assert port.available is False
 
 
 def test_shared_loop_port_close_leaves_shared_loop_running() -> None:
     with _no_unawaited_coroutines():
-        loop = asyncio.new_event_loop()
-        ready = threading.Event()
+        loop, thread = _shared_loop()
+        port: VerifiedModelPort | None = None
+        try:
+            port = VerifiedModelPort(_HangingGateway(), loop=loop)
+            assert port.submit("hello", session_id="s", generation=1) is not None
+            port.close()  # shared loop: never stopped by the port
+            assert loop.is_running()
+        finally:
+            if port is not None:
+                port.close()
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=5.0)
+            assert not thread.is_alive()
+            for task in list(asyncio.all_tasks(loop)):
+                task.cancel()
+            loop.close()
+    assert port is not None and port.available is False
 
-        def _run() -> None:
-            asyncio.set_event_loop(loop)
-            ready.set()
-            loop.run_forever()
 
-        thread = threading.Thread(target=_run, daemon=True)
-        thread.start()
-        assert ready.wait(timeout=5.0)
-        port = VerifiedModelPort(_HangingGateway(), loop=loop)
-        assert port.submit("hello", session_id="s", generation=1) is not None
-        port.close()  # shared loop: never stopped by the port
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=5.0)
-        assert not thread.is_alive()
-        for task in list(asyncio.all_tasks(loop)):
-            task.cancel()
-        loop.close()
-    assert port.available is False
+def test_shared_loop_settlement_leaves_unrelated_tasks_operational() -> None:
+    # Scenario 5: settling this port's OWN work never stops or cancels
+    # unrelated tasks on the shared inference loop.
+    with _no_unawaited_coroutines():
+        loop, thread = _shared_loop()
+        unrelated_release = asyncio.Event()
+
+        async def _unrelated() -> str:
+            await unrelated_release.wait()
+            return "unrelated-done"
+
+        keepalive = asyncio.run_coroutine_threadsafe(_unrelated(), loop)
+        gateway = _HangingGateway()
+        port: VerifiedModelPort | None = None
+        try:
+            port = VerifiedModelPort(gateway, loop=loop)
+            op1 = port.submit("one", session_id="s", generation=1)
+            op2 = port.submit("two", session_id="s", generation=2)
+            assert op1 is not None and op2 is not None
+            assert gateway.started.wait(timeout=5.0)
+            port.close()
+            assert port.available is False
+            for operation_id in (op1, op2):
+                outcome = port.operation_result(operation_id)
+                assert outcome is not None and outcome.state == "cancelled"
+            assert keepalive.done() is False, "unrelated task was disturbed"
+            loop.call_soon_threadsafe(unrelated_release.set)
+            assert keepalive.result(timeout=5.0) == "unrelated-done"
+        finally:
+            loop.call_soon_threadsafe(unrelated_release.set)
+            with contextlib.suppress(Exception):
+                keepalive.result(timeout=5.0)
+            if port is not None:
+                port.close()
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=5.0)
+            loop.close()
+
+
+def test_owned_loop_settlement_and_verified_closure() -> None:
+    # Scenario 6: owned-loop settlement closes the loop only after every
+    # submitted coroutine is verified settled.
+    with _no_unawaited_coroutines():
+        gateway = _HangingGateway()
+        port = _owned_port(gateway)
+        owned_loop = port._loop
+        assert owned_loop is not None
+        ids: list[str] = []
+        try:
+            for index in range(3):
+                operation_id = port.submit(f"q{index}", session_id="s", generation=1)
+                assert operation_id is not None
+                ids.append(operation_id)
+            assert gateway.started.wait(timeout=5.0)
+            port.close()
+            assert port.available is False
+            for operation_id in ids:
+                outcome = port.operation_result(operation_id)
+                assert outcome is not None
+                assert outcome.state != "pending"
+                assert outcome.state in {"cancelled", "completed", "unavailable"}
+            assert port._loop is None
+            assert owned_loop.is_closed(), "owned loop must close after verified settlement"
+        finally:
+            port.close()
+
+
+def test_expired_operation_cancellation_without_deadlock(monkeypatch) -> None:
+    # Scenario 7: expiry cancels the exact operation identity without ever
+    # calling Future.cancel() under the lock its done callback acquires.
+    with _no_unawaited_coroutines():
+        gateway = _HangingGateway()
+        port = _owned_port(gateway)
+        try:
+            operation_id = port.submit("hello", session_id="s", generation=1)
+            assert operation_id is not None and gateway.started.wait(timeout=5.0)
+            monkeypatch.setattr("aether.channel.voice_bridge.CONVERSATION_OP_TTL_SECONDS", 0.0)
+            holder: dict[str, object] = {}
+
+            def _poll() -> None:
+                holder["outcome"] = port.operation_result(operation_id)
+
+            worker = threading.Thread(target=_poll, daemon=True)
+            worker.start()
+            worker.join(timeout=5.0)
+            assert not worker.is_alive(), (
+                "expiry cancellation deadlocked: Future.cancel() ran under the "
+                "lock its synchronous done callback acquires"
+            )
+            outcome = holder.get("outcome")
+            assert isinstance(outcome, ConversationOperation)
+            assert outcome.state == "cancelled"
+            assert outcome.detail == "operation expired"
+            # Already-cancelled identity: an idempotent successful answer.
+            assert port.cancel_operation(operation_id) is True
+        finally:
+            port.close()
+
+
+def test_no_leaked_never_awaited_or_pending_task_warnings_under_load() -> None:
+    # Scenario 8: settlement load across OWNED and SHARED loops leaks no
+    # never-awaited coroutine and no destroyed-pending task (either is a
+    # failure for the whole test).
+    with _no_unawaited_coroutines() as caught:
+        for _ in range(3):
+            port = _owned_port(_HangingGateway())
+            try:
+                for index in range(4):
+                    assert port.submit(f"q{index}", session_id="s", generation=1) is not None
+            finally:
+                port.close()
+        for _ in range(3):
+            loop, thread = _shared_loop()
+            port = None
+            try:
+                port = VerifiedModelPort(_HangingGateway(), loop=loop)
+                for index in range(4):
+                    assert port.submit(f"q{index}", session_id="s", generation=1) is not None
+            finally:
+                if port is not None:
+                    port.close()
+                loop.call_soon_threadsafe(loop.stop)
+                thread.join(timeout=5.0)
+                loop.close()
+        gc.collect()
+    leaks = [
+        w
+        for w in caught
+        if "never awaited" in str(w.message) or "was destroyed but it is pending" in str(w.message)
+    ]
+    assert leaks == [], f"leaked work detected: {[str(w.message) for w in leaks]}"
+
+
+def test_unverified_settlement_is_reported_honestly(monkeypatch) -> None:
+    # A loop jammed by an uncancellable synchronous block cannot settle this
+    # port's work; close() must REPORT the unverified shutdown within its
+    # bounded deadline instead of reporting a clean one.
+    with _no_unawaited_coroutines():
+        monkeypatch.setattr("aether.channel.voice_bridge.SETTLE_TIMEOUT_SECONDS", 0.5)
+        loop, thread = _shared_loop()
+        barrier = _LoopBlock()
+        gateway = _HangingGateway()
+        port: VerifiedModelPort | None = None
+        try:
+            blocker = asyncio.run_coroutine_threadsafe(barrier.block(), loop)
+            assert barrier.entered.wait(timeout=5.0), "loop barrier never engaged"
+            port = VerifiedModelPort(gateway, loop=loop)
+            operation_id = port.submit("hello", session_id="s", generation=1)
+            assert operation_id is not None
+            raised: list[BaseException] = []
+            try:
+                port.close()
+            except RuntimeError as exc:
+                raised.append(exc)
+            assert raised, "close() claimed a verified settlement while the loop was jammed"
+            assert "coroutine_settlement_unverified" in str(raised[0])
+        finally:
+            barrier.gate.set()
+            if port is not None:
+                port.close()
+            with contextlib.suppress(Exception):
+                blocker.result(timeout=5.0)
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=5.0)
+            loop.close()
 
 
 def test_concurrent_submit_cancel_close_storm_leaks_no_coroutine() -> None:
+    # Scenario 4: submission racing shutdown - every admitted operation
+    # settles to a terminal record and nothing is leaked or dropped.
     with _no_unawaited_coroutines():
         port = _owned_port(_HangingGateway())
         errors: list[BaseException] = []
+        submitted: list[str] = []
 
         def _storm() -> None:
             try:
                 for index in range(20):
                     operation_id = port.submit(f"t-{index}", session_id="s", generation=1)
                     if operation_id is not None:
+                        submitted.append(operation_id)
                         port.cancel_operation(operation_id)
             except BaseException as exc:
                 errors.append(exc)
 
         workers = [threading.Thread(target=_storm, daemon=True) for _ in range(3)]
-        for worker in workers:
-            worker.start()
-        for worker in workers:
-            worker.join(timeout=10.0)
-        port.close()
+        try:
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=10.0)
+        finally:
+            port.close()
     assert errors == []
     assert port.available is False
+    assert submitted != []
+    # Registry-bound pruning may retire SETTLED records; nothing may remain
+    # pending and no operation may be dropped while unsettled.
+    for operation_id in submitted:
+        outcome = port.operation_result(operation_id)
+        assert outcome is None or outcome.state != "pending", (
+            f"operation {operation_id} was never settled"
+        )
+    remaining = [op for op in port._ops.values() if op.state == "pending"]
+    assert remaining == [], f"{len(remaining)} operation(s) left pending after close"
 
 
 # ---------------------------------------------------------------------------

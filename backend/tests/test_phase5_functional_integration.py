@@ -120,6 +120,7 @@ def _service(*, microphone=None, acquire_frames: bool = False, playback=None):  
 
 def test_production_model_binding_uses_the_shared_supervised_runtime() -> None:
     loop, thread = _run_loop()
+    port = None
     try:
         runtime = _RuntimeDouble(_FastGateway())
         port = _build_model_port(_HostDouble(runtime, loop), None)
@@ -130,12 +131,16 @@ def test_production_model_binding_uses_the_shared_supervised_runtime() -> None:
         assert runtime.calls == 1  # obtained from the production runtime
         port.close()
     finally:
+        if port is not None:
+            port.close()
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=2)
+        loop.close()
 
 
 def test_fixture_gateway_is_only_used_when_injected() -> None:
     loop, thread = _run_loop()
+    port = None
     try:
         runtime = _RuntimeDouble(_FastGateway())
         port = _build_model_port(_HostDouble(runtime, loop), _FastGateway())
@@ -144,14 +149,20 @@ def test_fixture_gateway_is_only_used_when_injected() -> None:
         assert runtime.calls == 0  # fixture never touches the production runtime
         port.close()
     finally:
+        if port is not None:
+            port.close()
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=2)
+        loop.close()
 
 
 def test_unbound_port_is_honest_unavailable() -> None:
     port = _build_model_port(None, None)
-    assert port.source == "unbound"
-    assert port.respond("anything") is None
+    try:
+        assert port.source == "unbound"
+        assert port.respond("anything") is None
+    finally:
+        port.close()
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +229,7 @@ def test_capture_worker_consumes_adapter_frames_and_reaches_intent() -> None:
 
 def test_conversational_answer_reaches_display_and_speech_with_sir() -> None:
     loop, thread = _run_loop()
+    port = None
     try:
         service, output = _service()
         service.start()
@@ -239,8 +251,11 @@ def test_conversational_answer_reaches_display_and_speech_with_sir() -> None:
         port.close()
         service.shutdown()
     finally:
+        if port is not None:
+            port.close()
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=2)
+        loop.close()
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +265,7 @@ def test_conversational_answer_reaches_display_and_speech_with_sir() -> None:
 
 def test_stop_and_privacy_controls_responsive_during_active_inference() -> None:
     loop, thread = _run_loop()
+    port = None
     try:
         service, _output = _service()
         service.start()
@@ -271,8 +287,11 @@ def test_stop_and_privacy_controls_responsive_during_active_inference() -> None:
         port.close()
         service.shutdown()
     finally:
+        if port is not None:
+            port.close()
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=2)
+        loop.close()
 
 
 # ---------------------------------------------------------------------------
@@ -339,6 +358,7 @@ def test_stale_worker_output_cannot_resume_capture_or_playback() -> None:
 
 def test_shutdown_releases_owned_resources() -> None:
     loop, thread = _run_loop()
+    port = None
     try:
         frames = [synth_tone(30) for _ in range(3)]
         mic = _FeedMicrophone(
@@ -367,8 +387,11 @@ def test_shutdown_releases_owned_resources() -> None:
         port.close()
         assert service.state.value == "DISABLED"  # every resource released
     finally:
+        if port is not None:
+            port.close()
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=2)
+        loop.close()
 
 
 # ---------------------------------------------------------------------------

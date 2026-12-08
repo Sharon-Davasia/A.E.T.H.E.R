@@ -33,7 +33,7 @@ import concurrent.futures
 import contextlib
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
@@ -507,6 +507,9 @@ class AuthoritativeTaskPort:
 
 #: Bounded inline wait for a conversational answer on the command path.
 CONVERSATION_INLINE_WAIT_SECONDS = 2.5
+
+# Bounded settlement deadline for coroutine shutdown verification.
+SETTLE_TIMEOUT_SECONDS = 5.0
 #: Bound for the pending/completed operation registries (item 4).
 CONVERSATION_MAX_PENDING = 16
 CONVERSATION_MAX_OPS = 32
@@ -529,6 +532,23 @@ class ConversationOperation:
     session_id: str = ""
     generation: int = 0
     source_text: str = ""
+
+
+@dataclass
+class _Submission:
+    """One admitted coroutine submission, queued or materialized.
+
+    Tracking BOTH stages is required for deterministic settlement: a
+    cancelled ``concurrent.futures.Future`` is never proof that the actual
+    coroutine stopped (its ``run_coroutine_threadsafe`` callback may still
+    be queued), and a materialized task must be cancelled AND awaited.
+    """
+
+    operation_id: str
+    coro: Coroutine[Any, Any, str] | None
+    future: concurrent.futures.Future[Any] | None = None
+    task: asyncio.Task[Any] | None = None
+    settled: bool = False
 
 
 class VerifiedModelPort:
@@ -574,6 +594,7 @@ class VerifiedModelPort:
         self._op_order: list[str] = []
         self._futures: dict[str, concurrent.futures.Future[Any]] = {}
         self._pending: set[concurrent.futures.Future[Any]] = set()
+        self._submissions: dict[str, _Submission] = {}
         self._closed = False
         self._owns_loop = False
         self._on_response: Callable[[str, ConversationOperation], None] | None = None
@@ -599,14 +620,24 @@ class VerifiedModelPort:
         self._owns_loop = True
         self._ready.set()
         loop.run_forever()
-        # Backstop settlement (item E): the close() drain already collected
-        # every submitted coroutine; anything still pending is cancelled and
-        # collected here so the owned loop is CLOSED, not abandoned.
+        # Backstop settlement (bounded): close() settles every registered
+        # submission deterministically BEFORE stopping the loop; this covers
+        # only the honest-unverified path.  Unmaterialized coroutines are
+        # reclaimed outright (close() suppresses the never-awaited warning);
+        # materialized tasks are cancelled and COLLECTED so the owned loop is
+        # CLOSED, never abandoned.
+        self._reclaim_unstarted_locked_free()
         pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
         for task in pending:
             task.cancel()
         if pending:
-            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            with contextlib.suppress(Exception):
+                loop.run_until_complete(
+                    asyncio.wait_for(
+                        asyncio.gather(*pending, return_exceptions=True),
+                        timeout=SETTLE_TIMEOUT_SECONDS,
+                    )
+                )
         loop.close()
 
     @property
@@ -627,9 +658,16 @@ class VerifiedModelPort:
         with self._lock:
             self._context.clear()
 
-    def _prune_ops(self) -> None:
-        """Registry bound + expiry enforcement (caller holds the lock)."""
+    def _prune_ops(self) -> list[concurrent.futures.Future[Any]]:
+        """Registry bound + expiry enforcement (caller holds the lock).
+
+        Returns the expired futures so the CALLER cancels them AFTER
+        releasing the lock: ``Future.cancel()`` invokes its synchronous done
+        callbacks on the cancelling thread, and those callbacks acquire this
+        lock - cancelling while holding it deadlocks (expiry settlement).
+        """
         now = time.monotonic()
+        expired: list[concurrent.futures.Future[Any]] = []
         for op_id in list(self._op_order):
             op = self._ops.get(op_id)
             if op is None:
@@ -647,7 +685,7 @@ class VerifiedModelPort:
                 # Expiry: explicit cancellation retains ownership semantics.
                 future = self._futures.get(op_id)
                 if future is not None:
-                    future.cancel()
+                    expired.append(future)
                 self._ops[op_id] = ConversationOperation(
                     operation_id=op_id,
                     state="cancelled",
@@ -660,6 +698,7 @@ class VerifiedModelPort:
             self._ops.pop(op_id, None)
             self._op_times.pop(op_id, None)
             self._op_order.remove(op_id)
+        return expired
 
     def cancel_operation(self, operation_id: str) -> bool:
         """Cancel ONE exact operation identity (item 4/5)."""
@@ -689,57 +728,118 @@ class VerifiedModelPort:
         for op_id in op_ids:
             self.cancel_operation(op_id)
 
-    def close(self) -> None:
-        """Verified worker shutdown (owned loop only; shared loop is untouched).
+    def _reclaim_unstarted(self, submissions: list[_Submission]) -> None:
+        """Reclaim coroutines that never materialized as tasks (no warning)."""
+        for entry in submissions:
+            if not entry.settled and entry.task is None and entry.coro is not None:
+                entry.coro.close()
+                entry.settled = True
 
-        Every submitted coroutine settles BEFORE the owned event loop is
-        closed: pending submission callbacks are drained into tasks, the
-        tasks are cancelled and collected, and only then does the loop stop
-        (item E - an un-drained queue leaks never-awaited coroutines).
+    def _reclaim_unstarted_locked_free(self) -> None:
+        with self._lock:
+            strays = [
+                entry
+                for entry in self._submissions.values()
+                if not entry.settled and entry.task is None and entry.coro is not None
+            ]
+        self._reclaim_unstarted(strays)
+
+    async def _settle_submissions(self, submissions: list[_Submission]) -> None:
+        """Settle exactly THIS port's submissions; never unrelated loop tasks.
+
+        This coroutine is scheduled AFTER every admitted submission callback
+        (submission admission is closed under the same lock before the
+        schedule, and ``call_soon_threadsafe`` callbacks run FIFO), so on its
+        first step every admitted coroutine has already materialized its
+        task: deterministic, with no sleep counting.  Each materialized task
+        is cancelled AND awaited - a cancelled ``concurrent`` future alone is
+        never treated as proof the coroutine stopped.
         """
-        self._closed = True
-        self.cancel()
-        if self._owns_loop:
+        current = asyncio.current_task()
+        tasks: list[asyncio.Task[Any]] = []
+        for entry in submissions:
+            task = entry.task
+            if task is None or task is current:
+                continue
+            if not task.done():
+                task.cancel()
+                tasks.append(task)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for entry in submissions:
+            entry.settled = True
+
+    def close(self) -> None:
+        """Deterministic settlement of this port's OWN submitted work.
+
+        Submission admission is closed ATOMICALLY against shutdown: every
+        coroutine registered before the gate closed - queued submissions as
+        well as materialized tasks - is settled before the corresponding
+        loop is closed (owned loops) or left running untouched (shared
+        loops).  Unrelated tasks on a shared inference loop are never
+        stopped or cancelled.  Settlement is BOUNDED; when it cannot be
+        verified this raises instead of reporting a clean shutdown.
+        """
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             loop = self._loop
-            if loop is not None and loop.is_running():
-
-                async def _drain_and_collect() -> None:
-                    # Captured INSIDE the coroutine: from another thread
-                    # ``current_task(loop)`` is None and the drain would
-                    # gather (and cancel) itself.
-                    current = asyncio.current_task()
-                    # Let every queued submission callback materialize its
-                    # coroutine as a task, then cancel and await them all.
-                    # Late submissions (racing the close) are drained too:
-                    # the loop repeats until no owned work remains.
-                    idle = 0
-                    while idle < 8:
-                        await asyncio.sleep(0)
-                        tasks = [
-                            task
-                            for task in asyncio.all_tasks(loop)
-                            if task is not current and not task.done()
-                        ]
-                        if tasks or self._pending:
-                            idle = 0
-                            for task in tasks:
-                                task.cancel()
-                            if tasks:
-                                await asyncio.gather(*tasks, return_exceptions=True)
-                        else:
-                            idle += 1
-
-                settle = asyncio.run_coroutine_threadsafe(_drain_and_collect(), loop)
-                try:
-                    settle.result(timeout=5.0)
-                except Exception:
-                    settle.cancel()
-                    with contextlib.suppress(Exception):
-                        settle.result(timeout=1.0)
-                loop.call_soon_threadsafe(loop.stop)
-            if self._thread is not None:
-                self._thread.join(timeout=2.0)
+            owns_loop = self._owns_loop
+            thread = self._thread
+            submissions = [entry for entry in self._submissions.values() if not entry.settled]
+        # Mark-and-cancel every pending operation (futures are cancelled
+        # OUTSIDE the lock: their done callbacks acquire it).
+        self.cancel()
+        if loop is None:
+            self._reclaim_unstarted(submissions)
             self._loop = None
+            return
+        if not loop.is_running():
+            # The loop already stopped: unmaterialized coroutines are still
+            # reclaimed deterministically; materialized tasks cannot settle
+            # and are reported honestly below.
+            self._reclaim_unstarted(submissions)
+            stuck = [
+                entry for entry in submissions if entry.task is not None and not entry.task.done()
+            ]
+            self._loop = None
+            if stuck:
+                raise RuntimeError(
+                    "coroutine_settlement_unverified: loop already stopped with "
+                    f"{len(stuck)} materialized coroutine(s) unsettled"
+                )
+            return
+        settlement = asyncio.run_coroutine_threadsafe(self._settle_submissions(submissions), loop)
+        try:
+            settlement.result(timeout=SETTLE_TIMEOUT_SECONDS)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                settlement.cancel()
+            self._reclaim_unstarted(submissions)
+            if owns_loop:
+                self._force_stop_owned(loop, thread)
+            self._loop = None
+            raise RuntimeError(
+                f"coroutine_settlement_unverified: {type(exc).__name__}: {exc}"
+            ) from exc
+        self._reclaim_unstarted(submissions)
+        if owns_loop:
+            self._force_stop_owned(loop, thread)
+        self._loop = None
+
+    def _force_stop_owned(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        thread: threading.Thread | None,
+    ) -> None:
+        loop.call_soon_threadsafe(loop.stop)
+        if thread is not None:
+            thread.join(timeout=2.0)
+            if thread.is_alive():
+                raise RuntimeError(
+                    "coroutine_settlement_unverified: owned loop thread did not stop"
+                )
 
     def submit(
         self,
@@ -754,11 +854,6 @@ class VerifiedModelPort:
         or the bounded pending registry is full.  The operation is bound to
         the originating session and generation (item 4).
         """
-        if not self.available:
-            return None
-        loop = self._loop
-        if loop is None or not loop.is_running():
-            return None
         operation_id = str(uuid4())
         with self._lock:
             history = list(self._context[-self._max_context :])
@@ -773,24 +868,15 @@ class VerifiedModelPort:
             *history,
             {"role": "user", "content": text[:_MAX_TEXT]},
         ]
-        with self._lock:
-            self._prune_ops()
-            if (
-                sum(1 for op in self._ops.values() if op.state == "pending")
-                >= CONVERSATION_MAX_PENDING
-            ):
-                return None
-            self._ops[operation_id] = ConversationOperation(
-                operation_id=operation_id,
-                state="pending",
-                session_id=session_id,
-                generation=generation,
-                source_text=text[:_MAX_TEXT],
-            )
-            self._op_times[operation_id] = time.monotonic()
-            self._op_order.append(operation_id)
+        expired: list[concurrent.futures.Future[Any]] = []
+        admitted = False
+        future: concurrent.futures.Future[Any] | None = None
+        entry: _Submission | None = None
 
-        async def run() -> str:
+        async def run(submission: _Submission) -> str:
+            # Exact identity binding: the materialized task is recorded here,
+            # on its first step, so settlement can await the REAL coroutine.
+            submission.task = asyncio.current_task()
             gateway = self._gateway
             if gateway is None and self._runtime is not None:
                 gateway = await self._runtime.gateway()  # type: ignore[attr-defined]
@@ -801,34 +887,77 @@ class VerifiedModelPort:
                 raise RuntimeError("gateway does not provide generate_text")
             return str(await generate(messages, max_tokens=self._max_tokens) or "")
 
-        coro = run()
-        try:
-            future = asyncio.run_coroutine_threadsafe(coro, loop)
-        except RuntimeError:
-            # The loop closed between the availability check and submission:
-            # close the coroutine explicitly or Python warns it was never
-            # awaited (item E), and record an honest unavailable operation.
-            coro.close()
-            with self._lock:
+        # Atomic admission against shutdown: the submission is registered -
+        # coroutine included - inside the SAME lock hold that checks the
+        # closed gate, so close() either settles it or this call is refused;
+        # there is no window where a queued coroutine is unowned.
+        with self._lock:
+            if self._closed:
+                return None
+            loop = self._loop
+            if loop is None or not loop.is_running():
+                return None
+            expired = self._prune_ops()
+            if (
+                sum(1 for op in self._ops.values() if op.state == "pending")
+                >= CONVERSATION_MAX_PENDING
+            ):
+                pass  # refused below after the lock: no operation admitted
+            else:
                 self._ops[operation_id] = ConversationOperation(
                     operation_id=operation_id,
-                    state="unavailable",
-                    detail="model loop is shutting down",
+                    state="pending",
                     session_id=session_id,
                     generation=generation,
                     source_text=text[:_MAX_TEXT],
                 )
                 self._op_times[operation_id] = time.monotonic()
+                self._op_order.append(operation_id)
+                entry = _Submission(operation_id=operation_id, coro=None)
+                coro = run(entry)
+                entry.coro = coro
+                self._submissions[operation_id] = entry
+                try:
+                    future = asyncio.run_coroutine_threadsafe(coro, loop)
+                except RuntimeError:
+                    # The loop closed between the running check and the
+                    # submission: close the coroutine explicitly or Python
+                    # warns it was never awaited, and record an honest
+                    # unavailable operation.
+                    entry.settled = True
+                    entry.coro = None
+                    coro.close()
+                    self._submissions.pop(operation_id, None)
+                    self._ops[operation_id] = ConversationOperation(
+                        operation_id=operation_id,
+                        state="unavailable",
+                        detail="model loop is shutting down",
+                        session_id=session_id,
+                        generation=generation,
+                        source_text=text[:_MAX_TEXT],
+                    )
+                    self._op_times[operation_id] = time.monotonic()
+                else:
+                    entry.future = future
+                    self._pending.add(future)
+                    self._futures[operation_id] = future
+                    admitted = True
+        for stale in expired:
+            stale.cancel()
+        if not admitted or future is None:
             return None
-        with self._lock:
-            self._pending.add(future)
-            self._futures[operation_id] = future
 
         def _settle(done: concurrent.futures.Future[Any]) -> None:
             with self._lock:
                 self._pending.discard(done)
                 self._futures.pop(operation_id, None)
                 current = self._ops.get(operation_id)
+                submission = self._submissions.get(operation_id)
+            if not done.cancelled() and submission is not None:
+                # The coroutine ran to a real completion (value or exception):
+                # it is settled.  A CANCELLED future proves nothing about the
+                # coroutine itself - settlement verifies that separately.
+                submission.settled = True
             # Stale-completion race (item 4): a cancelled/replaced operation
             # never receives a completion record and its result is dropped.
             if current is None or current.state != "pending":
@@ -895,9 +1024,11 @@ class VerifiedModelPort:
         """Poll one operation; optionally wait bounded for its completion."""
         future: concurrent.futures.Future[Any] | None
         with self._lock:
-            self._prune_ops()
+            expired = self._prune_ops()
             current = self._ops.get(operation_id)
             future = self._futures.get(operation_id)
+        for stale in expired:
+            stale.cancel()
         if current is None:
             return None
         if current.state == "pending" and future is not None and wait_seconds > 0:
@@ -977,6 +1108,11 @@ class VoiceBridge:
         self._queued.clear()
         with contextlib.suppress(Exception):
             self._service.shutdown()
+        # Settle the conversation model port's OWN submitted coroutines
+        # before the shared inference loop is closed by its owner.  This is
+        # NOT suppressed: an unverified settlement is reported honestly
+        # instead of being swallowed by cleanup.
+        self._model.close()
 
     # -- request surface ----------------------------------------------
 

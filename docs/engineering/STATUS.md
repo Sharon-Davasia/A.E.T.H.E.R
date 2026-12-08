@@ -443,3 +443,43 @@ CPython 3.12.10, `D:\A.E.T.H.E.R` clean rebuild, Part B separately
 authorized and unrun.  Forbidden scope untouched (no main merge, no hosted
 CI, no mic capture, no Native-04, no AppContainer, no Phase 6, no
 production pin changes).
+
+**2026-12-08 (Phase 5 — Final Coroutine Settlement Regression):** bounded
+BACKEND-only correction over checkpoint `7343b80`, after the owner's actual
+Windows verification at `D:\p5-check-7343b80\verification.txt` (backend
+2272 passed / 1 failed / 33 skipped / 1 deselected / 2 warnings; desktop
+289/0/0; desktop python 22/22; extension 15/15; ruff/mypy/desktop
+lint/typecheck/build/git-diff exit 0; ten of eleven verification commands
+passed; MinGit test archive SHA-256
+e3bf78351fe777fba47ddee5950082f8a98bb0f02604fdc7ba3ee2cb68ffa877;
+test-only Git manifest SHA-256
+3e48698dcbfd0d042385db6368694de79a00ada3eec8ed829d36913f134a6db5;
+68 runtime files, valid Authenticode; all previously failing desktop tests
+pass on actual Windows).  Four items: (1) `_HangingGateway` corrected to the
+real `ModelGateway` protocol (`messages` positional, `max_tokens` keyword -
+the `**kwargs` double raced an immediate TypeError that made
+`cancel_operation` return False); the test now establishes an actual
+cancellable pending generation via the gateway `started` event, with a
+separate deterministic test for cancellation before coroutine execution
+(loop-block barrier) and strengthened cancellation assertions; (2)
+`VerifiedModelPort` shared-loop coroutine settlement: atomic submission
+admission vs shutdown, queued-submission + materialized-task registry,
+FIFO-barrier `close()` settlement of this port's own work on owned AND
+shared loops (cancel AND await; never a cancelled-future-only proof; no
+sleep counting; never touches unrelated shared-loop tasks),
+`Future.cancel()` never under the lock its done callback acquires
+(expiry-deadlock fix in `_prune_ops`), late completions never overwrite
+cancellations, bounded settlement deadlines with honest
+`coroutine_settlement_unverified` reporting, `VoiceBridge.shutdown` settles
+the port before the shared loop closes, single supervised model runtime
+preserved; (3) deterministic regression coverage - 8 scenarios +
+honest-unverified test (dispatch-settlement now 20/20, stable across
+repeated runs), never-awaited and destroyed-pending warnings treated as
+test failures, all resources cleaned in finally blocks (shared-loop test
+teardowns now close their loops); (4) published (acceptance §17).  Linux
+synthetic verification (separate from Windows acceptance): backend
+2313/0/0/11 exit 0 (the +1 skip = WP03 VSIX-digest check, artifacts absent
+in this sandbox), targeted 88/88, mypy 195 clean, ruff clean.  Awaiting
+owner Windows Part A re-verification; Part B separately authorized and
+unrun; no readiness or speech-quality claims; batch recognition only.
+Forbidden scope untouched; `D:\A.E.T.H.E.R` untouched.

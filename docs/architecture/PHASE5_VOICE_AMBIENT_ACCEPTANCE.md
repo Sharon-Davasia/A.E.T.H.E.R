@@ -1052,3 +1052,120 @@ requested-vs-verified cleanup reporting; task-cancellation and receipt
 semantics; every security assertion and refusal retained.  Forbidden scope
 (main merge, hosted CI, microphone capture, Native-04, AppContainer, Phase
 6, production pin changes) untouched.
+
+## 17. Phase 5 final coroutine settlement regression (2026-12-08) — bounded correction over `7343b80`
+
+One bounded BACKEND-only correction (four items) over checkpoint `7343b80`.
+No desktop changes, no dependency changes, no Git runtime changes, no
+production platform restriction changes; forbidden scope (main merge,
+hosted CI, Phase 6, native microphone activation, Native-04, AppContainer)
+untouched; `D:\A.E.T.H.E.R` never modified.
+
+### 17.1 Actual Windows verification at checkpoint `7343b80` (owner, 2026-12-08)
+
+Evidence: `D:\p5-check-7343b80\verification.txt`.  Results verbatim:
+
+- Backend: **2272 passed, 1 failed, 33 skipped, 1 deselected, 2 warnings.**
+- Desktop: **289 passed, 0 failed, 0 skipped.**
+- Desktop Python: **22/22 passed.**
+- Extension: **15/15 passed.**
+- Ruff lint, formatting, mypy, desktop lint, typecheck, build and git diff
+  check all exit 0.  Ten of eleven verification commands passed.
+- Official MinGit test archive SHA-256:
+  `e3bf78351fe777fba47ddee5950082f8a98bb0f02604fdc7ba3ee2cb68ffa877`.
+- Test-only Git manifest SHA-256:
+  `3e48698dcbfd0d042385db6368694de79a00ada3eec8ed829d36913f134a6db5`.
+- 68 runtime files; valid Authenticode signature.
+- All previously failing desktop tests now pass on actual Windows.
+
+The single backend failure was
+`test_phase5_dispatch_settlement.py::test_immediate_cancellation_settles_without_coroutine_warning`
+(`assert port.cancel_operation(operation_id) is True` returned `False`), and
+the two warnings were `RuntimeWarning: coroutine
+'VerifiedModelPort.submit.<locals>.run' was never awaited` (surfacing during
+`test_phase5_functional_integration.py::test_persistent_recognition_worker_runs_over_the_batch_backend`
+at the garbage collection of an earlier leaked coroutine).
+
+### 17.2 The correction
+
+1. **Gateway test double corrected.**  `_HangingGateway.generate_text`
+   accepted only `**kwargs`, while the real `ModelGateway` protocol receives
+   `messages` POSITIONALLY and `max_tokens` as a KEYWORD argument; the
+   resulting immediate `TypeError` raced the cancellation assertion.  The
+   double now conforms exactly to the protocol, records its call arguments,
+   and the test establishes an ACTUAL cancellable pending generation through
+   the gateway's `started` event (deterministic gates, no polling sleeps).
+   A separate test retains cancellation issued BEFORE the coroutine begins
+   execution (deterministic loop-block barrier proves the submission is
+   still queued at cancellation).  Cancellation assertions were strengthened,
+   never weakened: outcomes must be genuine `cancelled` records with no
+   answer, never an "unavailable" substitute.
+2. **Shared-loop coroutine settlement corrected.**  `VerifiedModelPort`
+   submission admission now closes ATOMICALLY against shutdown under the
+   same lock; every submission (queued coroutines AND materialized tasks) is
+   tracked in a bounded registry; `close()` settles this port's OWN work on
+   owned AND shared loops by a FIFO-ordered barrier coroutine (deterministic
+   - no sleep counting), cancelling AND awaiting each materialized task (a
+   cancelled `concurrent` future is never taken as proof the coroutine
+   stopped) and reclaiming unmaterialized coroutines outright.  Unrelated
+   tasks on a shared inference loop are never stopped or cancelled.
+   `Future.cancel()` is never called while holding the lock its synchronous
+   done callback acquires (`_prune_ops` returns expired futures to the
+   caller, cancelled after release - the expiry-deadlock fix).  Late
+   completions can never overwrite a cancellation record.  Operation
+   identity and generation binding are unchanged.  Settlement is bounded
+   (`SETTLE_TIMEOUT_SECONDS`) and an unverifiable shutdown raises
+   `coroutine_settlement_unverified` instead of reporting success.
+   `VoiceBridge.shutdown` settles the model port before the shared loop
+   closes (the channel exit-stack order already runs it first); the owned
+   loop thread's backstop remains bounded and closes the loop only after
+   collection.  The single supervised model runtime is unchanged.
+3. **Deterministic regression coverage.**  Eight scenarios in
+   `test_phase5_dispatch_settlement.py` (now 20/20): cancellation before
+   task materialization; cancellation during actual awaited inference;
+   completion racing cancellation (both orderings, late completion
+   demonstrably never overwrites); submission racing shutdown (storm, every
+   admitted operation settles); shared-loop settlement with unrelated tasks
+   remaining operational; owned-loop settlement and verified closure;
+   expired-operation cancellation without deadlock; and a load test with
+   zero never-awaited-coroutine and zero destroyed-pending-task warnings.
+   Plus the honest-unverified-shutdown report test.  Every test cleans up
+   resources in `finally` blocks even when assertions fail; the shared-loop
+   test teardowns now settle the port, stop and CLOSE the loop.  The
+   `RuntimeWarning: ... was never awaited` (and pending-task destruction)
+   are treated as test failures throughout.
+4. **Published** below.
+
+### 17.3 Results — LINUX SYNTHETIC RUN of this correction (separate from Windows acceptance)
+
+All commands exit 0 unless noted.  Sandbox CPython 3.11.2 (backend declares
+3.11+; the 3.12 pin is the development target).
+
+| Gate | Result | Exit |
+| --- | --- | --- |
+| Backend `pytest --deselect tests/test_model_integration.py` | **2313 tests, 0 failed, 0 errors, 11 skipped** | 0 |
+| Targeted settlement + functional + corrections + voice suites | **88/88** | 0 |
+| `test_phase5_dispatch_settlement.py` repeated 5x | **20/20 each run** | 0 |
+| `mypy aether` | no issues (195 files) | 0 |
+| `ruff check` / `ruff format --check` | clean / 339 formatted | 0 |
+
+The 11th skip (vs 10 at the previous Linux checkpoint) is
+`test_recorded_artifact_digests_match_the_actual_files`, which skips when
+the packaged VSIX artifacts are absent from the checkout (this sandbox;
+the owner's checkout has them).  Linux synthetic disclosure: tests use
+deterministic in-process gateways and loop barriers over real service code;
+no model inference, recorded audio, acoustic or speech-quality result is
+claimed; batch recognition only - streaming Whisper is unavailable and never
+claimed.
+
+### 17.4 Windows status and owner prerequisites
+
+The §17.1 Windows results stand for checkpoint `7343b80`; this correction
+(the 1 backend failure + the 2 warnings) is verified on Linux synthetic and
+awaits the owner's Windows Part A re-verification (§13.2 procedure) with:
+pinned CPython 3.12.10 for the pinned desktop tests; the reviewed Git test
+runtime already provisioned (`AETHER_TEST_GIT_INSTALL` / manifest from the
+item-2 procedure in `git-runtime-provisioner.ts`); a clean rebuild at
+`D:\A.E.T.H.E.R`.  Part B remains separately authorized and unrun; no
+readiness or speech-quality claims.  All §16.4 preserved guarantees remain
+preserved.
