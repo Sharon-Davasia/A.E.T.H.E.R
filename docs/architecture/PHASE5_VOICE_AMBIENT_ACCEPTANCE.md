@@ -1169,3 +1169,87 @@ item-2 procedure in `git-runtime-provisioner.ts`); a clean rebuild at
 `D:\A.E.T.H.E.R`.  Part B remains separately authorized and unrun; no
 readiness or speech-quality claims.  All §16.4 preserved guarantees remain
 preserved.
+
+## 18. Phase 5 deterministic expiry test correction (2026-12-08) — isolated test fix over `59b946f`
+
+One isolated correction restricted to the expiry test and documentation.
+No production change was needed: independent investigation confirms the
+production expiry semantics are correct and were left untouched.  No
+architecture rewrite; no desktop, dependency or Git runtime changes; no
+main merge, hosted CI, Phase 6, microphone capture, Native-04 or
+AppContainer; `D:\A.E.T.H.E.R` untouched.
+
+### 18.1 Actual Windows verification at checkpoint `59b946f` (owner, 2026-12-08)
+
+Evidence: `D:\p5-check-59b946f\verification.txt`.  Results verbatim:
+
+- Backend: **2279 passed, 1 failed, 33 skipped, 1 deselected.**
+- Settlement suite: **19 passed, 1 failed in EACH of three consecutive runs.**
+- **Zero unawaited-coroutine warnings.  Zero unraisable-exception failures.**
+  (The prior checkpoint's two `was never awaited` warnings are confirmed
+  eliminated by the §17 settlement correction.)
+- Ruff lint: exit 0.  Ruff formatting: 340 files compliant.  Mypy: 198
+  source files clean.  Git diff check: exit 0.
+- Desktop rerun intentionally deferred; previous Windows desktop evidence
+  stands: **289/289 passed at `7343b80`**.
+
+The single failure was
+`test_phase5_dispatch_settlement.py::test_expired_operation_cancellation_without_deadlock`
+(line 521: `assert outcome.state == "cancelled"` observed `"pending"`).
+
+### 18.2 Diagnosis and correction
+
+Independent source diagnosis: the test monkeypatched
+`CONVERSATION_OP_TTL_SECONDS` to `0.0` and assumed `time.monotonic()` had
+advanced between submission and polling.  Production `_prune_ops()`
+correctly preserves pending operations while `age <= TTL`; when submission
+and polling observe the same monotonic-clock value, `age == 0` and `TTL ==
+0`, so the operation correctly remains pending.  The test depended on
+clock resolution and thread scheduling - a test defect, not a production
+defect.
+
+The corrected test is deterministic by construction: the expired
+operation's RECORDED submission timestamp is backdated, under the registry
+lock, to strictly older than the ACTUAL configured expiry TTL plus a
+positive margin (`CONVERSATION_OP_TTL_SECONDS + 10.0`), so the expiry
+comparison is decided by the fixture - never by clock resolution or
+scheduling.  All required properties are preserved exactly: the
+protocol-conformant gateway; the started-event synchronization; the bounded
+polling-thread join (deadlock proof); the exact `cancelled`-state assertion;
+the exact `operation expired` detail assertion; the idempotent
+`cancel_operation(...) is True` assertion; never-awaited-coroutine
+enforcement; and finally-block cleanup.  No arbitrary sleeps; no weakened
+assertions; production expiry semantics unchanged.  The test now ALSO
+verifies the required complement: a second, UNEXPIRED operation remains
+`pending` under the same production comparison and is undisturbed by the
+idempotent cancel (observed last, since registry-bound hygiene retires aged
+SETTLED records on later registry passes - after the exact-identity
+assertions).
+
+### 18.3 Results - LINUX SYNTHETIC RUN of this correction (separate from Windows acceptance)
+
+| Gate | Result | Exit |
+| --- | --- | --- |
+| `test_phase5_dispatch_settlement.py` x10 consecutive | **20/20 each run** | 0 |
+| `test_expired_operation_cancellation_without_deadlock` x25 total | pass each | 0 |
+| Backend `pytest --deselect tests/test_model_integration.py` | **2313 tests, 0 failed, 0 errors, 11 skipped** | 0 |
+| `ruff check aether tests` | clean | 0 |
+| `ruff format --check aether tests` | 339 files compliant | 0 |
+| `mypy aether` | no issues (195 files) | 0 |
+
+Counts are as measured in this Linux environment; the owner's Windows
+inventory counts (340 formatted files, 198 mypy source files) reflect that
+checkout's file set and are recorded verbatim in §18.1.  Zero
+unawaited-coroutine and zero unraisable-exception warnings in all runs.
+Synthetic disclosure: deterministic in-process gateways and registry
+fixtures over real service code; no model inference, acoustic or
+speech-quality result claimed; batch recognition only - streaming Whisper
+is unavailable and never claimed.
+
+### 18.4 Windows status
+
+The correction awaits the owner's Windows Part A re-verification (§13.2
+procedure; pinned CPython 3.12.10; the reviewed Git test runtime of §16;
+clean rebuild at `D:\A.E.T.H.E.R`).  Part B remains separately authorized
+and unrun; no readiness or speech-quality claims.  All §16.4 preserved
+guarantees remain preserved.

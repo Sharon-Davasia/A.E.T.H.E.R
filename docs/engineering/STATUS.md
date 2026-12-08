@@ -483,3 +483,34 @@ in this sandbox), targeted 88/88, mypy 195 clean, ruff clean.  Awaiting
 owner Windows Part A re-verification; Part B separately authorized and
 unrun; no readiness or speech-quality claims; batch recognition only.
 Forbidden scope untouched; `D:\A.E.T.H.E.R` untouched.
+
+**2026-12-08 (Phase 5 — Deterministic Expiry Test Correction):** isolated
+TEST-ONLY correction over checkpoint `59b946f`, after the owner's actual
+Windows verification at `D:\p5-check-59b946f\verification.txt` (backend
+2279 passed / 1 failed / 33 skipped / 1 deselected; settlement suite 19
+passed / 1 failed in EACH of three consecutive runs; ZERO unawaited-coroutine
+warnings - the §17 settlement fix confirmed effective; zero unraisable
+exceptions; ruff lint exit 0; ruff formatting 340 files compliant; mypy 198
+source files clean; git diff exit 0; desktop rerun deferred, previous
+Windows desktop evidence 289/289 at `7343b80`).  The failure
+(`test_expired_operation_cancellation_without_deadlock`, assert cancelled
+observed pending) was a TEST defect: the test monkeypatched
+`CONVERSATION_OP_TTL_SECONDS` to 0.0 and assumed monotonic-clock
+advancement, while production `_prune_ops()` correctly preserves pending
+operations while `age <= TTL` (age == 0, TTL == 0 -> correctly pending).
+Fix: deterministic fixture - the expired operation's recorded submission
+timestamp is backdated under the registry lock to strictly older than the
+ACTUAL configured TTL plus a positive margin (expiry decided by the
+fixture, never clock resolution), with all preserved properties kept
+exactly (protocol-conformant gateway, started-event sync, bounded polling
+join, exact cancelled/detail assertions, idempotent-cancel assertion,
+coroutine-warning enforcement, finally cleanup) plus the required
+complement: a second unexpired operation remains pending and undisturbed.
+Production expiry semantics UNCHANGED (no production defect found); no
+arbitrary sleeps; no weakened assertions.  Verification: settlement suite
+10 consecutive runs at 20/20 (plus 25 total repetitions of the corrected
+test), full backend 2313/0/0/11 exit 0, ruff lint/format clean, mypy 195
+files clean - all exit 0; zero warnings.  Awaiting owner Windows
+re-verification; Part B separately authorized and unrun; no readiness or
+speech-quality claims.  Forbidden scope untouched; `D:\A.E.T.H.E.R`
+untouched.

@@ -24,7 +24,12 @@ import time
 import warnings
 from datetime import UTC, datetime, timedelta
 
-from aether.channel.voice_bridge import ConversationOperation, VerifiedModelPort, VoiceBridge
+from aether.channel.voice_bridge import (
+    CONVERSATION_OP_TTL_SECONDS,
+    ConversationOperation,
+    VerifiedModelPort,
+    VoiceBridge,
+)
 from aether.voice.audio.frames import AudioFrame, synth_silence, synth_tone
 from aether.voice.audio.microphone import DisabledMicrophone
 from aether.voice.audio.playback import PlaybackEngine, RecordingOutput
@@ -494,20 +499,32 @@ def test_owned_loop_settlement_and_verified_closure() -> None:
             port.close()
 
 
-def test_expired_operation_cancellation_without_deadlock(monkeypatch) -> None:
+def test_expired_operation_cancellation_without_deadlock() -> None:
     # Scenario 7: expiry cancels the exact operation identity without ever
     # calling Future.cancel() under the lock its done callback acquires.
+    #
+    # Deterministic fixture: the expired operation's RECORDED submission
+    # timestamp is backdated, under the registry lock, to strictly older
+    # than the ACTUAL configured expiry TTL plus a positive margin - the
+    # expiry comparison is then decided by the fixture, never by clock
+    # resolution or thread scheduling.  A second, UNEXPIRED operation proves
+    # the pending-preserving side of the same production comparison.
     with _no_unawaited_coroutines():
         gateway = _HangingGateway()
         port = _owned_port(gateway)
         try:
-            operation_id = port.submit("hello", session_id="s", generation=1)
-            assert operation_id is not None and gateway.started.wait(timeout=5.0)
-            monkeypatch.setattr("aether.channel.voice_bridge.CONVERSATION_OP_TTL_SECONDS", 0.0)
+            expired_id = port.submit("hello", session_id="s", generation=1)
+            assert expired_id is not None and gateway.started.wait(timeout=5.0)
+            fresh_id = port.submit("still young", session_id="s", generation=2)
+            assert fresh_id is not None
+            ttl = CONVERSATION_OP_TTL_SECONDS
+            margin = 10.0
+            with port._lock:
+                port._op_times[expired_id] = time.monotonic() - (ttl + margin)
             holder: dict[str, object] = {}
 
             def _poll() -> None:
-                holder["outcome"] = port.operation_result(operation_id)
+                holder["outcome"] = port.operation_result(expired_id)
 
             worker = threading.Thread(target=_poll, daemon=True)
             worker.start()
@@ -521,7 +538,14 @@ def test_expired_operation_cancellation_without_deadlock(monkeypatch) -> None:
             assert outcome.state == "cancelled"
             assert outcome.detail == "operation expired"
             # Already-cancelled identity: an idempotent successful answer.
-            assert port.cancel_operation(operation_id) is True
+            assert port.cancel_operation(expired_id) is True
+            # The UNEXPIRED side of the same production comparison: a young
+            # operation remains pending and is undisturbed by the idempotent
+            # cancel above.  Observed last on purpose - registry-bound
+            # hygiene retires aged SETTLED records on later registry passes,
+            # after the exact-identity assertions immediately above.
+            fresh = port.operation_result(fresh_id)
+            assert fresh is not None and fresh.state == "pending"
         finally:
             port.close()
 
