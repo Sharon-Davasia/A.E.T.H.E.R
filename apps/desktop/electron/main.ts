@@ -14,6 +14,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { BackendClient, type BackendLaunchSpec, type ObservedBackendSession } from './backend-client';
 import { metadataOnlyRequested, resolveBackendLaunchSpec as resolveLaunchSpec } from './launch-spec';
+import { resolveIsolatedProfile } from './desktop-profile';
 import { isFocusedTrustedSender, isTrustedSender, requiresFocusedSender } from './security';
 import { createChannelReviewProvider } from './channel-review-provider';
 import { createLiveApprovalProvider } from './live-approval-provider';
@@ -1188,6 +1189,15 @@ try {
     app.setPath('sessionData', native04.desktopProfile);
     app.disableHardwareAcceleration();
     app.commandLine.appendSwitch('disable-background-networking');
+  } else {
+    // Ordinary launch: an explicit --user-data-dir isolates this first-run
+    // development profile from the owner's existing Electron user data,
+    // before Chromium creates any renderer storage.
+    const isolatedProfile = resolveIsolatedProfile(app.commandLine.getSwitchValue('user-data-dir'));
+    if (isolatedProfile) {
+      app.setPath('userData', isolatedProfile);
+      app.setPath('sessionData', isolatedProfile);
+    }
   }
 } catch { app.exit(1); }
 

@@ -16,14 +16,25 @@ Subcommands (all exit 2 with ``REFUSED: <reason>`` on any refusal):
   check-destination   refuse pre-populated destinations and reparse points
   place-asset         verify-then-extract (zip) or verify-then-copy (file)
                       into a fresh bounded destination
+  place-assets        ONE bounded placement transaction for several
+                      independently verified assets sharing one destination
+                      (e.g. kokoro-v1.0.onnx + voices-v1.0.bin, or the two
+                      llama.cpp archives); pre-populated destinations and
+                      reparse points are still refused, and every copied
+                      file is re-verified at its final destination
   emit-manifests      emit exact schema-valid voice + model manifests from
-                      verified/measured identities
+                      verified/measured identities (BOM-tolerant reader)
   validate-manifest   validate one manifest against the actual backend
                       Pydantic schemas (aether.voice.manifests /
-                      aether.core.contracts.model)
+                      aether.core.contracts.model) - MUST run under the
+                      provisioned runtime interpreter that has aether and
+                      pydantic installed; a bare interpreter is refused
   build-inventory     write manifests/inventory.proposed.json: every final
                       installed file (path/size/sha256) + manifest digests
-  verify-proposal     re-verify EVERY byte of the proposal with no writes
+  verify-proposal     re-verify EVERY byte of the proposal with no writes:
+                      complete file-set equality (unexpected additional
+                      files are refused), reparse refusal for files AND
+                      directories, identity drift refusal
   approve             digest-bound approval -> manifests/inventory.json
                       (refuses a wrong proposal digest or any drift)
 
@@ -56,6 +67,9 @@ EXIT_REFUSED = 2
 QWEN_EXPECTED_SHA256 = "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14"
 QWEN_EXPECTED_SIZE = 3032091584
 
+#: Inventory files that never appear as inventory entries (self-exclusion).
+_INVENTORY_NAMES = ("inventory.proposed.json", "inventory.json")
+
 
 def _refuse(reason: str) -> None:
     print(f"REFUSED: {reason}", file=sys.stderr)
@@ -68,6 +82,21 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _load_json(path: Path, *, label: str) -> dict | list:
+    """Read JSON with a BOM-tolerant UTF-8 reader.
+
+    Windows PowerShell 5.1 writes ``-Encoding utf8`` WITH a BOM; that is a
+    valid file the orchestrator produces, so every JSON input here accepts
+    BOM-prefixed and plain UTF-8 alike.
+    """
+    if not path.is_file():
+        _refuse(f"{label} missing: {path}")
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError:
+        _refuse(f"{label} is not valid JSON: {path}")
 
 
 def _is_reparse_point(path: Path) -> bool:
@@ -92,22 +121,27 @@ def _check_destination(path: Path) -> None:
             _refuse(f"destination is not empty (pre-populated runtime refused): {path}")
 
 
-def cmd_verify_source(args: argparse.Namespace) -> None:
-    path = Path(args.file)
-    if not path.is_file():
-        _refuse(f"source file missing: {path}")
-    if _is_reparse_point(path):
-        _refuse(f"source file is a reparse point: {path}")
-    size = path.stat().st_size
-    if args.size is not None and size != args.size:
-        _refuse(f"source size mismatch: expected {args.size}, found {size}")
-    actual = _sha256_file(path)
-    expected = args.sha256.lower()
+def _verify_asset_source(source: Path, expected_sha256: str, expected_size: int | None) -> str:
+    if not source.is_file():
+        _refuse(f"source file missing: {source}")
+    if _is_reparse_point(source):
+        _refuse(f"source file is a reparse point: {source}")
+    size = source.stat().st_size
+    if expected_size is not None and size != expected_size:
+        _refuse(f"source size mismatch: expected {expected_size}, found {size}")
+    actual = _sha256_file(source)
+    expected = expected_sha256.lower()
     if not expected or len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
         _refuse("expected identity is not a valid SHA-256 (never hash-and-trust)")
     if actual != expected:
         _refuse(f"source SHA-256 mismatch: expected {expected}, found {actual}")
-    print(json.dumps({"verified": str(path), "size": size, "sha256": actual}))
+    return actual
+
+
+def cmd_verify_source(args: argparse.Namespace) -> None:
+    path = Path(args.file)
+    actual = _verify_asset_source(path, args.sha256, args.size)
+    print(json.dumps({"verified": str(path), "size": path.stat().st_size, "sha256": actual}))
 
 
 def cmd_check_destination(args: argparse.Namespace) -> None:
@@ -115,45 +149,99 @@ def cmd_check_destination(args: argparse.Namespace) -> None:
     print(json.dumps({"destination_ready": args.path}))
 
 
-def cmd_place_asset(args: argparse.Namespace) -> None:
-    source = Path(args.source)
-    if not source.is_file():
-        _refuse(f"source file missing: {source}")
-    if _is_reparse_point(source):
-        _refuse(f"source file is a reparse point: {source}")
-    size = source.stat().st_size
-    if args.size is not None and size != args.size:
-        _refuse(f"source size mismatch: expected {args.size}, found {size}")
-    actual = _sha256_file(source)
-    if actual != args.sha256.lower():
-        _refuse(f"source SHA-256 mismatch: expected {args.sha256}, found {actual}")
-    dest = Path(args.dest)
+def _extract_zip_checked(source: Path, dest: Path) -> list[str]:
+    with zipfile.ZipFile(source) as archive:
+        members = archive.infolist()
+        for member in members:
+            member_path = Path(member.filename)
+            if member_path.is_absolute() or ".." in member_path.parts:
+                _refuse(f"archive member escapes the destination: {member.filename}")
+            if len(member_path.parts) > 8:
+                _refuse(f"archive member path is unbounded: {member.filename}")
+        placed: list[str] = []
+        for member in members:
+            if member.is_dir():
+                continue
+            target = dest / member.filename
+            if target.exists():
+                # A second archive may repeat a file only with IDENTICAL
+                # bytes; any other collision is an integrity failure.
+                with archive.open(member) as src_handle:
+                    payload = src_handle.read()
+                if target.read_bytes() != payload:
+                    _refuse(f"archive members collide with different content: {member.filename}")
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(member) as src_handle, target.open("wb") as out_handle:
+                shutil.copyfileobj(src_handle, out_handle)
+            placed.append(member.filename)
+    return placed
+
+
+def _place_transaction(assets: list[dict], dest: Path, kind: str) -> dict:
+    """One bounded placement transaction; rollback on any failure."""
+    for asset in assets:
+        _verify_asset_source(Path(asset["source"]), asset["sha256"], asset.get("size"))
     _check_destination(dest)
-    dest.mkdir(parents=True)
-    if args.kind == "zip":
-        with zipfile.ZipFile(source) as archive:
-            for member in archive.infolist():
-                member_path = Path(member.filename)
-                if member_path.is_absolute() or ".." in member_path.parts:
-                    _refuse(f"archive member escapes the destination: {member.filename}")
-                if len(member_path.parts) > 8:
-                    _refuse(f"archive member path is unbounded: {member.filename}")
-            archive.extractall(dest)
-    else:
-        shutil.copyfile(source, dest / source.name)
-    placed = sorted(
-        str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file()
-    )
+    created_dest = not dest.exists()
+    placed: list[str] = []
+    try:
+        dest.mkdir(parents=True)
+        for asset in assets:
+            source = Path(asset["source"])
+            if kind == "zip":
+                placed.extend(_extract_zip_checked(source, dest))
+            else:
+                target = dest / source.name
+                if target.exists():
+                    _refuse(f"placement assets collide on one filename: {source.name}")
+                shutil.copyfile(source, target)
+                placed.append(source.name)
+                # Re-verify the FINAL destination bytes against the
+                # independent identity (never trust the copy path).
+                actual = _sha256_file(target)
+                if actual != asset["sha256"].lower():
+                    raise RuntimeError(
+                        f"destination re-verification failed for {source.name}"
+                    )
+    except SystemExit:
+        raise
+    except Exception as error:
+        # Rollback exactly what this transaction created (exact paths only).
+        for name in placed:
+            (dest / name).unlink(missing_ok=True)
+        if created_dest:
+            shutil.rmtree(dest, ignore_errors=False)
+        _refuse(f"placement transaction failed and was rolled back: {error}")
     if not placed:
-        _refuse("extraction produced no files")
-    print(json.dumps({"placed": str(dest), "files": placed}))
+        _refuse("placement produced no files")
+    return {"placed": str(dest), "files": sorted(placed)}
+
+
+def cmd_place_asset(args: argparse.Namespace) -> None:
+    assets = [{"source": args.source, "sha256": args.sha256, "size": args.size}]
+    result = _place_transaction(assets, Path(args.dest), args.kind)
+    print(json.dumps(result))
+
+
+def cmd_place_assets(args: argparse.Namespace) -> None:
+    try:
+        assets = json.loads(args.assets_json)
+    except json.JSONDecodeError:
+        _refuse("--assets-json is not a valid JSON list of assets")
+    if not isinstance(assets, list) or not assets:
+        _refuse("--assets-json must be a non-empty list")
+    for asset in assets:
+        if not isinstance(asset, dict) or "source" not in asset or "sha256" not in asset:
+            _refuse("each asset needs source and sha256")
+    result = _place_transaction(assets, Path(args.dest), args.kind)
+    print(json.dumps(result))
 
 
 def cmd_emit_manifests(args: argparse.Namespace) -> None:
-    plan_path = Path(args.plan)
-    if not plan_path.is_file():
-        _refuse(f"manifest plan missing: {plan_path}")
-    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    plan = _load_json(Path(args.plan), label="manifest plan")
+    if not isinstance(plan, dict) or "manifests" not in plan:
+        _refuse("manifest plan has no manifests list")
     out_dir = Path(args.out_dir)
     _check_destination(out_dir)
     out_dir.mkdir(parents=True)
@@ -168,19 +256,23 @@ def cmd_validate_manifest(args: argparse.Namespace) -> None:
     path = Path(args.file)
     if not path.is_file():
         _refuse(f"manifest missing: {path}")
-    if args.kind == "voice":
-        from aether.voice.manifests import load_voice_asset_manifest
+    try:
+        if args.kind == "voice":
+            from aether.voice.manifests import load_voice_asset_manifest
 
-        loaded = load_voice_asset_manifest(path)
-        print(json.dumps({"valid": str(path), "component": loaded.component}))
-    else:
-        import json as _json
-
+            loaded = load_voice_asset_manifest(path)
+            print(json.dumps({"valid": str(path), "component": loaded.component}))
+            return
         from aether.core.contracts.model import ModelManifest
-
-        data = _json.loads(path.read_text(encoding="utf-8"))
-        loaded = ModelManifest.model_validate(data)
-        print(json.dumps({"valid": str(path), "model_id": loaded.model_id}))
+    except ImportError:
+        _refuse(
+            "schema validation requires the provisioned runtime interpreter "
+            "(aether and pydantic must be installed; run this with the "
+            "runtime venv interpreter, never a bare one)"
+        )
+    data = _load_json(path, label="manifest")
+    loaded = ModelManifest.model_validate(data)
+    print(json.dumps({"valid": str(path), "model_id": loaded.model_id}))
 
 
 def _iter_files(root: Path, skip_dirs: set[str]) -> list[Path]:
@@ -192,14 +284,28 @@ def _iter_files(root: Path, skip_dirs: set[str]) -> list[Path]:
     return files
 
 
+def _iter_dirs(root: Path, skip_dirs: set[str]) -> list[Path]:
+    dirs: list[Path] = []
+    for current, dirnames, _filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+        for name in dirnames:
+            dirs.append(Path(current) / name)
+    return dirs
+
+
 def cmd_build_inventory(args: argparse.Namespace) -> None:
     root = Path(args.root)
     if not root.is_dir():
         _refuse(f"runtime root missing: {root}")
     out = Path(args.out)
     skip = set(args.skip_dir or [])
+    for path in _iter_dirs(root, skip):
+        if _is_reparse_point(path):
+            _refuse(f"reparse-point directory inside the installed layout: {path}")
     entries = []
     for path in _iter_files(root, skip):
+        if path.name in _INVENTORY_NAMES:
+            continue
         if _is_reparse_point(path):
             _refuse(f"reparse point inside the installed layout: {path}")
         entries.append(
@@ -219,6 +325,7 @@ def cmd_build_inventory(args: argparse.Namespace) -> None:
         "schema": "aether.phase5.inventory/1",
         "created_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "root": str(root),
+        "skip_dirs": sorted(skip),
         "identities": {
             "python": args.python_version,
             "qwen_expected_sha256": args.qwen_sha256,
@@ -233,9 +340,14 @@ def cmd_build_inventory(args: argparse.Namespace) -> None:
     print(json.dumps({"proposed": str(out), "files": len(entries)}))
 
 
-def _verify_entries(inventory: dict, root: Path) -> None:
+def _verify_entries(inventory: dict, root: Path, skip_dirs: set[str]) -> None:
+    for path in _iter_dirs(root, skip_dirs):
+        if _is_reparse_point(path):
+            _refuse(f"reparse-point directory in the installed layout: {path}")
+    recorded = set()
     for entry in inventory["entries"]:
         path = root / entry["path"]
+        recorded.add(entry["path"])
         if not path.is_file():
             _refuse(f"inventory entry missing: {entry['path']}")
         if _is_reparse_point(path):
@@ -245,6 +357,14 @@ def _verify_entries(inventory: dict, root: Path) -> None:
         actual = _sha256_file(path)
         if actual != entry["sha256"]:
             _refuse(f"inventory entry SHA-256 drift: {entry['path']}")
+    # Exact installed set: ANY additional file not recorded in the proposal
+    # is refused (download caches are excluded explicitly by skip-dirs).
+    for path in _iter_files(root, skip_dirs):
+        rel = path.relative_to(root).as_posix()
+        if path.name in _INVENTORY_NAMES:
+            continue
+        if rel not in recorded:
+            _refuse(f"unexpected additional file in the installed layout: {rel}")
 
 
 def _load_inventory(path: Path) -> tuple[dict, str]:
@@ -261,23 +381,28 @@ def _load_inventory(path: Path) -> tuple[dict, str]:
     return document, digest
 
 
-def cmd_verify_proposal(args: argparse.Namespace) -> None:
-    document, digest = _load_inventory(Path(args.inventory))
-    root = Path(args.root)
-    _verify_entries(document, root)
-    for name, expected in document["manifests"].items():
-        manifest_path = root / "manifests" / name
+def _verify_inventory_binds(inventory: dict) -> None:
+    for name, expected in inventory["manifests"].items():
+        manifest_path = Path(inventory["root"]) / "manifests" / name
         if not manifest_path.is_file():
             _refuse(f"manifest missing during proposal verification: {name}")
         actual = _sha256_file(manifest_path)
         if actual != expected:
             _refuse(f"manifest drift since proposal: {name}")
-    qwen = document["entries"]
+    qwen = inventory["entries"]
     matched = [e for e in qwen if e["path"].endswith("Qwen3.5-4B-Q4_K_M.gguf")]
     if len(matched) != 1:
         _refuse("proposal does not bind exactly one Qwen model file")
-    if matched[0]["sha256"] != document["identities"]["qwen_expected_sha256"]:
+    if matched[0]["sha256"] != inventory["identities"]["qwen_expected_sha256"]:
         _refuse("Qwen identity in the proposal is not the independently established one")
+
+
+def cmd_verify_proposal(args: argparse.Namespace) -> None:
+    document, digest = _load_inventory(Path(args.inventory))
+    root = Path(args.root)
+    skip = set(document.get("skip_dirs", []))
+    _verify_entries(document, root, skip)
+    _verify_inventory_binds(document)
     print(json.dumps({"proposal_verified": args.inventory, "proposal_digest": digest, "files": len(document["entries"])}))
 
 
@@ -287,7 +412,9 @@ def cmd_approve(args: argparse.Namespace) -> None:
     if digest != expected:
         _refuse(f"proposal digest mismatch: reviewed {expected}, found {digest}")
     root = Path(args.root)
-    _verify_entries(document, root)
+    skip = set(document.get("skip_dirs", []))
+    _verify_entries(document, root, skip)
+    _verify_inventory_binds(document)
     out = Path(args.out)
     if out.exists():
         _refuse(f"approved inventory already exists: {out}")
@@ -321,6 +448,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--dest", required=True)
     p.add_argument("--kind", choices=["zip", "file"], required=True)
     p.set_defaults(func=cmd_place_asset)
+
+    p = sub.add_parser("place-assets")
+    p.add_argument("--assets-json", required=True)
+    p.add_argument("--dest", required=True)
+    p.add_argument("--kind", choices=["zip", "file"], required=True)
+    p.set_defaults(func=cmd_place_assets)
 
     p = sub.add_parser("emit-manifests")
     p.add_argument("--plan", required=True)

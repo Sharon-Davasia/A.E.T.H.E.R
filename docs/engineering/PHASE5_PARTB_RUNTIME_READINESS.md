@@ -377,15 +377,34 @@ Get-FileHash D:\AETHER-Phase5-Runtimes\manifests\inventory.proposed.json -Algori
 
 ### E.4 Output-only first launch (no microphone device is opened)
 
+The backend is NOT launched by hand: `backend\aether\channel\service.py`
+consumes the private authenticated bootstrap from **stdin**, which only the
+Electron main process writes to its owned backend child.  Electron starts
+that child itself with the reviewed interpreter and the ordinary production
+launch configuration (`-P -I -B -u -m aether.channel.service`).  Run the
+desktop app through the REVIEWED `electron.exe` and the ACTUAL built entry
+point — never `npx electron` (which could auto-install) and no npm
+lifecycle beyond the reviewed `--ignore-scripts` install.
+
 ```powershell
-. D:\AETHER-Phase5-Runtimes\manifests\env.ps1        # MIC=disabled, WAKE=disabled
-& $env:AETHER_DEV_PYTHON -P -I -B -u -m aether.channel.service   # ports 9931/9932
-# second terminal (no Electron npm lifecycle):
+# one-time build (reviewed lifecycle only):
 cd <AETHER repo>\apps\desktop
-$env:NODE_ENV='production'; $env:AETHER_WS_URL='ws://127.0.0.1:9932'
-$env:AETHER_FIXTURE_DB='D:\AETHER-Phase5-Runtimes\dev-storage\tasks.sqlite3'
-npx electron .
+npm ci --ignore-scripts
+npm run build            # produces dist-electron/electron/main.js
+
+# first launch (output-only; microphone and wake word stay disabled):
+. D:\AETHER-Phase5-Runtimes\manifests\env.ps1        # MIC=disabled, WAKE=disabled
+& '<AETHER repo>\apps\desktop\node_modules\electron\dist\electron.exe' `
+    --user-data-dir 'D:\AETHER-Phase5-Runtimes\dev-storage\electron-profile' `
+    '<AETHER repo>\apps\desktop'
 ```
+
+`--user-data-dir` isolates the Electron user data (first-run development
+profile) from the owner's existing application data; `env.ps1` isolates the
+backend storage (`AETHER_FIXTURE_DB` -> `AETHER_APP_DB`).  Electron spawns
+its own authenticated backend child — do NOT start `aether.channel.service`
+manually and do NOT set any `AETHER_WS_URL` (the channel is the private
+authenticated stdio one).
 
 Type a request in the typed conversation route and confirm the FIRST genuine
 audible response (real Qwen reply, real Kokoro speech through the physical
@@ -398,16 +417,23 @@ nothing gates on model-server health before that.
 ```powershell
 # fresh console, after owner consent to activate the microphone:
 . D:\AETHER-Phase5-Runtimes\manifests\env.ps1
-$env:AETHER_VOICE_MIC='enabled'          # push-to-talk only (VAD=energy; no wake)
-$env:AETHER_VOICE_WAKE='disabled'
-& $env:AETHER_DEV_PYTHON -P -I -B -u -m aether.channel.service
+$env:AETHER_VOICE_MIC='sounddevice'      # the valid enabled value (NOT 'enabled')
+$env:AETHER_VOICE_WAKE='disabled'        # push-to-talk only; no wake word
+& '<AETHER repo>\apps\desktop\node_modules\electron\dist\electron.exe' `
+    --user-data-dir 'D:\AETHER-Phase5-Runtimes\dev-storage\electron-profile' `
+    '<AETHER repo>\apps\desktop'
+# then grant the explicit in-app microphone consent prompt (push-to-talk).
 ```
 
 ### E.6 Cleanup and shutdown verification
 
+Shutdown runs through Electron's owned child-process lifecycle: close the
+application (its shutdown path stops the owned backend child and exits).
+Then verify nothing is left behind:
+
 ```powershell
-# after the app is closed and the service stops:
-Get-Process -Name python,llama-server,whisper-cli -ErrorAction SilentlyContinue
+# after the application is closed:
+Get-Process -Name python,llama-server,whisper-cli -ErrorAction SilentlyContinue   # must be empty
 Get-ChildItem $env:AETHER_VOICE_STT_TMPDIR       # must be empty (exact-path WAV deletion)
 Remove-Item -LiteralPath $env:AETHER_VOICE_STT_TMPDIR      # exact path only, never a wildcard
 ```

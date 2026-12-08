@@ -3,10 +3,21 @@
 
 Executes the REAL trust core (``scripts/phase5_provision.py``) through the
 complete preparation -> proposal -> approval sequence with mock asset
-fixtures, and asserts every documented refusal: modified assets, wrong
-sizes, hash-and-trust attempts, pre-populated destinations, reparse points,
-zip-slip members, tampered manifests, dependency-identity drift, wrong
-proposal digests and Qwen-identity substitution.
+fixtures, following the SAME ordered operations and destination layout as
+the production PowerShell orchestration (``Prepare-AetherPhase5Runtimes.ps1``):
+
+  * the two llama.cpp archives land in ONE shared destination transaction;
+  * the two Kokoro files land in their final shared ``kokoro/`` directory in
+    ONE bounded placement transaction (the reviewed defect: separate
+    ``place-asset`` calls refused the second file - reproduced here);
+  * the manifest plan carries a Windows PowerShell 5.1 UTF-8 BOM;
+  * manifest schema validation runs under the RUNTIME interpreter (the one
+    with aether + pydantic), and a bare interpreter is refused;
+  * unexpected additional files and directory reparse points are refused;
+  * prepare, verify and approve are separate executed stages;
+  * the Electron launch contract is checked against the actual sources
+    (Electron-owned authenticated backend bootstrap, built entry point,
+    reviewed interpreter flags, mic values).
 
 Run:  <python-with-aether> scripts/tests/provisioning_sequence_demo.py
 Executed on Linux in the development environment (honest scope: the
@@ -19,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,9 +46,9 @@ QWEN_DEMO_SHA = hashlib.sha256(b"mock-qwen-bytes").hexdigest()
 PASSED: list[str] = []
 
 
-def run(args: list[str], *, expect: int, label: str) -> str:
+def run(args: list[str], *, expect: int, label: str, python: str = PYTHON) -> str:
     completed = subprocess.run(
-        [PYTHON, str(CORE), *args], capture_output=True, text=True, timeout=120
+        [python, str(CORE), *args], capture_output=True, text=True, timeout=120
     )
     if completed.returncode != expect:
         raise AssertionError(
@@ -57,14 +69,18 @@ def make_zip(path: Path, members: dict[str, bytes]) -> None:
             archive.writestr(name, payload)
 
 
-def build_fixtures(root: Path) -> dict[str, Path]:
-    assets = root / "reviewed-downloads"
+def build_fixtures(assets: Path) -> dict[str, Path]:
     assets.mkdir(parents=True)
     fixtures = {}
     fixtures["llama_zip"] = assets / "llama-mock.zip"
     make_zip(
         fixtures["llama_zip"],
         {"llama-server.exe": b"mock llama server binary", "cudart64_12.dll": b"mock cudart"},
+    )
+    fixtures["cudart_zip"] = assets / "cudart-mock.zip"
+    make_zip(
+        fixtures["cudart_zip"],
+        {"cudart64_12.dll": b"mock cudart", "cudnn64_9.dll": b"mock cudnn"},
     )
     fixtures["whisper_zip"] = assets / "whisper-mock.zip"
     make_zip(
@@ -82,7 +98,7 @@ def build_fixtures(root: Path) -> dict[str, Path]:
     return fixtures
 
 
-def manifest_plan(root: Path) -> Path:
+def manifest_plan(runtime: Path) -> Path:
     def voice(component: str, version: str, digest: str, identity: str, spdx: str, comp: str, notes: str, compat: str) -> dict:
         return {
             "schema_version": "1.0",
@@ -102,8 +118,8 @@ def manifest_plan(root: Path) -> Path:
             "compatibility": compat,
         }
 
-    runtime_exe = root / "runtime" / "llama.cpp" / "llama-server.exe"
-    whisper_exe = root / "runtime" / "whisper.cpp" / "whisper-cli.exe"
+    runtime_exe = runtime / "llama.cpp" / "llama-server.exe"
+    whisper_exe = runtime / "whisper.cpp" / "whisper-cli.exe"
     model = {
         "schema_version": "1.0",
         "model_id": "Qwen3.5-4B-Q4_K_M",
@@ -118,7 +134,6 @@ def manifest_plan(root: Path) -> Path:
             {
                 "filename": "Qwen3.5-4B-Q4_K_M.gguf",
                 "role": "weights",
-                "size": None,
                 "size_bytes": len(b"mock-qwen-bytes"),
                 "sha256": QWEN_DEMO_SHA,
             }
@@ -136,69 +151,199 @@ def manifest_plan(root: Path) -> Path:
         },
         "text_generation": True,
     }
-    model["files"][0].pop("size")
     plan = {
         "manifests": [
             {"name": "whisper-runtime.json", "document": voice("stt.whisper_cpp.runtime", "b5907", sha(whisper_exe), "whisper-cli.exe", "MIT", "runtime", "mock", "mock")},
-            {"name": "whisper-model.json", "document": voice("stt.whisper_cpp.model", "demo", sha(root / "runtime" / "whisper-models" / "ggml-small.en.bin"), "ggml-small.en.bin", "MIT", "weights", "mock", "mock")},
-            {"name": "kokoro-runtime.json", "document": voice("tts.kokoro.runtime", "0.6.1", sha(root / "runtime" / "py312" / "site-packages" / "kokoro_onnx" / "__init__.py"), "site-packages/kokoro_onnx/__init__.py", "MIT", "runtime", "mock", "mock")},
-            {"name": "kokoro-model.json", "document": voice("tts.kokoro.model", "model-files-v1.1", sha(root / "runtime" / "kokoro" / "kokoro-v1.0.onnx"), "kokoro-v1.0.onnx", "Apache-2.0", "model", "mock", "mock")},
-            {"name": "kokoro-voice.json", "document": voice("tts.kokoro.voice_package", "model-files-v1.1", sha(root / "runtime" / "kokoro" / "voices-v1.0.bin"), "voices-v1.0.bin", "Apache-2.0", "voice_package", "mock", "mock")},
+            {"name": "whisper-model.json", "document": voice("stt.whisper_cpp.model", "demo", sha(runtime / "whisper-models" / "ggml-small.en.bin"), "ggml-small.en.bin", "MIT", "weights", "mock", "mock")},
+            {"name": "kokoro-runtime.json", "document": voice("tts.kokoro.runtime", "0.6.1", sha(runtime / "py312" / "site-packages" / "kokoro_onnx" / "__init__.py"), "site-packages/kokoro_onnx/__init__.py", "MIT", "runtime", "mock", "mock")},
+            {"name": "kokoro-model.json", "document": voice("tts.kokoro.model", "model-files-v1.1", sha(runtime / "kokoro" / "kokoro-v1.0.onnx"), "kokoro-v1.0.onnx", "Apache-2.0", "model", "mock", "mock")},
+            {"name": "kokoro-voice.json", "document": voice("tts.kokoro.voice_package", "model-files-v1.1", sha(runtime / "kokoro" / "voices-v1.0.bin"), "voices-v1.0.bin", "Apache-2.0", "voice_package", "mock", "mock")},
             {"name": "model.manifest.json", "document": model},
         ]
     }
-    plan_path = root / "manifest-plan.json"
-    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    prov = runtime / "provisioning"
+    prov.mkdir(parents=True, exist_ok=True)
+    plan_path = prov / "manifest-plan.json"
+    # Windows PowerShell 5.1 ``Set-Content -Encoding utf8`` emits a BOM; the
+    # production orchestrator's plan file may therefore start with one.  The
+    # demonstration plan is written WITH that BOM on purpose.
+    plan_path.write_bytes(b"\xef\xbb\xbf" + json.dumps(plan).encode("utf-8"))
     return plan_path
+
+
+def check(condition: bool, label: str) -> None:
+    if not condition:
+        raise AssertionError(label)
+    PASSED.append(label)
+
+
+def electron_launch_contract(runtime: Path) -> None:
+    """Verify the launch contract against the actual repository sources."""
+    launch_spec = (REPO / "apps/desktop/electron/launch-spec.ts").read_text(encoding="utf-8")
+    check(
+        "'-P', '-I', '-B', '-u', '-m'," in launch_spec and "'aether.channel.service'," in launch_spec,
+        "launch contract: backend entry is aether.channel.service under -P -I -B -u",
+    )
+    check(
+        "AETHER_DEV_PYTHON" in launch_spec,
+        "launch contract: reviewed interpreter identity comes from AETHER_DEV_PYTHON",
+    )
+    service = (REPO / "backend/aether/channel/service.py").read_text(encoding="utf-8")
+    check(
+        "protocol.read_exact(sys.stdin.buffer" in service and "protocol.MAGIC" in service,
+        "launch contract: backend consumes the private authenticated bootstrap from stdin",
+    )
+    backend_client = (REPO / "apps/desktop/electron/backend-client.ts").read_text(encoding="utf-8")
+    check(
+        "child.stdin.write(bootstrap" in backend_client,
+        "launch contract: Electron main writes the bootstrap to its owned backend child",
+    )
+    production = (REPO / "backend/aether/voice/production.py").read_text(encoding="utf-8")
+    mic_line = next(line for line in production.splitlines() if "AETHER_VOICE_MIC" in line and "sounddevice" in line)
+    check(
+        "sounddevice" in mic_line and "disabled" in mic_line,
+        "launch contract: AETHER_VOICE_MIC accepts sounddevice|disabled (never 'enabled')",
+    )
+    package = json.loads((REPO / "apps/desktop/package.json").read_text(encoding="utf-8"))
+    check(
+        package.get("main") == "dist-electron/electron/main.js",
+        "launch contract: Electron runs the actual built entry point dist-electron/electron/main.js",
+    )
+    check(
+        package.get("devDependencies", {}).get("electron") == "44.11.5"
+        or package.get("dependencies", {}).get("electron") == "44.11.5",
+        "launch contract: Electron dependency identity is the reviewed 44.11.5",
+    )
+    main_ts = (REPO / "apps/desktop/electron/main.ts").read_text(encoding="utf-8")
+    check(
+        "await backend.stop()" in main_ts,
+        "launch contract: shutdown runs through Electron's owned child-process lifecycle",
+    )
+    check(
+        "resolveIsolatedProfile" in main_ts,
+        "launch contract: ordinary launches isolate Electron userData via the profile switch",
+    )
+    # The emitted proposed environment is output-only and has no invented
+    # websocket wiring: the backend channel is the authenticated stdio one.
+    env_text = (runtime / "manifests" / "env.proposed.ps1").read_text(encoding="utf-8")
+    check("AETHER_VOICE_MIC = 'disabled'" in env_text, "launch contract: proposed env keeps microphone disabled")
+    check("AETHER_VOICE_WAKE = 'disabled'" in env_text, "launch contract: proposed env keeps wake word disabled")
+    check("AETHER_WS_URL" not in env_text, "launch contract: no invented AETHER_WS_URL in the proposed env")
+    identity = json.loads((runtime / "manifests" / "electron.identity.json").read_text(encoding="utf-8"))
+    check(
+        identity.get("electron_version") == "44.11.5" and len(identity.get("electron_exe_sha256", "")) == 64,
+        "launch contract: final Electron identity is recorded for the reviewed launch procedure",
+    )
 
 
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="p5-seq-demo-") as tmp:
-        root = Path(tmp)
-        fx = build_fixtures(root)
-        runtime = root / "runtime"
+        # Production layout: one runtime root whose reviewed-downloads and
+        # wheelhouse are explicit excluded caches.  Refusal-matrix fixtures
+        # live OUTSIDE the runtime root so the exact-set inventory checks
+        # see only what the orchestration installed.
+        runtime = Path(tmp) / "runtime"
         runtime.mkdir()
+        refusals = Path(tmp) / "refusals"
+        refusals.mkdir()
+        fx = build_fixtures(runtime / "reviewed-downloads")
 
-        # ---------------- preparation sequence (happy path) ----------------
-        run(["verify-source", "--file", str(fx["ggml"]), "--sha256", sha(fx["ggml"]), "--size", str(fx["ggml"].stat().st_size)],
-            expect=0, label="prepare: verify-source accepts reviewed bytes")
-        run(["place-asset", "--source", str(fx["llama_zip"]), "--sha256", sha(fx["llama_zip"]), "--dest", str(runtime / "llama.cpp"), "--kind", "zip"],
-            expect=0, label="prepare: llama archive extracted into fresh bounded directory")
-        run(["place-asset", "--source", str(fx["whisper_zip"]), "--sha256", sha(fx["whisper_zip"]), "--dest", str(runtime / "whisper.cpp"), "--kind", "zip"],
+        # ================= STAGE 1: PREPARE =================
+        for key, expected_size in [("ggml", None), ("kokoro", None), ("voices", None), ("qwen", None)]:
+            args = ["verify-source", "--file", str(fx[key]), "--sha256", sha(fx[key])]
+            if expected_size is not None:
+                args += ["--size", str(expected_size)]
+            run(args, expect=0, label=f"prepare: verify-source accepts reviewed bytes ({key})")
+
+        # Two llama.cpp archives share ONE destination in ONE transaction.
+        llama_assets = json.dumps([
+            {"source": str(fx["llama_zip"]), "sha256": sha(fx["llama_zip"])},
+            {"source": str(fx["cudart_zip"]), "sha256": sha(fx["cudart_zip"])},
+        ])
+        out = run(["place-assets", "--assets-json", llama_assets, "--dest", str(runtime / "llama.cpp"), "--kind", "zip"],
+                  expect=0, label="prepare: both llama.cpp archives placed in one bounded transaction")
+        check("cudart64_12.dll" in out and "llama-server.exe" in out,
+              "prepare: shared llama.cpp destination holds both archives' content")
+
+        run(["place-asset", "--source", str(fx["whisper_zip"]), "--sha256", sha(fx["whisper_zip"]),
+             "--dest", str(runtime / "whisper.cpp"), "--kind", "zip"],
             expect=0, label="prepare: whisper archive extracted into fresh bounded directory")
-        (runtime / "whisper-models").mkdir()
-        (runtime / "whisper-models" / "ggml-small.en.bin").write_bytes(fx["ggml"].read_bytes())
-        (runtime / "kokoro").mkdir()
-        (runtime / "kokoro" / "kokoro-v1.0.onnx").write_bytes(fx["kokoro"].read_bytes())
-        (runtime / "kokoro" / "voices-v1.0.bin").write_bytes(fx["voices"].read_bytes())
-        (runtime / "models" / "qwen35-4b-q4_k_m").mkdir(parents=True)
+
+        run(["place-assets", "--assets-json", json.dumps([{"source": str(fx["ggml"]), "sha256": sha(fx["ggml"])}]),
+             "--dest", str(runtime / "whisper-models"), "--kind", "file"],
+            expect=0, label="prepare: whisper model placed into whisper-models")
+
+        # --- the reviewed defect: the two Kokoro files share kokoro/ ------
+        kokoro_assets = json.dumps([
+            {"source": str(fx["kokoro"]), "sha256": sha(fx["kokoro"])},
+            {"source": str(fx["voices"]), "sha256": sha(fx["voices"])},
+        ])
+        run(["place-assets", "--assets-json", kokoro_assets, "--dest", str(runtime / "kokoro"), "--kind", "file"],
+            expect=0, label="prepare: BOTH Kokoro files placed in their final shared directory (one transaction)")
+        check((runtime / "kokoro" / "kokoro-v1.0.onnx").read_bytes() == fx["kokoro"].read_bytes()
+              and (runtime / "kokoro" / "voices-v1.0.bin").read_bytes() == fx["voices"].read_bytes(),
+              "prepare: shared kokoro/ directory verified against both upstream identities")
+
+        run(["place-asset", "--source", str(fx["qwen"]), "--sha256", QWEN_DEMO_SHA,
+             "--dest", str(runtime / "models" / "qwen35-4b-q4_k_m"), "--kind", "file"],
+            expect=0, label="prepare: Qwen weights placed under models/qwen35-4b-q4_k_m")
         qwen_dest = runtime / "models" / "qwen35-4b-q4_k_m" / "Qwen3.5-4B-Q4_K_M.gguf"
-        qwen_dest.write_bytes(fx["qwen"].read_bytes())
-        run(["verify-source", "--file", str(qwen_dest), "--sha256", QWEN_DEMO_SHA, "--size", str(qwen_dest.stat().st_size)],
+        run(["verify-source", "--file", str(qwen_dest), "--sha256", QWEN_DEMO_SHA],
             expect=0, label="prepare: Qwen copy re-verified at the destination")
+
         (runtime / "py312" / "site-packages" / "kokoro_onnx").mkdir(parents=True)
         (runtime / "py312" / "site-packages" / "kokoro_onnx" / "__init__.py").write_bytes(b"mock kokoro_onnx package")
+        (runtime / "wheelhouse").mkdir()
+        (runtime / "wheelhouse" / "cached-wheel.whl").write_bytes(b"excluded download cache")
 
-        plan = manifest_plan(root)
+        plan = manifest_plan(runtime)
         run(["emit-manifests", "--plan", str(plan), "--out-dir", str(runtime / "manifests")],
-            expect=0, label="prepare: manifests emitted from verified identities")
+            expect=0, label="prepare: BOM-containing PowerShell 5.1 manifest plan is accepted and emitted")
+
+        # Electron identity record + proposed env land in manifests/ after
+        # emission (production order) and are bound into the inventory.
+        mock_exe = runtime / "manifests" / "_mock_electron.exe"
+        mock_exe.write_bytes(b"mock electron exe")
+        (runtime / "manifests" / "electron.identity.json").write_text(json.dumps({
+            "electron_version": "44.11.5",
+            "archive_sha256": "2938040ee81382bb8a99954425a316fee17f23d55f5be0ef413275f7e793c8af",
+            "electron_exe_sha256": sha(mock_exe),
+            "entry_point": "dist-electron/electron/main.js",
+        }, indent=2) + "\n", encoding="utf-8")
+        mock_exe.unlink()
+        (runtime / "manifests" / "env.proposed.ps1").write_text(
+            "# proposed output-only env\n$env:AETHER_VOICE_MIC = 'disabled'\n"
+            "$env:AETHER_VOICE_WAKE = 'disabled'\n$env:AETHER_FIXTURE_DB = '...dev-storage/tasks.sqlite3'\n",
+            encoding="utf-8",
+        )
+
         for name, kind in [
             ("whisper-runtime.json", "voice"), ("whisper-model.json", "voice"),
             ("kokoro-runtime.json", "voice"), ("kokoro-model.json", "voice"),
             ("kokoro-voice.json", "voice"), ("model.manifest.json", "model"),
         ]:
             run(["validate-manifest", "--file", str(runtime / "manifests" / name), "--kind", kind],
-                expect=0, label=f"prepare: {name} validated against the backend Pydantic schema")
+                expect=0, label=f"prepare: {name} validated under the RUNTIME interpreter (aether+pydantic)")
+
         inventory = runtime / "manifests" / "inventory.proposed.json"
         run(["build-inventory", "--root", str(runtime), "--out", str(inventory),
+             "--manifest", str(runtime / "manifests" / "whisper-runtime.json"),
+             "--manifest", str(runtime / "manifests" / "whisper-model.json"),
+             "--manifest", str(runtime / "manifests" / "kokoro-runtime.json"),
+             "--manifest", str(runtime / "manifests" / "kokoro-model.json"),
+             "--manifest", str(runtime / "manifests" / "kokoro-voice.json"),
              "--manifest", str(runtime / "manifests" / "model.manifest.json"),
-             "--python-version", "3.12.10", "--qwen-sha256", QWEN_DEMO_SHA, "--qwen-size", str(qwen_dest.stat().st_size)],
-            expect=0, label="prepare: immutable inventory proposal written")
+             "--skip-dir", "reviewed-downloads", "--skip-dir", "wheelhouse",
+             "--python-version", "3.12.10", "--qwen-sha256", QWEN_DEMO_SHA,
+             "--qwen-size", str(qwen_dest.stat().st_size)],
+            expect=0, label="prepare: immutable inventory proposal written (caches excluded, venv+electron bound)")
         digest = sha(inventory)
+
+        # ================= STAGE 2: VERIFY (separate, zero writes) =================
         run(["verify-proposal", "--inventory", str(inventory), "--root", str(runtime)],
             expect=0, label="verify: independent proposal verification re-checks every byte")
 
-        # ---------------- approval (digest-bound) ----------------
+        # ================= STAGE 3: APPROVE (separate, digest-bound) =================
         run(["approve", "--inventory", str(inventory), "--root", str(runtime),
              "--proposal-digest", "0" * 64, "--out", str(runtime / "manifests" / "inventory.json")],
             expect=2, label="refusal: approval with a WRONG proposal digest is refused")
@@ -206,32 +351,50 @@ def main() -> None:
              "--proposal-digest", digest, "--out", str(runtime / "manifests" / "inventory.json")],
             expect=0, label="approve: exact reviewed proposal digest bound into inventory.json")
 
-        # ---------------- refusal matrix ----------------
+        # ================= REFUSAL MATRIX =================
+        # Reproduced defect 1: the old two-call pattern refused the second
+        # Kokoro file because the shared destination was no longer empty.
+        shared = refusals / "kokoro-shared-repro"
+        run(["place-asset", "--source", str(fx["kokoro"]), "--sha256", sha(fx["kokoro"]),
+             "--dest", str(shared), "--kind", "file"],
+            expect=0, label="refusal-matrix setup: first single-asset call into a shared dir")
+        run(["place-asset", "--source", str(fx["voices"]), "--sha256", sha(fx["voices"]),
+             "--dest", str(shared), "--kind", "file"],
+            expect=2, label="refusal: reproduced defect - second single-asset call refused (shared dir not empty)")
+        shutil.rmtree(shared)
+
+        pre = refusals / "pre-populated"
+        pre.mkdir()
+        (pre / "leftover.dll").write_bytes(b"stale")
+        run(["place-assets", "--assets-json", kokoro_assets, "--dest", str(pre), "--kind", "file"],
+            expect=2, label="refusal: transactional placement still refuses pre-populated destinations")
+        link = refusals / "reparse-dest"
+        link.symlink_to(pre)
+        run(["place-assets", "--assets-json", kokoro_assets, "--dest", str(link), "--kind", "file"],
+            expect=2, label="refusal: transactional placement refuses reparse-point destinations")
+        slip = refusals / "slip.zip"
+        make_zip(slip, {"../escape.exe": b"evil"})
+        run(["place-asset", "--source", str(slip), "--sha256", sha(slip), "--dest", str(refusals / "slip-dest"), "--kind", "zip"],
+            expect=2, label="refusal: zip-slip archive member")
+
         run(["verify-source", "--file", str(fx["ggml"]), "--sha256", "a" * 64],
             expect=2, label="refusal: modified asset bytes (SHA-256 mismatch)")
         run(["verify-source", "--file", str(fx["ggml"]), "--sha256", sha(fx["ggml"]), "--size", "1"],
             expect=2, label="refusal: wrong expected size")
         run(["verify-source", "--file", str(fx["ggml"]), "--sha256", sha(fx["ggml"]).upper()[:63]],
             expect=2, label="refusal: malformed expected identity (no hash-and-trust)")
-
-        pre = root / "pre-populated"
-        pre.mkdir()
-        (pre / "leftover.dll").write_bytes(b"stale")
-        run(["place-asset", "--source", str(fx["whisper_zip"]), "--sha256", sha(fx["whisper_zip"]), "--dest", str(pre), "--kind", "zip"],
-            expect=2, label="refusal: pre-populated destination")
-        link = root / "reparse-dest"
-        link.symlink_to(pre)
-        run(["place-asset", "--source", str(fx["whisper_zip"]), "--sha256", sha(fx["whisper_zip"]), "--dest", str(link), "--kind", "zip"],
-            expect=2, label="refusal: reparse-point destination")
-        slip = root / "slip.zip"
-        make_zip(slip, {"../escape.exe": b"evil"})
-        run(["place-asset", "--source", str(slip), "--sha256", sha(slip), "--dest", str(root / "slip-dest"), "--kind", "zip"],
-            expect=2, label="refusal: zip-slip archive member")
-
-        wheel = root / "cffi-2.1.1-cp312-cp312-win_amd64.whl"
+        wheel = refusals / "cffi-2.1.1-cp312-cp312-win_amd64.whl"
         wheel.write_bytes(b"mock wheel bytes")
         run(["verify-source", "--file", str(wheel), "--sha256", "f53e442b08449d42821fa4a4fba000095af9f62742a500f978a9f557ec44339a"],
             expect=2, label="refusal: dependency identity drift (wheel hash vs lock pin)")
+        wheel.unlink()
+
+        # validate-manifest under a bare interpreter (no aether): refused.
+        bare = shutil.which("python3")
+        if bare and os.path.realpath(bare) != os.path.realpath(PYTHON):
+            run(["validate-manifest", "--file", str(runtime / "manifests" / "kokoro-model.json"), "--kind", "voice"],
+                expect=2, label="refusal: schema validation under a bare interpreter (no runtime env) is refused",
+                python=bare)
 
         # manifest tampering after proposal
         tamper = runtime / "manifests" / "kokoro-model.json"
@@ -241,6 +404,27 @@ def main() -> None:
             expect=2, label="refusal: tampered manifest after proposal")
         tamper.write_text(original, encoding="utf-8")
 
+        # additional-file drift: unexpected files survive nothing
+        extra = runtime / "unexpected.dll"
+        extra.write_bytes(b"smuggled")
+        run(["verify-proposal", "--inventory", str(inventory), "--root", str(runtime)],
+            expect=2, label="refusal: unexpected additional file in the installed layout")
+        run(["approve", "--inventory", str(inventory), "--root", str(runtime),
+             "--proposal-digest", digest, "--out", str(runtime / "never-extra.json")],
+            expect=2, label="refusal: approval also rejects unexpected additional files")
+        extra.unlink()
+
+        # directory reparse points redirect traversal: refused
+        dir_link = runtime / "redirect-dir"
+        dir_link.symlink_to(runtime / "llama.cpp", target_is_directory=True)
+        run(["verify-proposal", "--inventory", str(inventory), "--root", str(runtime)],
+            expect=2, label="refusal: directory reparse point redirects traversal (verify)")
+        run(["build-inventory", "--root", str(runtime), "--out", str(runtime / "never3.json"),
+             "--python-version", "3.12.10", "--qwen-sha256", QWEN_DEMO_SHA, "--qwen-size", "15",
+             "--skip-dir", "reviewed-downloads", "--skip-dir", "wheelhouse"],
+            expect=2, label="refusal: directory reparse point refused at inventory build")
+        dir_link.unlink()
+
         # installed-byte drift after proposal
         drift = runtime / "whisper.cpp" / "whisper-cli.exe"
         saved = drift.read_bytes()
@@ -248,12 +432,12 @@ def main() -> None:
         run(["verify-proposal", "--inventory", str(inventory), "--root", str(runtime)],
             expect=2, label="refusal: modified installed byte after proposal (approval path too)")
         run(["approve", "--inventory", str(inventory), "--root", str(runtime),
-             "--proposal-digest", digest, "--out", str(root / "never.json")],
+             "--proposal-digest", digest, "--out", str(runtime / "never.json")],
             expect=2, label="refusal: approval re-verification catches post-proposal drift")
         drift.write_bytes(saved)
 
         # Qwen identity substitution in the proposal
-        bad_inv = root / "bad-inventory.json"
+        bad_inv = refusals / "bad-inventory.json"
         document = json.loads(inventory.read_text(encoding="utf-8"))
         document["identities"]["qwen_expected_sha256"] = "b" * 64
         for entry in document["entries"]:
@@ -262,14 +446,17 @@ def main() -> None:
         bad_inv.write_text(json.dumps(document), encoding="utf-8")
         run(["verify-proposal", "--inventory", str(bad_inv), "--root", str(runtime)],
             expect=2, label="refusal: Qwen identity substitution is not the established one")
+        bad_inv.unlink()
 
-        # reparse point inside the installed layout
+        # file reparse point inside the installed layout
         rogue = runtime / "rogue.dll"
         rogue.symlink_to(runtime / "llama.cpp" / "llama-server.exe")
-        run(["build-inventory", "--root", str(runtime), "--out", str(root / "never2.json"),
-             "--python-version", "3.12.10", "--qwen-sha256", QWEN_DEMO_SHA, "--qwen-size", "15"],
-            expect=2, label="refusal: reparse point inside the installed layout")
+        run(["verify-proposal", "--inventory", str(inventory), "--root", str(runtime)],
+            expect=2, label="refusal: file reparse point inside the installed layout")
         rogue.unlink()
+
+        # ================= ELECTRON LAUNCH CONTRACT =================
+        electron_launch_contract(runtime)
 
         print(f"\nSEQUENCE DEMONSTRATION COMPLETE: {len(PASSED)} checks passed")
         for item in PASSED:

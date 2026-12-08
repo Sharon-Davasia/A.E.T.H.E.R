@@ -62,8 +62,10 @@ function Refuse([string]$Message) {
     exit 2
 }
 
-function Invoke-Core([string[]]$CoreArgs, [string]$Label) {
-    & $Script:PythonExeExe $Script:CorePath @CoreArgs
+function Invoke-Core([string[]]$CoreArgs, [string]$Label, [string]$Interpreter = '') {
+    $exe = $Script:PythonExeExe
+    if ($Interpreter) { $exe = $Interpreter }
+    & $exe $Script:CorePath @CoreArgs
     if ($LASTEXITCODE -ne 0) { Refuse "${Label} failed (trust core exit ${LASTEXITCODE})" }
 }
 
@@ -165,33 +167,34 @@ if (-not (Test-Path -LiteralPath $QwenSourcePath -PathType Leaf)) {
 }
 Invoke-Core @('verify-source', '--file', $QwenSourcePath, '--sha256', $QWEN_SHA256, '--size', "$QWEN_SIZE") 'Qwen weights (source, independently established identity)'
 
-# 2. Fresh bounded destinations + placement (the trust core refuses
-#    pre-populated destinations, reparse points and escaping members).
+# 2. Fresh bounded destinations + placement transactions (the trust core
+#    refuses pre-populated destinations, reparse points and escaping
+#    members; every group is ONE bounded transaction and every copied file
+#    is re-verified at its final destination).
 Write-Host '-- placement into fresh bounded destinations'
-foreach ($asset in $Assets) {
-    $source = Join-Path $AssetsDir $asset.File
-    $dest = Join-Path $RuntimeRoot $asset.Dest
-    if ($asset.Kind -eq 'zip' -and (Test-Path -LiteralPath $dest)) {
-        # Both llama archives share one fresh destination: place the first,
-        # then merge the second via the core's file mode is wrong - instead
-        # extract both into ONE staging-free destination sequentially by
-        # allowing the destination to exist only between the two llama steps.
-        if ($asset.File -like 'cudart-*') {
-            Invoke-Core @('place-asset', '--source', $source, '--sha256', $asset.Sha256,
-                '--dest', (Join-Path $RuntimeRoot 'llama.cpp-cudart-staging'), '--kind', 'zip') $asset.Label
-            Get-ChildItem -LiteralPath (Join-Path $RuntimeRoot 'llama.cpp-cudart-staging') -Recurse -File -Filter '*.dll' | ForEach-Object {
-                $target = Join-Path (Join-Path $RuntimeRoot 'llama.cpp') $_.Name
-                if (-not (Test-Path -LiteralPath $target)) {
-                    Copy-Item -LiteralPath $_.FullName -Destination $target
-                }
-            }
-            Remove-Item -LiteralPath (Join-Path $RuntimeRoot 'llama.cpp-cudart-staging') -Recurse -Force
-            continue
-        }
-    }
-    Invoke-Core @('place-asset', '--source', $source, '--sha256', $asset.Sha256,
-        '--dest', $dest, '--kind', $asset.Kind) $asset.Label
-}
+# 2a. BOTH llama.cpp archives share ONE destination in ONE transaction.
+$llamaJson = ConvertTo-Json -Compress @(
+    [ordered]@{ source = (Join-Path $AssetsDir 'llama-b13071-bin-win-cuda-12.4-x64.zip'); sha256 = 'efff30e2301cd11c7f8146f1b976dadfea65c47ad3eea880d7158d3c13b86711' },
+    [ordered]@{ source = (Join-Path $AssetsDir 'cudart-llama-bin-win-cuda-12.4-x64.zip'); sha256 = '8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6' }
+)
+Invoke-Core @('place-assets', '--assets-json', $llamaJson, '--dest', (Join-Path $RuntimeRoot 'llama.cpp'), '--kind', 'zip') 'llama.cpp runtime archives (one bounded transaction)'
+# 2b. whisper.cpp runtime archive.
+Invoke-Core @('place-asset', '--source', (Join-Path $AssetsDir 'whisper-blas-bin-x64.zip'), '--sha256', '98a4691eb23a3a2afe91b0773bea5b2b4bcd5e7432a49e588724e84268711f11',
+    '--dest', (Join-Path $RuntimeRoot 'whisper.cpp'), '--kind', 'zip') 'whisper.cpp runtime archive'
+# 2c. Recognition model.
+$ggmlJson = ConvertTo-Json -Compress @(
+    [ordered]@{ source = (Join-Path $AssetsDir 'ggml-small.en.bin'); sha256 = 'c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d' }
+)
+Invoke-Core @('place-assets', '--assets-json', $ggmlJson, '--dest', (Join-Path $RuntimeRoot 'whisper-models'), '--kind', 'file') 'whisper recognition model'
+# 2d. BOTH Kokoro files in their final shared kokoro/ directory in ONE
+#     bounded placement transaction (never two separate calls).
+$kokoroJson = ConvertTo-Json -Compress @(
+    [ordered]@{ source = (Join-Path $AssetsDir 'kokoro-v1.0.onnx'); sha256 = 'beb0d1848dee9a49da392cc3df26958d46cfa35d321edf434f52949153f0df3a'; size = 325505369 },
+    [ordered]@{ source = (Join-Path $AssetsDir 'voices-v1.0.bin'); sha256 = 'bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d'; size = 28214398 }
+)
+Invoke-Core @('place-assets', '--assets-json', $kokoroJson, '--dest', (Join-Path $RuntimeRoot 'kokoro'), '--kind', 'file') 'Kokoro model + voice package (one bounded transaction into shared directory)'
+# 2e. Qwen: reuse the owner's existing VERIFIED copy (read-only source),
+#     then re-verify the DESTINATION bytes independently of the copy path.
 $qwenDir = Join-Path (Join-Path $RuntimeRoot 'models') 'qwen35-4b-q4_k_m'
 $qwenDest = Join-Path $qwenDir 'Qwen3.5-4B-Q4_K_M.gguf'
 Invoke-Core @('place-asset', '--source', $QwenSourcePath, '--sha256', $QWEN_SHA256, '--size', "$QWEN_SIZE",
@@ -254,11 +257,15 @@ foreach ($sid in @($userSid, 'S-1-5-18', 'S-1-5-32-544')) {
 }
 $acl = Get-Acl -LiteralPath $SttTempDir
 if (-not $acl.AreAccessRulesProtected) { Refuse 'STT temp dir must disable inheritance' }
-if ((New-Object System.Security.Principal.SecurityIdentifier($acl.Owner)).Value -notin @($userSid, 'S-1-5-18', 'S-1-5-32-544')) {
-    Refuse "STT temp dir owner is not the current user: $($acl.Owner)"
+# SID translation via the security objects themselves (GetOwner /
+# GetAccessRules with SecurityIdentifier) - never account-name text.
+$ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+if ($ownerSid -notin @($userSid, 'S-1-5-18', 'S-1-5-32-544')) {
+    Refuse "STT temp dir owner is not the current user: ${ownerSid}"
 }
-foreach ($rule in $acl.Access) {
-    $sid = (New-Object System.Security.Principal.SecurityIdentifier($rule.IdentityReference)).Value
+$accessRules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+foreach ($rule in $accessRules) {
+    $sid = $rule.IdentityReference.Value
     if ($sid -notin @($userSid, 'S-1-5-18', 'S-1-5-32-544')) {
         Refuse "STT temp dir ACL grants access to SID ${sid}"
     }
@@ -310,12 +317,17 @@ $plan = [ordered]@{
 $provDir = Join-Path $RuntimeRoot 'provisioning'
 New-Item -ItemType Directory -Path $provDir -Force | Out-Null
 $planPath = Join-Path $provDir 'manifest-plan.json'
-$plan | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $planPath -Encoding utf8
+# BOM-free UTF-8 output (Windows PowerShell 5.1 -Encoding utf8 emits a BOM;
+# the core's reader is BOM-tolerant, and the orchestrator writes without).
+$planJson = $plan | ConvertTo-Json -Depth 8
+[System.IO.File]::WriteAllText($planPath, $planJson, (New-Object System.Text.UTF8Encoding($false)))
 Invoke-Core @('emit-manifests', '--plan', $planPath, '--out-dir', $manifestDir) 'manifest emission'
+# Schema validation runs under the PROVISIONED RUNTIME interpreter (the one
+# with aether + pydantic), never the bare base interpreter.
 foreach ($name in @('whisper-runtime.json', 'whisper-model.json', 'kokoro-runtime.json', 'kokoro-model.json', 'kokoro-voice.json')) {
-    Invoke-Core @('validate-manifest', '--file', (Join-Path $manifestDir $name), '--kind', 'voice') "manifest validation ${name}"
+    Invoke-Core @('validate-manifest', '--file', (Join-Path $manifestDir $name), '--kind', 'voice') "manifest validation ${name}" $venvPython
 }
-Invoke-Core @('validate-manifest', '--file', (Join-Path $manifestDir 'model.manifest.json'), '--kind', 'model') 'model manifest validation'
+Invoke-Core @('validate-manifest', '--file', (Join-Path $manifestDir 'model.manifest.json'), '--kind', 'model') 'model manifest validation' $venvPython
 
 # 8. Output-only proposed activation environment (mic/wake disabled), recorded
 #    BEFORE the inventory so the proposal covers it too.
@@ -353,17 +365,9 @@ $envLines = @(
 $envLines | Set-Content -LiteralPath (Join-Path $manifestDir 'env.proposed.ps1') -Encoding ascii
 New-Item -ItemType Directory -Path (Join-Path $RuntimeRoot 'dev-storage') -Force | Out-Null
 
-# 9. Immutable inventory proposal over the complete final installed layout
-#    (staging caches and the wheelhouse are excluded inputs, not installations).
-Write-Host '-- immutable inventory proposal'
-$manifestArgs = @()
-foreach ($name in @('whisper-runtime.json', 'whisper-model.json', 'kokoro-runtime.json', 'kokoro-model.json', 'kokoro-voice.json', 'model.manifest.json')) {
-    $manifestArgs += @('--manifest', (Join-Path $manifestDir $name))
-}
-Invoke-Core (@('build-inventory', '--root', $RuntimeRoot, '--out', $inventoryPath, '--python-version', $ExpectedPythonVersion,
-    '--skip-dir', 'wheelhouse', '--skip-dir', 'reviewed-downloads') + $manifestArgs) 'inventory proposal'
-
-# 10. Electron: verify and place the REVIEWED archive only (no npm lifecycle).
+# 9. Electron: verify and place the REVIEWED archive only (no npm lifecycle),
+#    and record the FINAL Electron identity for the reviewed launch procedure
+#    (the record lands in manifests/ and is bound into the inventory below).
 if ($ElectronArchive) {
     Write-Host '-- Electron 44.11.5 reviewed archive placement'
     Invoke-Core @('verify-source', '--file', $ElectronArchive, '--sha256', $ELECTRON_SHA256) 'Electron 44.11.5 win32-x64 archive'
@@ -375,8 +379,28 @@ if ($ElectronArchive) {
     $exe = Join-Path $dist 'electron.exe'
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { Refuse 'electron.exe missing after archive placement' }
     Set-Content -LiteralPath (Join-Path $electronDir 'path.txt') -Value 'electron.exe' -Encoding ascii
-    Write-Host ("electron.exe sha256 = " + (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant())
+    $electronExeSha = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "electron.exe sha256 = ${electronExeSha}"
+    $identity = [ordered]@{
+        electron_version = '44.11.5'
+        archive_sha256 = $ELECTRON_SHA256
+        electron_exe_sha256 = $electronExeSha
+        entry_point = 'dist-electron/electron/main.js'
+    }
+    $identityJson = $identity | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText((Join-Path $manifestDir 'electron.identity.json'), $identityJson + "`n", (New-Object System.Text.UTF8Encoding($false)))
 }
+
+# 10. Immutable inventory proposal over the complete final installed layout
+#     (download caches are excluded inputs; the runtime venv and the Electron
+#     identity record are bound here and re-verified at verify/approve).
+Write-Host '-- immutable inventory proposal'
+$manifestArgs = @()
+foreach ($name in @('whisper-runtime.json', 'whisper-model.json', 'kokoro-runtime.json', 'kokoro-model.json', 'kokoro-voice.json', 'model.manifest.json')) {
+    $manifestArgs += @('--manifest', (Join-Path $manifestDir $name))
+}
+Invoke-Core (@('build-inventory', '--root', $RuntimeRoot, '--out', $inventoryPath, '--python-version', $ExpectedPythonVersion,
+    '--skip-dir', 'wheelhouse', '--skip-dir', 'reviewed-downloads') + $manifestArgs) 'inventory proposal'
 
 Write-Host ''
 Write-Host 'Prepare complete.'
