@@ -1235,63 +1235,87 @@ def _validate_staged_tree(staging: Path, expected: list[dict]) -> None:
         _refuse(f"replacement member missing: {missing[0]}")
 
 
+def _live_tree_matches(live_dir: Path, want: dict[str, dict], top: str) -> bool:
+    """Whether the live directory matches the expected directory manifest
+    EXACTLY (file set + bytes).  Anything else means the directory still
+    requires replacement.  Reparse points always refuse."""
+    if not live_dir.exists():
+        return False
+    if _is_reparse_point(live_dir):
+        _refuse(f"reparse point in the package area: {top}")
+    if not live_dir.is_dir():
+        return False
+    seen: set[str] = set()
+    for path in _iter_files(live_dir, set()):
+        if _is_reparse_point(path):
+            _refuse(f"reparse point in the package area: {path}")
+        full = f"{top}/{path.relative_to(live_dir).as_posix()}"
+        member = want.get(full)
+        if member is None:
+            return False
+        if path.stat().st_size != member["size"] or _sha256_file(path) != member["sha256"]:
+            return False
+        seen.add(full)
+    return seen == set(want)
+
+
 def _verify_replacement_state(
     site_packages: Path, staging: Path, expected: list[dict]
 ) -> tuple[set[str], set[str]]:
-    """Continuation preflight: account for BOTH already-restored live
-    directories and remaining staged directories, verifying each group
-    against the independently verified original backup manifest BEFORE any
-    further mutation.  Each top-level directory must be coherently RESTORED
-    (its live bytes match the manifest exactly) or PENDING (its staged
-    replacement matches exactly); ambiguous mixed directories, missing
-    members and drifted bytes refuse with the live package byte-identical.
+    """Continuation preflight, classified at TOP-LEVEL DIRECTORY granularity
+    (an ordinary rollback of a directory holding both changed and unchanged
+    files is a normal PENDING directory - never an ambiguous state):
 
-    Returns ``(restored_tops, pending_tops)``."""
-    member_states: dict[str, str] = {}
+    - RESTORED: the complete live directory exactly matches the original
+      expected directory manifest, including its file set.
+    - PENDING: the complete staged directory exactly matches the original
+      expected directory manifest and the live directory still requires
+      replacement.
+    - REFUSED: neither location provides a complete verified replacement,
+      or the staging contents are unexpected or drifted.
+
+    Both groups are verified against the independently verified original
+    backup manifest before any further mutation.  Returns
+    ``(restored_tops, pending_tops)``."""
+    by_top: dict[str, dict[str, dict]] = {}
+    want_all: dict[str, dict] = {}
     for member in expected:
-        rel = member["path"]
-        _safe_member_path(rel)
-        live = site_packages / rel
-        staged = staging / rel
-        live_match = (
-            live.is_file()
-            and not _is_reparse_point(live)
-            and live.stat().st_size == member["size"]
-            and _sha256_file(live) == member["sha256"]
-        )
-        staged_present = staged.exists()
-        staged_match = (
-            staged.is_file()
-            and not _is_reparse_point(staged)
-            and staged.stat().st_size == member["size"]
-            and _sha256_file(staged) == member["sha256"]
-        )
-        if live_match:
-            if staged_present and not staged_match:
-                _refuse(f"drifted replacement state (staged copy drifted beside restored live): {rel}")
-            state = "restored"
-        elif staged_match:
-            state = "pending"
-        elif staged_present:
-            _refuse(f"drifted replacement state: {rel}")
-        elif live.exists():
-            _refuse(f"drifted replacement state (live bytes match nothing verified): {rel}")
-        else:
-            _refuse(f"replacement member missing: {rel}")
-        top = PurePosixPath(rel).parts[0]
-        previous = member_states.get(top)
-        if previous is not None and previous != state:
-            _refuse(f"ambiguous mixed replacement state for: {top}")
-        member_states[top] = state
-    want = {m["path"] for m in expected}
-    for path in _iter_files(staging, set()):
+        _safe_member_path(member["path"])
+        top = PurePosixPath(member["path"]).parts[0]
+        by_top.setdefault(top, {})[member["path"]] = member
+        want_all[member["path"]] = member
+
+    # Staged contents are validated STRICTLY first: unexpected or drifted
+    # staged content refuses before any classification or mutation.
+    staged_seen: dict[str, set[str]] = {}
+    for path in _iter_files(staging, set()) if staging.is_dir() else []:
         if _is_reparse_point(path):
             _refuse(f"reparse point in the staged replacement: {path}")
         rel = path.relative_to(staging).as_posix()
-        if rel not in want:
+        _safe_member_path(rel)
+        member = want_all.get(rel)
+        if member is None:
             _refuse(f"unexpected member in the staged replacement: {rel}")
-    restored = {top for top, state in member_states.items() if state == "restored"}
-    pending = set(member_states) - restored
+        if path.stat().st_size != member["size"] or _sha256_file(path) != member["sha256"]:
+            _refuse(f"drifted replacement state: {rel}")
+        staged_seen.setdefault(PurePosixPath(rel).parts[0], set()).add(rel)
+
+    restored: set[str] = set()
+    pending: set[str] = set()
+    for top, want in sorted(by_top.items()):
+        live_exact = _live_tree_matches(site_packages / top, want, top)
+        staged_complete = staged_seen.get(top, set()) == set(want)
+        if live_exact:
+            # A complete valid staged directory is never rejected merely
+            # because live files already match the original: the staged copy
+            # is a byte-identical duplicate and is discarded after the swap.
+            restored.add(top)
+        elif staged_complete:
+            pending.add(top)
+        else:
+            _refuse(
+                f"neither live nor staged provides a complete verified replacement: {top}"
+            )
     return restored, pending
 
 

@@ -641,7 +641,12 @@ with code 2 and leaves the live package byte-identical:
 - **Recovery continuation:** after any interruption (before or after each
   top-level replacement, including after the final move but before
   completion recording) re-running the recovery completes the exact
-  restoration; both already-restored live directories and remaining staged
-  directories are verified against the backup manifest before any further
-  mutation; ambiguous mixed directories, missing members and drifted bytes
-  are refused with the live package byte-identical.
+  restoration; the classification is directory-granular - RESTORED = the
+  complete live directory exactly matches the original expected directory
+  manifest (file set included), PENDING = the complete staged directory
+  exactly matches that manifest and live still requires replacement, and
+  anything else refuses before any mutation; ordinary rollbacks of
+  directories containing both changed and unchanged files restore normally,
+  staged duplicates of already-restored directories are discarded after the
+  swap, and missing members, unexpected members and drifted bytes refuse
+  with the live package byte-identical.

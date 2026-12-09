@@ -286,8 +286,13 @@ def _update_fixtures(tmp: Path) -> dict:
         "aether/__init__.py": b"# mock aether package\n",
         "aether/channel/__init__.py": b"",
         "aether/channel/voice_bridge.py": original_bridge.encode(),
+        "aether/channel/protocol.py": b"# protocol framing (unchanged by the update)\n",
+        "aether/common.py": b"# shared helpers (unchanged by the update)\n",
+        "aether/core/__init__.py": b"",
+        "aether/core/config.py": b"# config (unchanged by the update)\n",
         "aether/voice/__init__.py": b"",
         "aether/voice/production.py": b"# mock production module\n",
+        "aether/voice/tts.py": b"# tts glue (unchanged by the update)\n",
     }
     corrected = dict(package)
     corrected["aether/channel/voice_bridge.py"] = corrected_bridge.encode()
@@ -724,6 +729,20 @@ def package_update_scenario(tmp: Path) -> None:
           "refusal: unexpected backup member leaves the live package byte-identical")
     rogue_backup.unlink()
 
+    # ---- ordinary rollback: realistic package (unchanged modules plus one
+    #      corrected module), complete staging, NO interruption ------------
+    out = run(recover_args(), expect=0,
+              label="package-update: ordinary rollback restores the exact original package (unchanged modules plus one corrected module)")
+    check(installed_bridge.read_bytes() == saved_installed
+          and (site / "aether" / "common.py").read_bytes() == fx["package"]["aether/common.py"]
+          and (site / "aether" / "core" / "config.py").read_bytes() == fx["package"]["aether/core/config.py"]
+          and (site / "aether_os-0.1.dist-info" / "METADATA").read_bytes()
+          == fx["dist_info"]["aether_os-0.1.dist-info/METADATA"],
+          "package-update: exact original restoration after an ordinary rollback")
+    # re-arm the post-update state for the continuation matrix below
+    _write_tree(site, fx["corrected"])
+    _write_tree(site, fx["updated_dist_info"])
+
     # ---- interrupted replacement: verification refuses, recovery resumes --
     staging = root / "package-update" / "recovery-staging"
     replaced = root / "package-update" / "recovery-replaced-interrupted"
@@ -793,6 +812,17 @@ def package_update_scenario(tmp: Path) -> None:
     shutil.rmtree(staging)
     _write_tree(site, fx["package"])
     _write_tree(site, fx["dist_info"])
+
+    # ---- unexpected staged member is refused (live byte-identical) -------
+    staging = root / "package-update" / "recovery-staging"
+    shutil.copytree(backup_root / "aether", staging / "aether")
+    shutil.copytree(backup_root / "aether_os-0.1.dist-info", staging / "aether_os-0.1.dist-info")
+    (staging / "rogue.txt").write_bytes(b"smuggled")
+    run(recover_args(), expect=2,
+        label="refusal: unexpected staged replacement member is refused before any live package deletion")
+    check(installed_bridge.read_bytes() == saved_installed,
+          "refusal: unexpected staged member leaves the live package byte-identical")
+    shutil.rmtree(staging)
 
     # ---- drifted replacement staging is refused (live byte-identical) -----
     shutil.copytree(backup_root / "aether", staging / "aether")
