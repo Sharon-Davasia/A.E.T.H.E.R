@@ -7,25 +7,35 @@
  *   authenticate -> ping -> voice.config.get -> voice.task.pulse -> ping
  *   again on the ORIGINAL session -> normal shutdown.
  *
+ * Owner acceptance contract (fails closed - there is NO skip path):
+ * - `AETHER_DEV_PYTHON` MUST name the EXPLICIT provisioned runtime
+ *   interpreter (absolute path).  Repository-venv and system-Python
+ *   fallbacks are prohibited; an unavailable or unusable interpreter FAILS.
+ * - The probe verifies the actual interpreter (version 3.12.x, executable
+ *   identity) and the INSTALLED corrected module origin (`aether` must load
+ *   from that interpreter's prefix site-packages - never a shadow copy) and
+ *   the corrected attribute `VoiceBridge._follow_up_wire_value`.
+ * - Tooling is pinned local Node tooling (`node_modules\.bin\tsx`), never
+ *   `npx` network resolution.
+ * - A sanitized evidence block (`NATIVE-REGRESSION-EVIDENCE`) is printed for
+ *   preservation: interpreter identity, module origin, attribute proof and
+ *   the request sequence - never the bootstrap, keys, a MAC or frame bodies.
+ *
  * Fresh isolated diagnostic database (AETHER_FIXTURE_DB under the OS temp
  * directory), microphone disabled, wake word disabled, and no model
  * inference (config/pulse/ping are non-inferential).  Mic and wake stay
- * disabled: no microphone device is ever opened.
+ * disabled: no microphone device is ever opened.  Incidental bytecode
+ * writes are suppressed (PYTHONDONTWRITEBYTECODE).
  *
- * Owner runs this after `ApprovePackageUpdate`, with AETHER_DEV_PYTHON set
- * to the provisioned runtime interpreter, e.g.:
+ * Owner runs this after `ApprovePackageUpdate`, e.g. (Windows PowerShell):
  *   $env:AETHER_DEV_PYTHON = 'D:\AETHER-Phase5-Runtimes\py312\Scripts\python.exe'
- *   npx tsx --test --test-concurrency=1 tests/package-update-regression.test.ts
- *
- * Skips explicitly when no Python interpreter with the backend installed is
- * available.  Privacy: this test never prints the bootstrap, keys, a MAC or
- * a raw frame body.
+ *   .\node_modules\.bin\tsx --test --test-concurrency=1 tests/package-update-regression.test.ts
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
@@ -33,45 +43,84 @@ import { BackendClient } from '../electron/backend-client';
 import { resolveBackendLaunchSpec } from '../electron/launch-spec';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const BACKEND_ROOT = resolve(ROOT, '..', '..', 'backend');
-const SKIP_REASON = 'no Python interpreter with aether installed importable (set AETHER_DEV_PYTHON to the provisioned runtime interpreter)';
 
-function probePython(): { executable: string; version: string } | undefined {
-  const repoVenv = process.platform === 'win32'
-    ? resolve(BACKEND_ROOT, '.venv', 'Scripts', 'python.exe')
-    : resolve(BACKEND_ROOT, '.venv', 'bin', 'python');
-  const candidates = [
-    process.env.AETHER_DEV_PYTHON,
-    repoVenv,
-    process.platform === 'win32' ? 'python' : '/usr/bin/python3',
-  ].filter((value): value is string => typeof value === 'string' && value.length > 0);
-  for (const executable of candidates) {
-    try {
-      execFileSync(
-        executable,
-        ['-P', '-I', '-B', '-c', 'import aether.channel.service'],
-        { encoding: 'utf8', env: { PATH: dirname(executable) }, stdio: ['ignore', 'pipe', 'pipe'] },
-      );
-      const version = execFileSync(
-        executable,
-        ['-B', '-c', 'import platform; print(platform.python_version())'],
-        { encoding: 'utf8' },
-      ).trim();
-      return { executable, version };
-    } catch {
-      // Try the next candidate.
-    }
+interface ProbedRuntime {
+  executable: string;
+  version: string;
+  prefix: string;
+  voiceBridgeOrigin: string;
+  correctedAttr: boolean;
+}
+
+function probePython(): ProbedRuntime {
+  const supplied = process.env.AETHER_DEV_PYTHON;
+  assert.ok(
+    supplied && supplied.length > 0,
+    'AETHER_DEV_PYTHON must be set to the PROVISIONED runtime interpreter; ' +
+      'repository-venv and system-Python fallbacks are prohibited and a ' +
+      'missing interpreter is a failure, never a skip',
+  );
+  assert.ok(isAbsolute(supplied), 'AETHER_DEV_PYTHON must be an absolute path');
+  const probeCode = [
+    'import json, sys',
+    'import aether.channel.voice_bridge as voice_bridge',
+    'import aether.channel.service as service  # noqa: F401 - importability proof',
+    'print(json.dumps({',
+    '  "version": ".".join(str(p) for p in sys.version_info[:3]),',
+    '  "prefix": sys.prefix,',
+    '  "executable": sys.executable,',
+    '  "voice_bridge": voice_bridge.__file__,',
+    '  "corrected_attr": hasattr(voice_bridge.VoiceBridge, "_follow_up_wire_value"),',
+    '}))',
+  ].join('\n');
+  let probe: {
+    version?: string;
+    prefix?: string;
+    executable?: string;
+    voice_bridge?: string;
+    corrected_attr?: boolean;
+  };
+  try {
+    probe = JSON.parse(
+      execFileSync(supplied, ['-P', '-I', '-B', '-u', '-c', probeCode], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim(),
+    );
+  } catch (error) {
+    assert.fail(
+      `supplied interpreter is unavailable or unusable (${supplied}): ` +
+        `${(error as Error).message.split('\n')[0]}`,
+    );
   }
-  return undefined;
+  assert.match(probe.version ?? '', /^3\.12\./, 'the provisioned runtime must be Python 3.12.x');
+  assert.ok(probe.prefix && probe.voice_bridge, 'probe did not report prefix/module origin');
+  // Installed corrected module origin: the module must load from THIS
+  // interpreter's prefix (its site-packages), never a shadow/repo copy.
+  const origin = resolve(probe.voice_bridge);
+  const prefix = resolve(probe.prefix);
+  assert.ok(
+    origin === prefix || origin.startsWith(prefix + sep),
+    `aether.channel.voice_bridge loads from outside the supplied interpreter's ` +
+      `prefix (got ${origin}, prefix ${prefix}) - repository-venv/system-Python ` +
+      `copies are prohibited`,
+  );
+  assert.equal(probe.corrected_attr, true, 'corrected attribute VoiceBridge._follow_up_wire_value missing');
+  return {
+    executable: supplied,
+    version: probe.version as string,
+    prefix,
+    voiceBridgeOrigin: origin,
+    correctedAttr: true,
+  };
 }
 
 const probed = probePython();
 
 test(
   'post-update native regression: one authenticated session survives the Summon refresh sequence and shuts down normally',
-  { skip: probed ? false : SKIP_REASON, timeout: 120_000 },
+  { timeout: 120_000 },
   async () => {
-    assert.ok(probed);
     const root = mkdtempSync(join(tmpdir(), 'aether-package-update-regression-'));
     const database = join(root, 'storage', 'tasks.sqlite3');
     mkdirSync(dirname(database), { recursive: true });
@@ -88,10 +137,13 @@ test(
         AETHER_FIXTURE_DB: database,
         AETHER_VOICE_MIC: 'disabled',
         AETHER_VOICE_WAKE: 'disabled',
+        // Suppress incidental runtime bytecode writes during verification.
+        PYTHONDONTWRITEBYTECODE: '1',
       },
     });
     spec.expectedPythonVersion = probed.version;
     const client = new BackendClient({ launchSpec: () => spec });
+    const sanitize = (value: string) => value.split(root).join('<tmp>');
     try {
       // 1. Authenticate (the real MAGIC/key/challenge bootstrap).
       const started = await client.start();
@@ -121,6 +173,22 @@ test(
       const finalPong = await client.ping();
       assert.match(finalPong, /Authenticated control ping completed/);
       assert.equal(client.sessionMarker(), session);
+
+      // Sanitized native regression evidence for preservation.
+      console.log(`NATIVE-REGRESSION-EVIDENCE ${JSON.stringify({
+        interpreter: sanitize(probed.executable),
+        python_version: probed.version,
+        corrected_module_origin: sanitize(probed.voiceBridgeOrigin),
+        corrected_attribute: 'aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value',
+        sequence: [
+          'authenticate', 'ping', 'voice.config.get', 'voice.task.pulse',
+          'ping(original session)', 'normal shutdown',
+        ],
+        session_marker_stable: true,
+        microphone: 'disabled',
+        wake_word: 'disabled',
+        model_inference: false,
+      })}`);
     } finally {
       // 6. Normal shutdown through the owned child-process lifecycle.
       await client.stop();

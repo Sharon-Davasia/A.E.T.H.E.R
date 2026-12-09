@@ -476,9 +476,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Prepare-AetherPhase5
     -PythonExe C:\Python312\python.exe -ExpectedSourceCommit <frozen-candidate-commit-sha>
 ```
 
-Expected evidence: `interpreter verified: Python 3.12.10`; the offline wheel
-build line (`pip wheel --no-deps --no-build-isolation --no-index
---no-cache-dir`); `staged record digest (bind into ApplyPackageUpdate
+Expected evidence: `interpreter verified: Python 3.12.10`; the PRE-FLIGHT
+line (`baseline integrity + reviewed source identity BEFORE the wheel build`
+- the trust core refuses on any baseline/adopted-env/identity drift before
+any wheel byte exists); the offline wheel build line (`pip wheel --no-deps
+--no-build-isolation --no-index --no-cache-dir`, with bytecode writes
+suppressed); `staged record digest (bind into ApplyPackageUpdate
 -ExpectedStagedDigest): <sha256>`; exit code 0.  Record the staged record
 digest; it is the identity the authorized apply binds to.
 
@@ -509,11 +512,16 @@ Get-FileHash D:\AETHER-Phase5-Runtimes\manifests\inventory.revised.proposed.json
 
 Expected evidence: `import_proof` JSON including
 `"attributes": ["aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value"]`
-under `-P -I -B -u`; the independently recomputed revised proposal digest
-EQUALS the digest printed at apply; exit code 0.
+under `-P -I -B -u`, bound via `--approval` to the REVISED proposal; the line
+`the proof is bound to the REVISED approval; the ORIGINAL inventory.json does
+not authorize the new package bytes`; the independently recomputed revised
+proposal digest EQUALS the digest printed at apply; exit code 0.  Passing the
+ORIGINAL inventory as the proof's approval is refused by design.
 
 **Authorization boundary C — digest-bound revised approval (before any
-runtime activation):**
+runtime activation).  The corrected-module proof COMPLETES FIRST and its
+record is consumed by the approval - the approval record is never written
+before the proof:**
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Prepare-AetherPhase5Runtimes.ps1 `
@@ -522,11 +530,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Prepare-AetherPhase5
     -ProposalDigest <revised-proposal-digest>
 ```
 
-Expected evidence: `approved (revised):
-D:\AETHER-Phase5-Runtimes\manifests\inventory.revised.json (proposal digest
-<digest>)`; the same corrected-module import proof; exit code 0.  The
-ORIGINAL `inventory.json` is preserved unchanged and does NOT approve the
-new package bytes — only `inventory.revised.json` does.
+Expected evidence, in order: `corrected-module proof under -P -I -B -u
+(must COMPLETE before the revised approval record is written)` with the
+import-proof JSON bound to the revised proposal and a per-run proof record
+under `package-update\import-proof-record-<stamp>.json`; then `approved
+(revised): D:\AETHER-Phase5-Runtimes\manifests\inventory.revised.json
+(proposal digest <digest>)`; exit code 0.  Approving without a completed
+proof record, or with a proof record bound to a different proposal, is
+refused before any record is written.  The ORIGINAL `inventory.json` is
+preserved unchanged and does NOT approve the new package bytes - only
+`inventory.revised.json` does.
 
 **Post-approval native regression (one focused operation through the
 production authenticated client and launch resolver; fresh isolated
@@ -536,14 +549,22 @@ inference):**
 ```powershell
 cd <AETHER repo>\apps\desktop
 $env:AETHER_DEV_PYTHON = 'D:\AETHER-Phase5-Runtimes\py312\Scripts\python.exe'
-npx tsx --test --test-concurrency=1 tests/package-update-regression.test.ts
+.\node_modules\.bin\tsx --test --test-concurrency=1 tests/package-update-regression.test.ts
 ```
 
-Expected evidence: `ok 1 - post-update native regression: one authenticated
-session survives the Summon refresh sequence and shuts down normally`,
-`# pass 1`, `# fail 0`, exit code 0.  The operation is authenticate -> ping
--> voice.config.get -> voice.task.pulse -> ping again on the original
-session -> normal shutdown.
+Tooling is the PINNED local `tsx` from `node_modules` - `npx` network
+resolution is prohibited.  `AETHER_DEV_PYTHON` must name the explicit
+provisioned runtime interpreter (absolute path); there is no repository-venv
+or system-Python fallback and no skip path: an unavailable interpreter, a
+wrong interpreter version, or a corrected module loading from outside that
+interpreter's prefix all FAIL the test.  Expected evidence: `ok 1 -
+post-update native regression: one authenticated session survives the
+Summon refresh sequence and shuts down normally`, `# pass 1`, `# fail 0`,
+`# skipped 0`, exit code 0, and the `NATIVE-REGRESSION-EVIDENCE` JSON line
+(interpreter identity, corrected-module origin, attribute proof, request
+sequence - sanitized; preserve the console output as the acceptance
+evidence).  The operation is authenticate -> ping -> voice.config.get ->
+voice.task.pulse -> ping again on the original session -> normal shutdown.
 
 **Recovery (authorization boundary B again; only if the update must be
 undone):**
@@ -554,6 +575,43 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Prepare-AetherPhase5
     -PythonExe C:\Python312\python.exe
 ```
 
-Expected evidence: `recovery complete: the package area matches the original
-approved bytes again`; exit code 0.  The bounded backup and every staged
-artifact are preserved as evidence.
+Expected evidence: `recovery complete: the package area matches the
+original approved bytes again (exact restoration, verified against the
+original approved entries)`; the per-run recovery record line (`per-run
+recovery records preserved: <n> (previous recovery evidence is never
+overwritten)`); exit code 0.  Every backup byte and the complete backup
+manifest are validated BEFORE any live package deletion; the replacement is
+staged and verified first and the swap is bounded and resumable (an
+interrupted replacement is completed by re-running this mode; a drifted
+staging area is refused with the live package byte-identical).  The bounded
+backup, the replaced-package evidence and every per-run recovery record are
+preserved.
+
+### E.8 Validation expectations (independent-review correction, 2026-12-09)
+
+The update trust core enforces these boundaries; each named refusal exits
+with code 2 and leaves the live package byte-identical:
+
+- **Original approval binding:** the approved inventory must EQUAL the
+  hash-verified original proposal (root, identities, manifests, entries and
+  skip directories) apart from the exactly-validated approval metadata
+  (`approved_utc` + `proposal_digest`).  A forged approved document
+  (modified approved entries or metadata), or an extra approval metadata
+  field, is refused even when the embedded proposal digest is unchanged.
+- **Adopted environment:** `manifests/env.ps1` is reconstructed from the
+  hash-verified `env.proposed.ps1` plus the six approved manifest pins,
+  exactly as the original approve writes it (neither file is executed), and
+  refused on any unrelated configuration addition, removed assignment,
+  modified value, duplicate assignment or altered manifest pin - always
+  BEFORE any package mutation.
+- **Recovery:** missing/modified/unexpected backup members and modified
+  backup manifests are refused before any live package deletion; the backup
+  identity is bound to the original approved package entries; restoration
+  is exact (byte-for-byte, not a reconciliation that permits differences);
+  interrupted replacements are resumed and completed; previous recovery
+  evidence is never overwritten.
+- **Staging/apply ordering:** baseline integrity and reviewed source
+  identity are verified before the wheel build executes; bytecode writes
+  are suppressed during staging and verification; a pre-existing revised
+  proposal refuses the apply before mutation; the corrected-module proof
+  completes before the revised approval record is written.

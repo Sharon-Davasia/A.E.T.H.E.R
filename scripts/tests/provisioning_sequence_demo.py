@@ -326,8 +326,15 @@ def package_update_scenario(tmp: Path) -> None:
     (root / "models" / "qwen35-4b-q4_k_m").mkdir(parents=True)
     (root / "models" / "qwen35-4b-q4_k_m" / "Qwen3.5-4B-Q4_K_M.gguf").write_bytes(b"mock-qwen-update")
     (root / "manifests").mkdir()
-    (root / "manifests" / "whisper-runtime.json").write_text('{"component": "stt"}\n', encoding="utf-8")
-    (root / "manifests" / "model.manifest.json").write_text('{"model_id": "mock"}\n', encoding="utf-8")
+    for mock_name, mock_body in (
+        ("whisper-runtime.json", '{"component": "stt"}'),
+        ("whisper-model.json", '{"component": "stt-model"}'),
+        ("kokoro-runtime.json", '{"component": "tts"}'),
+        ("kokoro-model.json", '{"component": "tts-model"}'),
+        ("kokoro-voice.json", '{"component": "voice"}'),
+        ("model.manifest.json", '{"model_id": "mock"}'),
+    ):
+        (root / "manifests" / mock_name).write_text(mock_body + "\n", encoding="utf-8")
     env_proposed = root / "manifests" / "env.proposed.ps1"
     env_proposed.write_text("# proposed env\n$env:AETHER_VOICE_MIC = 'disabled'\n", encoding="utf-8")
     (root / "wheelhouse").mkdir()
@@ -335,6 +342,10 @@ def package_update_scenario(tmp: Path) -> None:
     proposed = root / "manifests" / "inventory.proposed.json"
     run(["build-inventory", "--root", str(root), "--out", str(proposed),
          "--manifest", str(root / "manifests" / "whisper-runtime.json"),
+         "--manifest", str(root / "manifests" / "whisper-model.json"),
+         "--manifest", str(root / "manifests" / "kokoro-runtime.json"),
+         "--manifest", str(root / "manifests" / "kokoro-model.json"),
+         "--manifest", str(root / "manifests" / "kokoro-voice.json"),
          "--manifest", str(root / "manifests" / "model.manifest.json"),
          "--skip-dir", "reviewed-downloads", "--skip-dir", "wheelhouse",
          "--python-version", "3.12.10", "--qwen-sha256", hashlib.sha256(b"mock-qwen-update").hexdigest(),
@@ -353,7 +364,21 @@ def package_update_scenario(tmp: Path) -> None:
 
     # Post-approval artifacts accounted by the update procedure: the adopted
     # env.ps1 and the development storage (presence/size only, never read).
-    (root / "manifests" / "env.ps1").write_text("# adopted env\n", encoding="utf-8")
+    # env.ps1 is built EXACTLY as the original approve writes it: the
+    # env.proposed.ps1 lines followed by the six approved manifest pins.
+    approved_doc = json.loads((root / "manifests" / "inventory.json").read_text(encoding="utf-8"))
+    pin_map = (
+        ("whisper-runtime.json", "AETHER_VOICE_STT_RUNTIME_MANIFEST_SHA256"),
+        ("whisper-model.json", "AETHER_VOICE_STT_MODEL_MANIFEST_SHA256"),
+        ("kokoro-runtime.json", "AETHER_VOICE_KOKORO_RUNTIME_MANIFEST_SHA256"),
+        ("kokoro-model.json", "AETHER_VOICE_KOKORO_MODEL_MANIFEST_SHA256"),
+        ("kokoro-voice.json", "AETHER_VOICE_KOKORO_VOICE_MANIFEST_SHA256"),
+        ("model.manifest.json", "AETHER_CODING_MODEL_MANIFEST_SHA256"),
+    )
+    env_lines = (root / "manifests" / "env.proposed.ps1").read_text(encoding="ascii").splitlines()
+    for pin_key, pin_name in pin_map:
+        env_lines.append(f"$env:{pin_name} = '{approved_doc['manifests'][pin_key]}'")
+    (root / "manifests" / "env.ps1").write_text("\n".join(env_lines) + "\n", encoding="ascii")
     (root / "dev-storage").mkdir()
     (root / "dev-storage" / "tasks.sqlite3").write_bytes(b"private-db-bytes")
     (root / "dev-storage" / "tasks.sqlite3-wal").write_bytes(b"private-wal")
@@ -391,7 +416,76 @@ def package_update_scenario(tmp: Path) -> None:
 
     revised = root / "manifests" / "inventory.revised.proposed.json"
 
+    # ---- preflight: baseline + source identity BEFORE any wheel build -----
+    run(["preflight-package-update", "--root", str(root), "--site-packages", str(site),
+         "--checkout", str(checkout), "--source", str(backend_src),
+         "--proposed-inventory", str(proposed), "--approved-inventory", str(approved_inv),
+         "--env-proposed", str(env_proposed), "--expected-proposal-digest", proposal_digest,
+         "--expected-env-digest", env_digest, "--expected-source-commit", commit],
+        expect=0,
+        label="package-update: preflight verifies baseline integrity and reviewed source identity before the wheel build (zero writes)")
+
     # ---- focused refusal matrix on the pristine approved baseline ---------
+
+    # ---- P0-2: the approved document must equal the verified proposal ----
+    installed_bridge = site / "aether" / "channel" / "voice_bridge.py"
+    saved_approved = approved_inv.read_bytes()
+    saved_installed_pristine = installed_bridge.read_bytes()
+    forged = json.loads(saved_approved)
+    forged["approved"] = dict(forged["approved"], approved_utc="1999-01-01T00:00:00+00:00")
+    forged["skip_dirs"] = sorted(set(forged["skip_dirs"]) | {"py312"})
+    forged["entries"] = [
+        dict(e, sha256=hashlib.sha256(b"forged bytes\n").hexdigest(), size=len(b"forged bytes\n"))
+        if e["path"] == "py312/site-packages/aether/channel/voice_bridge.py" else e
+        for e in forged["entries"]
+    ]
+    approved_inv.write_text(json.dumps(forged, indent=2) + "\n", encoding="utf-8")
+    installed_bridge.write_bytes(b"forged bytes\n")
+    out = run(stage_args(), expect=2,
+              label="refusal: forged approved inventory (modified approved entries and metadata) does not bind the baseline")
+    check("does not equal the hash-verified original proposal" in out,
+          "refusal: the forged-approved refusal names the proposal-equivalence violation")
+    approved_inv.write_bytes(saved_approved)
+    installed_bridge.write_bytes(saved_installed_pristine)
+    extra_meta = json.loads(saved_approved)
+    extra_meta["approved"] = dict(extra_meta["approved"], note="unvalidated extra metadata")
+    approved_inv.write_text(json.dumps(extra_meta, indent=2) + "\n", encoding="utf-8")
+    out = run(stage_args(), expect=2,
+              label="refusal: extra approval metadata field is refused (exact approval metadata set)")
+    check("exactly approved_utc and proposal_digest" in out,
+          "refusal: the metadata refusal names the exact expected metadata set")
+    approved_inv.write_bytes(saved_approved)
+
+    # ---- P0-3: adopted environment configuration is fully validated ------
+    saved_env_ps1 = (root / "manifests" / "env.ps1").read_bytes()
+
+    def env_refusal(new_lines: list[str], label: str, message: str) -> None:
+        (root / "manifests" / "env.ps1").write_text("\n".join(new_lines) + "\n", encoding="ascii")
+        out = run(stage_args(), expect=2, label=label)
+        check(message in out, label + " (named refusal)")
+        check(installed_bridge.read_bytes() == saved_installed_pristine,
+              label + " (live package byte-identical)")
+
+    correct_env = saved_env_ps1.decode("ascii").splitlines()
+    env_refusal([l if not l.startswith("$env:AETHER_VOICE_MIC") else "$env:AETHER_VOICE_MIC = 'enabled'"
+                 for l in correct_env],
+                "refusal: modified adopted configuration (env.ps1 value drift) is refused before package mutation",
+                "modified value in adopted env.ps1")
+    env_refusal([l for l in correct_env if not l.startswith("$env:AETHER_VOICE_MIC")],
+                "refusal: removed assignment in adopted env.ps1 is refused",
+                "removed assignment in adopted env.ps1")
+    env_refusal(correct_env + ["$env:AETHER_VOICE_MIC = 'disabled'"],
+                "refusal: duplicate assignment in adopted env.ps1 is refused",
+                "duplicate assignment in adopted env.ps1")
+    env_refusal([l if "AETHER_CODING_MODEL_MANIFEST_SHA256" not in l
+                 else "$env:AETHER_CODING_MODEL_MANIFEST_SHA256 = '" + "0" * 64 + "'"
+                 for l in correct_env],
+                "refusal: altered manifest pin in adopted env.ps1 is refused",
+                "altered manifest pin in adopted env.ps1")
+    env_refusal(correct_env + ["$env:AETHER_UNRELATED = 'smuggled'"],
+                "refusal: unrelated configuration addition in adopted env.ps1 is refused",
+                "unrelated configuration addition in adopted env.ps1")
+    (root / "manifests" / "env.ps1").write_bytes(saved_env_ps1)
     run(["recover-package-update", "--root", str(root), "--site-packages", str(site),
          "--proposed-inventory", str(proposed), "--approved-inventory", str(approved_inv),
          "--env-proposed", str(env_proposed), "--expected-proposal-digest", proposal_digest,
@@ -408,7 +502,6 @@ def package_update_scenario(tmp: Path) -> None:
     run(stage_args(), expect=2, label="refusal: modified baseline (inventory.proposed.json drift) refuses staging")
     proposed.write_bytes(saved_proposal)
 
-    installed_bridge = site / "aether" / "channel" / "voice_bridge.py"
     saved_installed = installed_bridge.read_bytes()
     installed_bridge.write_bytes(saved_installed + b"# manual edit\n")
     run(stage_args(), expect=2, label="refusal: manual untracked modification of installed Python source")
@@ -459,6 +552,15 @@ def package_update_scenario(tmp: Path) -> None:
     run(update_args("apply-package-update", staged_digest) + ["--out-revised", str(revised)],
         expect=2, label="refusal: wrong wheel identity (wheel bytes drifted from the staged record)")
     wheel.write_bytes(saved_wheel)
+
+    # ---- output-artifact freshness before mutation ------------------------
+    dummy_revised = root / "manifests" / "inventory.revised.proposed.json"
+    dummy_revised.write_text('{"schema": "aether.phase5.inventory-revised/1"}\n', encoding="utf-8")
+    out = run(update_args("apply-package-update", staged_digest) + ["--out-revised", str(dummy_revised)],
+              expect=2, label="refusal: apply with a pre-existing revised proposal is refused before package mutation")
+    check("already exists" in out and installed_bridge.read_bytes() == saved_installed,
+          "refusal: pre-existing revised proposal leaves the live package byte-identical")
+    dummy_revised.unlink()
 
     # ---- apply (the single owner-authorized mutation) ---------------------
     out = run(update_args("apply-package-update", staged_digest) + ["--out-revised", str(revised)],
@@ -513,14 +615,44 @@ def package_update_scenario(tmp: Path) -> None:
     installed_bridge.write_bytes(saved_updated)
 
     # ---- digest-bound approval of the revised proposal -------------------
+    revised_approved = root / "manifests" / "inventory.revised.json"
     run(update_args("approve-package-update", staged_digest)
         + ["--revised-inventory", str(revised), "--proposal-digest", "b" * 64,
-           "--out", str(root / "manifests" / "inventory.revised.json")],
+           "--out", str(revised_approved)],
         expect=2, label="refusal: revised approval with a WRONG digest is refused")
     run(update_args("approve-package-update", staged_digest)
         + ["--revised-inventory", str(revised), "--proposal-digest", revised_digest,
-           "--out", str(root / "manifests" / "inventory.revised.json")],
-        expect=0, label="package-update: digest-bound revised approval written")
+           "--out", str(revised_approved)],
+        expect=2,
+        label="refusal: revised approval without a completed corrected-module proof record is refused")
+    proof_record = root / "package-update" / "import-proof-record.json"
+    out = run(["import-proof", "--module", "aether.channel.voice_bridge",
+               "--expect-attr", "aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value",
+               "--approval", str(approved_inv), "--record", str(proof_record)],
+              expect=2,
+              label="refusal: import proof refuses the original approval as binding material",
+              pre=["-P", "-I", "-B", "-u"])
+    check("does not authorize the updated package bytes" in out,
+          "refusal: the original-approval refusal names the authorization boundary")
+    run(["import-proof", "--module", "aether.channel.voice_bridge",
+         "--expect-attr", "aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value",
+         "--approval", str(revised), "--record", str(proof_record)],
+        expect=0,
+        label="import-proof: corrected-module proof bound to the revised approval (record written)",
+        pre=["-P", "-I", "-B", "-u"])
+    saved_proof = proof_record.read_bytes()
+    stale = json.loads(saved_proof)
+    stale["approval_sha256"] = "0" * 64
+    proof_record.write_text(json.dumps(stale, indent=2) + "\n", encoding="utf-8")
+    run(update_args("approve-package-update", staged_digest)
+        + ["--revised-inventory", str(revised), "--proposal-digest", revised_digest,
+           "--out", str(revised_approved), "--proof-record", str(proof_record)],
+        expect=2, label="refusal: proof record not bound to this revised proposal is refused")
+    proof_record.write_bytes(saved_proof)
+    run(update_args("approve-package-update", staged_digest)
+        + ["--revised-inventory", str(revised), "--proposal-digest", revised_digest,
+           "--out", str(revised_approved), "--proof-record", str(proof_record)],
+        expect=0, label="package-update: digest-bound revised approval written (proof completed first)")
     approved_revised = json.loads((root / "manifests" / "inventory.revised.json").read_text(encoding="utf-8"))
     check(approved_revised["approved"]["proposal_digest"] == revised_digest
           and approved_revised["approved"]["source_commit"] == commit
@@ -528,29 +660,87 @@ def package_update_scenario(tmp: Path) -> None:
           "package-update: revised approval binds package, source commit and the original approval")
     run(update_args("approve-package-update", staged_digest)
         + ["--revised-inventory", str(revised), "--proposal-digest", revised_digest,
-           "--out", str(root / "manifests" / "inventory.revised.json")],
+           "--out", str(revised_approved), "--proof-record", str(proof_record)],
         expect=2, label="refusal: revised approval is immutable once written")
     check(sha(proposed) == proposal_digest and sha(approved_inv) == approved_file_digest
           and sha(env_proposed) == env_digest,
           "package-update: original proposal and approval artifacts preserved unchanged")
 
-    # ---- recovery behaviour ----------------------------------------------
-    out = run(["recover-package-update", "--root", str(root), "--site-packages", str(site),
-               "--proposed-inventory", str(proposed), "--approved-inventory", str(approved_inv),
-               "--env-proposed", str(env_proposed), "--expected-proposal-digest", proposal_digest,
-               "--expected-env-digest", env_digest],
-              expect=0, label="package-update: recovery restores the bounded backup exactly")
+    # ---- recovery refusal matrix (live package byte-identical each time) --
+    def recover_args() -> list[str]:
+        return ["recover-package-update", "--root", str(root), "--site-packages", str(site),
+                "--proposed-inventory", str(proposed), "--approved-inventory", str(approved_inv),
+                "--env-proposed", str(env_proposed), "--expected-proposal-digest", proposal_digest,
+                "--expected-env-digest", env_digest]
+
+    backup_root = root / "package-update" / "backup"
+    saved_backup_bridge = (backup_root / "aether" / "channel" / "voice_bridge.py").read_bytes()
+    saved_manifest = backup_manifest.read_bytes()
+
+    gone = backup_root / "aether" / "channel" / "voice_bridge.py"
+    gone_bytes = gone.read_bytes()
+    gone.unlink()
+    run(recover_args(), expect=2,
+        label="refusal: missing backup member is refused before any live package deletion")
+    check(installed_bridge.read_bytes() == saved_updated,
+          "refusal: missing backup member leaves the live package byte-identical")
+    gone.write_bytes(gone_bytes)
+
+    gone.write_bytes(saved_backup_bridge + b"drifted")
+    run(recover_args(), expect=2,
+        label="refusal: modified backup member is refused before any live package deletion")
+    check(installed_bridge.read_bytes() == saved_updated,
+          "refusal: modified backup member leaves the live package byte-identical")
+    gone.write_bytes(saved_backup_bridge)
+
+    manifest_doc = json.loads(saved_manifest)
+    manifest_doc["files"][0]["sha256"] = "0" * 64
+    backup_manifest.write_text(json.dumps(manifest_doc, indent=2) + "\n", encoding="utf-8")
+    run(recover_args(), expect=2,
+        label="refusal: modified backup manifest is refused before any live package deletion")
+    check(installed_bridge.read_bytes() == saved_updated,
+          "refusal: modified backup manifest leaves the live package byte-identical")
+    backup_manifest.write_bytes(saved_manifest)
+
+    rogue_backup = backup_root / "rogue.txt"
+    rogue_backup.write_bytes(b"smuggled")
+    run(recover_args(), expect=2,
+        label="refusal: unexpected backup member is refused before any live package deletion")
+    check(installed_bridge.read_bytes() == saved_updated,
+          "refusal: unexpected backup member leaves the live package byte-identical")
+    rogue_backup.unlink()
+
+    # ---- interrupted replacement: verification refuses, recovery resumes --
+    staging = root / "package-update" / "recovery-staging"
+    replaced = root / "package-update" / "recovery-replaced-interrupted"
+    (replaced).mkdir(parents=True)
+    shutil.move(str(site / "aether"), str(replaced / "aether"))
+    shutil.copytree(backup_root / "aether", staging / "aether")
+    shutil.copytree(backup_root / "aether_os-0.1.dist-info", staging / "aether_os-0.1.dist-info")
+    run(update_args("verify-package-update", staged_digest) + ["--revised-inventory", str(revised)],
+        expect=2, label="refusal: interrupted replacement is not accepted by verification")
+    out = run(recover_args(), expect=0,
+              label="package-update: recovery resumes an interrupted replacement and completes exact restoration")
     recovered = json.loads(out)
     check(recovered["changed_vs_approved"] == {"added": [], "removed": [], "updated": []}
           and installed_bridge.read_bytes() == saved_installed,
           "package-update: recovered state matches the original approved baseline byte-for-byte")
-    out = run(["recover-package-update", "--root", str(root), "--site-packages", str(site),
-               "--proposed-inventory", str(proposed), "--approved-inventory", str(approved_inv),
-               "--env-proposed", str(env_proposed), "--expected-proposal-digest", proposal_digest,
-               "--expected-env-digest", env_digest],
-              expect=0, label="package-update: recovery is repeatable (backup evidence preserved)")
+
+    # ---- drifted replacement staging is refused (live byte-identical) -----
+    shutil.copytree(backup_root / "aether", staging / "aether")
+    (staging / "aether" / "channel" / "voice_bridge.py").write_bytes(b"drifted staging")
+    run(recover_args(), expect=2,
+        label="refusal: recovery with a drifted replacement staging area is refused")
+    check(installed_bridge.read_bytes() == saved_installed,
+          "refusal: drifted staging leaves the live package byte-identical")
+    shutil.rmtree(staging)
+
+    out = run(recover_args(), expect=0,
+              label="package-update: recovery is repeatable (backup evidence preserved)")
     check(backup_manifest.is_file() and sha(backup_manifest) == applied["backup_manifest_sha256"],
           "package-update: backup evidence preserved through recovery")
+    check(len(list((root / "package-update").glob("recovery-record-*.json"))) >= 2,
+          "package-update: previous recovery evidence is preserved (per-run recovery records)")
 
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="p5-seq-demo-") as tmp:

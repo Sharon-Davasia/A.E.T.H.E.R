@@ -61,6 +61,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -384,6 +385,13 @@ def cmd_import_proof(args: argparse.Namespace) -> None:
     import-proof --module ...``; this subcommand refuses to run unless those
     exact isolation flags are active, so the proof can never silently degrade
     into a plain interpreter check.  No code strings travel through argv.
+
+    ``--approval`` binds the proof to the REVISED approval document
+    (``aether.phase5.inventory-revised/1``) that authorizes the updated
+    package bytes; the original approval is explicitly refused as binding
+    material.  ``--record`` writes a proof record the digest-bound revised
+    approval consumes (the proof must complete before the approval record is
+    written).
     """
     import importlib
 
@@ -401,6 +409,35 @@ def cmd_import_proof(args: argparse.Namespace) -> None:
             "import-proof must run under the reviewed interpreter flags "
             "-P -I -B -u; missing " + ", ".join(problems)
         )
+    approval_path: Path | None = None
+    if args.approval:
+        approval_path = Path(args.approval)
+        if not approval_path.is_file():
+            _refuse(f"approval document missing: {approval_path}")
+        try:
+            approval_doc = json.loads(approval_path.read_bytes())
+        except json.JSONDecodeError:
+            _refuse("approval document is not valid JSON")
+        if approval_doc.get("schema") != "aether.phase5.inventory-revised/1":
+            _refuse(
+                "import proof must bind the REVISED approval "
+                "(aether.phase5.inventory-revised/1); the original approval does "
+                "not authorize the updated package bytes"
+            )
+        package_update = approval_doc.get("package_update")
+        if not isinstance(package_update, dict):
+            _refuse("revised approval has no package_update binding")
+        wheel = package_update.get("wheel")
+        if not isinstance(wheel, dict) or not _RE_HEX.fullmatch(str(wheel.get("sha256", ""))):
+            _refuse("revised approval has no wheel identity")
+        commit = str(package_update.get("source_commit", ""))
+        if len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit):
+            _refuse("revised approval has no reviewed source commit")
+        baseline = approval_doc.get("baseline")
+        if not isinstance(baseline, dict) or not _RE_HEX.fullmatch(
+            str(baseline.get("proposal_digest", ""))
+        ):
+            _refuse("revised approval does not bind the original proposal digest")
     modules = args.module or []
     if not modules:
         _refuse("import-proof requires at least one --module")
@@ -413,19 +450,39 @@ def cmd_import_proof(args: argparse.Namespace) -> None:
         imported.append(name)
     checked = []
     for spec in args.expect_attr or []:
-        if ":" not in spec:
-            _refuse(f"expected-attribute spec must be module:attribute, found {spec}")
-        module_name, attribute = spec.split(":", 1)
+        module_name, sep, attr_path = spec.partition(":")
+        if not sep or not module_name or not attr_path:
+            _refuse(f"malformed --expect-attr (need module:attr): {spec}")
         try:
-            obj: object = importlib.import_module(module_name)
-        except Exception as error:  # noqa: BLE001 - any import failure must refuse
+            module = importlib.import_module(module_name)
+        except Exception as error:  # noqa: BLE001
             _refuse(f"import proof failed for {module_name}: {error}")
-        for part in attribute.split("."):
-            if not hasattr(obj, part):
-                _refuse(f"expected attribute missing from the installed module: {spec}")
-            obj = getattr(obj, part)
+        target = module
+        for part in attr_path.split("."):
+            if not hasattr(target, part):
+                _refuse(f"expected attribute missing: {spec}")
+            target = getattr(target, part)
         checked.append(spec)
-    print(json.dumps({"import_proof": "ok", "modules": imported, "attributes": checked}))
+    if args.record:
+        record_path = Path(args.record)
+        if record_path.exists():
+            _refuse(f"import-proof record already exists: {record_path}")
+        record = {
+            "schema": "aether.phase5.import-proof-record/1",
+            "created_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+            "isolated_flags": True,
+            "modules": imported,
+            "attributes": checked,
+            "approval_path": str(approval_path) if approval_path else None,
+            "approval_sha256": _sha256_file(approval_path) if approval_path else None,
+        }
+        _write_record(record_path, record)
+    print(json.dumps({
+        "imported": imported,
+        "attributes": checked,
+        "approval_bound": bool(args.approval),
+        "record": str(args.record) if args.record else None,
+    }))
 
 
 def cmd_emit_manifests(args: argparse.Namespace) -> None:
@@ -555,6 +612,13 @@ def _verify_entries(inventory: dict, root: Path, skip_dirs: set[str]) -> None:
             continue
         if rel not in recorded:
             _refuse(f"unexpected additional file in the installed layout: {rel}")
+
+
+_RE_HEX = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _write_record(path: Path, record: dict) -> None:
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
 
 
 def _load_inventory(path: Path) -> tuple[dict, str]:
@@ -695,6 +759,85 @@ def _is_cache_meta(rel: str) -> bool:
     return parts[-1] in _PACKAGE_META_NAMES
 
 
+#: The six approved manifest pins adopted by the ORIGINAL PowerShell Approve
+#: implementation (Prepare-AetherPhase5Runtimes.ps1, -Mode Approve): the
+#: adopted env.ps1 is exactly env.proposed.ps1 followed by these six
+#: ``$env:NAME = '<manifest digest>'`` lines.  Validation reconstructs that
+#: text from the hash-verified original proposal; neither file is ever
+#: executed or dot-sourced.
+_ENV_PIN_MAP = (
+    ("whisper-runtime.json", "AETHER_VOICE_STT_RUNTIME_MANIFEST_SHA256"),
+    ("whisper-model.json", "AETHER_VOICE_STT_MODEL_MANIFEST_SHA256"),
+    ("kokoro-runtime.json", "AETHER_VOICE_KOKORO_RUNTIME_MANIFEST_SHA256"),
+    ("kokoro-model.json", "AETHER_VOICE_KOKORO_MODEL_MANIFEST_SHA256"),
+    ("kokoro-voice.json", "AETHER_VOICE_KOKORO_VOICE_MANIFEST_SHA256"),
+    ("model.manifest.json", "AETHER_CODING_MODEL_MANIFEST_SHA256"),
+)
+
+_ENV_ASSIGNMENT = re.compile(r"^\s*\$env:([A-Za-z0-9_]+)\s*=")
+
+
+def _adopted_env_expected(proposal: dict, env_proposed_lines: list[str]) -> list[str]:
+    manifests = proposal.get("manifests")
+    if not isinstance(manifests, dict):
+        _refuse("original proposal has no manifests binding")
+    lines = list(env_proposed_lines)
+    for key, name in _ENV_PIN_MAP:
+        value = manifests.get(key)
+        if not isinstance(value, str) or not value:
+            _refuse(f"original proposal does not bind manifest pin {key}")
+        lines.append(f"$env:{name} = '{value}'")
+    return lines
+
+
+def _verify_adopted_env(env_ps1: Path, proposal: dict, env_proposed_lines: list[str]) -> None:
+    """Reconstruct the adopted configuration exactly as the ORIGINAL approve
+    writes it (env.proposed.ps1 lines + the six approved manifest pin lines)
+    and require the live env.ps1 to match.  Nothing is executed or
+    dot-sourced; validation is pure text comparison with named refusals."""
+    if not env_ps1.is_file():
+        _refuse("accounted artifact missing: manifests/env.ps1")
+    try:
+        actual = env_ps1.read_bytes().decode("ascii")
+    except UnicodeDecodeError:
+        _refuse("adopted env.ps1 is not ASCII (the approve writes ASCII)")
+    expected = _adopted_env_expected(proposal, env_proposed_lines)
+    actual_lines = actual.splitlines()
+    seen: set[str] = set()
+    for line in actual_lines:
+        match = _ENV_ASSIGNMENT.match(line)
+        if match and match.group(1) in seen:
+            _refuse(f"duplicate assignment in adopted env.ps1: $env:{match.group(1)}")
+        if match:
+            seen.add(match.group(1))
+    if actual_lines == expected:
+        return
+
+    def assignments(lines: list[str]) -> dict[str, list[str]]:
+        found: dict[str, list[str]] = {}
+        for line in lines:
+            match = _ENV_ASSIGNMENT.match(line)
+            if match:
+                found.setdefault(match.group(1), []).append(line)
+        return found
+
+    expected_assignments = assignments(expected)
+    actual_assignments = assignments(actual_lines)
+    for name in actual_assignments:
+        if name not in expected_assignments:
+            _refuse(f"unrelated configuration addition in adopted env.ps1: $env:{name}")
+    for name in expected_assignments:
+        if name not in actual_assignments:
+            _refuse(f"removed assignment in adopted env.ps1: $env:{name}")
+    pin_names = {name for _, name in _ENV_PIN_MAP}
+    for name in expected_assignments:
+        if expected_assignments[name] != actual_assignments.get(name):
+            if name in pin_names:
+                _refuse(f"altered manifest pin in adopted env.ps1: $env:{name}")
+            _refuse(f"modified value in adopted env.ps1: $env:{name}")
+    _refuse("adopted env.ps1 does not equal the approved reconstruction")
+
+
 def _verify_baseline(
     *,
     root: Path,
@@ -706,37 +849,74 @@ def _verify_baseline(
     updated: bool = False,
     prefixes: tuple[str, str] | None = None,
 ) -> tuple[dict, str, set[str]]:
-    """Original approval binding + runtime integrity (accounts applied)."""
+    """Original approval binding + runtime integrity (accounts applied).
+
+    The hash-verified ORIGINAL PROPOSAL is the authoritative baseline: the
+    approved inventory must equal it exactly apart from the explicitly
+    validated approval metadata (``approved_utc`` + ``proposal_digest``), and
+    every stage/apply/verify/approve/recovery operation binds to these exact
+    entries.  The adopted env.ps1 is reconstructed from the verified proposal
+    exactly as the original approve writes it and validated as text.
+
+    In ``updated`` mode the package area is excluded here (it legitimately
+    differs after the controlled update and is verified exactly against the
+    staged record's wheel manifest elsewhere - only explicitly staged
+    package additions are ever accepted)."""
     expected_proposal = _hex_digest(expected_proposal, "expected proposal digest")
     expected_env = _hex_digest(expected_env, "expected env.proposed digest")
     if not proposed.is_file():
         _refuse(f"original proposed inventory missing: {proposed}")
     if _sha256_file(proposed) != expected_proposal:
         _refuse("modified baseline: original inventory.proposed.json digest mismatch")
+    try:
+        proposal = json.loads(proposed.read_bytes())
+    except json.JSONDecodeError:
+        _refuse("original proposed inventory is not valid JSON")
     if not approved_path.is_file():
         _refuse(f"original approved inventory missing: {approved_path}")
     document, approved_digest = _load_inventory(approved_path)
     binding = document.get("approved")
-    if not isinstance(binding, dict) or binding.get("proposal_digest") != expected_proposal:
+    if not isinstance(binding, dict):
+        _refuse("original approval metadata is missing")
+    if set(binding) != {"approved_utc", "proposal_digest"}:
+        _refuse(
+            "original approval metadata must contain exactly approved_utc and proposal_digest"
+        )
+    if not isinstance(binding.get("approved_utc"), str) or not binding["approved_utc"]:
+        _refuse("original approval metadata has no approved_utc")
+    if binding.get("proposal_digest") != expected_proposal:
         _refuse("original approval does not bind the expected proposal digest")
+    underlying = {key: value for key, value in document.items() if key != "approved"}
+    if underlying != proposal:
+        _refuse(
+            "approved inventory does not equal the hash-verified original proposal "
+            "(modified approved entries or metadata)"
+        )
     if not env_proposed.is_file():
         _refuse(f"proposed environment file missing: {env_proposed}")
     if _sha256_file(env_proposed) != expected_env:
         _refuse("modified baseline: env.proposed.ps1 digest mismatch")
-    skip = set(document.get("skip_dirs", []))
-    # Runtime integrity: every approved entry byte-identical, reparse-refused;
-    # only the explicitly accounted post-approval artifacts may exist beyond.
+    try:
+        env_proposed_lines = env_proposed.read_bytes().decode("ascii").splitlines()
+    except UnicodeDecodeError:
+        _refuse("env.proposed.ps1 is not ASCII (the approve reads ASCII)")
+    _verify_adopted_env(root / _ACCOUNTED_ENV, proposal, env_proposed_lines)
+    skip = set(proposal.get("skip_dirs", []))
+    # Runtime integrity: every authoritative baseline entry byte-identical,
+    # reparse-refused; only the explicitly accounted post-approval artifacts
+    # may exist beyond.
     for path in _iter_dirs(root, skip):
         if _is_reparse_point(path):
             _refuse(f"reparse-point directory in the installed layout: {path}")
     recorded: set[str] = set()
-    for entry in document["entries"]:
+    for entry in proposal["entries"]:
         path = root / entry["path"]
         recorded.add(entry["path"])
         if updated and prefixes and _is_package_path(entry["path"], prefixes):
-            # Post-update baseline check: the AETHER package area legitimately
-            # differs from the original approved bytes; its state is verified
-            # against the staged wheel/revised record instead.
+            # Post-update: the package area legitimately differs from the
+            # original approved bytes; it is verified exactly against the
+            # staged record's wheel manifest (only explicitly staged package
+            # additions are accepted).
             continue
         if not path.is_file():
             _refuse(f"inventory entry missing: {entry['path']}")
@@ -752,8 +932,10 @@ def _verify_baseline(
             continue
         if rel.startswith(_WORKSPACE + "/"):
             continue
+        if updated and prefixes and _is_package_path(rel, prefixes):
+            continue
         _refuse(f"unexpected additional file in the installed layout: {rel}")
-    _verify_inventory_binds(document)
+    _verify_inventory_binds(proposal)
     return document, approved_digest, skip
 
 
@@ -818,6 +1000,38 @@ def _git_identity(checkout: Path) -> str:
     if status.returncode != 0 or status.stdout.strip():
         _refuse("source checkout working tree is not clean (unreviewed source drift)")
     return head.stdout.strip()
+
+
+def cmd_preflight_package_update(args: argparse.Namespace) -> None:
+    """Zero-write preflight: baseline integrity (original approval binding +
+    adopted environment + runtime integrity) and exact reviewed source
+    identity are verified BEFORE any wheel build executes."""
+    root = Path(args.root)
+    site_packages = Path(args.site_packages)
+    _package_prefixes(root, site_packages)  # bounds check
+    document, _approved_digest, _skip = _verify_baseline(
+        root=root,
+        proposed=Path(args.proposed_inventory),
+        approved_path=Path(args.approved_inventory),
+        env_proposed=Path(args.env_proposed),
+        expected_proposal=args.expected_proposal_digest,
+        expected_env=args.expected_env_digest,
+    )
+    commit = _git_identity(Path(args.checkout))
+    expected_commit = args.expected_source_commit.strip().lower()
+    if len(expected_commit) != 40 or any(c not in "0123456789abcdef" for c in expected_commit):
+        _refuse("expected source commit is not a git SHA-1 commit identity")
+    if commit.lower() != expected_commit:
+        _refuse(
+            f"reviewed source commit mismatch: expected {expected_commit}, found {commit.lower()}"
+        )
+    source_files = _source_manifest(Path(args.source))
+    print(json.dumps({
+        "preflight": "baseline integrity + reviewed source identity verified (zero writes)",
+        "source_commit": commit.lower(),
+        "source_files": len(source_files),
+        "approved_entries": len(document["entries"]),
+    }))
 
 
 def cmd_stage_package_update(args: argparse.Namespace) -> None:
@@ -918,39 +1132,141 @@ def _verify_wheel_against_record(wheel: Path, record: dict) -> list[dict]:
     return members
 
 
-def _restore_package_area(
-    site_packages: Path, members: list[dict], source_zip: Path | None, backup_dir: Path | None
+def _package_tops(paths: list[str]) -> set[str]:
+    tops: set[str] = set()
+    for rel in paths:
+        parts = PurePosixPath(rel).parts
+        if parts:
+            tops.add(parts[0])
+    return tops
+
+
+def _safe_member_path(rel: str) -> None:
+    pure = PurePosixPath(rel)
+    if pure.is_absolute() or ".." in pure.parts or "\\" in rel or not pure.parts:
+        _refuse(f"unsafe package member path: {rel}")
+
+
+def _baseline_package_entries(
+    approved: dict, prefixes: tuple[str, str], site_packages: Path, root: Path
+) -> list[dict]:
+    """The package-area subset of the authoritative approved entries, keyed
+    relative to site-packages - the identity the bounded backup binds to."""
+    site_rel = site_packages.relative_to(root).as_posix().rstrip("/") + "/"
+    entries: list[dict] = []
+    for entry in approved["entries"]:
+        if not _is_package_path(entry["path"], prefixes):
+            continue
+        if not entry["path"].startswith(site_rel):
+            _refuse(f"package entry outside site-packages: {entry['path']}")
+        entries.append(
+            {
+                "path": entry["path"][len(site_rel):],
+                "size": entry["size"],
+                "sha256": entry["sha256"],
+            }
+        )
+    return sorted(entries, key=lambda e: e["path"])
+
+
+def _fill_staging(
+    staging: Path,
+    expected: list[dict],
+    *,
+    zip_from: Path | None = None,
+    dir_from: Path | None = None,
 ) -> None:
-    """Replace the package area contents with exactly `members` (taken from
-    the wheel or copied back from the bounded backup)."""
-    for existing in sorted(site_packages.iterdir()):
-        name = existing.name
-        if name == "aether" or name.startswith("aether_os-"):
-            if _is_reparse_point(existing):
-                _refuse(f"reparse point in the package area: {existing}")
-            if existing.is_dir():
-                shutil.rmtree(existing)
-            else:
-                existing.unlink()
-    if source_zip is not None:
-        with zipfile.ZipFile(source_zip) as archive:
-            for member in members:
-                target = site_packages / member["path"]
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with archive.open(member["path"]) as src, open(target, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                if _sha256_file(target) != member["sha256"]:
-                    _refuse(f"package file drift during install: {member['path']}")
-    elif backup_dir is not None:
-        for member in members:
-            src = backup_dir / member["path"]
-            if not src.is_file() or _sha256_file(src) != member["sha256"]:
-                _refuse(f"backup member missing or drifted: {member['path']}")
-            target = site_packages / member["path"]
+    """Stage and verify the complete replacement contents BEFORE any live
+    mutation.  Every member is validated (path safety, exact file set,
+    hashes, sizes, reparse-point absence) while the live package is still
+    untouched."""
+    if staging.exists():
+        _refuse(f"staging area already exists: {staging}")
+    if (zip_from is None) == (dir_from is None):
+        _refuse("staging needs exactly one source")
+    staging.mkdir(parents=True)
+    archive = zipfile.ZipFile(zip_from) if zip_from is not None else None
+    try:
+        for member in expected:
+            rel = member["path"]
+            _safe_member_path(rel)
+            target = staging / rel
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src, target)
-    else:
-        _refuse("package restore needs a source archive or a backup")
+            if archive is not None:
+                try:
+                    target.write_bytes(archive.read(rel))
+                except KeyError:
+                    _refuse(f"package member missing from the source archive: {rel}")
+            else:
+                source = dir_from / rel
+                if not source.is_file() or _is_reparse_point(source):
+                    _refuse(f"backup member missing or a reparse point: {rel}")
+                shutil.copyfile(source, target)
+            if (
+                target.stat().st_size != member["size"]
+                or _sha256_file(target) != member["sha256"]
+            ):
+                _refuse(f"replacement member drifted: {rel}")
+    finally:
+        if archive is not None:
+            archive.close()
+    _validate_staged_tree(staging, expected)
+
+
+def _validate_staged_tree(staging: Path, expected: list[dict]) -> None:
+    """The staged replacement must contain EXACTLY `expected`; validated in
+    full before the live package is touched (also used to re-validate an
+    interrupted staging area before resuming the swap)."""
+    want = {m["path"]: m for m in expected}
+    seen: set[str] = set()
+    for path in _iter_files(staging, set()):
+        if _is_reparse_point(path):
+            _refuse(f"reparse point in the staged replacement: {path}")
+        rel = path.relative_to(staging).as_posix()
+        _safe_member_path(rel)
+        if rel not in want:
+            _refuse(f"unexpected member in the staged replacement: {rel}")
+        member = want[rel]
+        if path.stat().st_size != member["size"] or _sha256_file(path) != member["sha256"]:
+            _refuse(f"replacement member drifted: {rel}")
+        seen.add(rel)
+    missing = sorted(set(want) - seen)
+    if missing:
+        _refuse(f"replacement member missing: {missing[0]}")
+
+
+def _swap_package_area(
+    site_packages: Path, expected: list[dict], staging: Path, replaced: Path
+) -> None:
+    """Bounded, resumable swap: every live package-area top-level entry is
+    preserved under `replaced` (recovery evidence) and the staged entries are
+    moved into place.  Re-running completes an interrupted swap entry by
+    entry; every preflight refusal leaves the live package byte-identical."""
+    tops = _package_tops([m["path"] for m in expected])
+    live_tops = {
+        child.name
+        for child in site_packages.iterdir()
+        if child.name == "aether" or child.name.startswith("aether_os-")
+    }
+    for name in sorted(tops | live_tops):
+        live = site_packages / name
+        staged = staging / name
+        prior = replaced / name
+        if prior.exists() and not staged.exists():
+            # This entry already swapped during an interrupted run; the
+            # final verification judges its bytes.
+            continue
+        if live.exists():
+            if prior.exists():
+                _refuse(f"replaced evidence area already holds: {name}")
+            if _is_reparse_point(live):
+                _refuse(f"reparse point in the package area: {name}")
+            replaced.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(live), str(prior))
+        if staged.exists():
+            shutil.move(str(staged), str(live))
+        elif not live.exists():
+            _refuse(f"interrupted replacement cannot complete: {name} is unavailable")
 
 
 def _verify_package_area(
@@ -1156,6 +1472,11 @@ def _verify_revised_state(root: Path, skip: set[str], revised: dict) -> None:
             continue
         want = entry_map.get(rel)
         if want is None:
+            if rel.startswith(_WORKSPACE + "/"):
+                # The update's own bounded evidence workspace may grow with
+                # proof/recovery records after the revised proposal; recorded
+                # workspace entries below are still checked byte-exactly.
+                continue
             _refuse(f"unexpected additional file since the revised proposal: {rel}")
         if _is_reparse_point(path):
             _refuse(f"inventory entry is a reparse point: {rel}")
@@ -1190,17 +1511,28 @@ def cmd_apply_package_update(args: argparse.Namespace) -> None:
     wheel = Path(args.wheel)
     members = _verify_wheel_against_record(wheel, record)
 
-    # Bounded backup of exactly the package area (immutable once written).
-    backup_dir = root / _WORKSPACE / "backup"
+    workspace = root / _WORKSPACE
+    out = Path(args.out_revised)
+    # Output-artifact freshness is checked BEFORE any mutation, never after.
+    if out.exists():
+        _refuse(f"revised inventory output already exists (immutable proposal): {out}")
+    backup_dir = workspace / "backup"
     if backup_dir.exists():
         _refuse("bounded package backup already exists (recovery evidence is immutable)")
+    install_staging = workspace / "install-staging"
+    if install_staging.exists() or list(workspace.glob("install-replaced-*")):
+        _refuse("install workspace is not fresh (an interrupted apply must be recovered first)")
+
+    # Bounded backup of exactly the package area (immutable once written),
+    # bound to the original independently verified approved package entries.
+    baseline_package = _baseline_package_entries(approved, prefixes, site_packages, root)
     backup_files: list[dict] = []
     backup_dir.mkdir(parents=True)
     for child in sorted(site_packages.iterdir()):
         name = child.name
         if name == "aether" or name.startswith("aether_os-"):
             if _is_reparse_point(child):
-                _refuse(f"reparse point in the package area: {child}")
+                _refuse(f"reparse point in the package area: {name}")
             if child.is_dir():
                 for path in _iter_files(child, set()):
                     rel = path.relative_to(site_packages).as_posix()
@@ -1215,11 +1547,21 @@ def cmd_apply_package_update(args: argparse.Namespace) -> None:
                     {"path": name, "size": child.stat().st_size, "sha256": _sha256_file(child)}
                 )
                 shutil.copyfile(child, backup_dir / name)
+    backup_files.sort(key=lambda e: e["path"])
+    if backup_files != baseline_package:
+        _refuse(
+            "package area does not equal the original independently verified "
+            "approved package entries (backup identity binding)"
+        )
     backup_manifest = {
         "schema": "aether.phase5.package-update-backup/1",
         "created_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "site_packages": str(site_packages.resolve()),
-        "files": sorted(backup_files, key=lambda e: e["path"]),
+        "baseline": {
+            "proposal_digest": args.expected_proposal_digest.strip().lower(),
+            "approved_inventory_sha256": approved_digest,
+        },
+        "files": backup_files,
     }
     backup_manifest_path = backup_dir / "backup-manifest.json"
     backup_manifest_path.write_text(
@@ -1227,8 +1569,13 @@ def cmd_apply_package_update(args: argparse.Namespace) -> None:
     )
     backup_manifest_digest = _sha256_file(backup_manifest_path)
 
-    # Controlled install: exactly the wheel contents replace the package area.
-    _restore_package_area(site_packages, members, wheel, None)
+    # Controlled install: stage and verify the complete replacement contents
+    # BEFORE mutating the live installation, then swap with bounded
+    # interruption recovery (the replaced bytes are preserved as evidence).
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    _fill_staging(install_staging, members, zip_from=wheel)
+    _swap_package_area(site_packages, members, install_staging, workspace / f"install-replaced-{stamp}")
+    install_staging.rmdir()
     package_observed = _verify_package_area(site_packages, members, allow_cache_meta=True)
 
     reconciliation = _reconcile(root, skip, approved, prefixes, members)
@@ -1244,9 +1591,6 @@ def cmd_apply_package_update(args: argparse.Namespace) -> None:
         reconciliation=reconciliation,
         package_observed=package_observed,
     )
-    out = Path(args.out_revised)
-    if out.exists():
-        _refuse(f"revised inventory output already exists (immutable proposal): {out}")
     out.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({
         "applied": True,
@@ -1308,6 +1652,29 @@ def cmd_approve_package_update(args: argparse.Namespace) -> None:
     out = Path(args.out)
     if out.exists():
         _refuse(f"approved revised inventory already exists: {out}")
+    # The corrected-module proof must COMPLETE (and be bound to this exact
+    # revised proposal) BEFORE the revised approval record is written.
+    proof = Path(args.proof_record)
+    if not proof.is_file():
+        _refuse(
+            "corrected-module proof record missing (run import-proof with "
+            "--approval <revised proposal> --record first)"
+        )
+    try:
+        proof_doc = json.loads(proof.read_bytes())
+    except json.JSONDecodeError:
+        _refuse("corrected-module proof record is not valid JSON")
+    if proof_doc.get("schema") != "aether.phase5.import-proof-record/1":
+        _refuse("corrected-module proof record schema mismatch")
+    if proof_doc.get("approval_sha256") != expected:
+        _refuse("corrected-module proof record is not bound to this revised proposal")
+    if not proof_doc.get("isolated_flags"):
+        _refuse("corrected-module proof record lacks the isolated-flags attestation")
+    if (
+        "aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value"
+        not in (proof_doc.get("attributes") or [])
+    ):
+        _refuse("corrected-module proof record lacks the corrected-module attribute proof")
     revised = dict(extra["revised"])
     revised["approved"] = {
         "approved_utc": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -1329,7 +1696,8 @@ def cmd_recover_package_update(args: argparse.Namespace) -> None:
     root = Path(args.root)
     site_packages = Path(args.site_packages)
     prefixes = _package_prefixes(root, site_packages)
-    backup_dir = root / _WORKSPACE / "backup"
+    workspace = root / _WORKSPACE
+    backup_dir = workspace / "backup"
     backup_manifest_path = backup_dir / "backup-manifest.json"
     if not backup_manifest_path.is_file():
         _refuse("bounded package backup is missing (nothing to recover)")
@@ -1342,7 +1710,21 @@ def cmd_recover_package_update(args: argparse.Namespace) -> None:
     backup_files = backup_manifest.get("files")
     if not isinstance(backup_files, list) or not backup_files:
         _refuse("backup manifest has no files")
-    approved, _approved_digest, skip = _verify_baseline(
+    seen: set[str] = set()
+    for member in backup_files:
+        if not isinstance(member, dict) or not {"path", "size", "sha256"} <= set(member):
+            _refuse("backup manifest entry is malformed")
+        _safe_member_path(member["path"])
+        if member["path"] in seen:
+            _refuse(f"duplicate backup member in the manifest: {member['path']}")
+        seen.add(member["path"])
+    backup_files.sort(key=lambda e: e["path"])
+
+    # Baseline integrity (docs + adopted environment + non-package runtime
+    # integrity): the hash-verified original proposal is the authoritative
+    # baseline.  The live package area is intentionally NOT judged here (it
+    # holds the updated or interrupted state that recovery replaces).
+    approved, _approved_digest, _skip = _verify_baseline(
         root=root,
         proposed=Path(args.proposed_inventory),
         approved_path=Path(args.approved_inventory),
@@ -1352,18 +1734,92 @@ def cmd_recover_package_update(args: argparse.Namespace) -> None:
         updated=True,
         prefixes=prefixes,
     )
-    _restore_package_area(site_packages, backup_files, None, backup_dir)
-    _verify_package_area(site_packages, backup_files, allow_cache_meta=True)
-    reconciliation = _reconcile(root, skip, approved, prefixes, backup_files)
+
+    # Backup identity is bound to the original independently verified
+    # approved package entries: exact file sets, paths, sizes and hashes.
+    baseline_package = _baseline_package_entries(approved, prefixes, site_packages, root)
+    if backup_files != baseline_package:
+        _refuse(
+            "backup does not equal the original independently verified approved "
+            "package entries (backup identity binding)"
+        )
+
+    # Every backup byte is validated BEFORE any live package deletion or
+    # replacement: missing/modified/unexpected members, reparse points and
+    # drifted records all refuse here with the live package byte-identical.
+    want = {m["path"]: m for m in backup_files}
+    found: set[str] = set()
+    for path in _iter_files(backup_dir, set()):
+        if path == backup_manifest_path:
+            continue
+        if _is_reparse_point(path):
+            _refuse(f"reparse point in the bounded backup: {path}")
+        rel = path.relative_to(backup_dir).as_posix()
+        if rel not in want:
+            _refuse(f"unexpected backup member: {rel}")
+        member = want[rel]
+        if path.stat().st_size != member["size"] or _sha256_file(path) != member["sha256"]:
+            _refuse(f"backup member missing or drifted: {rel}")
+        found.add(rel)
+    missing = sorted(set(want) - found)
+    if missing:
+        _refuse(f"backup member missing or drifted: {missing[0]}")
+
+    # Stage and verify the replacement contents BEFORE mutating the live
+    # installation.  A pre-existing staging area marks an interrupted
+    # replacement: it is re-validated in full (refusing on any drift) and
+    # then the bounded swap resumes entry by entry.
+    staging = workspace / "recovery-staging"
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    resumed = staging.exists()
+    if resumed:
+        _validate_staged_tree(staging, backup_files)
+        prior = sorted(workspace.glob("recovery-replaced-*"))
+        replaced = prior[-1] if prior else workspace / f"recovery-replaced-{stamp}"
+    else:
+        _fill_staging(staging, backup_files, dir_from=backup_dir)
+        replaced = workspace / f"recovery-replaced-{stamp}"
+
+    _swap_package_area(site_packages, backup_files, staging, replaced)
+    if staging.is_dir() and not any(staging.iterdir()):
+        staging.rmdir()
+
+    # Exact restoration of the original package bytes - not merely a
+    # reconciliation that permits package differences.
+    _verify_package_area(site_packages, baseline_package, allow_cache_meta=False)
+    _verify_baseline(
+        root=root,
+        proposed=Path(args.proposed_inventory),
+        approved_path=Path(args.approved_inventory),
+        env_proposed=Path(args.env_proposed),
+        expected_proposal=args.expected_proposal_digest,
+        expected_env=args.expected_env_digest,
+    )
+    unchanged = {"added": [], "removed": [], "updated": []}
+    record_path = workspace / f"recovery-record-{stamp}.json"
+    if record_path.exists():
+        _refuse(f"recovery record already exists (freshness): {record_path}")
+    _write_record(record_path, {
+        "schema": "aether.phase5.package-update-recovery/1",
+        "created_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "backup_manifest_sha256": _sha256_file(backup_manifest_path),
+        "restored_files": len(backup_files),
+        "resumed_interrupted_replacement": resumed,
+        "replaced_evidence": replaced.name,
+        "changed_vs_approved": unchanged,
+    })
     print(json.dumps({
         "recovered": True,
         "restored_files": len(backup_files),
-        "changed_vs_approved": reconciliation["changed"],
+        "changed_vs_approved": unchanged,
+        "recovery_record": str(record_path),
     }))
 
 
-
 def main(argv: list[str] | None = None) -> None:
+    # Suppress incidental runtime bytecode writes during staging and
+    # verification (never pollute the reviewed source or live package).
+    sys.dont_write_bytecode = True
     parser = argparse.ArgumentParser(prog="phase5_provision")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1401,6 +1857,8 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("import-proof")
     p.add_argument("--module", action="append")
     p.add_argument("--expect-attr", action="append")
+    p.add_argument("--approval", default=None)
+    p.add_argument("--record", default=None)
     p.set_defaults(func=cmd_import_proof)
 
     p = sub.add_parser("emit-manifests")
@@ -1434,6 +1892,19 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--proposal-digest", required=True)
     p.add_argument("--out", required=True)
     p.set_defaults(func=cmd_approve)
+
+    p = sub.add_parser("preflight-package-update")
+    p.add_argument("--root", required=True)
+    p.add_argument("--site-packages", required=True)
+    p.add_argument("--checkout", required=True)
+    p.add_argument("--source", required=True)
+    p.add_argument("--proposed-inventory", required=True)
+    p.add_argument("--approved-inventory", required=True)
+    p.add_argument("--env-proposed", required=True)
+    p.add_argument("--expected-proposal-digest", required=True)
+    p.add_argument("--expected-env-digest", required=True)
+    p.add_argument("--expected-source-commit", required=True)
+    p.set_defaults(func=cmd_preflight_package_update)
 
     p = sub.add_parser("stage-package-update")
     p.add_argument("--root", required=True)
@@ -1488,6 +1959,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--revised-inventory", required=True)
     p.add_argument("--proposal-digest", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--proof-record", required=True)
     p.set_defaults(func=cmd_approve_package_update)
 
     p = sub.add_parser("recover-package-update")

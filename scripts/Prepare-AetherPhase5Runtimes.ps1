@@ -240,6 +240,11 @@ if ($Mode -eq 'StagePackageUpdate') {
     if ($ExpectedSourceCommit -notmatch '^[0-9a-fA-F]{40}$') {
         Refuse 'staging requires the exact reviewed source commit identity (-ExpectedSourceCommit)'
     }
+    Write-Host '-- preflight (zero writes): baseline integrity + reviewed source identity BEFORE the wheel build'
+    Invoke-Core (@('preflight-package-update') + $updateArgs + @(
+        '--checkout', $repoRoot, '--source', (Join-Path $repoRoot 'backend'),
+        '--expected-source-commit', $ExpectedSourceCommit.ToLowerInvariant()
+    )) 'package update preflight (baseline + reviewed source identity)' $venvPython
     $stageWheelDir = Join-Path (Join-Path $RuntimeRoot 'package-update') 'wheel'
     if (Test-Path -LiteralPath $stageWheelDir) {
         $existing = @(Get-ChildItem -LiteralPath $stageWheelDir -Filter '*.whl' -ErrorAction SilentlyContinue)
@@ -250,8 +255,12 @@ if ($Mode -eq 'StagePackageUpdate') {
         New-Item -ItemType Directory -Path $stageWheelDir -Force | Out-Null
     }
     Write-Host '-- offline wheel build (pinned build dependencies; no network, no resolution, no isolation downloads)'
+    $savedDwb = $env:PYTHONDONTWRITEBYTECODE
+    $env:PYTHONDONTWRITEBYTECODE = '1'
     & $venvPython -m pip wheel --no-deps --no-build-isolation --no-index --no-cache-dir --wheel-dir $stageWheelDir (Join-Path $repoRoot 'backend')
-    if ($LASTEXITCODE -ne 0) { Refuse 'offline wheel build failed (trust core exit not applicable)' }
+    $buildExit = $LASTEXITCODE
+    if ($null -eq $savedDwb) { Remove-Item Env:\PYTHONDONTWRITEBYTECODE -ErrorAction SilentlyContinue } else { $env:PYTHONDONTWRITEBYTECODE = $savedDwb }
+    if ($buildExit -ne 0) { Refuse 'offline wheel build failed (trust core exit not applicable)' }
     $wheels = @(Get-ChildItem -LiteralPath $stageWheelDir -Filter '*.whl')
     if ($wheels.Count -ne 1) { Refuse 'expected exactly one staged wheel in package-update\wheel' }
     Invoke-Core (@('stage-package-update') + $updateArgs + @(
@@ -294,12 +303,14 @@ if ($Mode -eq 'VerifyPackageUpdate') {
         '--wheel', $wheels[0].FullName, '--expected-staged-digest', $ExpectedStagedDigest.ToLowerInvariant(),
         '--revised-inventory', $revisedProposal
     )) 'independent package update verification' $venvPython
-    Write-Host '-- corrected-module proof under -P -I -B -u (step 7)'
+    Write-Host '-- corrected-module proof under -P -I -B -u (step 7; bound to the REVISED approval)'
     $proofArgs = @('-P', '-I', '-B', '-u', $Script:CorePath, 'import-proof',
         '--module', 'aether.channel.voice_bridge', '--module', 'aether.channel.service',
-        '--expect-attr', 'aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value')
+        '--expect-attr', 'aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value',
+        '--approval', $revisedProposal)
     & $venvPython @proofArgs
     if ($LASTEXITCODE -ne 0) { Refuse "corrected-module import proof failed (trust core exit ${LASTEXITCODE})" }
+    Write-Host 'the proof is bound to the REVISED approval; the ORIGINAL inventory.json does not authorize the new package bytes'
     $revisedDigest = (Get-FileHash -LiteralPath $revisedProposal -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "revised proposal digest (independent): ${revisedDigest}"
     exit 0
@@ -316,17 +327,19 @@ if ($Mode -eq 'ApprovePackageUpdate') {
     $wheelDir = Join-Path (Join-Path $RuntimeRoot 'package-update') 'wheel'
     $wheels = @(Get-ChildItem -LiteralPath $wheelDir -Filter '*.whl' -ErrorAction SilentlyContinue)
     if ($wheels.Count -ne 1) { Refuse 'expected exactly one staged wheel in package-update\wheel' }
+    Write-Host '-- corrected-module proof under -P -I -B -u (must COMPLETE before the revised approval record is written)'
+    $proofRecord = Join-Path (Join-Path $RuntimeRoot 'package-update') ('import-proof-record-' + (Get-Date -Format 'yyyyMMddHHmmssfff') + '.json')
+    $proofArgs = @('-P', '-I', '-B', '-u', $Script:CorePath, 'import-proof',
+        '--module', 'aether.channel.voice_bridge', '--module', 'aether.channel.service',
+        '--expect-attr', 'aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value',
+        '--approval', $revisedProposal, '--record', $proofRecord)
+    & $venvPython @proofArgs
+    if ($LASTEXITCODE -ne 0) { Refuse "corrected-module import proof failed (trust core exit ${LASTEXITCODE})" }
     Invoke-Core (@('approve-package-update') + $updateArgs + @(
         '--wheel', $wheels[0].FullName, '--expected-staged-digest', $ExpectedStagedDigest.ToLowerInvariant(),
         '--revised-inventory', $revisedProposal, '--proposal-digest', $ProposalDigest.ToLowerInvariant(),
-        '--out', $revisedApproved
-    )) 'digest-bound revised approval' $venvPython
-    Write-Host '-- corrected-module proof under -P -I -B -u (approval re-verification)'
-    $proofArgs = @('-P', '-I', '-B', '-u', $Script:CorePath, 'import-proof',
-        '--module', 'aether.channel.voice_bridge', '--module', 'aether.channel.service',
-        '--expect-attr', 'aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value')
-    & $venvPython @proofArgs
-    if ($LASTEXITCODE -ne 0) { Refuse "corrected-module import proof failed (trust core exit ${LASTEXITCODE})" }
+        '--out', $revisedApproved, '--proof-record', $proofRecord
+    )) 'digest-bound revised approval (proof record consumed)' $venvPython
     Write-Host "approved (revised): ${revisedApproved} (proposal digest $ProposalDigest)"
     Write-Host 'the ORIGINAL inventory.json is unchanged and does NOT approve the new package bytes'
     exit 0
@@ -336,7 +349,9 @@ if ($Mode -eq 'RecoverPackageUpdate') {
     Write-Host "== RecoverPackageUpdate (owner-authorized restoration of the bounded backup)"
     Assert-NoOwnedProcesses
     Invoke-Core (@('recover-package-update') + $updateArgs) 'bounded package recovery' $venvPython
-    Write-Host 'recovery complete: the package area matches the original approved bytes again'
+    Write-Host 'recovery complete: the package area matches the original approved bytes again (exact restoration, verified against the original approved entries)'
+    $recoveryRecords = @(Get-ChildItem -LiteralPath (Join-Path $RuntimeRoot 'package-update') -Filter 'recovery-record-*.json' -ErrorAction SilentlyContinue)
+    Write-Host ("per-run recovery records preserved: {0} (previous recovery evidence is never overwritten)" -f $recoveryRecords.Count)
     exit 0
 }
 
