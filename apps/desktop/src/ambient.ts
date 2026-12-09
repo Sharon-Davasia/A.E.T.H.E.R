@@ -55,7 +55,34 @@ function readSettings(): { theme: Theme; reduced: boolean } {
 function text(value: unknown): string {
   if (typeof value === 'string') return value;
   if (value === null || value === undefined) return '';
-  return JSON.stringify(value);
+  // P5-B04: presentation shows the canonical answer and honest lifecycle
+  // states - never raw protocol JSON (the previous fallback serialized the
+  // wire envelope verbatim, including `responsePending` acks).
+  const view = value as {
+    state?: string;
+    response?: string | null;
+    failure?: string | null;
+  };
+  if (typeof view?.state === 'string') {
+    switch (view.state) {
+      case 'completed':
+        return typeof view.response === 'string' && view.response.length > 0
+          ? view.response
+          : '(no answer)';
+      case 'loading':
+        return 'loading…';
+      case 'generating':
+        return 'generating…';
+      case 'cancelled':
+        return 'cancelled';
+      case 'failed':
+        return `request failed${view.failure ? ` (${view.failure})` : ''}`;
+      default:
+        return String(view.state);
+    }
+  }
+  if (typeof view?.response === 'string') return view.response;
+  return 'unavailable';
 }
 
 function render(): void {

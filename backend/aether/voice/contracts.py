@@ -418,6 +418,9 @@ class VoiceIntentKind(StrEnum):
     DND_DISABLE = "DND_DISABLE"
     HELP = "HELP"
     STATUS = "STATUS"
+    # Non-effectful ordinary conversation: presented from the verified local
+    # model only; it can never carry or acquire execution authority.
+    CONVERSATIONAL_QUERY = "CONVERSATIONAL_QUERY"
     DICTATION_TEXT = "DICTATION_TEXT"
     CLARIFICATION_ANSWER = "CLARIFICATION_ANSWER"
     UNKNOWN = "UNKNOWN"

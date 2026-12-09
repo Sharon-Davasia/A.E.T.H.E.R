@@ -7,6 +7,8 @@
  * preferences (DND/quiet), resource policy and truthful runtime health.
  */
 import React from 'react';
+
+import { FocusSafeSettingsCommit } from './settingsCommit';
 import type {
   MicStateView,
   ResourcePolicy,
@@ -31,6 +33,27 @@ export function VoiceSettingsSurface(props: VoiceSettingsSurfaceProps): React.JS
   const [shortcut, setShortcut] = React.useState(settings.pushToTalkShortcut);
   const [wakePhrase, setWakePhrase] = React.useState(settings.wakePhrase);
   const [followUp, setFollowUp] = React.useState(String(settings.followUpWindowSeconds));
+  // P5-B09: settings writes stay focus-bound privileged calls on THIS
+  // trusted surface; the commit is timed to moments the document is
+  // focused (Enter, in-window blur, window refocus).  A blur caused by the
+  // window losing focus defers the edit instead of firing a write that is
+  // correctly refused as an untrusted sender.
+  const commitRef = React.useRef<FocusSafeSettingsCommit | null>(null);
+  if (commitRef.current === null) {
+    commitRef.current = new FocusSafeSettingsCommit((patch) => {
+      props.onApply(patch as Partial<VoiceSettings>);
+    });
+  }
+  const commit = commitRef.current;
+  React.useEffect(() => {
+    const onWindowFocus = (): void => {
+      commitRef.current?.windowFocus();
+    };
+    window.addEventListener('focus', onWindowFocus);
+    return () => {
+      window.removeEventListener('focus', onWindowFocus);
+    };
+  }, []);
 
   return (
     <section className="status" aria-label="Voice and ambient settings">
@@ -74,8 +97,17 @@ export function VoiceSettingsSurface(props: VoiceSettingsSurfaceProps): React.JS
             type="text"
             value={wakePhrase}
             maxLength={64}
-            onChange={(event) => setWakePhrase(event.target.value)}
-            onBlur={() => props.onApply({ wakePhrase })}
+            onChange={(event) => {
+              setWakePhrase(event.target.value);
+              commit.edit({ wakePhrase: event.target.value });
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') commit.enter();
+            }}
+            onBlur={() => {
+              commit.edit({ wakePhrase });
+              commit.fieldBlur(document.hasFocus());
+            }}
           />
         </label>
         <label className="checkbox-row">
@@ -93,8 +125,17 @@ export function VoiceSettingsSurface(props: VoiceSettingsSurfaceProps): React.JS
             value={shortcut}
             maxLength={64}
             placeholder="e.g. Ctrl+Shift+Space"
-            onChange={(event) => setShortcut(event.target.value)}
-            onBlur={() => props.onApply({ pushToTalkShortcut: shortcut })}
+            onChange={(event) => {
+              setShortcut(event.target.value);
+              commit.edit({ pushToTalkShortcut: event.target.value });
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') commit.enter();
+            }}
+            onBlur={() => {
+              commit.edit({ pushToTalkShortcut: shortcut });
+              commit.fieldBlur(document.hasFocus());
+            }}
           />
         </label>
         <label className="checkbox-row">
@@ -122,9 +163,17 @@ export function VoiceSettingsSurface(props: VoiceSettingsSurfaceProps): React.JS
             step={0.5}
             value={followUp}
             onChange={(event) => setFollowUp(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                const parsed = Number(followUp);
+                if (Number.isFinite(parsed)) commit.edit({ followUpWindowSeconds: parsed });
+                commit.enter();
+              }
+            }}
             onBlur={() => {
               const parsed = Number(followUp);
-              if (Number.isFinite(parsed)) props.onApply({ followUpWindowSeconds: parsed });
+              if (Number.isFinite(parsed)) commit.edit({ followUpWindowSeconds: parsed });
+              commit.fieldBlur(document.hasFocus());
             }}
           />
         </label>

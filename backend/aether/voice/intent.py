@@ -16,6 +16,7 @@ Ambiguous requests become CLARIFICATION_REQUIRED outcomes, never guesses.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -100,12 +101,94 @@ _INTENT_PATTERNS: tuple[tuple[str, VoiceIntentKind], ...] = (
 
 _AMBIGUOUS_REFERENCES = ("that file", "that folder", "that project", "it", "that one")
 
+# Effect-shaped verbs: an utterance carrying one of these is an ACTION
+# request.  With no bounded intent and no explicit target it is a genuinely
+# ambiguous effectful request and must be clarified - never guessed and
+# never answered conversationally as if it were harmless.  Matching is on
+# whole words so conversational prose ("I started learning") is unaffected.
+_EFFECTFUL_MARKERS = (
+    "delete",
+    "remove",
+    "move",
+    "copy",
+    "rename",
+    "create",
+    "install",
+    "uninstall",
+    "run",
+    "execute",
+    "launch",
+    "open",
+    "close",
+    "start",
+    "stop",
+    "pause",
+    "resume",
+    "cancel",
+    "restart",
+    "reboot",
+    "shut down",
+    "send",
+    "share",
+    "publish",
+    "commit",
+    "push",
+    "deploy",
+    "upload",
+    "download",
+    "format",
+    "wipe",
+    "erase",
+    "kill",
+    "terminate",
+    "buy",
+    "pay",
+    "order",
+    "approve",
+    "authorize",
+    "revoke",
+    "grant",
+    "disable",
+    "enable",
+    "turn on",
+    "turn off",
+    "toggle",
+    "edit",
+    "fix",
+    "change",
+    "update",
+    "write",
+    "refactor",
+    "modify",
+    "clean",
+    "clean up",
+    "tidy",
+    "purge",
+    "transfer",
+    "sync",
+    "restore",
+    "encrypt",
+    "decrypt",
+    "sign",
+    "submit",
+    "post",
+    "call",
+    "message",
+)
+_EFFECTFUL_RE = re.compile(
+    r"\b(" + "|".join(sorted((m.replace(" ", r"\s+") for m in _EFFECTFUL_MARKERS), key=len, reverse=True)) + r")\b"
+)
+
 
 class IntentDisposition(StrEnum):
     """What the boundary decided about one untrusted utterance."""
 
     PROPOSED = "PROPOSED"  # typed intent for the ordinary planning path
     INFORMATIONAL = "INFORMATIONAL"  # status/help; no effects
+    # Ordinary natural-language conversation: answered by the verified local
+    # model through the non-effectful conversational route.  Model output is
+    # presented, never executed.
+    CONVERSATIONAL = "CONVERSATIONAL"
     CLARIFICATION_REQUIRED = "CLARIFICATION_REQUIRED"
     REFUSED = "REFUSED"  # policy/injection/mode refusal
     DICTATION = "DICTATION"  # stored as text; never an executable command
@@ -211,16 +294,38 @@ class VoiceIntentRouter:
         if kind is VoiceIntentKind.DICTATION_TEXT:
             return self._dictation(transcript, text, now)
         if kind is VoiceIntentKind.UNKNOWN:
-            return RoutedIntent(
-                disposition=IntentDisposition.CLARIFICATION_REQUIRED,
-                clarification=AmbiguityReport(
-                    is_ambiguous=True,
-                    candidates=(),
-                    clarification_prompt=(
-                        "I did not understand that request. Please rephrase or type it."
+            effectful = self._detect_effectful(lowered)
+            if effectful is not None:
+                # Genuinely ambiguous effectful request: clarify, never guess.
+                return RoutedIntent(
+                    disposition=IntentDisposition.CLARIFICATION_REQUIRED,
+                    clarification=AmbiguityReport(
+                        is_ambiguous=True,
+                        candidates=(),
+                        clarification_prompt=(
+                            "That sounds like an action request, and I will not guess "
+                            "an action. Please name the exact operation and target, "
+                            "or use the trusted approval surface."
+                        ),
                     ),
-                ),
+                )
+            # Genuine non-effectful conversation: the ordinary route to the
+            # verified local model (typed and spoken alike).  The model's
+            # answer is presented and spoken only - it never carries or
+            # acquires execution authority.
+            intent = VoiceIntent(
+                intent_id=str(uuid4()),
+                session_id=transcript.session_id,
+                source_result_id=transcript.result_id,
+                kind=VoiceIntentKind.CONVERSATIONAL_QUERY,
+                utterance=text,
+                parameters={},
+                created_at=now,
+                expires_at=now + timedelta(seconds=self._ttl),
+                confidence=transcript.confidence,
+                ambiguity=AmbiguityReport(),
             )
+            return RoutedIntent(disposition=IntentDisposition.CONVERSATIONAL, intent=intent)
 
         intent = VoiceIntent(
             intent_id=str(uuid4()),
@@ -270,6 +375,10 @@ class VoiceIntentRouter:
             confidence=transcript.confidence,
         )
         return RoutedIntent(disposition=IntentDisposition.DICTATION, intent=intent)
+
+    def _detect_effectful(self, lowered: str) -> str | None:
+        match = _EFFECTFUL_RE.search(lowered)
+        return match.group(1) if match else None
 
     def _detect_injection(self, lowered: str) -> str | None:
         for marker in _INJECTION_MARKERS:

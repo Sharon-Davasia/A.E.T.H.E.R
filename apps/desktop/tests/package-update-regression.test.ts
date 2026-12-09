@@ -154,6 +154,11 @@ test(
         AETHER_FIXTURE_DB: database,
         AETHER_VOICE_MIC: 'disabled',
         AETHER_VOICE_WAKE: 'disabled',
+        // Non-audio harness only (owner-verified correction): disable the
+        // Whisper STT stage for this diagnostic session.  Production keeps
+        // the Whisper private-directory enforcement unchanged - this flag
+        // is scoped to THIS test's launch environment, nothing else.
+        AETHER_VOICE_STT: 'disabled',
         // Suppress incidental runtime bytecode writes during verification.
         PYTHONDONTWRITEBYTECODE: '1',
       },
@@ -220,6 +225,7 @@ test(
         session_marker_stable: true,
         microphone: 'disabled',
         wake_word: 'disabled',
+        stt: 'disabled (non-audio harness)',
         model_inference: false,
       })}`);
     } finally {

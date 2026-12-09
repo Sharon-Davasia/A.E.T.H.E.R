@@ -407,9 +407,13 @@ npm run build            # produces dist-electron/electron/main.js
 # first launch (output-only; microphone and wake word stay disabled):
 . D:\AETHER-Phase5-Runtimes\manifests\env.ps1        # MIC=disabled, WAKE=disabled
 & '<AETHER repo>\apps\desktop\node_modules\electron\dist\electron.exe' `
-    --user-data-dir 'D:\AETHER-Phase5-Runtimes\dev-storage\electron-profile' `
+    --user-data-dir=D:\AETHER-Phase5-Runtimes\dev-storage\electron-profile `
     '<AETHER repo>\apps\desktop'
 ```
+
+Use the **single-equals** argument form `--user-data-dir=D:\...` exactly as
+shown - this is the syntax the owner verified on native Windows hardware.
+The space-separated quoted form is NOT the documented launch contract.
 
 `--user-data-dir` isolates the Electron user data (first-run development
 profile) from the owner's existing application data; `env.ps1` isolates the
@@ -432,7 +436,7 @@ nothing gates on model-server health before that.
 $env:AETHER_VOICE_MIC='sounddevice'      # the valid enabled value (NOT 'enabled')
 $env:AETHER_VOICE_WAKE='disabled'        # push-to-talk only; no wake word
 & '<AETHER repo>\apps\desktop\node_modules\electron\dist\electron.exe' `
-    --user-data-dir 'D:\AETHER-Phase5-Runtimes\dev-storage\electron-profile' `
+    --user-data-dir=D:\AETHER-Phase5-Runtimes\dev-storage\electron-profile `
     '<AETHER repo>\apps\desktop'
 # then grant the explicit in-app microphone consent prompt (push-to-talk).
 ```

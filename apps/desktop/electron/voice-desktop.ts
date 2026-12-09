@@ -18,6 +18,7 @@ import { MediaPermissionPolicy, VoiceProvider, type VoiceProviderEvent } from '.
 import { PushToTalkManager, type ShortcutRegistrar } from './push-to-talk';
 import { voiceAllowedInMetadataOnly, type MicStateView, type VoiceSettings } from '../shared/voice';
 import { performVoiceStop } from './voice-stop';
+import { ConversationOperationOwner } from './conversation-operation';
 import { performSummonSubmit } from './voice-summon';
 import { NotificationPolicyView, type FocusObservationView, type NotificationRequestView } from '../shared/notification-policy';
 
@@ -57,7 +58,7 @@ export interface VoiceDesktop {
 function ptWireBackend(
   ptt: PushToTalkManager,
   backendRequest: (kind: string, payload: Record<string, unknown>) => Promise<unknown>,
-  broadcast: (payload: unknown) => void,
+  conversationOps: ConversationOperationOwner,
 ): void {
   const safe = (kind: string): void => {
     void backendRequest(kind, {}).catch(() => undefined);
@@ -66,41 +67,21 @@ function ptWireBackend(
     if (event.type === 'press') safe('voice.ptt.press');
     else if (event.type === 'release') {
       // Recognized text, assistant response and speech state are delivered
-      // through the authenticated bounded operation results (item 4).
+      // through the OWNED bounded conversation-operation lifecycle (P5-B04):
+      // the released operation is adopted with exact identity, its result is
+      // collected to a terminal state, and a superseded collector can never
+      // present a stale completion.  No duplicate poll loop.
       void (async () => {
         try {
           const response = (await backendRequest('voice.ptt.release', {})) as
-            | { operationId?: string }
+            | { operationId?: string; text?: string | null; speech?: string | null }
             | undefined;
           const operationId = response?.operationId;
           if (typeof operationId !== 'string' || operationId.length === 0) return;
-          for (let attempt = 0; attempt < 40; attempt += 1) {
-            await new Promise((resolve) => setTimeout(resolve, 250));
-            let polled: {
-              state?: string;
-              text?: string | null;
-              response?: string | null;
-              speech?: string | null;
-            } | null;
-            try {
-              polled = (await backendRequest('voice.conversation.result', {
-                operationId,
-              })) as typeof polled;
-            } catch {
-              break;
-            }
-            if (polled && typeof polled.state === 'string' && polled.state !== 'pending') {
-              broadcast({
-                kind: 'voice-recognition',
-                operationId,
-                state: polled.state,
-                text: polled.text ?? null,
-                response: polled.response ?? null,
-                speech: polled.speech ?? null,
-              });
-              break;
-            }
-          }
+          await conversationOps.adoptForRecognition(operationId, {
+            text: response?.text ?? null,
+            speech: response?.speech ?? null,
+          });
         } catch {
           /* bounded: the PTT path never throws into the shortcut manager */
         }
@@ -113,10 +94,29 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
   const mediaPolicy = new MediaPermissionPolicy();
   const provider = new VoiceProvider(mediaPolicy);
   const ptt = new PushToTalkManager(deps.registrar);
+  // P5-B04: ONE owned bounded conversation-operation lifecycle serves the
+  // typed/summon route and the push-to-talk route.  State views
+  // (loading/generating/completed/failed/cancelled) are broadcast so the
+  // presentation layer can render honest progress without ever seeing raw
+  // protocol JSON.
+  const conversationOps = new ConversationOperationOwner({
+    backendRequest: deps.backendRequest,
+    onState: (view) => {
+      deps.broadcast({
+        kind: 'voice-recognition',
+        operationId: view.operationId,
+        state: view.state,
+        text: view.text,
+        response: view.response,
+        speech: view.speech,
+        failure: view.failure,
+      });
+    },
+  });
   // Push-to-talk drives the ACTUAL recording lifecycle in the backend voice
   // service (native capture): press starts capture, release closes and
   // transcribes the segment, cancellation discards it (WP4).
-  ptWireBackend(ptt, deps.backendRequest, deps.broadcast);
+  ptWireBackend(ptt, deps.backendRequest, conversationOps);
   const notifications = new NotificationPolicyView();
   const ambient = new AmbientWindowManager(deps.createAmbientShell, deps.now);
 
@@ -257,24 +257,23 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     return { mode: ambient.current };
   });
 
-  let pendingConversationOperationId: string | null = null;
-
   ipcMain.handle('desktop:voice-summon-submit', async (event, raw: unknown) => {
     guard(event, 'desktop:voice-summon-submit');
-    const outcome = await performSummonSubmit(deps.backendRequest, raw, (operationId) => {
-      pendingConversationOperationId = operationId;
-    });
+    const outcome = await performSummonSubmit(conversationOps, raw);
     if (!outcome.submitted) return outcome.reply;
-    deps.broadcast({ kind: 'summon-submit', text: outcome.text, response: outcome.response });
-    return outcome.response;
+    deps.broadcast({ kind: 'summon-submit', text: outcome.text, view: outcome.view });
+    return outcome.view;
   });
 
   ipcMain.handle('desktop:voice-cancel', async (event) => {
     guard(event, 'desktop:voice-cancel');
     // Explicit backend cancellation (item 5): active speech AND listening
     // are cancelled even when push-to-talk is not currently pressed, and
-    // the exact in-flight conversation operation is cancelled where
-    // applicable.  Task-cancellation authority stays separate.
+    // the EXACT in-flight conversation operation is cancelled (P5-B04:
+    // Stop = exact-op cancellation; a completion racing the cancellation is
+    // rejected and the cancelled state stands).  Task-cancellation
+    // authority stays separate.
+    const pendingConversationOperationId = conversationOps.beginCancellation();
     return performVoiceStop(deps.backendRequest, {
       localPttCancel: () => ptt.cancel('ipc-cancel'),
       pendingConversationOperationId,

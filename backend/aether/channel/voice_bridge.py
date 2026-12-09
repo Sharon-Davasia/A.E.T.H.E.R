@@ -39,6 +39,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
 from uuid import UUID, uuid4
 
+from aether.model_gateway.base import classify_runtime_failure
 from aether.voice.contracts import (
     CancellationAck,
     CancellationOutcome,
@@ -994,10 +995,17 @@ class VerifiedModelPort:
                     source_text=text[:_MAX_TEXT],
                 )
             elif done.exception() is not None:
+                # P5-B05: the SPECIFIC bounded failure code (e.g.
+                # runtime_version_mismatch) is preserved alongside its
+                # canonical class; raw exception text never travels.
+                failure = done.exception()
+                specific = str(getattr(failure, "code", "") or "") or "runtime_unavailable"
                 settled = ConversationOperation(
                     operation_id=operation_id,
                     state="unavailable",
-                    detail="verified model inference failed",
+                    detail=classify_runtime_failure(specific)
+                    if specific == "runtime_unavailable"
+                    else specific[:64],
                     session_id=session_id,
                     generation=generation,
                     source_text=text[:_MAX_TEXT],
@@ -1488,7 +1496,7 @@ class VoiceBridge:
                 }
             return
         with self._conversation_lock:
-            self._conversation_results[operation_id] = {
+            entry: dict[str, object] = {
                 "status": "unavailable" if error is not None else "ready",
                 "state": "unavailable" if error is not None else "completed",
                 "text": transcript.text if transcript else None,
@@ -1496,6 +1504,12 @@ class VoiceBridge:
                 "route": VoiceBridge._route_payload(route)["route"],
                 "speech": service.state.value,
             }
+            if error is not None:
+                entry["failureCode"] = classify_runtime_failure(
+                    str(getattr(error, "code", "") or "")
+                )
+                entry["detail"] = (str(getattr(error, "code", "") or "") or None)
+            self._conversation_results[operation_id] = entry
 
     def _on_conversation_settled(self, operation_id: str, outcome: object) -> None:
         """Completion of one conversational inference operation.
@@ -1511,6 +1525,8 @@ class VoiceBridge:
         generation = int(getattr(outcome, "generation", 0) or 0)
         source_text = str(getattr(outcome, "source_text", "") or "")
         if state != "completed" or not answer:
+            detail = str(getattr(outcome, "detail", "") or "")
+            failure_code = classify_runtime_failure(detail)
             with self._conversation_lock:
                 self._prune_conversation_registry()
                 self._conversation_results[operation_id] = {
@@ -1521,6 +1537,10 @@ class VoiceBridge:
                         "the local model did not produce a conversational answer"
                     ),
                     "speech": self._service.state.value,
+                    # Bounded, sanitized observability (P5-B05): never raw
+                    # stderr, prompts, keys or bootstrap data - only codes.
+                    "failureCode": failure_code,
+                    "detail": detail[:64] or None,
                 }
                 self._conversation_meta.setdefault(
                     operation_id, (session_id, generation, time.monotonic(), "conversation")

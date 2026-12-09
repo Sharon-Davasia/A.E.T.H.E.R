@@ -267,7 +267,7 @@ if ($Mode -eq 'StagePackageUpdate') {
         '--checkout', $repoRoot, '--source', (Join-Path $repoRoot 'backend'),
         '--wheel', $wheels[0].FullName, '--expected-source-commit', $ExpectedSourceCommit.ToLowerInvariant()
     )) 'package update staging (reviewed source + original approval binding)' $venvPython
-    $stagedRecord = Join-Path (Join-Path (Join-Path $RuntimeRoot 'package-update') 'staged-record.json')
+    $stagedRecord = Join-Path (Join-Path $RuntimeRoot 'package-update') 'staged-record.json'
     $stagedDigest = (Get-FileHash -LiteralPath $stagedRecord -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "staged record digest (bind into ApplyPackageUpdate -ExpectedStagedDigest): ${stagedDigest}"
     exit 0

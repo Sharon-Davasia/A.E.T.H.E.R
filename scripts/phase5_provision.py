@@ -621,7 +621,9 @@ def _write_record(path: Path, record: dict) -> None:
     path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
 
 
-def _load_inventory(path: Path) -> tuple[dict, str]:
+def _load_inventory(
+    path: Path, *, allowed_schemas: tuple[str, ...] = ("aether.phase5.inventory/1",)
+) -> tuple[dict, str]:
     if not path.is_file():
         _refuse(f"inventory missing: {path}")
     raw = path.read_bytes()
@@ -630,7 +632,7 @@ def _load_inventory(path: Path) -> tuple[dict, str]:
         document = json.loads(raw)
     except json.JSONDecodeError:
         _refuse("inventory is not valid JSON")
-    if document.get("schema") != "aether.phase5.inventory/1":
+    if document.get("schema") not in allowed_schemas:
         _refuse("inventory schema is not aether.phase5.inventory/1")
     return document, digest
 
@@ -729,6 +731,52 @@ _PACKAGE_META_NAMES = {"INSTALLER", "REQUESTED", "direct_url.json"}
 _ACCOUNTED_ENV = "manifests/env.ps1"
 _ACCOUNTED_DEV_STORAGE = "dev-storage"
 _WORKSPACE = "package-update"
+
+#: Successor transaction identity (P5-B10): bounded, lowercase, distinct.
+_TRANSACTION_ID = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
+_RESERVED_TRANSACTION_IDS = frozenset({"backup", "transactions", "staged-record"})
+
+
+def _transaction_workspace(root: Path, args: argparse.Namespace) -> Path:
+    """The immutable per-transaction workspace namespace.
+
+    Without ``--transaction`` this is the original fixed workspace.  A
+    successor transaction gets its own disjoint namespace under
+    ``package-update/transactions/<id>`` so every prior approval artifact,
+    backup, staged wheel and evidence record stays untouched.
+    """
+    transaction = getattr(args, "transaction", None)
+    if transaction is None:
+        return root / _WORKSPACE
+    if (
+        not isinstance(transaction, str)
+        or not _TRANSACTION_ID.fullmatch(transaction)
+        or transaction in _RESERVED_TRANSACTION_IDS
+    ):
+        _refuse("transaction id is not a bounded lowercase identity")
+    return root / _WORKSPACE / "transactions" / transaction
+
+
+def _require_successor_binding(args: argparse.Namespace) -> None:
+    if getattr(args, "transaction", None) is not None and not getattr(
+        args, "expected_approved_digest", None
+    ):
+        _refuse(
+            "a successor transaction must bind the exact current approved "
+            "inventory digest (--expected-approved-digest)"
+        )
+
+
+def _bind_approved_digest(args: argparse.Namespace, approved_digest: str) -> None:
+    """Successor transactions bind to the EXACT current approved inventory."""
+    expected = getattr(args, "expected_approved_digest", None)
+    if expected is None:
+        return
+    if _hex_digest(expected, "expected approved inventory digest") != approved_digest:
+        _refuse(
+            "successor transaction is not bound to the exact current approved "
+            "inventory digest (modified baseline)"
+        )
 
 
 def _hex_digest(value: str, label: str) -> str:
@@ -848,6 +896,7 @@ def _verify_baseline(
     expected_env: str,
     updated: bool = False,
     prefixes: tuple[str, str] | None = None,
+    revised_baseline: bool = False,
 ) -> tuple[dict, str, set[str]]:
     """Original approval binding + runtime integrity (accounts applied).
 
@@ -874,16 +923,43 @@ def _verify_baseline(
         _refuse("original proposed inventory is not valid JSON")
     if not approved_path.is_file():
         _refuse(f"original approved inventory missing: {approved_path}")
-    document, approved_digest = _load_inventory(approved_path)
+    # Successor transactions (P5-B10) take the CURRENT approved revised
+    # inventory as their baseline document; the original flow keeps the
+    # strict single-schema gate.
+    allowed = (
+        ("aether.phase5.inventory/1", "aether.phase5.inventory-revised/1")
+        if revised_baseline
+        else ("aether.phase5.inventory/1",)
+    )
+    document, approved_digest = _load_inventory(approved_path, allowed_schemas=allowed)
     binding = document.get("approved")
     if not isinstance(binding, dict):
         _refuse("original approval metadata is missing")
-    if set(binding) != {"approved_utc", "proposal_digest"}:
+    approved_shapes = [
+        {"approved_utc", "proposal_digest"},
+        # The successor baseline is the REVISED approval written by
+        # approve-package-update (P5-B10); its metadata carries the extra
+        # provenance bindings below and nothing else.
+        {
+            "approved_utc",
+            "proposal_digest",
+            "original_approved_inventory_sha256",
+            "source_commit",
+            "wheel_sha256",
+        },
+    ]
+    if set(binding) not in approved_shapes:
         _refuse(
-            "original approval metadata must contain exactly approved_utc and proposal_digest"
+            "original approval metadata must contain exactly approved_utc and "
+            "proposal_digest (optionally the revised-approval provenance bindings)"
         )
     if not isinstance(binding.get("approved_utc"), str) or not binding["approved_utc"]:
         _refuse("original approval metadata has no approved_utc")
+    if len(binding) == 5:
+        for key in ("original_approved_inventory_sha256", "source_commit", "wheel_sha256"):
+            value = binding.get(key)
+            if not isinstance(value, str) or not value:
+                _refuse(f"revised approval metadata has no {key}")
     if binding.get("proposal_digest") != expected_proposal:
         _refuse("original approval does not bind the expected proposal digest")
     underlying = {key: value for key, value in document.items() if key != "approved"}
@@ -1009,14 +1085,17 @@ def cmd_preflight_package_update(args: argparse.Namespace) -> None:
     root = Path(args.root)
     site_packages = Path(args.site_packages)
     _package_prefixes(root, site_packages)  # bounds check
-    document, _approved_digest, _skip = _verify_baseline(
+    _require_successor_binding(args)
+    document, approved_digest, _skip = _verify_baseline(
         root=root,
         proposed=Path(args.proposed_inventory),
         approved_path=Path(args.approved_inventory),
         env_proposed=Path(args.env_proposed),
         expected_proposal=args.expected_proposal_digest,
         expected_env=args.expected_env_digest,
+        revised_baseline=getattr(args, "transaction", None) is not None,
     )
+    _bind_approved_digest(args, approved_digest)
     commit = _git_identity(Path(args.checkout))
     expected_commit = args.expected_source_commit.strip().lower()
     if len(expected_commit) != 40 or any(c not in "0123456789abcdef" for c in expected_commit):
@@ -1038,7 +1117,8 @@ def cmd_stage_package_update(args: argparse.Namespace) -> None:
     root = Path(args.root)
     site_packages = Path(args.site_packages)
     _package_prefixes(root, site_packages)  # bounds check
-    workspace = root / _WORKSPACE
+    _require_successor_binding(args)
+    workspace = _transaction_workspace(root, args)
     if (workspace / "staged-record.json").is_file():
         _refuse("staged package update already recorded (immutable stage)")
     document, approved_digest, skip = _verify_baseline(
@@ -1048,7 +1128,9 @@ def cmd_stage_package_update(args: argparse.Namespace) -> None:
         env_proposed=Path(args.env_proposed),
         expected_proposal=args.expected_proposal_digest,
         expected_env=args.expected_env_digest,
+        revised_baseline=getattr(args, "transaction", None) is not None,
     )
+    _bind_approved_digest(args, approved_digest)
     # Existing installed package identity is covered byte-for-byte by the
     # runtime-integrity pass above (the package files are inventory entries):
     # any manual untracked modification of installed Python source refuses.
@@ -1073,6 +1155,7 @@ def cmd_stage_package_update(args: argparse.Namespace) -> None:
         "schema": "aether.phase5.package-update-staged/1",
         "created_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "root": str(root),
+        "transaction": getattr(args, "transaction", None),
         "source": {
             "checkout": str(Path(args.checkout).resolve()),
             "backend": str(source.resolve()),
@@ -1105,8 +1188,8 @@ def cmd_stage_package_update(args: argparse.Namespace) -> None:
     }))
 
 
-def _load_staged_record(root: Path, expected_staged_digest: str) -> dict:
-    record_path = root / _WORKSPACE / "staged-record.json"
+def _load_staged_record(workspace: Path, expected_staged_digest: str) -> dict:
+    record_path = workspace / "staged-record.json"
     if not record_path.is_file():
         _refuse(f"staged package update record missing: {record_path}")
     expected = _hex_digest(expected_staged_digest, "expected staged record digest")
@@ -1587,8 +1670,10 @@ def cmd_apply_package_update(args: argparse.Namespace) -> None:
     root = Path(args.root)
     site_packages = Path(args.site_packages)
     prefixes = _package_prefixes(root, site_packages)
-    record = _load_staged_record(root, args.expected_staged_digest)
-    record_digest = _sha256_file(root / _WORKSPACE / "staged-record.json")
+    _require_successor_binding(args)
+    workspace = _transaction_workspace(root, args)
+    record = _load_staged_record(workspace, args.expected_staged_digest)
+    record_digest = _sha256_file(workspace / "staged-record.json")
     approved, approved_digest, skip = _verify_baseline(
         root=root,
         proposed=Path(args.proposed_inventory),
@@ -1596,7 +1681,9 @@ def cmd_apply_package_update(args: argparse.Namespace) -> None:
         env_proposed=Path(args.env_proposed),
         expected_proposal=args.expected_proposal_digest,
         expected_env=args.expected_env_digest,
+        revised_baseline=getattr(args, "transaction", None) is not None,
     )
+    _bind_approved_digest(args, approved_digest)
     if record["baseline"] != {
         "proposal_digest": args.expected_proposal_digest.strip().lower(),
         "approved_inventory_sha256": approved_digest,
@@ -1606,7 +1693,6 @@ def cmd_apply_package_update(args: argparse.Namespace) -> None:
     wheel = Path(args.wheel)
     members = _verify_wheel_against_record(wheel, record)
 
-    workspace = root / _WORKSPACE
     out = Path(args.out_revised)
     # Output-artifact freshness is checked BEFORE any mutation, never after.
     if out.exists():
@@ -1700,7 +1786,9 @@ def _verify_update_state(args: argparse.Namespace, *, require_revised: bool) -> 
     root = Path(args.root)
     site_packages = Path(args.site_packages)
     prefixes = _package_prefixes(root, site_packages)
-    record = _load_staged_record(root, args.expected_staged_digest)
+    _require_successor_binding(args)
+    workspace = _transaction_workspace(root, args)
+    record = _load_staged_record(workspace, args.expected_staged_digest)
     approved, approved_digest, skip = _verify_baseline(
         root=root,
         proposed=Path(args.proposed_inventory),
@@ -1710,7 +1798,9 @@ def _verify_update_state(args: argparse.Namespace, *, require_revised: bool) -> 
         expected_env=args.expected_env_digest,
         updated=True,
         prefixes=prefixes,
+        revised_baseline=getattr(args, "transaction", None) is not None,
     )
+    _bind_approved_digest(args, approved_digest)
     wheel = Path(args.wheel)
     members = _verify_wheel_against_record(wheel, record)
     package_observed = _verify_package_area(site_packages, members, allow_cache_meta=True)
@@ -1721,7 +1811,7 @@ def _verify_update_state(args: argparse.Namespace, *, require_revised: bool) -> 
         _verify_revised_state(root, skip, revised)
     else:
         revised, revised_digest = {}, ""
-    return approved, approved_digest, skip, reconciliation, {"revised": revised, "digest": revised_digest, "members": members, "package_observed": package_observed, "record": record, "record_digest": _sha256_file(root / _WORKSPACE / "staged-record.json")}
+    return approved, approved_digest, skip, reconciliation, {"revised": revised, "digest": revised_digest, "members": members, "package_observed": package_observed, "record": record, "record_digest": _sha256_file(workspace / "staged-record.json")}
 
 
 def cmd_verify_package_update(args: argparse.Namespace) -> None:
@@ -1792,7 +1882,8 @@ def cmd_recover_package_update(args: argparse.Namespace) -> None:
     root = Path(args.root)
     site_packages = Path(args.site_packages)
     prefixes = _package_prefixes(root, site_packages)
-    workspace = root / _WORKSPACE
+    _require_successor_binding(args)
+    workspace = _transaction_workspace(root, args)
     backup_dir = workspace / "backup"
     backup_manifest_path = backup_dir / "backup-manifest.json"
     if not backup_manifest_path.is_file():
@@ -1829,7 +1920,9 @@ def cmd_recover_package_update(args: argparse.Namespace) -> None:
         expected_env=args.expected_env_digest,
         updated=True,
         prefixes=prefixes,
+        revised_baseline=getattr(args, "transaction", None) is not None,
     )
+    _bind_approved_digest(args, _approved_digest)
 
     # Backup identity is bound to the original independently verified
     # approved package entries: exact file sets, paths, sizes and hashes.
@@ -1890,6 +1983,7 @@ def cmd_recover_package_update(args: argparse.Namespace) -> None:
         env_proposed=Path(args.env_proposed),
         expected_proposal=args.expected_proposal_digest,
         expected_env=args.expected_env_digest,
+        revised_baseline=getattr(args, "transaction", None) is not None,
     )
     unchanged = {"added": [], "removed": [], "updated": []}
     record_path = workspace / f"recovery-record-{stamp}.json"
@@ -2000,6 +2094,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--expected-proposal-digest", required=True)
     p.add_argument("--expected-env-digest", required=True)
     p.add_argument("--expected-source-commit", required=True)
+    p.add_argument("--transaction")
+    p.add_argument("--expected-approved-digest")
     p.set_defaults(func=cmd_preflight_package_update)
 
     p = sub.add_parser("stage-package-update")
@@ -2014,6 +2110,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--expected-proposal-digest", required=True)
     p.add_argument("--expected-env-digest", required=True)
     p.add_argument("--expected-source-commit", required=True)
+    p.add_argument("--transaction")
+    p.add_argument("--expected-approved-digest")
     p.set_defaults(func=cmd_stage_package_update)
 
     p = sub.add_parser("apply-package-update")
@@ -2027,6 +2125,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--expected-env-digest", required=True)
     p.add_argument("--expected-staged-digest", required=True)
     p.add_argument("--out-revised", required=True)
+    p.add_argument("--transaction")
+    p.add_argument("--expected-approved-digest")
     p.set_defaults(func=cmd_apply_package_update)
 
     p = sub.add_parser("verify-package-update")
@@ -2040,6 +2140,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--expected-env-digest", required=True)
     p.add_argument("--expected-staged-digest", required=True)
     p.add_argument("--revised-inventory", required=True)
+    p.add_argument("--transaction")
+    p.add_argument("--expected-approved-digest")
     p.set_defaults(func=cmd_verify_package_update)
 
     p = sub.add_parser("approve-package-update")
@@ -2056,6 +2158,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--proposal-digest", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--proof-record", required=True)
+    p.add_argument("--transaction")
+    p.add_argument("--expected-approved-digest")
     p.set_defaults(func=cmd_approve_package_update)
 
     p = sub.add_parser("recover-package-update")
@@ -2066,6 +2170,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--env-proposed", required=True)
     p.add_argument("--expected-proposal-digest", required=True)
     p.add_argument("--expected-env-digest", required=True)
+    p.add_argument("--transaction")
+    p.add_argument("--expected-approved-digest")
     p.set_defaults(func=cmd_recover_package_update)
 
     args = parser.parse_args(argv)

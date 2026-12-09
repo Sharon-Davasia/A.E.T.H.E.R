@@ -3,11 +3,13 @@
  * request path (WP2): one request over the trusted channel
  * (voice.request.submit, routed to the backend voice service) — never an
  * auxiliary unauthenticated server, never a side channel.  The seam is the
- * same pure function the desktop:voice-summon-submit handler runs.
+ * same pure function the desktop:voice-summon-submit handler runs, now on
+ * the owned bounded conversation-operation lifecycle (P5-B04).
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { ConversationOperationOwner, type ConversationView } from '../electron/conversation-operation';
 import { performSummonSubmit } from '../electron/voice-summon';
 
 interface Call {
@@ -21,6 +23,8 @@ function recorder(
 ): {
   calls: Call[];
   backendRequest: (kind: string, payload: Record<string, unknown>) => Promise<unknown>;
+  owner: ConversationOperationOwner;
+  views: ConversationView[];
 } {
   const calls: Call[] = [];
   const backendRequest = async (kind: string, payload: Record<string, unknown>): Promise<unknown> => {
@@ -28,28 +32,36 @@ function recorder(
     if (failing.has(kind)) throw new Error('backend unavailable');
     return results[kind] ?? { status: 'ready', response: 'Sir, acknowledged.' };
   };
-  return { calls, backendRequest };
+  const views: ConversationView[] = [];
+  const owner = new ConversationOperationOwner({
+    backendRequest,
+    onState: (view) => views.push(view),
+    pollIntervalMs: 1,
+    safetyCapMs: 2_000,
+    sleep: async () => undefined,
+  });
+  return { calls, backendRequest, owner, views };
 }
 
 test('typed text reaches the authenticated voice.request.submit path with source summon', async () => {
-  const { calls, backendRequest } = recorder();
-  const tracked: Array<string | null> = [];
-  const outcome = await performSummonSubmit(backendRequest, 'Status report, Sir.', (id) => tracked.push(id));
+  const { calls, owner, views } = recorder();
+  const outcome = await performSummonSubmit(owner, 'Status report, Sir.');
   assert.equal(calls.length, 1);
   assert.equal(calls[0].kind, 'voice.request.submit');
   assert.deepEqual(calls[0].payload, { text: 'Status report, Sir.', source: 'summon' });
   assert.equal(outcome.submitted, true);
   if (outcome.submitted) {
     assert.equal(outcome.text, 'Status report, Sir.');
-    assert.deepEqual(outcome.response, { status: 'ready', response: 'Sir, acknowledged.' });
+    assert.equal(outcome.view.state, 'completed');
+    assert.equal(outcome.view.response, 'Sir, acknowledged.');
   }
-  assert.deepEqual(tracked, []);
+  assert.deepEqual(views.map((v) => v.state), ['loading', 'completed']);
 });
 
 test('typed text is bounded at 2000 characters before it enters the request', async () => {
-  const { calls, backendRequest } = recorder();
+  const { calls, owner } = recorder();
   const long = 'x'.repeat(2100);
-  const outcome = await performSummonSubmit(backendRequest, long, () => undefined);
+  const outcome = await performSummonSubmit(owner, long);
   assert.equal(calls[0].payload.text, 'x'.repeat(2000));
   assert.equal((calls[0].payload.text as string).length, 2000);
   assert.equal(outcome.submitted, true);
@@ -57,8 +69,8 @@ test('typed text is bounded at 2000 characters before it enters the request', as
 
 test('empty or non-string input never reaches the backend', async () => {
   for (const raw of ['', '   \t ', 42, null, undefined, { text: 'injected' }]) {
-    const { calls, backendRequest } = recorder();
-    const outcome = await performSummonSubmit(backendRequest, raw, () => undefined);
+    const { calls, owner } = recorder();
+    const outcome = await performSummonSubmit(owner, raw);
     assert.equal(calls.length, 0, `no request for ${JSON.stringify(raw)}`);
     assert.deepEqual(outcome, {
       submitted: false,
@@ -67,8 +79,8 @@ test('empty or non-string input never reaches the backend', async () => {
   }
 });
 
-test('a pending model response is completed via the same authenticated path', async () => {
-  const { calls, backendRequest } = recorder({
+test('a pending model response is owned to completion via the same authenticated path', async () => {
+  const { calls, owner } = recorder({
     'voice.request.submit': {
       status: 'ready',
       responsePending: true,
@@ -76,30 +88,43 @@ test('a pending model response is completed via the same authenticated path', as
     },
     'voice.conversation.result': { state: 'completed', response: 'Sir, the answer is 42.' },
   });
-  const tracked: Array<string | null> = [];
-  const outcome = await performSummonSubmit(backendRequest, 'The answer?', (id) => tracked.push(id));
+  const outcome = await performSummonSubmit(owner, 'The answer?');
   assert.equal(calls[0].kind, 'voice.request.submit');
   assert.equal(calls[1].kind, 'voice.conversation.result');
   assert.deepEqual(calls[1].payload, { operationId: 'op-7' });
   assert.equal(outcome.submitted, true);
   if (outcome.submitted) {
-    const response = outcome.response as { responsePending: boolean; state: string; response: string };
-    assert.equal(response.responsePending, false);
-    assert.equal(response.state, 'completed');
-    assert.equal(response.response, 'Sir, the answer is 42.');
+    assert.equal(outcome.view.state, 'completed');
+    assert.equal(outcome.view.operationId, 'op-7');
+    assert.equal(outcome.view.response, 'Sir, the answer is 42.');
   }
-  assert.deepEqual(tracked, ['op-7', null]);
 });
 
-test('polling failure leaves the deterministic response authoritative and unmodified', async () => {
-  const { calls, backendRequest } = recorder(
-    { 'voice.request.submit': { status: 'ready', responsePending: true, operationId: 'op-9' } },
-    new Set(['voice.conversation.result']),
-  );
-  const outcome = await performSummonSubmit(backendRequest, 'Anything new?', () => undefined);
-  assert.equal(calls.length, 2, 'submit plus one poll attempt');
+test('a transport failure during polling is retried - the result is never silently abandoned', async () => {
+  let polls = 0;
+  const calls: Call[] = [];
+  const backendRequest = async (kind: string, payload: Record<string, unknown>): Promise<unknown> => {
+    calls.push({ kind, payload });
+    if (kind === 'voice.request.submit') {
+      return { status: 'ready', responsePending: true, operationId: 'op-9' };
+    }
+    polls += 1;
+    if (polls < 3) throw new Error('transient');
+    return { state: 'completed', response: 'Answer after recovery.' };
+  };
+  const views: ConversationView[] = [];
+  const owner = new ConversationOperationOwner({
+    backendRequest,
+    onState: (view) => views.push(view),
+    pollIntervalMs: 1,
+    safetyCapMs: 2_000,
+    sleep: async () => undefined,
+  });
+  const outcome = await performSummonSubmit(owner, 'Anything new?');
   assert.equal(outcome.submitted, true);
   if (outcome.submitted) {
-    assert.deepEqual(outcome.response, { status: 'ready', responsePending: true, operationId: 'op-9' });
+    assert.equal(outcome.view.state, 'completed');
+    assert.equal(outcome.view.response, 'Answer after recovery.');
   }
+  assert.ok(polls >= 3, 'polling continued past the transport failures');
 });

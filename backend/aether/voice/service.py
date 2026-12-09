@@ -117,6 +117,9 @@ _SERVICE_SCOPED_KINDS = frozenset(
         VoiceIntentKind.NOTIFICATION_SUPPRESS,
         VoiceIntentKind.HELP,
         VoiceIntentKind.STATUS,
+        # Non-effectful ordinary conversation (P5-B02): the model route lives
+        # inside this service and never acquires execution authority.
+        VoiceIntentKind.CONVERSATIONAL_QUERY,
     }
 )
 
@@ -126,6 +129,7 @@ _INFORMATIONAL_CONVERSATION_KINDS = frozenset(
     {
         VoiceIntentKind.STATUS,
         VoiceIntentKind.HELP,
+        VoiceIntentKind.CONVERSATIONAL_QUERY,
     }
 )
 
@@ -948,9 +952,41 @@ class VoiceService:
             return False
         return True
 
+    def _to_clarification_required(self) -> None:
+        """Reach CLARIFICATION_REQUIRED through a LEGAL lifecycle path.
+
+        Typed or transcript text can arrive while LISTENING/FOLLOW_UP or
+        IDLE; a direct transition from those states is illegal and used to
+        surface ``INVALID_STATE_TRANSITION`` to ordinary conversational
+        input.  Only well-formed paths are used - transitions are never
+        forced.
+        """
+        state = self._lifecycle.state
+        if state in (
+            VoiceLifecycleState.LISTENING,
+            VoiceLifecycleState.FOLLOW_UP_LISTENING,
+        ):
+            self._transition(VoiceLifecycleState.TRANSCRIBING)
+            self._transition(VoiceLifecycleState.CLARIFICATION_REQUIRED)
+        elif state is VoiceLifecycleState.TRANSCRIBING:
+            self._transition(VoiceLifecycleState.CLARIFICATION_REQUIRED)
+        elif state is VoiceLifecycleState.SPEAKING:
+            self._transition(VoiceLifecycleState.IDLE)
+            self._transition(VoiceLifecycleState.PROCESSING)
+            self._transition(VoiceLifecycleState.CLARIFICATION_REQUIRED)
+        elif state is VoiceLifecycleState.PROCESSING:
+            self._transition(VoiceLifecycleState.CLARIFICATION_REQUIRED)
+        elif state is VoiceLifecycleState.IDLE:
+            self._transition(VoiceLifecycleState.PROCESSING)
+            self._transition(VoiceLifecycleState.CLARIFICATION_REQUIRED)
+        else:
+            # Any other state cannot legally carry a clarification now; the
+            # transition raises and the caller fails closed (unchanged).
+            self._transition(VoiceLifecycleState.CLARIFICATION_REQUIRED)
+
     def _apply_routing(self, session: ListeningSession, routed: RoutedIntent) -> None:
         if routed.disposition is IntentDisposition.CLARIFICATION_REQUIRED:
-            self._transition(VoiceLifecycleState.CLARIFICATION_REQUIRED)
+            self._to_clarification_required()
             prompt = (
                 routed.clarification.clarification_prompt if routed.clarification else None
             ) or "Please clarify."
@@ -988,7 +1024,14 @@ class VoiceService:
                 session.session_id,
                 {"intent_id": result.intent_id, "kind": result.kind.value},
             )
-            presented = self.present_conversational(result.detail, kind=ResponseKind.TASK_UPDATE)
+            presented = self.present_conversational(
+                result.detail,
+                kind=(
+                    ResponseKind.CONVERSATION
+                    if routed.intent.kind is VoiceIntentKind.CONVERSATIONAL_QUERY
+                    else ResponseKind.TASK_UPDATE
+                ),
+            )
             # Unified conversational boundary (item 4): an informational
             # request invokes the shared production model runtime through
             # the SAME hook whether it originated from typed input or from
@@ -1096,6 +1139,8 @@ class VoiceService:
                 "voice commands: open a registered folder, inspect code, "
                 "pause/stop/resume a task, do not disturb, status, help"
             )
+        elif kind is VoiceIntentKind.CONVERSATIONAL_QUERY:
+            detail = "answering through the verified local model; no task authority involved"
         return RouteResult(
             intent_id=intent.intent_id,
             kind=kind,
