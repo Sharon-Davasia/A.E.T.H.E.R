@@ -266,6 +266,74 @@ dir $env:LOCALAPPDATA\AETHER\stt-temp               # must be empty: WAVs self-d
 ```
 Never delete `D:\A.E.T.H.E.R` or anything by wildcard.
 
+### Repeatable successor update transactions (distinct digest roles)
+
+Every subsequent package update runs as a bounded successor transaction in
+its own immutable namespace under
+`D:\AETHER-Phase5-Runtimes\package-update\transactions\<id>\`; every prior
+update's artifacts remain byte-preserved.  TWO DIFFERENT digests are
+involved and the wrapper takes them as SEPARATE standard-user parameters -
+they are never conflated:
+
+* `-ExpectedBaselineProposalDigest` - the digest of the **PRECEDING**
+  baseline proposal (`sha256(inventory.revised.proposed.json)` printed at
+  the previous approval, or via `Get-FileHash`), passed to every stage /
+  apply / verify / approve / recover invocation as the verification binding
+  `--expected-proposal-digest`;
+* `-ProposalDigest` - the digest of the **NEW** successor proposal printed
+  at `ApplyPackageUpdate` and independently recomputed before approval,
+  passed to `ApprovePackageUpdate` only, as the approval binding
+  `--proposal-digest`.
+
+```powershell
+# Authorization boundary A - staging (read-only outside the transaction namespace):
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Prepare-AetherPhase5Runtimes.ps1 `
+    -Mode StagePackageUpdate -AssetsDir D:\AETHER-Phase5-Runtimes\reviewed-downloads `
+    -PythonExe C:\Python312\python.exe -Transaction p5b-2026-12-07 `
+    -ExpectedApprovedDigest <current-approved-inventory-sha256> `
+    -ExpectedBaselineProposalDigest <preceding-baseline-proposal-sha256> `
+    -ExpectedSourceCommit <reviewed-candidate-commit-sha>
+
+# Authorization boundary B - the owner-authorized package mutation:
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Prepare-AetherPhase5Runtimes.ps1 `
+    -Mode ApplyPackageUpdate -AssetsDir D:\AETHER-Phase5-Runtimes\reviewed-downloads `
+    -PythonExe C:\Python312\python.exe -Transaction p5b-2026-12-07 `
+    -ExpectedApprovedDigest <current-approved-inventory-sha256> `
+    -ExpectedBaselineProposalDigest <preceding-baseline-proposal-sha256> `
+    -ExpectedStagedDigest <staged-record-digest>
+
+# Independent verification (zero installation writes):
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Prepare-AetherPhase5Runtimes.ps1 `
+    -Mode VerifyPackageUpdate -AssetsDir D:\AETHER-Phase5-Runtimes\reviewed-downloads `
+    -PythonExe C:\Python312\python.exe -Transaction p5b-2026-12-07 `
+    -ExpectedApprovedDigest <current-approved-inventory-sha256> `
+    -ExpectedBaselineProposalDigest <preceding-baseline-proposal-sha256> `
+    -ExpectedStagedDigest <staged-record-digest>
+
+# Authorization boundary C - digest-bound revised approval (after the proof):
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Prepare-AetherPhase5Runtimes.ps1 `
+    -Mode ApprovePackageUpdate -AssetsDir D:\AETHER-Phase5-Runtimes\reviewed-downloads `
+    -PythonExe C:\Python312\python.exe -Transaction p5b-2026-12-07 `
+    -ExpectedApprovedDigest <current-approved-inventory-sha256> `
+    -ExpectedBaselineProposalDigest <preceding-baseline-proposal-sha256> `
+    -ExpectedStagedDigest <staged-record-digest> `
+    -ProposalDigest <NEW-successor-proposal-sha256>
+
+# Recovery back to the immediately preceding approved package (if needed):
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Prepare-AetherPhase5Runtimes.ps1 `
+    -Mode RecoverPackageUpdate -AssetsDir D:\AETHER-Phase5-Runtimes\reviewed-downloads `
+    -PythonExe C:\Python312\python.exe -Transaction p5b-2026-12-07 `
+    -ExpectedApprovedDigest <current-approved-inventory-sha256> `
+    -ExpectedBaselineProposalDigest <preceding-baseline-proposal-sha256>
+```
+
+The wrapper argument construction itself is verified by
+`tests/powershell-wrapper-args.test.ts` (per-mode argv assertions for stage /
+apply / verify / approve / recover: the baseline digest reaches
+`--expected-proposal-digest` everywhere, the NEW proposal digest reaches
+`--proposal-digest` at approve only, the two are distinct values from
+distinct parameters, and the first-update behaviour stays byte-preserved).
+
 ---
 
 ## 4. WP5 — Owner speech acceptance protocol
@@ -587,7 +655,15 @@ sanitized; preserve the console output as the acceptance evidence).  The
 shutdown record is emitted only AFTER `client.stop()` completes and carries
 the actual observed exit evidence (method, exit code, signal, time).  The
 operation is authenticate -> ping -> voice.config.get -> voice.task.pulse ->
-ping again on the original session -> normal shutdown (verified).
+**an actual conversational submission
+(`voice.request.submit` with the canonical conversational request) followed by
+bounded collection of the terminal `voice.conversation.result`** - the
+acceptance harness exercises the real conversational path, never only
+configuration reads and ping - then ping again on the original session ->
+normal shutdown (verified).  The conversational step pins the bounded
+failure-code vocabulary and the canonical response shape (no raw protocol
+JSON, no stale `responsePending`, no stderr or prompt text); its record is
+part of the `NATIVE-REGRESSION-EVIDENCE` JSON (`conversation` block).
 
 **Recovery (authorization boundary B again; only if the update must be
 undone):**

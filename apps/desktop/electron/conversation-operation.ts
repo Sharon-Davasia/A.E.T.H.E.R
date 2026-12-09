@@ -13,19 +13,61 @@
  *  - explicit states: loading -> generating -> completed | failed | cancelled;
  *  - the EXACT operation identity is carried by every view;
  *  - the canonical answer string is collected however long generation takes
- *    (bounded by a safety cap that ends in `failed`, never in silence);
- *  - Stop cancels the EXACT in-flight operation and a completion that races
- *    the cancellation is REJECTED (the cancelled state stands);
+ *    (the safety deadline first cancels the exact admitted operation and
+ *    only releases ownership once its settlement is accounted for);
+ *  - Stop cancels the EXACT in-flight operation - including a Stop that
+ *    races the submission acknowledgement (the cancellation is preserved
+ *    across the acknowledgement and the operation is cancelled through the
+ *    authenticated backend as soon as its identity is known) - and a
+ *    completion that races a cancellation is REJECTED (the cancelled state
+ *    stands);
  *  - a second submission while an operation is in flight is refused
  *    (duplicate-submission prevention);
- *  - a superseded collector can never present a stale completion;
+ *  - ownership is revalidated after EVERY asynchronous boundary: a
+ *    superseded collector can never emit a stale view (``finish()`` gates
+ *    on exact ownership) and its return value is explicitly flagged so the
+ *    surrounding IPC handler never publishes it;
  *  - presentation is the canonical answer string - the raw protocol
- *    envelope never leaves this seam.
+ *    envelope never leaves this seam.  Failure presentation carries ONLY
+ *    the approved bounded failure-code vocabulary (or a code-shaped
+ *    internal reason) - arbitrary untrusted failure strings are rejected.
  *
  * Pure module (no Electron dependency) so the lifecycle is testable.
  */
 
 export type ConversationState = 'loading' | 'generating' | 'completed' | 'failed' | 'cancelled';
+
+/** The approved bounded runtime failure-code vocabulary (B05, mirrored
+ *  from backend/aether/model_gateway/base.py RUNTIME_FAILURE_CODES). */
+export const RUNTIME_FAILURE_CODES: ReadonlySet<string> = new Set([
+  'runtime_integrity_failed',
+  'runtime_version_mismatch',
+  'runtime_port_conflict',
+  'runtime_containment_failed',
+  'runtime_startup_timeout',
+  'runtime_premature_exit',
+  'runtime_inference_timeout',
+  'runtime_malformed_response',
+  'runtime_unavailable',
+]);
+
+const CODE_SHAPED = /^[a-z][a-z0-9_]{0,63}$/;
+
+/** Failure strings for presentation: approved vocabulary, code-shaped
+ *  internal reasons, or the fallback - never arbitrary untrusted text. */
+function boundedFailure(value: unknown, fallback: string): string {
+  if (typeof value === 'string' && RUNTIME_FAILURE_CODES.has(value)) {
+    return value;
+  }
+  return fallback;
+}
+
+function codeShapedOr(value: unknown, fallback: string): string {
+  if (typeof value === 'string' && CODE_SHAPED.test(value) && value.length <= 64) {
+    return value;
+  }
+  return fallback;
+}
 
 export interface ConversationView {
   state: ConversationState;
@@ -36,12 +78,19 @@ export interface ConversationView {
   response: string | null;
   /** Speech stage state (for the recognition path). */
   speech: string | null;
-  /** Bounded sanitized failure reason (never raw stderr/bootstrap output). */
+  /** Bounded sanitized failure reason (approved vocabulary/code only). */
   failure: string | null;
 }
 
 export type ConversationSubmitOutcome =
-  | { submitted: true; text: string; view: ConversationView }
+  | {
+      submitted: true;
+      text: string;
+      view: ConversationView;
+      /** True when this collector was superseded: its view is an internal
+       *  marker and MUST NOT be published by the surrounding IPC handler. */
+      superseded: boolean;
+    }
   | { submitted: false; reply: { status: 'unavailable'; reason: string } };
 
 export interface ConversationOperationOptions {
@@ -49,8 +98,10 @@ export interface ConversationOperationOptions {
   onState: (view: ConversationView) => void;
   /** Poll cadence per attempt. Default 250 ms. */
   pollIntervalMs?: number;
-  /** Absolute safety bound per operation. Default 300 s (exceeds the
-   *  supervisor's 90 s startup allowance plus real generation). */
+  /** Safety deadline per operation. Default 300 s (exceeds the
+   *  supervisor's 90 s startup allowance plus real generation).  At the
+   *  deadline the exact operation is cancelled first; ownership is
+   *  released only once the cancellation is accounted for. */
   safetyCapMs?: number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
@@ -122,16 +173,25 @@ export class ConversationOperationOwner {
         source: 'summon',
       })) as Record<string, unknown> | null;
     } catch {
-      this.finish(generation, {
+      const view: ConversationView = {
         state: 'failed', operationId: null, text, response: null, speech: null,
         failure: 'submit_failed',
-      });
-      return {
-        submitted: true,
-        text,
-        view: this.lastView({ state: 'failed', operationId: null, text, response: null, speech: null, failure: 'submit_failed' }),
       };
+      if (!this.finish(generation, view)) {
+        return { submitted: true, text, view: this.supersededView(null, text, null), superseded: true };
+      }
+      return { submitted: true, text, view, superseded: false };
     }
+
+    // Revalidate exact ownership after the asynchronous boundary (P0-3):
+    // a superseded submit must never continue processing its acknowledgement.
+    if (this.active === null || this.active.generation !== generation) {
+      return { submitted: true, text, view: this.supersededView(null, text, null), superseded: true };
+    }
+    // Cancellation is preserved across the acknowledgement (P0-2): a Stop
+    // requested while the submission acknowledgement was in flight keeps
+    // its force once the exact operation identity becomes available.
+    const cancelling = this.active.cancelling;
 
     const pending = envelope as { responsePending?: boolean; operationId?: string } | null;
     const operationId =
@@ -140,8 +200,17 @@ export class ConversationOperationOwner {
         : null;
 
     if (operationId === null) {
+      if (cancelling) {
+        // Stop already requested: the late deterministic answer is not presented.
+        const view: ConversationView = {
+          state: 'cancelled', operationId: null, text, response: null, speech: null, failure: null,
+        };
+        this.finish(generation, view);
+        return { submitted: true, text, view, superseded: false };
+      }
       // Deterministic response: its canonical text is the answer; a
-      // text-free error envelope is a terminal failure.
+      // text-free error envelope is a terminal failure with a bounded
+      // failure code only.
       const canonical = canonicalText(envelope);
       const status = typeof envelope?.status === 'string' ? envelope.status : 'ready';
       if (canonical !== null) {
@@ -149,24 +218,40 @@ export class ConversationOperationOwner {
           state: 'completed', operationId: null, text, response: canonical, speech: null, failure: null,
         };
         this.finish(generation, view);
-        return { submitted: true, text, view };
+        return { submitted: true, text, view, superseded: false };
       }
-      const failure = status === 'unavailable' || status === 'error'
-        ? (typeof envelope?.reason === 'string' ? (envelope.reason as string).slice(0, 256) : status)
-        : 'empty_response';
+      const failure = boundedFailure(
+        envelope?.failureCode,
+        codeShapedOr(
+          envelope?.reason,
+          status === 'unavailable' || status === 'error' ? status : 'empty_response',
+        ),
+      );
       const view: ConversationView = {
         state: 'failed', operationId: null, text, response: null, speech: null, failure,
       };
       this.finish(generation, view);
-      return { submitted: true, text, view };
+      return { submitted: true, text, view, superseded: false };
     }
 
-    this.active = { operationId, generation, cancelling: false };
-    this.emit({
-      state: 'generating', operationId, text, response: null, speech: null, failure: null,
-    });
+    this.active = { operationId, generation, cancelling };
+    if (cancelling) {
+      // P0-2: once the exact operation identity is available, cancel THAT
+      // operation through the authenticated backend.  Its late result must
+      // never be presented - collect() rejects it via the cancellation.
+      try {
+        await this.options.backendRequest('voice.conversation.cancel', { operationId });
+      } catch {
+        /* the rejection below still prevents any late presentation */
+      }
+      if (this.active === null || this.active.generation !== generation) {
+        return { submitted: true, text, view: this.supersededView(operationId, text, null), superseded: true };
+      }
+    } else {
+      this.emit({ state: 'generating', operationId, text, response: null, speech: null, failure: null });
+    }
     const view = await this.collect(operationId, generation, text, null);
-    return { submitted: true, text, view };
+    return { submitted: true, text, view, superseded: view.failure === 'superseded' };
   }
 
   /**
@@ -190,6 +275,11 @@ export class ConversationOperationOwner {
         /* the exact-op cancellation is best-effort; ownership still moves on */
       }
     }
+    if (this.active !== null && this.active !== previous) {
+      // Another submit/adoption took ownership across the cancel boundary:
+      // this adoption is superseded and must not present anything.
+      return this.supersededView(operationId, meta.text ?? null, meta.speech ?? null);
+    }
     this.active = { operationId, generation, cancelling: false };
     this.emit({
       state: 'generating', operationId, text: meta.text ?? null,
@@ -202,7 +292,10 @@ export class ConversationOperationOwner {
    * Stop: arm the EXACT in-flight operation for cancellation and return its
    * identity so the caller can issue the exact-op backend cancellation.
    * A completion that races this cancellation is rejected - the cancelled
-   * state stands.
+   * state stands.  Before the submission acknowledgement arrives the
+   * operation identity is not yet known (null): the cancellation request is
+   * preserved across the acknowledgement and the operation is cancelled
+   * through the authenticated backend once its identity becomes available.
    */
   beginCancellation(): string | null {
     if (this.active === null) return null;
@@ -210,15 +303,32 @@ export class ConversationOperationOwner {
     return this.active.operationId;
   }
 
-  private lastView(view: ConversationView): ConversationView {
-    return view;
+  private supersededView(
+    operationId: string | null,
+    text: string | null,
+    speech: string | null,
+  ): ConversationView {
+    return {
+      state: 'failed', operationId, text, response: null, speech, failure: 'superseded',
+    };
   }
 
-  private finish(generation: number, view: ConversationView): void {
-    if (this.active !== null && this.active.generation === generation) {
-      this.active = null;
+  private owned(generation: number): boolean {
+    return this.active !== null && this.active.generation === generation;
+  }
+
+  /**
+   * Release ownership and emit the terminal view ONLY for the exact
+   * operation this collector owns (P0-3): a superseded collector's stale
+   * terminal view is never emitted.  Returns whether ownership was held.
+   */
+  private finish(generation: number, view: ConversationView): boolean {
+    if (!this.owned(generation)) {
+      return false;
     }
+    this.active = null;
     this.emit(view);
+    return true;
   }
 
   private emit(view: ConversationView): void {
@@ -231,8 +341,12 @@ export class ConversationOperationOwner {
 
   /**
    * Owned collection loop: polls until the registry reaches a terminal
-   * state, the safety cap ends the operation as `failed`, or this collector
-   * is superseded.  Transport hiccups retry; nothing is abandoned silently.
+   * state, or the safety deadline is reached.  At the deadline the exact
+   * operation is cancelled first and ownership is released only once that
+   * cancellation is accounted for; if the cancellation cannot be verified
+   * ownership is RETAINED (and the cancel retried) until the operation
+   * settles - the bounded backend registry provides the settlement.
+   * Transport hiccups retry; nothing is abandoned silently.
    */
   private async collect(
     operationId: string,
@@ -241,26 +355,43 @@ export class ConversationOperationOwner {
     speech: string | null,
   ): Promise<ConversationView> {
     const started = this.now();
+    let deadline = false;
     for (;;) {
-      if (this.active === null || this.active.generation !== generation) {
-        // Superseded: a stale completion is never presented.
-        return {
-          state: 'failed', operationId, text, response: null, speech,
-          failure: 'superseded',
-        };
+      if (!this.owned(generation)) {
+        // Superseded across an async boundary: a stale result is never
+        // presented and a stale view is never emitted.
+        return this.supersededView(operationId, text, speech);
       }
-      if (this.now() - started >= this.safetyCapMs) {
-        const view: ConversationView = {
-          state: 'failed', operationId, text, response: null, speech, failure: 'operation_timeout',
-        };
-        this.finish(generation, view);
-        return view;
+      if (deadline) {
+        // Safety deadline already reached: ownership stays with this
+        // collector until the admitted operation is cancelled or its
+        // settlement is honestly accounted for.
+        let accounted = false;
+        try {
+          await this.options.backendRequest('voice.conversation.cancel', { operationId });
+          accounted = true;
+        } catch {
+          accounted = false;
+        }
+        if (!this.owned(generation)) {
+          return this.supersededView(operationId, text, speech);
+        }
+        if (accounted) {
+          const view: ConversationView = {
+            state: 'failed', operationId, text, response: null, speech, failure: 'operation_timeout',
+          };
+          this.finish(generation, view);
+          return view;
+        }
+        // Cancellation could not be verified: retain ownership and let the
+        // bounded registry settle the operation (terminal or unavailable).
+      } else if (this.now() - started >= this.safetyCapMs) {
+        deadline = true;
+        continue;
       }
       await this.sleep(this.pollIntervalMs);
-      if (this.active === null || this.active.generation !== generation) {
-        return {
-          state: 'failed', operationId, text, response: null, speech, failure: 'superseded',
-        };
+      if (!this.owned(generation)) {
+        return this.supersededView(operationId, text, speech);
       }
       let polled: { state?: string; response?: string | null; speech?: string | null } | null = null;
       try {
@@ -269,6 +400,12 @@ export class ConversationOperationOwner {
         })) as typeof polled;
       } catch {
         continue; // transport hiccup: keep owning the result
+      }
+      // Revalidate exact ownership after the asynchronous boundary (P0-3):
+      // a held conversation.result response released after this collector
+      // was superseded must never become an emitted completion.
+      if (!this.owned(generation)) {
+        return this.supersededView(operationId, text, speech);
       }
       const polledRecord: Record<string, unknown> = polled ?? {};
       const state = typeof polledRecord.state === 'string' ? polledRecord.state : 'unavailable';
@@ -302,9 +439,14 @@ export class ConversationOperationOwner {
         this.finish(generation, view);
         return view;
       }
+      // Terminal failure: preserve the approved bounded failure-code
+      // vocabulary (P1-1) and reject arbitrary untrusted failure strings.
       const view: ConversationView = {
         state: 'failed', operationId, text, response: null, speech,
-        failure: state === 'failed' ? 'operation_failed' : 'operation_unavailable',
+        failure: boundedFailure(
+          polledRecord.failureCode,
+          state === 'failed' ? 'operation_failed' : 'operation_unavailable',
+        ),
       };
       this.finish(generation, view);
       return view;

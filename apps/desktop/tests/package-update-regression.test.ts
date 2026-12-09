@@ -191,13 +191,122 @@ test(
       const pulse = await client.voiceRequest('voice.task.pulse', {}) as { status?: string };
       assert.equal(pulse.status, 'ready');
 
-      // 5. Ping again on the ORIGINAL authenticated session.
+      // 5. ACTUAL conversational submission and terminal result collection
+      //    (P1-1 review correction): the acceptance harness exercises the
+      //    real conversational path end to end - voice.request.submit with
+      //    the canonical conversational request, then bounded collection of
+      //    the terminal voice.conversation.result - never only configuration
+      //    reads and ping.  The bounded failure vocabulary and the canonical
+      //    response shape are pinned here (no raw protocol JSON, no stale
+      //    responsePending, no stderr or prompt text in the response).
+      const prompt =
+        'Hello Aether. Introduce yourself to me in two short sentences.';
+      const BOUNDED_FAILURE_CODES = new Set([
+        'manifest_untrusted',
+        'runtime_unavailable',
+        'runtime_download_rejected',
+        'runtime_download_incomplete',
+        'runtime_extraction_failed',
+        'runtime_version_mismatch',
+        'runtime_startup_timeout',
+        'runtime_port_conflict',
+        'runtime_process_exited',
+        'operation_timeout',
+        'operation_unavailable',
+        'operation_failed',
+        'operation_cancelled',
+      ]);
+      const submission = (await client.voiceRequest('voice.request.submit', {
+        text: prompt,
+        source: 'typed',
+      })) as {
+        status?: string;
+        responsePending?: boolean;
+        operationId?: string;
+        response?: unknown;
+        failureCode?: unknown;
+      };
+      assert.equal(submission.status, 'ready', 'conversational submission accepted');
+      let conversation: {
+        collection: string;
+        state: string;
+        failureCode: unknown;
+        response: unknown;
+      };
+      if (submission.responsePending && submission.operationId) {
+        // Pending operation: collect the terminal result with a bounded poll.
+        const operationId = submission.operationId;
+        const deadline = Date.now() + 60_000;
+        let terminal: { state: string; failureCode?: unknown; response?: unknown; responsePending?: boolean } | null =
+          null;
+        for (;;) {
+          const polled = (await client.voiceRequest('voice.conversation.result', {
+            operationId,
+          })) as {
+            status?: string;
+            state?: string;
+            failureCode?: unknown;
+            response?: unknown;
+            responsePending?: boolean;
+          };
+          if (polled.state && polled.state !== 'pending') {
+            terminal = polled;
+            break;
+          }
+          if (Date.now() > deadline) {
+            throw new Error(
+              'conversational operation produced no terminal result within the bounded poll',
+            );
+          }
+          await new Promise((resolveSleep) => setTimeout(resolveSleep, 500));
+        }
+        assert.ok(terminal, 'a terminal result was collected');
+        const settled = terminal as { state: string; failureCode?: unknown; response?: unknown };
+        conversation = {
+          collection: 'voice.conversation.result',
+          state: settled.state,
+          failureCode: settled.failureCode ?? null,
+          response: settled.response ?? null,
+        };
+      } else {
+        // Deterministic immediate terminal answer (no model runtime): the
+        // submit response itself carries the canonical response text.
+        conversation = {
+          collection: 'voice.request.submit',
+          state: submission.response !== undefined && submission.response !== null
+            ? 'completed'
+            : 'unavailable',
+          failureCode: submission.failureCode ?? null,
+          response: submission.response ?? null,
+        };
+      }
+      assert.ok(
+        ['completed', 'failed', 'unavailable', 'cancelled'].includes(conversation.state),
+        `terminal conversational state (${JSON.stringify(conversation.state)})`,
+      );
+      if (typeof conversation.failureCode === 'string') {
+        assert.ok(
+          BOUNDED_FAILURE_CODES.has(conversation.failureCode),
+          `bounded failure vocabulary (${conversation.failureCode})`,
+        );
+      }
+      if (typeof conversation.response === 'string') {
+        const responseText = conversation.response;
+        assert.ok(
+          !responseText.trimStart().startsWith('{') &&
+            !responseText.includes('responsePending') &&
+            !responseText.includes('stderr'),
+          'the canonical response is presentation text, never raw protocol JSON',
+        );
+      }
+
+      // 6. Ping again on the ORIGINAL authenticated session.
       assert.equal(client.sessionMarker(), session);
       const finalPong = await client.ping();
       assert.match(finalPong, /Authenticated control ping completed/);
       assert.equal(client.sessionMarker(), session);
 
-      // 6. Normal shutdown through the owned child-process lifecycle -
+      // 7. Normal shutdown through the owned child-process lifecycle -
       //    recorded ONLY after it has occurred, with actual exit evidence.
       await client.stop();
       const termination = observed?.termination();
@@ -214,8 +323,20 @@ test(
         corrected_attribute: 'aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value',
         sequence: [
           'authenticate', 'ping', 'voice.config.get', 'voice.task.pulse',
+          'voice.request.submit + terminal voice.conversation.result',
           'ping(original session)', 'normal shutdown verified',
         ],
+        conversation: {
+          submitted: true,
+          prompt: 'canonical conversational request (two short sentences)',
+          collection: conversation.collection,
+          terminal_state: conversation.state,
+          failure_code: conversation.failureCode,
+          canonical_response: typeof conversation.response === 'string'
+            ? sanitize(conversation.response)
+            : conversation.response,
+          bounded_poll_deadline_ms: 60_000,
+        },
         shutdown: {
           method: termination.method,
           exit_code: termination.exitCode,

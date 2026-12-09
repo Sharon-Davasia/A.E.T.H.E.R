@@ -85,16 +85,28 @@ def parse_llama_identity(output: str) -> LlamaIdentity:
 
     Rejects ambiguous, malformed, contradictory and unsupported identity
     output instead of guessing: exactly one consistent identity must be
-    derivable from well-formed lines.
+    derivable from well-formed lines.  The identity output is never silently
+    truncated - output beyond the bounded limit is rejected outright - and
+    every identity-bearing line (``version:``/``main:``) must parse: a
+    malformed identity line or a contradictory identity anywhere in the
+    output refuses the whole parse.
     """
-    text = output[:_IDENTITY_OUTPUT_LIMIT]
+    if len(output) > _IDENTITY_OUTPUT_LIMIT:
+        raise IdentityError("runtime_identity_malformed")
+    text = output
     identities: list[tuple[str, LlamaIdentity]] = []
     saw_identity_marker = False
     for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         line = raw_line.strip()
         if not line:
             continue
-        if line.startswith("version:") or line.startswith("main:"):
+        # ``version:`` lines are always identity-bearing (formats A/C);
+        # ``main:`` lines are identity-bearing only in the ``main: build``
+        # form (format B) - other ``main:`` lines (e.g. ``main: built with
+        # cc``) are ordinary runtime noise.
+        is_version_line = line.startswith("version:")
+        is_build_line = line.startswith("main: build")
+        if is_version_line or line.startswith("main:"):
             saw_identity_marker = True
         match = _RE_FMT_A.match(line)
         if match:
@@ -127,6 +139,11 @@ def parse_llama_identity(output: str) -> LlamaIdentity:
                     ),
                 )
             )
+            continue
+        if is_version_line or is_build_line:
+            # An identity-bearing line that matches no supported grammar is
+            # malformed identity output - never ignorable noise.
+            raise IdentityError("runtime_identity_malformed")
     if not identities:
         reason = "runtime_identity_malformed" if saw_identity_marker else "runtime_identity_unsupported"
         raise IdentityError(reason)

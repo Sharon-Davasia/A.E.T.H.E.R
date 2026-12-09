@@ -325,3 +325,273 @@ test('transport hiccups never abandon the owned result', async () => {
     assert.equal(outcome.view.response, 'recovered');
   }
 });
+
+test('P0-2: Stop before the submission acknowledgement is preserved across the ack', async () => {
+  // Exact independent reproduction: hold the backend submission ack, invoke
+  // beginCancellation() (identity unknown -> null), release the ack with an
+  // operation id, then return a completed model result.  The cancellation
+  // must survive the ack: the exact operation is cancelled through the
+  // authenticated backend and the late answer is never presented.
+  let releaseAck: ((value: unknown) => void) | null = null;
+  const calls: Call[] = [];
+  const backendRequest = async (kind: string, payload: Record<string, unknown>): Promise<unknown> => {
+    calls.push({ kind, payload });
+    if (kind === 'voice.request.submit') {
+      return new Promise((resolve) => {
+        releaseAck = resolve;
+      });
+    }
+    return { state: 'completed', response: 'late answer' };
+  };
+  const { owner, views } = ownerWith(backendRequest);
+  const pending = owner.submit('Question');
+  while (releaseAck === null) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  const stopBeforeAck = owner.beginCancellation();
+  assert.equal(stopBeforeAck, null, 'STOP_BEFORE_ACK_ID: identity is not yet known');
+  releaseAck?.({ status: 'ready', responsePending: true, operationId: 'op-late' });
+  const outcome = await pending;
+  assert.equal(outcome.submitted, true);
+  assert.equal(outcome.superseded, false);
+  if (outcome.submitted) {
+    assert.equal(outcome.view.state, 'cancelled', 'the cancellation stands across the acknowledgement');
+    assert.equal(outcome.view.response, null, 'the late answer is never presented');
+    assert.equal(outcome.view.operationId, 'op-late');
+  }
+  assert.ok(
+    calls.some(
+      (c) => c.kind === 'voice.conversation.cancel' && c.payload.operationId === 'op-late',
+    ),
+    'the exact operation is cancelled through the authenticated backend once its identity is known',
+  );
+  assert.ok(!views.some((v) => v.response === 'late answer'), 'no stale presentation');
+});
+
+test('P0-2: Stop before ack also rejects a late deterministic answer', async () => {
+  let releaseAck: ((value: unknown) => void) | null = null;
+  const backendRequest = async (kind: string, payload: Record<string, unknown>): Promise<unknown> => {
+    if (kind === 'voice.request.submit') {
+      return new Promise((resolve) => {
+        releaseAck = resolve;
+      });
+    }
+    return { status: 'ready' };
+  };
+  const { owner } = ownerWith(backendRequest);
+  const pending = owner.submit('Quick question');
+  while (releaseAck === null) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(owner.beginCancellation(), null);
+  releaseAck?.({ status: 'ready', response: 'late deterministic answer' });
+  const outcome = await pending;
+  assert.equal(outcome.submitted, true);
+  if (outcome.submitted) {
+    assert.equal(outcome.view.state, 'cancelled');
+    assert.equal(outcome.view.response, null);
+  }
+});
+
+test('P0-3: a superseded collector never EMITS its stale completion (deferred-poll regression)', async () => {
+  // Exact independent reproduction: hold operation "old" in flight, adopt
+  // operation "new", complete "new", then release old's held
+  // conversation.result response as completed.  Only "new answer" may ever
+  // be emitted; "stale answer" must never surface - not as an emitted view,
+  // not as a return value publication.
+  let releaseOldPoll: ((value: unknown) => void) | null = null;
+  let oldPollHeld = false;
+  const backendRequest = async (kind: string, payload: Record<string, unknown>): Promise<unknown> => {
+    if (kind === 'voice.request.submit') {
+      return { status: 'ready', responsePending: true, operationId: 'op-old' };
+    }
+    if (kind === 'voice.conversation.cancel') {
+      return { status: 'ready', cancelled: true };
+    }
+    if (kind === 'voice.conversation.result') {
+      if (payload.operationId === 'op-old') {
+        oldPollHeld = true;
+        return new Promise((resolve) => {
+          releaseOldPoll = resolve;
+        });
+      }
+      return { state: 'completed', response: 'new answer' };
+    }
+    return { status: 'ready' };
+  };
+  const { owner, views } = ownerWith(backendRequest);
+  const oldSubmit = owner.submit('Old question');
+  while (!oldPollHeld) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  const adopted = await owner.adoptForRecognition('op-new', { text: 'push to talk' });
+  assert.equal(adopted.state, 'completed');
+  assert.equal(adopted.response, 'new answer');
+  releaseOldPoll?.({ state: 'completed', response: 'stale answer' });
+  const oldOutcome = await oldSubmit;
+  assert.equal(oldOutcome.superseded, true, 'the superseded return value is flagged, never publishable');
+  if (oldOutcome.submitted) {
+    assert.equal(oldOutcome.view.response, null);
+    assert.equal(oldOutcome.view.failure, 'superseded');
+  }
+  const emitted = views.map((v) => `${v.state}:${v.response ?? ''}`);
+  assert.ok(
+    emitted.includes('completed:new answer'),
+    'the owning operation presents its answer',
+  );
+  assert.ok(
+    !views.some((v) => v.response === 'stale answer'),
+    `stale completion must never be emitted (emitted: ${emitted.join(', ')})`,
+  );
+  assert.ok(
+    !views.some((v) => v.operationId === 'op-old' && v.state === 'completed'),
+    'the superseded operation never reaches a completed view',
+  );
+});
+
+test('P0-3: the safety deadline cancels the exact admitted operation before releasing ownership', async () => {
+  let polls = 0;
+  const calls: Call[] = [];
+  const backendRequest = async (kind: string, payload: Record<string, unknown>): Promise<unknown> => {
+    calls.push({ kind, payload });
+    if (kind === 'voice.request.submit') {
+      return { status: 'ready', responsePending: true, operationId: 'op-stuck' };
+    }
+    if (kind === 'voice.conversation.cancel') {
+      return { status: 'ready', cancelled: true };
+    }
+    polls += 1;
+    return { state: 'pending' };
+  };
+  let clock = 0;
+  const views: ConversationView[] = [];
+  const owner = new ConversationOperationOwner({
+    backendRequest,
+    onState: (view) => views.push(view),
+    pollIntervalMs: 10,
+    safetyCapMs: 30,
+    now: () => {
+      clock += 15;
+      return clock;
+    },
+    sleep: () => new Promise((resolve) => setImmediate(resolve)),
+  });
+  const outcome = await owner.submit('Never answers');
+  assert.equal(outcome.submitted, true);
+  if (outcome.submitted) {
+    assert.equal(outcome.view.state, 'failed');
+    assert.equal(outcome.view.failure, 'operation_timeout');
+    assert.equal(outcome.view.operationId, 'op-stuck');
+  }
+  const cancelIndex = calls.findIndex(
+    (c) => c.kind === 'voice.conversation.cancel' && c.payload.operationId === 'op-stuck',
+  );
+  assert.ok(cancelIndex >= 0, 'the exact admitted operation is cancelled at the deadline');
+  assert.equal(views.at(-1)?.state, 'failed', 'ownership is released only after the settlement');
+});
+
+test('P0-3: when the deadline cancellation cannot be verified, ownership is retained until settlement', async () => {
+  let polls = 0;
+  let cancels = 0;
+  const views: ConversationView[] = [];
+  const backendRequest = async (kind: string, payload: Record<string, unknown>): Promise<unknown> => {
+    if (kind === 'voice.request.submit') {
+      return { status: 'ready', responsePending: true, operationId: 'op-unsettled' };
+    }
+    if (kind === 'voice.conversation.cancel') {
+      cancels += 1;
+      throw new Error('transport down');
+    }
+    polls += 1;
+    if (polls < 4) return { state: 'pending' };
+    return { state: 'unavailable' };
+  };
+  let clock = 0;
+  const owner = new ConversationOperationOwner({
+    backendRequest,
+    onState: (view) => views.push(view),
+    pollIntervalMs: 10,
+    safetyCapMs: 30,
+    now: () => {
+      clock += 15;
+      return clock;
+    },
+    sleep: () => new Promise((resolve) => setImmediate(resolve)),
+  });
+  const outcome = await owner.submit('Settles late');
+  assert.equal(outcome.submitted, true);
+  if (outcome.submitted) {
+    // Settlement is the registry's honest 'unavailable' - NOT a timeout
+    // claim, and ownership was retained while the backend work remained.
+    assert.equal(outcome.view.state, 'failed');
+    assert.equal(outcome.view.failure, 'operation_unavailable');
+  }
+  assert.ok(cancels >= 2, 'the exact-op cancellation is retried while ownership is retained');
+  assert.ok(polls >= 4, 'polling continued (ownership retained) until the operation settled');
+  const terminals = views.filter((v) => v.state === 'failed' || v.state === 'completed' || v.state === 'cancelled');
+  assert.equal(terminals.length, 1, 'no terminal view is emitted before the settlement');
+  assert.equal(terminals[0].failure, 'operation_unavailable');
+});
+
+test('P1-1: the approved bounded failure-code vocabulary reaches the desktop presentation', async () => {
+  // End-to-end through the owned collector: the backend terminal result
+  // carries the canonical failure code (B05 vocabulary).
+  for (const [state, code] of [
+    ['unavailable', 'runtime_version_mismatch'],
+    ['failed', 'runtime_startup_timeout'],
+  ] as const) {
+    const { owner } = ownerWith(
+      backend({
+        submit: { status: 'ready', responsePending: true, operationId: 'op-fail-code' },
+        results: [{ state, failureCode: code }],
+      }).backendRequest,
+    );
+    const outcome = await owner.submit('Why did the runtime fail?');
+    assert.equal(outcome.submitted, true);
+    if (outcome.submitted) {
+      assert.equal(outcome.view.state, 'failed');
+      assert.equal(outcome.view.failure, code, `failureCode ${code} is preserved`);
+    }
+  }
+});
+
+test('P1-1: arbitrary untrusted failure strings are rejected - never exposed', async () => {
+  const { owner } = ownerWith(
+    backend({
+      submit: { status: 'ready', responsePending: true, operationId: 'op-evil' },
+      results: [
+        {
+          state: 'unavailable',
+          failureCode: 'C:\\Users\\owner\\.ssh\\id_rsa raw stderr: token=SECRET',
+        },
+      ],
+    }).backendRequest,
+  );
+  const outcome = await owner.submit('Question');
+  assert.equal(outcome.submitted, true);
+  if (outcome.submitted) {
+    assert.equal(outcome.view.failure, 'operation_unavailable');
+    assert.ok(!JSON.stringify(outcome.view).includes('SECRET'), 'no credential-like text leaks');
+    assert.ok(!JSON.stringify(outcome.view).includes('id_rsa'), 'no path-like text leaks');
+  }
+  // Deterministic envelopes: failureCode wins when canonical; arbitrary
+  // free-text reasons are replaced by bounded fallbacks.
+  const deterministic = ownerWith(
+    backend({ submit: { status: 'unavailable', failureCode: 'runtime_port_conflict' } }).backendRequest,
+  );
+  const outcome2 = await deterministic.owner.submit('Question');
+  assert.equal(outcome2.submitted, true);
+  if (outcome2.submitted) {
+    assert.equal(outcome2.view.failure, 'runtime_port_conflict');
+  }
+  const noisy = ownerWith(
+    backend({
+      submit: { status: 'unavailable', reason: 'raw stderr: something failed at C:\\secret\\path' },
+    }).backendRequest,
+  );
+  const outcome3 = await noisy.owner.submit('Question');
+  assert.equal(outcome3.submitted, true);
+  if (outcome3.submitted) {
+    assert.equal(outcome3.view.failure, 'unavailable');
+  }
+});

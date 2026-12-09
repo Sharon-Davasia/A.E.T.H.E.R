@@ -10,7 +10,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { ConversationOperationOwner, type ConversationView } from '../electron/conversation-operation';
-import { performSummonSubmit } from '../electron/voice-summon';
+import {
+  performSummonSubmit,
+  shouldBroadcastSummon,
+  summonReply,
+} from '../electron/voice-summon';
 
 interface Call {
   kind: string;
@@ -127,4 +131,51 @@ test('a transport failure during polling is retried - the result is never silent
     assert.equal(outcome.view.response, 'Answer after recovery.');
   }
   assert.ok(polls >= 3, 'polling continued past the transport failures');
+});
+
+test('P1-1 end-to-end: the approved failure-code vocabulary propagates through the summon seam', async () => {
+  const { owner } = recorder({
+    'voice.request.submit': { status: 'ready', responsePending: true, operationId: 'op-e2e' },
+    'voice.conversation.result': {
+      state: 'unavailable',
+      failureCode: 'runtime_version_mismatch',
+    },
+  });
+  const outcome = await performSummonSubmit(owner, 'Hello Aether. Introduce yourself to me in two short sentences.');
+  assert.equal(outcome.submitted, true);
+  if (outcome.submitted) {
+    assert.equal(outcome.view.state, 'failed');
+    assert.equal(outcome.view.failure, 'runtime_version_mismatch');
+    assert.equal(outcome.view.response, null);
+    assert.equal(outcome.superseded, false);
+    // Presentation carries the canonical fields only - never raw protocol JSON.
+    assert.ok(!('responsePending' in (outcome.view as Record<string, unknown>)));
+  }
+});
+
+test('P0-3 presentation seam: superseded outcomes are never published; owned outcomes are', () => {
+  const owned = {
+    submitted: true as const,
+    text: 'hi',
+    view: {
+      state: 'completed' as const,
+      operationId: 'op-1',
+      text: 'hi',
+      response: 'answer',
+      speech: null,
+      failure: null,
+    },
+    superseded: false,
+  };
+  assert.equal(shouldBroadcastSummon(owned), true);
+  assert.deepEqual(summonReply(owned), owned.view);
+  const superseded = { ...owned, superseded: true };
+  assert.equal(shouldBroadcastSummon(superseded), false, 'a superseded return value is never broadcast');
+  assert.deepEqual(summonReply(superseded), { status: 'unavailable', reason: 'superseded' });
+  const refused = {
+    submitted: false as const,
+    reply: { status: 'unavailable' as const, reason: 'duplicate_submission' },
+  };
+  assert.equal(shouldBroadcastSummon(refused), false);
+  assert.deepEqual(summonReply(refused), refused.reply);
 });

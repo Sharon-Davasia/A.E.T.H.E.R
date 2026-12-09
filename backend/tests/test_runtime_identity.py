@@ -182,6 +182,54 @@ def test_contradictory_tag_and_build_are_refused():
     assert exc.value.reason == "runtime_identity_contradictory"
 
 
+def test_malformed_identity_line_after_a_valid_identity_is_refused():
+    # Review P1-2 case 1: the valid native identity followed by
+    # `version: invalid` must REFUSE - a malformed identity-bearing line is
+    # never ignorable noise after a well-formed identity.
+    with pytest.raises(IdentityError) as excinfo:
+        parse_llama_identity(
+            "version: 1.1.1-dev (build 13071, commit 309dc3403)\nversion: invalid\n"
+        )
+    assert excinfo.value.reason == "runtime_identity_malformed"
+    with pytest.raises(IdentityError) as excinfo:
+        parse_llama_identity("main: build = 13071 (b13071)\nmain: build = nonsense\n")
+    assert excinfo.value.reason == "runtime_identity_malformed"
+    # Ordinary non-identity runtime noise stays ignorable (preserved contract).
+    identity = parse_llama_identity(
+        "version: 1.1.1-dev (build 13071, commit 309dc3403)\n"
+        "built with Clang 22.1.8 for Windows x86_64\n"
+    )
+    assert identity.build_number == "13071"
+
+
+def test_over_limit_output_is_rejected_not_silently_truncated():
+    # Review P1-2 case 2: a valid identity followed by enough padding to
+    # exceed the identity-output limit and then a CONTRADICTORY build
+    # identity must REFUSE.  The parser must never accept the truncated
+    # prefix and ignore the contradiction beyond the limit.
+    padding = "\n" + ("x" * 120)
+    body = (
+        "version: 1.1.1-dev (build 13071, commit 309dc3403)"
+        + padding * 60
+        + "\nversion: 1.1.1-dev (build 99999, commit 309dc3403)\n"
+    )
+    assert len(body) > 4096
+    with pytest.raises(IdentityError) as excinfo:
+        parse_llama_identity(body)
+    assert excinfo.value.reason == "runtime_identity_malformed"
+    # Even a VALID identity beyond the limit is refused (no partial accept).
+    with pytest.raises(IdentityError) as excinfo:
+        parse_llama_identity(
+            ("noise line " * 480) + "\nversion: 1.1.1-dev (build 13071, commit 309dc3403)\n"
+        )
+    assert excinfo.value.reason == "runtime_identity_malformed"
+    # The limit applies to the whole identity output (stdout + stderr).
+    exact = "version: 1.1.1-dev (build 13071, commit 309dc3403)\n"
+    assert parse_llama_identity(exact).build_number == "13071"
+    with pytest.raises(IdentityError):
+        parse_llama_identity(exact + ("y" * (4097 - len(exact))))
+
+
 def test_contradictory_duplicate_identity_lines_are_refused():
     output = NATIVE_VERSION_OUTPUT + "version: 1.1.1-dev (build 13072, commit 309dc3403)\n"
     with pytest.raises(IdentityError) as exc:

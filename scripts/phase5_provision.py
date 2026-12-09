@@ -935,31 +935,64 @@ def _verify_baseline(
     binding = document.get("approved")
     if not isinstance(binding, dict):
         _refuse("original approval metadata is missing")
-    approved_shapes = [
-        {"approved_utc", "proposal_digest"},
-        # The successor baseline is the REVISED approval written by
-        # approve-package-update (P5-B10); its metadata carries the extra
-        # provenance bindings below and nothing else.
-        {
+    # Schema-specific approval metadata (strict shapes ONLY):
+    #  - aether.phase5.inventory/1 keeps exactly the original two fields;
+    #  - aether.phase5.inventory-revised/1 carries exactly the five
+    #    provenance fields, each bound to the recorded package-update
+    #    provenance in the same document.  The expanded shape is never
+    #    accepted for the original schema and vice versa.
+    schema = document.get("schema")
+    if schema == "aether.phase5.inventory/1":
+        if set(binding) != {"approved_utc", "proposal_digest"}:
+            _refuse(
+                "original approval metadata must contain exactly approved_utc and "
+                "proposal_digest"
+            )
+    else:
+        required = {
             "approved_utc",
             "proposal_digest",
             "original_approved_inventory_sha256",
             "source_commit",
             "wheel_sha256",
-        },
-    ]
-    if set(binding) not in approved_shapes:
-        _refuse(
-            "original approval metadata must contain exactly approved_utc and "
-            "proposal_digest (optionally the revised-approval provenance bindings)"
+        }
+        if set(binding) != required:
+            _refuse(
+                "revised approval metadata must contain exactly approved_utc, "
+                "proposal_digest, original_approved_inventory_sha256, "
+                "source_commit and wheel_sha256"
+            )
+        original_digest = _hex_digest(
+            str(binding.get("original_approved_inventory_sha256", "")),
+            "revised approval original_approved_inventory_sha256",
         )
+        wheel_digest = _hex_digest(
+            str(binding.get("wheel_sha256", "")), "revised approval wheel_sha256"
+        )
+        source_commit = str(binding.get("source_commit", ""))
+        if len(source_commit) != 40 or any(c not in "0123456789abcdef" for c in source_commit):
+            _refuse("revised approval metadata has no lowercase 40-hex source_commit")
+        baseline = document.get("baseline")
+        package_update = document.get("package_update")
+        if not isinstance(baseline, dict) or not isinstance(package_update, dict):
+            _refuse("revised approval has no baseline/package_update provenance bindings")
+        if original_digest != str(baseline.get("approved_inventory_sha256", "")):
+            _refuse(
+                "revised approval original_approved_inventory_sha256 does not bind "
+                "the recorded baseline approval"
+            )
+        if source_commit != str(package_update.get("source_commit", "")):
+            _refuse(
+                "revised approval source_commit does not bind the recorded "
+                "reviewed source"
+            )
+        wheel = package_update.get("wheel")
+        if not isinstance(wheel, dict) or wheel_digest != str(wheel.get("sha256", "")):
+            _refuse(
+                "revised approval wheel_sha256 does not bind the recorded staged wheel"
+            )
     if not isinstance(binding.get("approved_utc"), str) or not binding["approved_utc"]:
         _refuse("original approval metadata has no approved_utc")
-    if len(binding) == 5:
-        for key in ("original_approved_inventory_sha256", "source_commit", "wheel_sha256"):
-            value = binding.get(key)
-            if not isinstance(value, str) or not value:
-                _refuse(f"revised approval metadata has no {key}")
     if binding.get("proposal_digest") != expected_proposal:
         _refuse("original approval does not bind the expected proposal digest")
     underlying = {key: value for key, value in document.items() if key != "approved"}

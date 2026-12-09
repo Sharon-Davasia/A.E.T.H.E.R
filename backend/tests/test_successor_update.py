@@ -405,3 +405,135 @@ def test_complete_two_successive_update_sequence(successor_root):
     assert (root / "package-update" / "staged-record.json").is_file()
     assert (root / "package-update" / "backup" / "backup-manifest.json").is_file()
     assert (root / "package-update" / "import-proof-record.json").is_file()
+
+
+# ---------------------------------------------------------------------------
+# P0-1 (review correction): negative regressions for the baseline approval
+# metadata and provenance bindings.  A successor transaction verifies against
+# the CURRENT approved inventory; the strict original approval shape and the
+# recorded package-update provenance must be re-checked exactly - silently
+# altered metadata or provenance must refuse before any successor step runs.
+# ---------------------------------------------------------------------------
+
+def _forged_revised_approval(**overrides):
+    document = {
+        "schema": "aether.phase5.inventory-revised/1",
+        "release_id": "aether-owned-qwen3.5-4b",
+        "root": "C:\\RuntimeRoot",
+        "entries": [],
+        "manifests": {},
+        "approved": {
+            "approved_utc": "2026-12-07T12:00:00Z",
+            "proposal_digest": "1" * 64,
+            "original_approved_inventory_sha256": "2" * 64,
+            "source_commit": "3" * 40,
+            "wheel_sha256": "4" * 64,
+        },
+        "baseline": {
+            "approved_inventory_sha256": "2" * 64,
+            "proposal_digest": "1" * 64,
+            "size_bytes": 10,
+        },
+        "package_update": {
+            "source_commit": "3" * 40,
+            "wheel": {"sha256": "4" * 64, "size_bytes": 20},
+        },
+    }
+    for key, value in overrides.items():
+        if value is None:
+            document.pop(key, None)
+        elif key in ("approved", "baseline", "package_update"):
+            document[key] = value
+        else:
+            document[key] = value
+    return document
+
+
+def _load_provision():
+    path = Path(__file__).resolve().parents[2] / "scripts" / "phase5_provision.py"
+    spec = importlib.util.spec_from_file_location("phase5_provision", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_baseline_metadata_and_provenance_shape_negative_regressions(tmp_path, capsys):
+    import contextlib
+    import io
+
+    provision = _load_provision()
+
+    def refusal(document, expected_message):
+        proposed = tmp_path / "inventory.proposed.json"
+        proposed.write_text(json.dumps({"probe": "proposal"}), encoding="utf-8")
+        env_proposed = tmp_path / "env.proposed.ps1"
+        env_proposed.write_text("Set-Content -Path X -Value Y\r\n", encoding="ascii")
+        approved = tmp_path / "inventory.approved.json"
+        approved.write_text(json.dumps(document), encoding="utf-8")
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
+            try:
+                provision._verify_baseline(
+                    root=tmp_path,
+                    proposed=proposed,
+                    approved_path=approved,
+                    env_proposed=env_proposed,
+                    expected_proposal=hashlib.sha256(proposed.read_bytes()).hexdigest(),
+                    expected_env=hashlib.sha256(env_proposed.read_bytes()).hexdigest(),
+                    revised_baseline=True,
+                )
+            except SystemExit:
+                message = stream.getvalue()
+                assert expected_message in message, message
+                return
+        raise AssertionError(f"validator accepted an altered document: {expected_message}")
+
+    # 1. The expanded metadata is never accepted for the ORIGINAL schema.
+    original = _forged_revised_approval(schema="aether.phase5.inventory/1")
+    refusal(
+        original,
+        "original approval metadata must contain exactly approved_utc and proposal_digest",
+    )
+
+    # 2. The strict two-field metadata is never accepted for the REVISED schema.
+    revised = _forged_revised_approval(
+        approved={"approved_utc": "2026-12-07T12:00:00Z", "proposal_digest": "1" * 64}
+    )
+    refusal(revised, "revised approval metadata must contain exactly approved_utc")
+
+    # 3. Malformed digest fields refuse outright.
+    bad_digest = _forged_revised_approval()
+    bad_digest["approved"]["wheel_sha256"] = "abcd"
+    refusal(bad_digest, "revised approval wheel_sha256 is not a lowercase SHA-256 digest")
+
+    bad_commit = _forged_revised_approval()
+    bad_commit["approved"]["source_commit"] = "3" * 39
+    refusal(bad_commit, "revised approval metadata has no lowercase 40-hex source_commit")
+
+    # 4. The provenance bindings must hold exactly.
+    unbound_baseline = _forged_revised_approval()
+    unbound_baseline["baseline"]["approved_inventory_sha256"] = "9" * 64
+    refusal(
+        unbound_baseline,
+        "revised approval original_approved_inventory_sha256 does not bind the recorded baseline approval",
+    )
+
+    unbound_commit = _forged_revised_approval()
+    unbound_commit["package_update"]["source_commit"] = "9" * 40
+    refusal(
+        unbound_commit,
+        "revised approval source_commit does not bind the recorded reviewed source",
+    )
+
+    unbound_wheel = _forged_revised_approval()
+    unbound_wheel["package_update"]["wheel"]["sha256"] = "9" * 64
+    refusal(
+        unbound_wheel,
+        "revised approval wheel_sha256 does not bind the recorded staged wheel",
+    )
+
+    # 5. Missing or malformed provenance refuses outright.
+    refusal(
+        _forged_revised_approval(package_update=None),
+        "revised approval has no baseline/package_update provenance bindings",
+    )

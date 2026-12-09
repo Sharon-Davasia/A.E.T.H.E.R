@@ -19,7 +19,7 @@ import { PushToTalkManager, type ShortcutRegistrar } from './push-to-talk';
 import { voiceAllowedInMetadataOnly, type MicStateView, type VoiceSettings } from '../shared/voice';
 import { performVoiceStop } from './voice-stop';
 import { ConversationOperationOwner } from './conversation-operation';
-import { performSummonSubmit } from './voice-summon';
+import { performSummonSubmit, shouldBroadcastSummon, summonReply } from './voice-summon';
 import { NotificationPolicyView, type FocusObservationView, type NotificationRequestView } from '../shared/notification-policy';
 
 export interface VoiceDesktopDeps {
@@ -260,9 +260,12 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
   ipcMain.handle('desktop:voice-summon-submit', async (event, raw: unknown) => {
     guard(event, 'desktop:voice-summon-submit');
     const outcome = await performSummonSubmit(conversationOps, raw);
-    if (!outcome.submitted) return outcome.reply;
-    deps.broadcast({ kind: 'summon-submit', text: outcome.text, view: outcome.view });
-    return outcome.view;
+    // P0-3: the presentation seam publishes only OWNED outcomes - a
+    // superseded collector's return value is never broadcast or returned.
+    if (shouldBroadcastSummon(outcome) && outcome.submitted) {
+      deps.broadcast({ kind: 'summon-submit', text: outcome.text, view: outcome.view });
+    }
+    return summonReply(outcome);
   });
 
   ipcMain.handle('desktop:voice-cancel', async (event) => {

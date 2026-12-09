@@ -56,20 +56,31 @@
 .EXAMPLE
   .\Prepare-AetherPhase5Runtimes.ps1 -Mode Approve -AssetsDir ... -PythonExe ... -ProposalDigest <reviewed-digest>
 .EXAMPLE
-  # bounded successor transaction (repeatable updates from the CURRENT
+  # Bounded successor transaction (repeatable updates from the CURRENT
   # approved revised inventory; each transaction keeps its own immutable
   # namespace under package-update\transactions\<id> and preserves every
-  # prior update's artifacts):
+  # prior update's artifacts).  TWO DISTINCT digests are involved:
+  #   -ExpectedBaselineProposalDigest = sha256(inventory.revised.proposed.json)
+  #       the PRECEDING baseline proposal (verification binding);
+  #   -ProposalDigest = sha256(<transaction>\inventory.proposed.json)
+  #       the NEW successor proposal that ApprovePackageUpdate approves.
   .\Prepare-AetherPhase5Runtimes.ps1 -Mode StagePackageUpdate -PythonExe ... `
       -Transaction p5b-2026-12-07 -ExpectedApprovedDigest <current-approved-sha256> `
-      -ProposalDigest <current-revised-proposal-sha256> -ExpectedSourceCommit <reviewed-commit>
+      -ExpectedBaselineProposalDigest <preceding-baseline-proposal-sha256> `
+      -ExpectedSourceCommit <reviewed-commit>
   .\Prepare-AetherPhase5Runtimes.ps1 -Mode ApplyPackageUpdate -PythonExe ... `
       -Transaction p5b-2026-12-07 -ExpectedApprovedDigest <current-approved-sha256> `
-      -ProposalDigest <current-revised-proposal-sha256> -ExpectedStagedDigest <staged-sha256>
-  # ... VerifyPackageUpdate, ApprovePackageUpdate (same bindings) ...
+      -ExpectedBaselineProposalDigest <preceding-baseline-proposal-sha256> `
+      -ExpectedStagedDigest <staged-sha256>
+  # ... VerifyPackageUpdate (same bindings) ...
+  .\Prepare-AetherPhase5Runtimes.ps1 -Mode ApprovePackageUpdate -PythonExe ... `
+      -Transaction p5b-2026-12-07 -ExpectedApprovedDigest <current-approved-sha256> `
+      -ExpectedBaselineProposalDigest <preceding-baseline-proposal-sha256> `
+      -ProposalDigest <NEW-successor-proposal-sha256> `
+      -ExpectedStagedDigest <staged-sha256>
   .\Prepare-AetherPhase5Runtimes.ps1 -Mode RecoverPackageUpdate -PythonExe ... `
       -Transaction p5b-2026-12-07 -ExpectedApprovedDigest <current-approved-sha256> `
-      -ProposalDigest <current-revised-proposal-sha256>
+      -ExpectedBaselineProposalDigest <preceding-baseline-proposal-sha256>
 #>
 [CmdletBinding()]
 param(
@@ -92,7 +103,12 @@ param(
     # from the CURRENT approved revised inventory without touching any
     # prior update's artifacts.
     [string]$Transaction = '',
-    [string]$ExpectedApprovedDigest = ''
+    [string]$ExpectedApprovedDigest = '',
+    # Successor transactions only: the digest of the PRECEDING baseline
+    # proposal (sha256(inventory.revised.proposed.json)).  This is a
+    # DIFFERENT immutable artifact from -ProposalDigest (the NEW successor
+    # proposal being reviewed and approved) and the two are never conflated.
+    [string]$ExpectedBaselineProposalDigest = ''
 )
 
 Set-StrictMode -Version Latest
@@ -226,8 +242,14 @@ function Assert-NoOwnedProcesses {
             Refuse "owned application process running: ${name} (close the application first)"
         }
     }
-    $pythons = Get-CimInstance Win32_Process -Filter "Name like 'python%'" -ErrorAction SilentlyContinue
-    foreach ($proc in @($pythons)) {
+    $pythons = @()
+    try {
+        $pythons = @(Get-CimInstance Win32_Process -Filter "Name like 'python%'" -ErrorAction SilentlyContinue |
+            Where-Object { $null -ne $_ })
+    } catch {
+        $pythons = @()
+    }
+    foreach ($proc in $pythons) {
         if ($proc.CommandLine -and $proc.CommandLine -match 'aether\.channel\.service') {
             Refuse "owned backend process running (PID $($proc.ProcessId)); stop the application first"
         }
@@ -263,8 +285,8 @@ if ($Mode -in @('StagePackageUpdate', 'ApplyPackageUpdate', 'VerifyPackageUpdate
         if ($ExpectedApprovedDigest -notmatch '^[0-9a-f]{64}$') {
             Refuse 'a successor transaction requires -ExpectedApprovedDigest (the exact current approved inventory SHA-256)'
         }
-        if ($ProposalDigest -notmatch '^[0-9a-f]{64}$') {
-            Refuse 'a successor transaction requires -ProposalDigest (the exact current revised proposal SHA-256)'
+        if ($ExpectedBaselineProposalDigest -notmatch '^[0-9a-f]{64}$') {
+            Refuse 'a successor transaction requires -ExpectedBaselineProposalDigest (the exact PRECEDING baseline proposal SHA-256: sha256(inventory.revised.proposed.json))'
         }
         $updateWorkspace = Join-Path (Join-Path $RuntimeRoot 'package-update') (Join-Path 'transactions' $Transaction)
         $revisedProposal = Join-Path $updateWorkspace 'inventory.proposed.json'
@@ -274,7 +296,7 @@ if ($Mode -in @('StagePackageUpdate', 'ApplyPackageUpdate', 'VerifyPackageUpdate
             '--proposed-inventory', (Join-Path $manifestDir 'inventory.revised.proposed.json'),
             '--approved-inventory', (Join-Path $manifestDir 'inventory.revised.json'),
             '--env-proposed', $envProposed,
-            '--expected-proposal-digest', $ProposalDigest.ToLowerInvariant(),
+            '--expected-proposal-digest', $ExpectedBaselineProposalDigest.ToLowerInvariant(),
             '--expected-env-digest', $ORIGINAL_ENV_SHA256,
             '--transaction', $Transaction,
             '--expected-approved-digest', $ExpectedApprovedDigest.ToLowerInvariant()

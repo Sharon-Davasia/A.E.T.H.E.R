@@ -27,3 +27,18 @@ export async function performSummonSubmit(
 ): Promise<SummonSubmitOutcome> {
   return owner.submit(raw);
 }
+
+/**
+ * IPC presentation seam (P0-3): a superseded collector's return value is
+ * never published - its reply is a bounded refusal and no broadcast is
+ * authorized for it.  Only owned outcomes reach the surface.
+ */
+export function summonReply(outcome: SummonSubmitOutcome): unknown {
+  if (!outcome.submitted) return outcome.reply;
+  if (outcome.superseded) return { status: 'unavailable', reason: 'superseded' };
+  return outcome.view;
+}
+
+export function shouldBroadcastSummon(outcome: SummonSubmitOutcome): boolean {
+  return outcome.submitted && !outcome.superseded;
+}

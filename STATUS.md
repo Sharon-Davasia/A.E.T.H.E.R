@@ -1,4 +1,47 @@
 
+## Focused Independent Review Corrections — P0-1/P0-2/P0-3/P1-1/P1-2 (2026-12-07 UTC)
+
+Five focused findings against candidate `e959e84` corrected, one narrow
+commit on PR #40 (not merged). **P0-1:** successor transactions now carry
+SEPARATE digest roles end to end — `-ExpectedBaselineProposalDigest`
+(sha256 of the preceding `inventory.revised.proposed.json`) feeds
+`--expected-proposal-digest` in stage/apply/verify/approve/recover while
+`-ProposalDigest` (the NEW successor proposal) feeds `--proposal-digest`
+at approve only; the first-update behaviour is byte-preserved.
+`_verify_baseline` re-checks the strict schema-specific approval metadata
+(original schema: exactly `approved_utc` + `proposal_digest`; revised:
+exactly five fields) plus the exact provenance bindings (baseline approval,
+source commit, wheel sha256) with negative regressions in
+`test_successor_update.py`; wrapper argument construction is verified per
+mode by `tests/powershell-wrapper-args.test.ts` (structural bindings
+executed everywhere; the real-engine layer executes under any PowerShell
+host with a stub argv log and is skip-labelled native-unexecuted where no
+PowerShell host exists). **P0-2/P0-3/P1-1:** `conversation-operation.ts`
+corrected — cancellation survives acknowledgement and cancels the exact
+operation over the authenticated channel; `finish()` gates on exact
+ownership; superseded return values are never published (presentation seam
+`summonReply`/`shouldBroadcastSummon`); after every async boundary exact
+ownership is revalidated (the deferred-poll regression); at the safety
+deadline the exact operation is cancelled first and ownership is retained
+until the operation is cancelled or its settlement is honestly accounted
+for; the approved bounded failure-code vocabulary propagates with no raw
+stderr/prompt/credential strings (end-to-end desktop + native harness
+coverage). **P1-2:** runtime identity parsing rejects over-limit output
+(no silent truncation-then-accept), rejects malformed identity-bearing
+lines and contradictory identities, while preserving SHA-256 identity
+matching, the probe exit-code gate, exact build matching, Windows Job
+Object enforcement and the b13071 owner match. Native acceptance harness
+and its documented procedure now exercise real conversational submission
+(`voice.request.submit`) and bounded terminal result collection
+(`voice.conversation.result`) — not only configuration reads and ping.
+Evidence: backend 2,371 collected → 2,359 passed + 12 skipped, 0 failed
+(exit 0); desktop 345 tests → 341 passed + 3 skipped with the native
+acceptance harness failing CLOSED by design on this Linux host (requires
+the provisioned Python 3.12 interpreter via `AETHER_DEV_PYTHON`;
+unexecuted-native, never a silent pass); provisioning sequence demo 174
+checks; successor update sequence + negative regressions pass; ruff,
+compileall and desktop typecheck clean.
+
 ## Phase 5 Part B — Real Voice Runtime and Owner Acceptance Readiness (2026-12-07 UTC)
 
 Consolidated Part B deliverable published:
