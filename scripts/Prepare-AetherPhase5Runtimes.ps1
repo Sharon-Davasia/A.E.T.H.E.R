@@ -55,6 +55,21 @@
   Get-FileHash .\..\manifests\inventory.proposed.json   # independent digest
 .EXAMPLE
   .\Prepare-AetherPhase5Runtimes.ps1 -Mode Approve -AssetsDir ... -PythonExe ... -ProposalDigest <reviewed-digest>
+.EXAMPLE
+  # bounded successor transaction (repeatable updates from the CURRENT
+  # approved revised inventory; each transaction keeps its own immutable
+  # namespace under package-update\transactions\<id> and preserves every
+  # prior update's artifacts):
+  .\Prepare-AetherPhase5Runtimes.ps1 -Mode StagePackageUpdate -PythonExe ... `
+      -Transaction p5b-2026-12-07 -ExpectedApprovedDigest <current-approved-sha256> `
+      -ProposalDigest <current-revised-proposal-sha256> -ExpectedSourceCommit <reviewed-commit>
+  .\Prepare-AetherPhase5Runtimes.ps1 -Mode ApplyPackageUpdate -PythonExe ... `
+      -Transaction p5b-2026-12-07 -ExpectedApprovedDigest <current-approved-sha256> `
+      -ProposalDigest <current-revised-proposal-sha256> -ExpectedStagedDigest <staged-sha256>
+  # ... VerifyPackageUpdate, ApprovePackageUpdate (same bindings) ...
+  .\Prepare-AetherPhase5Runtimes.ps1 -Mode RecoverPackageUpdate -PythonExe ... `
+      -Transaction p5b-2026-12-07 -ExpectedApprovedDigest <current-approved-sha256> `
+      -ProposalDigest <current-revised-proposal-sha256>
 #>
 [CmdletBinding()]
 param(
@@ -72,7 +87,12 @@ param(
     [string]$ExpectedPythonVersion = '3.12.10',
     [string]$LockFile = '',
     [string]$ExpectedSourceCommit = '',
-    [string]$ExpectedStagedDigest = ''
+    [string]$ExpectedStagedDigest = '',
+    # Successor transaction binding (P5-B10): repeatable bounded updates
+    # from the CURRENT approved revised inventory without touching any
+    # prior update's artifacts.
+    [string]$Transaction = '',
+    [string]$ExpectedApprovedDigest = ''
 )
 
 Set-StrictMode -Version Latest
@@ -225,6 +245,7 @@ if ($Mode -in @('StagePackageUpdate', 'ApplyPackageUpdate', 'VerifyPackageUpdate
     $envProposed = Join-Path $manifestDir 'env.proposed.ps1'
     $revisedProposal = Join-Path $manifestDir 'inventory.revised.proposed.json'
     $revisedApproved = Join-Path $manifestDir 'inventory.revised.json'
+    $updateWorkspace = Join-Path $RuntimeRoot 'package-update'
     $updateArgs = @(
         '--root', $RuntimeRoot, '--site-packages', $sitePackages,
         '--proposed-inventory', $inventoryPath, '--approved-inventory', $approvedInventory,
@@ -232,6 +253,33 @@ if ($Mode -in @('StagePackageUpdate', 'ApplyPackageUpdate', 'VerifyPackageUpdate
         '--expected-proposal-digest', $ORIGINAL_PROPOSAL_SHA256,
         '--expected-env-digest', $ORIGINAL_ENV_SHA256
     )
+    if ($Transaction -ne '') {
+        # Successor transaction (P5-B10): the baseline is the CURRENT
+        # approved revised inventory (bound by its exact SHA-256) and every
+        # new artifact lives in the transaction's own immutable namespace.
+        if ($Transaction -notmatch '^[a-z0-9][a-z0-9-]{1,62}$') {
+            Refuse 'transaction id must be a bounded lowercase identity ([a-z0-9][a-z0-9-]{1,62})'
+        }
+        if ($ExpectedApprovedDigest -notmatch '^[0-9a-f]{64}$') {
+            Refuse 'a successor transaction requires -ExpectedApprovedDigest (the exact current approved inventory SHA-256)'
+        }
+        if ($ProposalDigest -notmatch '^[0-9a-f]{64}$') {
+            Refuse 'a successor transaction requires -ProposalDigest (the exact current revised proposal SHA-256)'
+        }
+        $updateWorkspace = Join-Path (Join-Path $RuntimeRoot 'package-update') (Join-Path 'transactions' $Transaction)
+        $revisedProposal = Join-Path $updateWorkspace 'inventory.proposed.json'
+        $revisedApproved = Join-Path $updateWorkspace 'inventory.approved.json'
+        $updateArgs = @(
+            '--root', $RuntimeRoot, '--site-packages', $sitePackages,
+            '--proposed-inventory', (Join-Path $manifestDir 'inventory.revised.proposed.json'),
+            '--approved-inventory', (Join-Path $manifestDir 'inventory.revised.json'),
+            '--env-proposed', $envProposed,
+            '--expected-proposal-digest', $ProposalDigest.ToLowerInvariant(),
+            '--expected-env-digest', $ORIGINAL_ENV_SHA256,
+            '--transaction', $Transaction,
+            '--expected-approved-digest', $ExpectedApprovedDigest.ToLowerInvariant()
+        )
+    }
 }
 
 if ($Mode -eq 'StagePackageUpdate') {
@@ -245,7 +293,7 @@ if ($Mode -eq 'StagePackageUpdate') {
         '--checkout', $repoRoot, '--source', (Join-Path $repoRoot 'backend'),
         '--expected-source-commit', $ExpectedSourceCommit.ToLowerInvariant()
     )) 'package update preflight (baseline + reviewed source identity)' $venvPython
-    $stageWheelDir = Join-Path (Join-Path $RuntimeRoot 'package-update') 'wheel'
+    $stageWheelDir = Join-Path $updateWorkspace 'wheel'
     if (Test-Path -LiteralPath $stageWheelDir) {
         $existing = @(Get-ChildItem -LiteralPath $stageWheelDir -Filter '*.whl' -ErrorAction SilentlyContinue)
         if ($existing.Count -gt 0) {
@@ -267,7 +315,7 @@ if ($Mode -eq 'StagePackageUpdate') {
         '--checkout', $repoRoot, '--source', (Join-Path $repoRoot 'backend'),
         '--wheel', $wheels[0].FullName, '--expected-source-commit', $ExpectedSourceCommit.ToLowerInvariant()
     )) 'package update staging (reviewed source + original approval binding)' $venvPython
-    $stagedRecord = Join-Path (Join-Path $RuntimeRoot 'package-update') 'staged-record.json'
+    $stagedRecord = Join-Path $updateWorkspace 'staged-record.json'
     $stagedDigest = (Get-FileHash -LiteralPath $stagedRecord -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "staged record digest (bind into ApplyPackageUpdate -ExpectedStagedDigest): ${stagedDigest}"
     exit 0
@@ -279,7 +327,7 @@ if ($Mode -eq 'ApplyPackageUpdate') {
         Refuse 'apply requires the exact staged record digest (-ExpectedStagedDigest from StagePackageUpdate)'
     }
     Assert-NoOwnedProcesses
-    $wheelDir = Join-Path (Join-Path $RuntimeRoot 'package-update') 'wheel'
+    $wheelDir = Join-Path $updateWorkspace 'wheel'
     $wheels = @(Get-ChildItem -LiteralPath $wheelDir -Filter '*.whl' -ErrorAction SilentlyContinue)
     if ($wheels.Count -ne 1) { Refuse 'expected exactly one staged wheel in package-update\wheel' }
     Invoke-Core (@('apply-package-update') + $updateArgs + @(
@@ -296,7 +344,7 @@ if ($Mode -eq 'VerifyPackageUpdate') {
     if ($ExpectedStagedDigest -notmatch '^[0-9a-f]{64}$') {
         Refuse 'verification requires the exact staged record digest (-ExpectedStagedDigest)'
     }
-    $wheelDir = Join-Path (Join-Path $RuntimeRoot 'package-update') 'wheel'
+    $wheelDir = Join-Path $updateWorkspace 'wheel'
     $wheels = @(Get-ChildItem -LiteralPath $wheelDir -Filter '*.whl' -ErrorAction SilentlyContinue)
     if ($wheels.Count -ne 1) { Refuse 'expected exactly one staged wheel in package-update\wheel' }
     Invoke-Core (@('verify-package-update') + $updateArgs + @(
@@ -324,11 +372,11 @@ if ($Mode -eq 'ApprovePackageUpdate') {
     if ($ExpectedStagedDigest -notmatch '^[0-9a-f]{64}$') {
         Refuse 'revised approval requires the exact staged record digest (-ExpectedStagedDigest)'
     }
-    $wheelDir = Join-Path (Join-Path $RuntimeRoot 'package-update') 'wheel'
+    $wheelDir = Join-Path $updateWorkspace 'wheel'
     $wheels = @(Get-ChildItem -LiteralPath $wheelDir -Filter '*.whl' -ErrorAction SilentlyContinue)
     if ($wheels.Count -ne 1) { Refuse 'expected exactly one staged wheel in package-update\wheel' }
     Write-Host '-- corrected-module proof under -P -I -B -u (must COMPLETE before the revised approval record is written)'
-    $proofRecord = Join-Path (Join-Path $RuntimeRoot 'package-update') ('import-proof-record-' + (Get-Date -Format 'yyyyMMddHHmmssfff') + '.json')
+    $proofRecord = Join-Path $updateWorkspace ('import-proof-record-' + (Get-Date -Format 'yyyyMMddHHmmssfff') + '.json')
     $proofArgs = @('-P', '-I', '-B', '-u', $Script:CorePath, 'import-proof',
         '--module', 'aether.channel.voice_bridge', '--module', 'aether.channel.service',
         '--expect-attr', 'aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value',
@@ -352,7 +400,7 @@ if ($Mode -eq 'RecoverPackageUpdate') {
     Assert-NoOwnedProcesses
     Invoke-Core (@('recover-package-update') + $updateArgs) 'bounded package recovery' $venvPython
     Write-Host 'recovery complete: the package area matches the original approved bytes again (exact restoration, verified against the original approved entries)'
-    $recoveryRecords = @(Get-ChildItem -LiteralPath (Join-Path $RuntimeRoot 'package-update') -Filter 'recovery-record-*.json' -ErrorAction SilentlyContinue)
+    $recoveryRecords = @(Get-ChildItem -LiteralPath $updateWorkspace -Filter 'recovery-record-*.json' -ErrorAction SilentlyContinue)
     Write-Host ("per-run recovery records preserved: {0} (previous recovery evidence is never overwritten)" -f $recoveryRecords.Count)
     exit 0
 }
