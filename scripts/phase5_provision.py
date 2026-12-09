@@ -80,9 +80,6 @@ EXIT_REFUSED = 2
 QWEN_EXPECTED_SHA256 = "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14"
 QWEN_EXPECTED_SIZE = 3032091584
 
-#: Inventory files that never appear as inventory entries (self-exclusion).
-_INVENTORY_NAMES = ("inventory.proposed.json", "inventory.json")
-
 
 def _refuse(reason: str) -> None:
     print(f"REFUSED: {reason}", file=sys.stderr)
@@ -414,7 +411,21 @@ def cmd_import_proof(args: argparse.Namespace) -> None:
         except Exception as error:  # noqa: BLE001 - any import failure must refuse
             _refuse(f"import proof failed for {name}: {error}")
         imported.append(name)
-    print(json.dumps({"import_proof": "ok", "modules": imported}))
+    checked = []
+    for spec in args.expect_attr or []:
+        if ":" not in spec:
+            _refuse(f"expected-attribute spec must be module:attribute, found {spec}")
+        module_name, attribute = spec.split(":", 1)
+        try:
+            obj: object = importlib.import_module(module_name)
+        except Exception as error:  # noqa: BLE001 - any import failure must refuse
+            _refuse(f"import proof failed for {module_name}: {error}")
+        for part in attribute.split("."):
+            if not hasattr(obj, part):
+                _refuse(f"expected attribute missing from the installed module: {spec}")
+            obj = getattr(obj, part)
+        checked.append(spec)
+    print(json.dumps({"import_proof": "ok", "modules": imported, "attributes": checked}))
 
 
 def cmd_emit_manifests(args: argparse.Namespace) -> None:
@@ -606,6 +617,752 @@ def cmd_approve(args: argparse.Namespace) -> None:
     print(json.dumps({"approved": str(out), "proposal_digest": digest}))
 
 
+# ---------------------------------------------------------------------------
+# Controlled backend package update (PR #40 correction consumption).
+#
+# One narrowly scoped, offline operation chain for updating ONLY the
+# installed aether package (and its attributable installation metadata/cache
+# files) from the reviewed corrected source, over an APPROVED runtime root:
+#
+#   stage-package-update   verify reviewed source identity, the original
+#                          approval binding and runtime integrity, then bind
+#                          a corrected wheel to its reviewed source bytes
+#                          (zero installation writes).
+#   apply-package-update   owner-authorized mutation: bounded backup of the
+#                          package area, controlled wheel install, complete
+#                          reconciliation against the original approved
+#                          inventory (refusing unrelated changes), and a
+#                          separately identified revised inventory proposal.
+#   verify-package-update  independent re-verification (zero writes) that
+#                          prints the revised proposal digest.
+#   approve-package-update digest-bound approval of the revised proposal
+#                          (the original inventory artifacts stay unchanged
+#                          and never approve the new package bytes).
+#   recover-package-update restore the bounded backup exactly and reconcile
+#                          against the ORIGINAL approved inventory.
+#
+# The established preparation/approval protections are never bypassed: the
+# original proposal and approval artifacts are read-only here, and every
+# operation refuses on baseline drift (modified baseline refusal).
+# ---------------------------------------------------------------------------
+
+_INVENTORY_NAMES = (
+    "inventory.proposed.json",
+    "inventory.json",
+    "inventory.revised.proposed.json",
+    "inventory.revised.json",
+)
+
+#: Within the AETHER package area only, these installation metadata/cache
+#: files may appear beyond the wheel contents (attributable to pip/runtime
+#: behaviour).  Nothing outside the package area gets any such allowance.
+_PACKAGE_META_NAMES = {"INSTALLER", "REQUESTED", "direct_url.json"}
+
+#: Post-approval artifacts accounted for EXPLICITLY (never a broad exclusion):
+#: the approved env.ps1 (content-verified) and the exact development-storage
+#: subtree created by the reviewed procedure (presence and size recorded
+#: without ever reading private database contents).
+_ACCOUNTED_ENV = "manifests/env.ps1"
+_ACCOUNTED_DEV_STORAGE = "dev-storage"
+_WORKSPACE = "package-update"
+
+
+def _hex_digest(value: str, label: str) -> str:
+    text = value.strip().lower()
+    if len(text) != 64 or any(c not in "0123456789abcdef" for c in text):
+        _refuse(f"{label} is not a lowercase SHA-256 digest")
+    return text
+
+
+def _package_prefixes(root: Path, site_packages: Path) -> tuple[str, str]:
+    try:
+        base = site_packages.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        _refuse("site-packages is not inside the runtime root")
+    return f"{base}/aether", f"{base}/aether_os-"
+
+
+def _is_package_path(rel: str, prefixes: tuple[str, str]) -> bool:
+    return rel.startswith(prefixes[0] + "/") or (
+        rel.startswith(prefixes[1]) and "/" in rel[len(prefixes[1]):]
+    )
+
+
+def _is_cache_meta(rel: str) -> bool:
+    parts = rel.split("/")
+    if "__pycache__" in parts or parts[-1].endswith(".pyc"):
+        return True
+    return parts[-1] in _PACKAGE_META_NAMES
+
+
+def _verify_baseline(
+    *,
+    root: Path,
+    proposed: Path,
+    approved_path: Path,
+    env_proposed: Path,
+    expected_proposal: str,
+    expected_env: str,
+    updated: bool = False,
+    prefixes: tuple[str, str] | None = None,
+) -> tuple[dict, str, set[str]]:
+    """Original approval binding + runtime integrity (accounts applied)."""
+    expected_proposal = _hex_digest(expected_proposal, "expected proposal digest")
+    expected_env = _hex_digest(expected_env, "expected env.proposed digest")
+    if not proposed.is_file():
+        _refuse(f"original proposed inventory missing: {proposed}")
+    if _sha256_file(proposed) != expected_proposal:
+        _refuse("modified baseline: original inventory.proposed.json digest mismatch")
+    if not approved_path.is_file():
+        _refuse(f"original approved inventory missing: {approved_path}")
+    document, approved_digest = _load_inventory(approved_path)
+    binding = document.get("approved")
+    if not isinstance(binding, dict) or binding.get("proposal_digest") != expected_proposal:
+        _refuse("original approval does not bind the expected proposal digest")
+    if not env_proposed.is_file():
+        _refuse(f"proposed environment file missing: {env_proposed}")
+    if _sha256_file(env_proposed) != expected_env:
+        _refuse("modified baseline: env.proposed.ps1 digest mismatch")
+    skip = set(document.get("skip_dirs", []))
+    # Runtime integrity: every approved entry byte-identical, reparse-refused;
+    # only the explicitly accounted post-approval artifacts may exist beyond.
+    for path in _iter_dirs(root, skip):
+        if _is_reparse_point(path):
+            _refuse(f"reparse-point directory in the installed layout: {path}")
+    recorded: set[str] = set()
+    for entry in document["entries"]:
+        path = root / entry["path"]
+        recorded.add(entry["path"])
+        if updated and prefixes and _is_package_path(entry["path"], prefixes):
+            # Post-update baseline check: the AETHER package area legitimately
+            # differs from the original approved bytes; its state is verified
+            # against the staged wheel/revised record instead.
+            continue
+        if not path.is_file():
+            _refuse(f"inventory entry missing: {entry['path']}")
+        if _is_reparse_point(path):
+            _refuse(f"inventory entry is a reparse point: {entry['path']}")
+        if path.stat().st_size != entry["size"] or _sha256_file(path) != entry["sha256"]:
+            _refuse(f"inventory entry drift: {entry['path']}")
+    for path in _iter_files(root, skip):
+        rel = path.relative_to(root).as_posix()
+        if path.name in _INVENTORY_NAMES or rel in recorded:
+            continue
+        if rel == _ACCOUNTED_ENV or rel.startswith(_ACCOUNTED_DEV_STORAGE + "/"):
+            continue
+        if rel.startswith(_WORKSPACE + "/"):
+            continue
+        _refuse(f"unexpected additional file in the installed layout: {rel}")
+    _verify_inventory_binds(document)
+    return document, approved_digest, skip
+
+
+def _wheel_manifest(wheel: Path) -> list[dict]:
+    if not wheel.is_file() or _is_reparse_point(wheel):
+        _refuse(f"wheel missing or a reparse point: {wheel}")
+    try:
+        with zipfile.ZipFile(wheel) as archive:
+            members = []
+            for info in archive.infolist():
+                name = info.filename
+                if name.endswith("/"):
+                    continue
+                pure = PurePosixPath(name)
+                if pure.is_absolute() or ".." in pure.parts or "\\" in name:
+                    _refuse(f"unsafe wheel member path: {name}")
+                top = pure.parts[0] if pure.parts else ""
+                if not (top == "aether" or top.startswith("aether_os-")):
+                    _refuse(f"wheel member outside the AETHER package area: {name}")
+                digest = hashlib.sha256(archive.read(info)).hexdigest()
+                members.append({"path": name, "size": info.file_size, "sha256": digest})
+    except zipfile.BadZipFile:
+        _refuse("wheel is not a valid zip archive")
+    if not any(m["path"].startswith("aether/") for m in members):
+        _refuse("wheel contains no aether package files")
+    return sorted(members, key=lambda m: m["path"])
+
+
+def _source_manifest(source: Path) -> list[dict]:
+    package = source / "aether"
+    if not package.is_dir():
+        _refuse(f"reviewed source has no aether package directory: {source}")
+    entries = []
+    for path in _iter_files(package, set()):
+        if _is_reparse_point(path):
+            _refuse(f"reparse point in the reviewed source: {path}")
+        rel = path.relative_to(source).as_posix()
+        if _is_cache_meta(rel):
+            # Bytecode caches are runtime artifacts, never reviewed source.
+            continue
+        entries.append({"path": rel, "size": path.stat().st_size, "sha256": _sha256_file(path)})
+    return sorted(entries, key=lambda e: e["path"])
+
+
+def _git_identity(checkout: Path) -> str:
+    """Exact reviewed source identity: the checkout must BE the reviewed
+    commit with a clean working tree (no unreviewed source drift)."""
+    import subprocess
+
+    if not checkout.is_dir():
+        _refuse(f"source checkout missing: {checkout}")
+    head = subprocess.run(
+        ["git", "-C", str(checkout), "rev-parse", "HEAD"],
+        capture_output=True, text=True, check=False,
+    )
+    if head.returncode != 0:
+        _refuse("source checkout is not a git repository (cannot verify reviewed commit)")
+    status = subprocess.run(
+        ["git", "-C", str(checkout), "status", "--porcelain"],
+        capture_output=True, text=True, check=False,
+    )
+    if status.returncode != 0 or status.stdout.strip():
+        _refuse("source checkout working tree is not clean (unreviewed source drift)")
+    return head.stdout.strip()
+
+
+def cmd_stage_package_update(args: argparse.Namespace) -> None:
+    root = Path(args.root)
+    site_packages = Path(args.site_packages)
+    _package_prefixes(root, site_packages)  # bounds check
+    workspace = root / _WORKSPACE
+    if (workspace / "staged-record.json").is_file():
+        _refuse("staged package update already recorded (immutable stage)")
+    document, approved_digest, skip = _verify_baseline(
+        root=root,
+        proposed=Path(args.proposed_inventory),
+        approved_path=Path(args.approved_inventory),
+        env_proposed=Path(args.env_proposed),
+        expected_proposal=args.expected_proposal_digest,
+        expected_env=args.expected_env_digest,
+    )
+    # Existing installed package identity is covered byte-for-byte by the
+    # runtime-integrity pass above (the package files are inventory entries):
+    # any manual untracked modification of installed Python source refuses.
+    commit = _git_identity(Path(args.checkout))
+    expected_commit = args.expected_source_commit.strip().lower()
+    if len(expected_commit) != 40 or any(c not in "0123456789abcdef" for c in expected_commit):
+        _refuse("expected source commit is not a git SHA-1 commit identity")
+    if commit.lower() != expected_commit:
+        _refuse(
+            f"reviewed source commit mismatch: expected {expected_commit}, found {commit.lower()}"
+        )
+    source = Path(args.source)
+    source_files = _source_manifest(source)
+    wheel = Path(args.wheel)
+    members = _wheel_manifest(wheel)
+    wheel_aether = sorted(
+        (m for m in members if m["path"].startswith("aether/")), key=lambda m: m["path"]
+    )
+    if wheel_aether != source_files:
+        _refuse("wheel package contents do not match the reviewed source bytes")
+    record = {
+        "schema": "aether.phase5.package-update-staged/1",
+        "created_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "root": str(root),
+        "source": {
+            "checkout": str(Path(args.checkout).resolve()),
+            "backend": str(source.resolve()),
+            "commit": commit.lower(),
+            "clean": True,
+            "files": source_files,
+        },
+        "wheel": {
+            "name": wheel.name,
+            "size": wheel.stat().st_size,
+            "sha256": _sha256_file(wheel),
+            "members": members,
+        },
+        "baseline": {
+            "proposal_digest": args.expected_proposal_digest.strip().lower(),
+            "approved_inventory_sha256": approved_digest,
+            "env_proposed_sha256": args.expected_env_digest.strip().lower(),
+        },
+    }
+    workspace.mkdir(parents=True, exist_ok=True)
+    out = workspace / "staged-record.json"
+    out.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({
+        "staged": str(out),
+        "staged_record_sha256": _sha256_file(out),
+        "wheel_sha256": record["wheel"]["sha256"],
+        "source_commit": record["source"]["commit"],
+        "approved_entries": len(document["entries"]),
+        "skip_dirs": sorted(skip),
+    }))
+
+
+def _load_staged_record(root: Path, expected_staged_digest: str) -> dict:
+    record_path = root / _WORKSPACE / "staged-record.json"
+    if not record_path.is_file():
+        _refuse(f"staged package update record missing: {record_path}")
+    expected = _hex_digest(expected_staged_digest, "expected staged record digest")
+    if _sha256_file(record_path) != expected:
+        _refuse("staged record digest mismatch (wrong staged identity)")
+    try:
+        record = json.loads(record_path.read_bytes())
+    except json.JSONDecodeError:
+        _refuse("staged record is not valid JSON")
+    if record.get("schema") != "aether.phase5.package-update-staged/1":
+        _refuse("staged record schema mismatch")
+    return record
+
+
+def _verify_wheel_against_record(wheel: Path, record: dict) -> list[dict]:
+    if wheel.name != record["wheel"]["name"]:
+        _refuse("wheel identity mismatch: wrong wheel file for the staged record")
+    if wheel.stat().st_size != record["wheel"]["size"] or _sha256_file(wheel) != record["wheel"]["sha256"]:
+        _refuse("wheel identity mismatch: staged wheel bytes changed")
+    members = _wheel_manifest(wheel)
+    if members != record["wheel"]["members"]:
+        _refuse("wheel identity mismatch: wheel member manifest drifted")
+    return members
+
+
+def _restore_package_area(
+    site_packages: Path, members: list[dict], source_zip: Path | None, backup_dir: Path | None
+) -> None:
+    """Replace the package area contents with exactly `members` (taken from
+    the wheel or copied back from the bounded backup)."""
+    for existing in sorted(site_packages.iterdir()):
+        name = existing.name
+        if name == "aether" or name.startswith("aether_os-"):
+            if _is_reparse_point(existing):
+                _refuse(f"reparse point in the package area: {existing}")
+            if existing.is_dir():
+                shutil.rmtree(existing)
+            else:
+                existing.unlink()
+    if source_zip is not None:
+        with zipfile.ZipFile(source_zip) as archive:
+            for member in members:
+                target = site_packages / member["path"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(member["path"]) as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                if _sha256_file(target) != member["sha256"]:
+                    _refuse(f"package file drift during install: {member['path']}")
+    elif backup_dir is not None:
+        for member in members:
+            src = backup_dir / member["path"]
+            if not src.is_file() or _sha256_file(src) != member["sha256"]:
+                _refuse(f"backup member missing or drifted: {member['path']}")
+            target = site_packages / member["path"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, target)
+    else:
+        _refuse("package restore needs a source archive or a backup")
+
+
+def _verify_package_area(
+    site_packages: Path, expected: list[dict], allow_cache_meta: bool
+) -> list[dict]:
+    """The package area must contain exactly `expected` (plus attributable
+    installation metadata/cache files when allowed).  Returns the full
+    observed manifest (expected + extras)."""
+    expected_map = {m["path"]: m for m in expected}
+    observed: list[dict] = []
+    candidates: list[Path] = []
+    for child in sorted(site_packages.iterdir()):
+        if child.name == "aether" or child.name.startswith("aether_os-"):
+            if _is_reparse_point(child):
+                _refuse(f"reparse point in the package area: {child}")
+            if child.is_dir():
+                candidates.extend(_iter_files(child, set()))
+            else:
+                candidates.append(child)
+    for path in candidates:
+        rel_full = path.relative_to(site_packages).as_posix()
+        if _is_reparse_point(path):
+            _refuse(f"reparse point in the package area: {rel_full}")
+        entry = {"path": rel_full, "size": path.stat().st_size, "sha256": _sha256_file(path)}
+        observed.append(entry)
+        if rel_full in expected_map:
+            want = expected_map.pop(rel_full)
+            if entry["size"] != want["size"] or entry["sha256"] != want["sha256"]:
+                _refuse(f"package file drift: {rel_full}")
+        elif not (allow_cache_meta and _is_cache_meta(rel_full)):
+            _refuse(f"unexpected file in the package area: {rel_full}")
+    if expected_map:
+        _refuse(f"package file missing after update: {min(expected_map)}")
+    return sorted(observed, key=lambda e: e["path"])
+
+
+def _reconcile(
+    root: Path,
+    skip: set[str],
+    approved: dict,
+    prefixes: tuple[str, str],
+    package_expected: list[dict],
+) -> dict:
+    """Complete post-update installed inventory vs the original approved
+    inventory.  Refuses any unrelated change; accounts explicitly for
+    env.ps1 and the development-storage subtree (never reading database
+    contents).  Package-area byte verification happens in
+    ``_verify_package_area``; this pass classifies every other byte."""
+    approved_map = {e["path"]: e for e in approved["entries"]}
+    package_paths = {m["path"] for m in package_expected}
+    changed = {"added": [], "removed": [], "updated": []}
+    for path in _iter_dirs(root, skip):
+        if _is_reparse_point(path):
+            _refuse(f"reparse-point directory in the installed layout: {path}")
+    current: list[dict] = []
+    accounted_env: dict | None = None
+    accounted_dev: list[dict] = []
+    for path in _iter_files(root, skip):
+        rel = path.relative_to(root).as_posix()
+        if path.name in _INVENTORY_NAMES:
+            continue
+        if _is_reparse_point(path):
+            _refuse(f"reparse point in the installed layout: {rel}")
+        if rel == _ACCOUNTED_ENV:
+            accounted_env = {"path": rel, "sha256": _sha256_file(path)}
+            current.append(
+                {"path": rel, "size": path.stat().st_size, "sha256": accounted_env["sha256"]}
+            )
+            continue
+        if rel.startswith(_ACCOUNTED_DEV_STORAGE + "/"):
+            # Explicit development-storage accounting: presence and size are
+            # recorded; private database contents are never read.
+            accounted_dev.append({"path": rel, "size": path.stat().st_size})
+            continue
+        entry = {"path": rel, "size": path.stat().st_size, "sha256": _sha256_file(path)}
+        current.append(entry)
+        approved_entry = approved_map.get(rel)
+        if approved_entry is not None:
+            if _is_package_path(rel, prefixes):
+                if entry["size"] != approved_entry["size"] or entry["sha256"] != approved_entry["sha256"]:
+                    changed["updated"].append(rel)
+            elif entry["size"] != approved_entry["size"] or entry["sha256"] != approved_entry["sha256"]:
+                _refuse(f"unrelated-file drift since approval: {rel}")
+        else:
+            if _is_package_path(rel, prefixes):
+                if rel in package_paths:
+                    changed["added"].append(rel)
+                elif not _is_cache_meta(rel):
+                    _refuse(f"unexpected file in the package area: {rel}")
+            elif rel.startswith(_WORKSPACE + "/"):
+                # The update's own workspace; bound precisely by the
+                # package_update record (staged record, wheel, backup).
+                continue
+            else:
+                _refuse(f"unrelated-file drift since approval: {rel}")
+    current_paths = {e["path"] for e in current}
+    for rel in sorted(approved_map):
+        if rel in current_paths:
+            continue
+        if _is_package_path(rel, prefixes):
+            if rel not in package_paths:
+                changed["removed"].append(rel)
+        elif rel.startswith((_WORKSPACE + "/", _ACCOUNTED_DEV_STORAGE + "/")):
+            continue
+        else:
+            _refuse(f"approved file missing after update: {rel}")
+    if accounted_env is None:
+        _refuse("accounted artifact missing: manifests/env.ps1")
+    return {
+        "entries": sorted(current, key=lambda e: e["path"]),
+        "accounted_env": accounted_env,
+        "accounted_dev": sorted(accounted_dev, key=lambda e: e["path"]),
+        "changed": {k: sorted(v) for k, v in changed.items()},
+    }
+
+
+def _revised_document(
+    *,
+    root: Path,
+    approved: dict,
+    approved_digest: str,
+    expected_proposal: str,
+    expected_env: str,
+    record: dict,
+    record_digest: str,
+    backup_manifest_digest: str,
+    reconciliation: dict,
+    package_observed: list[dict],
+) -> dict:
+    workspace_entries = [
+        e for e in reconciliation["entries"] if e["path"].startswith(_WORKSPACE + "/")
+    ]
+    entries = [
+        e for e in reconciliation["entries"] if not e["path"].startswith(_WORKSPACE + "/")
+    ] + workspace_entries
+    return {
+        "schema": "aether.phase5.inventory-revised/1",
+        "created_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "root": str(root),
+        "skip_dirs": sorted(set(approved.get("skip_dirs", []))),
+        "identities": dict(approved.get("identities", {})),
+        "manifests": dict(approved.get("manifests", {})),
+        "baseline": {
+            "proposal_digest": expected_proposal,
+            "approved_inventory_sha256": approved_digest,
+            "env_proposed_sha256": expected_env,
+        },
+        "package_update": {
+            "source_commit": record["source"]["commit"],
+            "source_files": record["source"]["files"],
+            "wheel": record["wheel"],
+            "staged_record_sha256": record_digest,
+            "backup_manifest_sha256": backup_manifest_digest,
+            "package_observed": package_observed,
+            "changed": reconciliation["changed"],
+        },
+        "entries": entries,
+        "accounted": {
+            "env_ps1": reconciliation["accounted_env"],
+            "dev_storage": reconciliation["accounted_dev"],
+        },
+    }
+
+
+def _load_revised(path: Path) -> tuple[dict, str]:
+    if not path.is_file():
+        _refuse(f"revised inventory missing: {path}")
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    try:
+        document = json.loads(raw)
+    except json.JSONDecodeError:
+        _refuse("revised inventory is not valid JSON")
+    if document.get("schema") != "aether.phase5.inventory-revised/1":
+        _refuse("revised inventory schema is not aether.phase5.inventory-revised/1")
+    return document, digest
+
+
+def _verify_revised_state(root: Path, skip: set[str], revised: dict) -> None:
+    """Independent verification: the revised proposal must describe the LIVE
+    installed state exactly (hashable entries byte-identical, accounted
+    artifacts present, nothing else)."""
+    entry_map = {e["path"]: e for e in revised["entries"]}
+    observed: set[str] = set()
+    accounted_env = revised.get("accounted", {}).get("env_ps1") or {}
+    for path in _iter_files(root, skip):
+        rel = path.relative_to(root).as_posix()
+        if path.name in _INVENTORY_NAMES:
+            continue
+        if _is_reparse_point(path):
+            _refuse(f"reparse point in the installed layout: {rel}")
+        if rel == _ACCOUNTED_ENV:
+            if accounted_env.get("sha256") != _sha256_file(path):
+                _refuse("accounted env.ps1 drift since the revised proposal")
+            observed.add(rel)
+            continue
+        if rel.startswith(_ACCOUNTED_DEV_STORAGE + "/"):
+            # The explicitly named development-storage subtree is live
+            # storage: presence is re-observed (its enumeration at approval
+            # time is recorded evidence), and private database contents are
+            # never read.
+            observed.add(rel)
+            continue
+        want = entry_map.get(rel)
+        if want is None:
+            _refuse(f"unexpected additional file since the revised proposal: {rel}")
+        if _is_reparse_point(path):
+            _refuse(f"inventory entry is a reparse point: {rel}")
+        if path.stat().st_size != want["size"] or _sha256_file(path) != want["sha256"]:
+            _refuse(f"revised inventory entry drift: {rel}")
+        observed.add(rel)
+    for rel in entry_map:
+        if rel not in observed:
+            _refuse(f"revised inventory entry missing: {rel}")
+
+
+def cmd_apply_package_update(args: argparse.Namespace) -> None:
+    root = Path(args.root)
+    site_packages = Path(args.site_packages)
+    prefixes = _package_prefixes(root, site_packages)
+    record = _load_staged_record(root, args.expected_staged_digest)
+    record_digest = _sha256_file(root / _WORKSPACE / "staged-record.json")
+    approved, approved_digest, skip = _verify_baseline(
+        root=root,
+        proposed=Path(args.proposed_inventory),
+        approved_path=Path(args.approved_inventory),
+        env_proposed=Path(args.env_proposed),
+        expected_proposal=args.expected_proposal_digest,
+        expected_env=args.expected_env_digest,
+    )
+    if record["baseline"] != {
+        "proposal_digest": args.expected_proposal_digest.strip().lower(),
+        "approved_inventory_sha256": approved_digest,
+        "env_proposed_sha256": args.expected_env_digest.strip().lower(),
+    }:
+        _refuse("staged record baseline does not match the current approved baseline")
+    wheel = Path(args.wheel)
+    members = _verify_wheel_against_record(wheel, record)
+
+    # Bounded backup of exactly the package area (immutable once written).
+    backup_dir = root / _WORKSPACE / "backup"
+    if backup_dir.exists():
+        _refuse("bounded package backup already exists (recovery evidence is immutable)")
+    backup_files: list[dict] = []
+    backup_dir.mkdir(parents=True)
+    for child in sorted(site_packages.iterdir()):
+        name = child.name
+        if name == "aether" or name.startswith("aether_os-"):
+            if _is_reparse_point(child):
+                _refuse(f"reparse point in the package area: {child}")
+            if child.is_dir():
+                for path in _iter_files(child, set()):
+                    rel = path.relative_to(site_packages).as_posix()
+                    target = backup_dir / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(path, target)
+                    backup_files.append(
+                        {"path": rel, "size": path.stat().st_size, "sha256": _sha256_file(target)}
+                    )
+            else:
+                backup_files.append(
+                    {"path": name, "size": child.stat().st_size, "sha256": _sha256_file(child)}
+                )
+                shutil.copyfile(child, backup_dir / name)
+    backup_manifest = {
+        "schema": "aether.phase5.package-update-backup/1",
+        "created_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "site_packages": str(site_packages.resolve()),
+        "files": sorted(backup_files, key=lambda e: e["path"]),
+    }
+    backup_manifest_path = backup_dir / "backup-manifest.json"
+    backup_manifest_path.write_text(
+        json.dumps(backup_manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    backup_manifest_digest = _sha256_file(backup_manifest_path)
+
+    # Controlled install: exactly the wheel contents replace the package area.
+    _restore_package_area(site_packages, members, wheel, None)
+    package_observed = _verify_package_area(site_packages, members, allow_cache_meta=True)
+
+    reconciliation = _reconcile(root, skip, approved, prefixes, members)
+    document = _revised_document(
+        root=root,
+        approved=approved,
+        approved_digest=approved_digest,
+        expected_proposal=args.expected_proposal_digest.strip().lower(),
+        expected_env=args.expected_env_digest.strip().lower(),
+        record=record,
+        record_digest=record_digest,
+        backup_manifest_digest=backup_manifest_digest,
+        reconciliation=reconciliation,
+        package_observed=package_observed,
+    )
+    out = Path(args.out_revised)
+    if out.exists():
+        _refuse(f"revised inventory output already exists (immutable proposal): {out}")
+    out.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({
+        "applied": True,
+        "backup_manifest_sha256": backup_manifest_digest,
+        "revised_proposal": str(out),
+        "revised_proposal_digest": _sha256_file(out),
+        "changed": reconciliation["changed"],
+    }))
+
+
+def _verify_update_state(args: argparse.Namespace, *, require_revised: bool) -> tuple[dict, str, set[str], dict, dict]:
+    root = Path(args.root)
+    site_packages = Path(args.site_packages)
+    prefixes = _package_prefixes(root, site_packages)
+    record = _load_staged_record(root, args.expected_staged_digest)
+    approved, approved_digest, skip = _verify_baseline(
+        root=root,
+        proposed=Path(args.proposed_inventory),
+        approved_path=Path(args.approved_inventory),
+        env_proposed=Path(args.env_proposed),
+        expected_proposal=args.expected_proposal_digest,
+        expected_env=args.expected_env_digest,
+        updated=True,
+        prefixes=prefixes,
+    )
+    wheel = Path(args.wheel)
+    members = _verify_wheel_against_record(wheel, record)
+    package_observed = _verify_package_area(site_packages, members, allow_cache_meta=True)
+    reconciliation = _reconcile(root, skip, approved, prefixes, members)
+    if require_revised:
+        revised_path = Path(args.revised_inventory)
+        revised, revised_digest = _load_revised(revised_path)
+        _verify_revised_state(root, skip, revised)
+    else:
+        revised, revised_digest = {}, ""
+    return approved, approved_digest, skip, reconciliation, {"revised": revised, "digest": revised_digest, "members": members, "package_observed": package_observed, "record": record, "record_digest": _sha256_file(root / _WORKSPACE / "staged-record.json")}
+
+
+def cmd_verify_package_update(args: argparse.Namespace) -> None:
+    _approved, _approved_digest, _skip, _reconciliation, extra = _verify_update_state(
+        args, require_revised=True
+    )
+    print(json.dumps({
+        "update_verified": args.revised_inventory,
+        "revised_proposal_digest": extra["digest"],
+        "package_files": len(extra["package_observed"]),
+    }))
+
+
+def cmd_approve_package_update(args: argparse.Namespace) -> None:
+    _approved, approved_digest, _skip, reconciliation, extra = _verify_update_state(
+        args, require_revised=True
+    )
+    expected = _hex_digest(args.proposal_digest, "reviewed revised proposal digest")
+    if extra["digest"] != expected:
+        _refuse(
+            f"revised proposal digest mismatch: reviewed {expected}, found {extra['digest']}"
+        )
+    out = Path(args.out)
+    if out.exists():
+        _refuse(f"approved revised inventory already exists: {out}")
+    revised = dict(extra["revised"])
+    revised["approved"] = {
+        "approved_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "proposal_digest": expected,
+        "original_approved_inventory_sha256": approved_digest,
+        "source_commit": extra["record"]["source"]["commit"],
+        "wheel_sha256": extra["record"]["wheel"]["sha256"],
+    }
+    out.write_text(json.dumps(revised, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({
+        "approved_revised": str(out),
+        "proposal_digest": expected,
+        "source_commit": extra["record"]["source"]["commit"],
+        "changed": reconciliation["changed"],
+    }))
+
+
+def cmd_recover_package_update(args: argparse.Namespace) -> None:
+    root = Path(args.root)
+    site_packages = Path(args.site_packages)
+    prefixes = _package_prefixes(root, site_packages)
+    backup_dir = root / _WORKSPACE / "backup"
+    backup_manifest_path = backup_dir / "backup-manifest.json"
+    if not backup_manifest_path.is_file():
+        _refuse("bounded package backup is missing (nothing to recover)")
+    try:
+        backup_manifest = json.loads(backup_manifest_path.read_bytes())
+    except json.JSONDecodeError:
+        _refuse("backup manifest is not valid JSON")
+    if backup_manifest.get("schema") != "aether.phase5.package-update-backup/1":
+        _refuse("backup manifest schema mismatch")
+    backup_files = backup_manifest.get("files")
+    if not isinstance(backup_files, list) or not backup_files:
+        _refuse("backup manifest has no files")
+    approved, _approved_digest, skip = _verify_baseline(
+        root=root,
+        proposed=Path(args.proposed_inventory),
+        approved_path=Path(args.approved_inventory),
+        env_proposed=Path(args.env_proposed),
+        expected_proposal=args.expected_proposal_digest,
+        expected_env=args.expected_env_digest,
+        updated=True,
+        prefixes=prefixes,
+    )
+    _restore_package_area(site_packages, backup_files, None, backup_dir)
+    _verify_package_area(site_packages, backup_files, allow_cache_meta=True)
+    reconciliation = _reconcile(root, skip, approved, prefixes, backup_files)
+    print(json.dumps({
+        "recovered": True,
+        "restored_files": len(backup_files),
+        "changed_vs_approved": reconciliation["changed"],
+    }))
+
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="phase5_provision")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -643,6 +1400,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("import-proof")
     p.add_argument("--module", action="append")
+    p.add_argument("--expect-attr", action="append")
     p.set_defaults(func=cmd_import_proof)
 
     p = sub.add_parser("emit-manifests")
@@ -676,6 +1434,71 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--proposal-digest", required=True)
     p.add_argument("--out", required=True)
     p.set_defaults(func=cmd_approve)
+
+    p = sub.add_parser("stage-package-update")
+    p.add_argument("--root", required=True)
+    p.add_argument("--site-packages", required=True)
+    p.add_argument("--checkout", required=True)
+    p.add_argument("--source", required=True)
+    p.add_argument("--wheel", required=True)
+    p.add_argument("--proposed-inventory", required=True)
+    p.add_argument("--approved-inventory", required=True)
+    p.add_argument("--env-proposed", required=True)
+    p.add_argument("--expected-proposal-digest", required=True)
+    p.add_argument("--expected-env-digest", required=True)
+    p.add_argument("--expected-source-commit", required=True)
+    p.set_defaults(func=cmd_stage_package_update)
+
+    p = sub.add_parser("apply-package-update")
+    p.add_argument("--root", required=True)
+    p.add_argument("--site-packages", required=True)
+    p.add_argument("--wheel", required=True)
+    p.add_argument("--proposed-inventory", required=True)
+    p.add_argument("--approved-inventory", required=True)
+    p.add_argument("--env-proposed", required=True)
+    p.add_argument("--expected-proposal-digest", required=True)
+    p.add_argument("--expected-env-digest", required=True)
+    p.add_argument("--expected-staged-digest", required=True)
+    p.add_argument("--out-revised", required=True)
+    p.set_defaults(func=cmd_apply_package_update)
+
+    p = sub.add_parser("verify-package-update")
+    p.add_argument("--root", required=True)
+    p.add_argument("--site-packages", required=True)
+    p.add_argument("--wheel", required=True)
+    p.add_argument("--proposed-inventory", required=True)
+    p.add_argument("--approved-inventory", required=True)
+    p.add_argument("--env-proposed", required=True)
+    p.add_argument("--expected-proposal-digest", required=True)
+    p.add_argument("--expected-env-digest", required=True)
+    p.add_argument("--expected-staged-digest", required=True)
+    p.add_argument("--revised-inventory", required=True)
+    p.set_defaults(func=cmd_verify_package_update)
+
+    p = sub.add_parser("approve-package-update")
+    p.add_argument("--root", required=True)
+    p.add_argument("--site-packages", required=True)
+    p.add_argument("--wheel", required=True)
+    p.add_argument("--proposed-inventory", required=True)
+    p.add_argument("--approved-inventory", required=True)
+    p.add_argument("--env-proposed", required=True)
+    p.add_argument("--expected-proposal-digest", required=True)
+    p.add_argument("--expected-env-digest", required=True)
+    p.add_argument("--expected-staged-digest", required=True)
+    p.add_argument("--revised-inventory", required=True)
+    p.add_argument("--proposal-digest", required=True)
+    p.add_argument("--out", required=True)
+    p.set_defaults(func=cmd_approve_package_update)
+
+    p = sub.add_parser("recover-package-update")
+    p.add_argument("--root", required=True)
+    p.add_argument("--site-packages", required=True)
+    p.add_argument("--proposed-inventory", required=True)
+    p.add_argument("--approved-inventory", required=True)
+    p.add_argument("--env-proposed", required=True)
+    p.add_argument("--expected-proposal-digest", required=True)
+    p.add_argument("--expected-env-digest", required=True)
+    p.set_defaults(func=cmd_recover_package_update)
 
     args = parser.parse_args(argv)
     args.func(args)

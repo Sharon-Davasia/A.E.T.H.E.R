@@ -20,6 +20,16 @@
                      installation, no manifest regeneration), require the
                      EXACT reviewed proposal digest, and adopt
                      manifests\inventory.json + env.ps1.
+    StagePackageUpdate / ApplyPackageUpdate / VerifyPackageUpdate /
+    ApprovePackageUpdate / RecoverPackageUpdate
+                     controlled offline update of ONLY the installed aether
+                     backend package (PR #40 correction consumption):
+                     staged offline wheel bound to the reviewed source
+                     commit and the original approval, one owner-authorized
+                     mutation with bounded backup + complete reconciliation,
+                     independent verification + digest-bound revised
+                     approval, and bounded recovery.  The original proposal
+                     and approval artifacts are never rewritten.
     ResumePreparation  evidence-backed continuation after asset placement
                      already succeeded (e.g. preparation stopped later):
                      independently re-verify archives and models, compare
@@ -48,9 +58,11 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Prepare', 'VerifyProposal', 'Approve', 'ResumePreparation')]
+    [ValidateSet('Prepare', 'VerifyProposal', 'Approve', 'ResumePreparation',
+        'StagePackageUpdate', 'ApplyPackageUpdate', 'VerifyPackageUpdate',
+        'ApprovePackageUpdate', 'RecoverPackageUpdate')]
     [string]$Mode = 'Prepare',
-    [Parameter(Mandatory = $true)][string]$AssetsDir,
+    [string]$AssetsDir = '',
     [Parameter(Mandatory = $true)][string]$PythonExe,
     [string]$RuntimeRoot = 'D:\AETHER-Phase5-Runtimes',
     [string]$QwenSourcePath = 'D:\A.E.T.H.E.R\models\qwen35-4b-q4_k_m\Qwen3.5-4B-Q4_K_M.gguf',
@@ -58,7 +70,9 @@ param(
     [string]$SttTempDir = '',
     [string]$ElectronArchive = '',
     [string]$ExpectedPythonVersion = '3.12.10',
-    [string]$LockFile = ''
+    [string]$LockFile = '',
+    [string]$ExpectedSourceCommit = '',
+    [string]$ExpectedStagedDigest = ''
 )
 
 Set-StrictMode -Version Latest
@@ -68,6 +82,11 @@ $ErrorActionPreference = 'Stop'
 $QWEN_SHA256 = '217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14'
 $QWEN_SIZE = 3032091584
 $ELECTRON_SHA256 = '2938040ee81382bb8a99954425a316fee17f23d55f5be0ef413275f7e793c8af'
+# Original approved baseline identities (the PREPARE-AND-APPROVE run's
+# artifacts).  The package-update chain verifies against these and never
+# rewrites them.
+$ORIGINAL_PROPOSAL_SHA256 = '68d23f0f721ade87b76986196dc6490349963d6f668b5f6898dc5e17235da0d2'
+$ORIGINAL_ENV_SHA256 = '6b55872521c94f92f85596d700ef7197fcc6626211f4319332fb6d070b321097'
 
 function Refuse([string]$Message) {
     [Console]::Error.WriteLine("REFUSED: ${Message}")
@@ -127,6 +146,8 @@ $Assets = @(
 $manifestDir = Join-Path $RuntimeRoot 'manifests'
 $inventoryPath = Join-Path $manifestDir 'inventory.proposed.json'
 $approvedInventory = Join-Path $manifestDir 'inventory.json'
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$venvPython = Join-Path (Join-Path (Join-Path $RuntimeRoot 'py312') 'Scripts') 'python.exe'
 
 if ($Mode -eq 'VerifyProposal') {
     Write-Host "== VerifyProposal (zero writes)"
@@ -165,6 +186,160 @@ if ($Mode -eq 'Approve') {
     exit 0
 }
 
+# ============================ Controlled backend package update ============
+# The update operation chain is separated by authorization boundary:
+#   StagePackageUpdate   READ-ONLY staging (writes only the package-update\
+#                        staging workspace: offline wheel + staged record).
+#   ApplyPackageUpdate   THE owner-authorized mutation (bounded backup,
+#                        controlled install, complete reconciliation, revised
+#                        inventory proposal).  Run only after reviewing the
+#                        StagePackageUpdate evidence.
+#   VerifyPackageUpdate  independent re-verification (zero installation
+#                        writes) including the corrected-module proof under
+#                        the isolated interpreter flags.
+#   ApprovePackageUpdate digest-bound revised approval (explicit owner
+#                        authorization before any runtime activation).
+#   RecoverPackageUpdate owner-authorized restoration of the bounded backup.
+function Assert-NoOwnedProcesses {
+    foreach ($name in @('electron', 'llama-server', 'whisper-cli')) {
+        if (Get-Process -Name $name -ErrorAction SilentlyContinue) {
+            Refuse "owned application process running: ${name} (close the application first)"
+        }
+    }
+    $pythons = Get-CimInstance Win32_Process -Filter "Name like 'python%'" -ErrorAction SilentlyContinue
+    foreach ($proc in @($pythons)) {
+        if ($proc.CommandLine -and $proc.CommandLine -match 'aether\.channel\.service') {
+            Refuse "owned backend process running (PID $($proc.ProcessId)); stop the application first"
+        }
+    }
+}
+
+if ($Mode -in @('StagePackageUpdate', 'ApplyPackageUpdate', 'VerifyPackageUpdate', 'ApprovePackageUpdate', 'RecoverPackageUpdate')) {
+    if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf)) {
+        Refuse "runtime venv interpreter not found: ${venvPython} (run Prepare first)"
+    }
+    $sitePackages = Join-Path (Join-Path (Join-Path $RuntimeRoot 'py312') 'Lib') 'site-packages'
+    if (-not (Test-Path -LiteralPath $sitePackages -PathType Container)) {
+        Refuse "site-packages not found: ${sitePackages}"
+    }
+    $envProposed = Join-Path $manifestDir 'env.proposed.ps1'
+    $revisedProposal = Join-Path $manifestDir 'inventory.revised.proposed.json'
+    $revisedApproved = Join-Path $manifestDir 'inventory.revised.json'
+    $updateArgs = @(
+        '--root', $RuntimeRoot, '--site-packages', $sitePackages,
+        '--proposed-inventory', $inventoryPath, '--approved-inventory', $approvedInventory,
+        '--env-proposed', $envProposed,
+        '--expected-proposal-digest', $ORIGINAL_PROPOSAL_SHA256,
+        '--expected-env-digest', $ORIGINAL_ENV_SHA256
+    )
+}
+
+if ($Mode -eq 'StagePackageUpdate') {
+    Write-Host "== StagePackageUpdate (offline wheel build + identity staging; zero installation writes)"
+    Assert-NoOwnedProcesses
+    if ($ExpectedSourceCommit -notmatch '^[0-9a-fA-F]{40}$') {
+        Refuse 'staging requires the exact reviewed source commit identity (-ExpectedSourceCommit)'
+    }
+    $stageWheelDir = Join-Path (Join-Path $RuntimeRoot 'package-update') 'wheel'
+    if (Test-Path -LiteralPath $stageWheelDir) {
+        $existing = @(Get-ChildItem -LiteralPath $stageWheelDir -Filter '*.whl' -ErrorAction SilentlyContinue)
+        if ($existing.Count -gt 0) {
+            Refuse 'staging wheel workspace is not fresh (package-update\wheel holds a wheel already)'
+        }
+    } else {
+        New-Item -ItemType Directory -Path $stageWheelDir -Force | Out-Null
+    }
+    Write-Host '-- offline wheel build (pinned build dependencies; no network, no resolution, no isolation downloads)'
+    & $venvPython -m pip wheel --no-deps --no-build-isolation --no-index --no-cache-dir --wheel-dir $stageWheelDir (Join-Path $repoRoot 'backend')
+    if ($LASTEXITCODE -ne 0) { Refuse 'offline wheel build failed (trust core exit not applicable)' }
+    $wheels = @(Get-ChildItem -LiteralPath $stageWheelDir -Filter '*.whl')
+    if ($wheels.Count -ne 1) { Refuse 'expected exactly one staged wheel in package-update\wheel' }
+    Invoke-Core (@('stage-package-update') + $updateArgs + @(
+        '--checkout', $repoRoot, '--source', (Join-Path $repoRoot 'backend'),
+        '--wheel', $wheels[0].FullName, '--expected-source-commit', $ExpectedSourceCommit.ToLowerInvariant()
+    )) 'package update staging (reviewed source + original approval binding)' $venvPython
+    $stagedRecord = Join-Path (Join-Path (Join-Path $RuntimeRoot 'package-update') 'staged-record.json')
+    $stagedDigest = (Get-FileHash -LiteralPath $stagedRecord -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "staged record digest (bind into ApplyPackageUpdate -ExpectedStagedDigest): ${stagedDigest}"
+    exit 0
+}
+
+if ($Mode -eq 'ApplyPackageUpdate') {
+    Write-Host "== ApplyPackageUpdate (THE owner-authorized package mutation)"
+    if ($ExpectedStagedDigest -notmatch '^[0-9a-f]{64}$') {
+        Refuse 'apply requires the exact staged record digest (-ExpectedStagedDigest from StagePackageUpdate)'
+    }
+    Assert-NoOwnedProcesses
+    $wheelDir = Join-Path (Join-Path $RuntimeRoot 'package-update') 'wheel'
+    $wheels = @(Get-ChildItem -LiteralPath $wheelDir -Filter '*.whl' -ErrorAction SilentlyContinue)
+    if ($wheels.Count -ne 1) { Refuse 'expected exactly one staged wheel in package-update\wheel' }
+    Invoke-Core (@('apply-package-update') + $updateArgs + @(
+        '--wheel', $wheels[0].FullName, '--expected-staged-digest', $ExpectedStagedDigest.ToLowerInvariant(),
+        '--out-revised', $revisedProposal
+    )) 'bounded backup + controlled install + complete reconciliation' $venvPython
+    $revisedDigest = (Get-FileHash -LiteralPath $revisedProposal -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "revised proposal digest (verify independently, then ApprovePackageUpdate -ProposalDigest): ${revisedDigest}"
+    exit 0
+}
+
+if ($Mode -eq 'VerifyPackageUpdate') {
+    Write-Host "== VerifyPackageUpdate (independent re-verification; zero installation writes)"
+    if ($ExpectedStagedDigest -notmatch '^[0-9a-f]{64}$') {
+        Refuse 'verification requires the exact staged record digest (-ExpectedStagedDigest)'
+    }
+    $wheelDir = Join-Path (Join-Path $RuntimeRoot 'package-update') 'wheel'
+    $wheels = @(Get-ChildItem -LiteralPath $wheelDir -Filter '*.whl' -ErrorAction SilentlyContinue)
+    if ($wheels.Count -ne 1) { Refuse 'expected exactly one staged wheel in package-update\wheel' }
+    Invoke-Core (@('verify-package-update') + $updateArgs + @(
+        '--wheel', $wheels[0].FullName, '--expected-staged-digest', $ExpectedStagedDigest.ToLowerInvariant(),
+        '--revised-inventory', $revisedProposal
+    )) 'independent package update verification' $venvPython
+    Write-Host '-- corrected-module proof under -P -I -B -u (step 7)'
+    $proofArgs = @('-P', '-I', '-B', '-u', $Script:CorePath, 'import-proof',
+        '--module', 'aether.channel.voice_bridge', '--module', 'aether.channel.service',
+        '--expect-attr', 'aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value')
+    & $venvPython @proofArgs
+    if ($LASTEXITCODE -ne 0) { Refuse "corrected-module import proof failed (trust core exit ${LASTEXITCODE})" }
+    $revisedDigest = (Get-FileHash -LiteralPath $revisedProposal -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "revised proposal digest (independent): ${revisedDigest}"
+    exit 0
+}
+
+if ($Mode -eq 'ApprovePackageUpdate') {
+    Write-Host "== ApprovePackageUpdate (digest-bound revised approval; no runtime activation)"
+    if ($ProposalDigest -notmatch '^[0-9a-f]{64}$') {
+        Refuse 'revised approval requires the exact reviewed revised proposal digest (-ProposalDigest)'
+    }
+    if ($ExpectedStagedDigest -notmatch '^[0-9a-f]{64}$') {
+        Refuse 'revised approval requires the exact staged record digest (-ExpectedStagedDigest)'
+    }
+    $wheelDir = Join-Path (Join-Path $RuntimeRoot 'package-update') 'wheel'
+    $wheels = @(Get-ChildItem -LiteralPath $wheelDir -Filter '*.whl' -ErrorAction SilentlyContinue)
+    if ($wheels.Count -ne 1) { Refuse 'expected exactly one staged wheel in package-update\wheel' }
+    Invoke-Core (@('approve-package-update') + $updateArgs + @(
+        '--wheel', $wheels[0].FullName, '--expected-staged-digest', $ExpectedStagedDigest.ToLowerInvariant(),
+        '--revised-inventory', $revisedProposal, '--proposal-digest', $ProposalDigest.ToLowerInvariant(),
+        '--out', $revisedApproved
+    )) 'digest-bound revised approval' $venvPython
+    Write-Host '-- corrected-module proof under -P -I -B -u (approval re-verification)'
+    $proofArgs = @('-P', '-I', '-B', '-u', $Script:CorePath, 'import-proof',
+        '--module', 'aether.channel.voice_bridge', '--module', 'aether.channel.service',
+        '--expect-attr', 'aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value')
+    & $venvPython @proofArgs
+    if ($LASTEXITCODE -ne 0) { Refuse "corrected-module import proof failed (trust core exit ${LASTEXITCODE})" }
+    Write-Host "approved (revised): ${revisedApproved} (proposal digest $ProposalDigest)"
+    Write-Host 'the ORIGINAL inventory.json is unchanged and does NOT approve the new package bytes'
+    exit 0
+}
+
+if ($Mode -eq 'RecoverPackageUpdate') {
+    Write-Host "== RecoverPackageUpdate (owner-authorized restoration of the bounded backup)"
+    Assert-NoOwnedProcesses
+    Invoke-Core (@('recover-package-update') + $updateArgs) 'bounded package recovery' $venvPython
+    Write-Host 'recovery complete: the package area matches the original approved bytes again'
+    exit 0
+}
+
 # ============================ Prepare / ResumePreparation ===================
 # ResumePreparation is evidence-backed continuation for a runtime root whose
 # asset placement already SUCCEEDED (e.g. preparation stopped at a later
@@ -174,6 +349,9 @@ if ($Mode -eq 'Approve') {
 # unexpected, drifted and reparse-point content), then continues with the
 # downstream steps.  Ordinary Prepare keeps its full freshness requirements.
 Write-Host "== ${Mode}"
+if (-not $AssetsDir) {
+    Refuse 'AssetsDir is required for Prepare/ResumePreparation'
+}
 if (-not (Test-Path -LiteralPath $AssetsDir -PathType Container)) {
     Refuse "assets directory not found: ${AssetsDir}"
 }
@@ -275,7 +453,6 @@ foreach ($dll in @('whisper.dll', 'ggml.dll', 'ggml-base.dll', 'libopenblas.dll'
 Write-Host '-- pinned Python 3.12 runtime environment'
 if (-not $LockFile) { $LockFile = Join-Path $PSScriptRoot 'phase5-win-py312.lock' }
 if (-not (Test-Path -LiteralPath $LockFile -PathType Leaf)) { Refuse "dependency lock missing: ${LockFile}" }
-$venvPython = Join-Path (Join-Path (Join-Path $RuntimeRoot 'py312') 'Scripts') 'python.exe'
 if (-not (Test-Path -LiteralPath $venvPython)) {
     & $Script:PythonExeExe -m venv (Join-Path $RuntimeRoot 'py312')
     if ($LASTEXITCODE -ne 0) { Refuse 'runtime venv creation failed' }
@@ -285,7 +462,6 @@ $wheelhouse = Join-Path $RuntimeRoot 'wheelhouse'
 if ($LASTEXITCODE -ne 0) { Refuse 'hash-checked wheel download failed' }
 & $venvPython -m pip install --no-index --find-links $wheelhouse --require-hashes -r $LockFile
 if ($LASTEXITCODE -ne 0) { Refuse 'hash-checked dependency installation failed' }
-$repoRoot = Split-Path -Parent $PSScriptRoot
 & $venvPython -m pip install --no-deps --no-build-isolation (Join-Path $repoRoot 'backend')
 if ($LASTEXITCODE -ne 0) { Refuse 'aether installation failed (controlled build dependencies only)' }
 

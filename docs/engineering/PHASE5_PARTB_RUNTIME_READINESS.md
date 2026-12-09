@@ -453,3 +453,107 @@ Remove-Item -LiteralPath $env:AETHER_VOICE_STT_TMPDIR      # exact path only, ne
 The recording device must be confirmed absent from the active application
 audio path before shutdown completes (Stop/ack semantics: requested vs
 verified completion stay distinct).
+
+
+### E.7 Controlled backend package update (PR #40 session-alive correction)
+
+Consumes the reviewed serialization correction (`voice_bridge.py` response
+boundary) by updating ONLY the installed `aether` package under an already
+approved runtime root.  Offline; no asset redownload; no environment
+recreation; the six manifests, their approved pins, and every original
+proposed/approved inventory artifact stay unchanged.  Commands run in
+Windows PowerShell 5.1 as the standard user from the updated checkout
+(`D:\aether-p5-d6bbfec` at the frozen candidate commit recorded in the PR #40
+update; confirm with `git -C D:\aether-p5-d6bbfec rev-parse HEAD` and a clean
+`git status --porcelain`).
+
+**Authorization boundary A — staging (read-only; writes only
+`D:\AETHER-Phase5-Runtimes\package-update\`):**
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Prepare-AetherPhase5Runtimes.ps1 `
+    -Mode StagePackageUpdate -AssetsDir D:\AETHER-Phase5-Runtimes\reviewed-downloads `
+    -PythonExe C:\Python312\python.exe -ExpectedSourceCommit <frozen-candidate-commit-sha>
+```
+
+Expected evidence: `interpreter verified: Python 3.12.10`; the offline wheel
+build line (`pip wheel --no-deps --no-build-isolation --no-index
+--no-cache-dir`); `staged record digest (bind into ApplyPackageUpdate
+-ExpectedStagedDigest): <sha256>`; exit code 0.  Record the staged record
+digest; it is the identity the authorized apply binds to.
+
+**Authorization boundary B — the owner-authorized package mutation
+(bounded backup + controlled install + complete reconciliation):**
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Prepare-AetherPhase5Runtimes.ps1 `
+    -Mode ApplyPackageUpdate -AssetsDir D:\AETHER-Phase5-Runtimes\reviewed-downloads `
+    -PythonExe C:\Python312\python.exe -ExpectedStagedDigest <staged-record-digest>
+```
+
+Expected evidence: `bounded backup + controlled install + complete
+reconciliation` trust-core step exit 0; `revised proposal digest (verify
+independently, then ApprovePackageUpdate -ProposalDigest): <sha256>`;
+exit code 0.  Any modified baseline, unrelated-file drift, wrong wheel
+identity or missing backup refuses with exit code 2 and the exact reason.
+
+**Independent verification (zero installation writes) and the corrected-module
+proof under the isolated interpreter flags:**
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Prepare-AetherPhase5Runtimes.ps1 `
+    -Mode VerifyPackageUpdate -AssetsDir D:\AETHER-Phase5-Runtimes\reviewed-downloads `
+    -PythonExe C:\Python312\python.exe -ExpectedStagedDigest <staged-record-digest>
+Get-FileHash D:\AETHER-Phase5-Runtimes\manifests\inventory.revised.proposed.json -Algorithm SHA256
+```
+
+Expected evidence: `import_proof` JSON including
+`"attributes": ["aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value"]`
+under `-P -I -B -u`; the independently recomputed revised proposal digest
+EQUALS the digest printed at apply; exit code 0.
+
+**Authorization boundary C — digest-bound revised approval (before any
+runtime activation):**
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Prepare-AetherPhase5Runtimes.ps1 `
+    -Mode ApprovePackageUpdate -AssetsDir D:\AETHER-Phase5-Runtimes\reviewed-downloads `
+    -PythonExe C:\Python312\python.exe -ExpectedStagedDigest <staged-record-digest> `
+    -ProposalDigest <revised-proposal-digest>
+```
+
+Expected evidence: `approved (revised):
+D:\AETHER-Phase5-Runtimes\manifests\inventory.revised.json (proposal digest
+<digest>)`; the same corrected-module import proof; exit code 0.  The
+ORIGINAL `inventory.json` is preserved unchanged and does NOT approve the
+new package bytes — only `inventory.revised.json` does.
+
+**Post-approval native regression (one focused operation through the
+production authenticated client and launch resolver; fresh isolated
+diagnostic database; microphone disabled; wake word disabled; no model
+inference):**
+
+```powershell
+cd <AETHER repo>\apps\desktop
+$env:AETHER_DEV_PYTHON = 'D:\AETHER-Phase5-Runtimes\py312\Scripts\python.exe'
+npx tsx --test --test-concurrency=1 tests/package-update-regression.test.ts
+```
+
+Expected evidence: `ok 1 - post-update native regression: one authenticated
+session survives the Summon refresh sequence and shuts down normally`,
+`# pass 1`, `# fail 0`, exit code 0.  The operation is authenticate -> ping
+-> voice.config.get -> voice.task.pulse -> ping again on the original
+session -> normal shutdown.
+
+**Recovery (authorization boundary B again; only if the update must be
+undone):**
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Prepare-AetherPhase5Runtimes.ps1 `
+    -Mode RecoverPackageUpdate -AssetsDir D:\AETHER-Phase5-Runtimes\reviewed-downloads `
+    -PythonExe C:\Python312\python.exe
+```
+
+Expected evidence: `recovery complete: the package area matches the original
+approved bytes again`; exit code 0.  The bounded backup and every staged
+artifact are preserved as evidence.
