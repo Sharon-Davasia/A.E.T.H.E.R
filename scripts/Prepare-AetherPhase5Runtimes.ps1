@@ -341,6 +341,8 @@ if ($Mode -eq 'ApprovePackageUpdate') {
         '--out', $revisedApproved, '--proof-record', $proofRecord
     )) 'digest-bound revised approval (proof record consumed)' $venvPython
     Write-Host "approved (revised): ${revisedApproved} (proposal digest $ProposalDigest)"
+    $revisedApprovedDigest = (Get-FileHash -LiteralPath $revisedApproved -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "revised approved inventory digest (verify before any activation): ${revisedApprovedDigest}"
     Write-Host 'the ORIGINAL inventory.json is unchanged and does NOT approve the new package bytes'
     exit 0
 }

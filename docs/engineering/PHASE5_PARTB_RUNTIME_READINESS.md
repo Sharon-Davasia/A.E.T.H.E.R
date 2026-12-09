@@ -535,11 +535,24 @@ Expected evidence, in order: `corrected-module proof under -P -I -B -u
 import-proof JSON bound to the revised proposal and a per-run proof record
 under `package-update\import-proof-record-<stamp>.json`; then `approved
 (revised): D:\AETHER-Phase5-Runtimes\manifests\inventory.revised.json
-(proposal digest <digest>)`; exit code 0.  Approving without a completed
+(proposal digest <digest>)`; `revised approved inventory digest (verify
+before any activation): <sha256>`; exit code 0.  Approving without a completed
 proof record, or with a proof record bound to a different proposal, is
 refused before any record is written.  The ORIGINAL `inventory.json` is
 preserved unchanged and does NOT approve the new package bytes - only
 `inventory.revised.json` does.
+
+**Pre-activation verification of the revised approved inventory (zero
+writes; REQUIRED before any runtime activation or launch):**
+
+```powershell
+Get-FileHash D:\AETHER-Phase5-Runtimes\manifests\inventory.revised.json -Algorithm SHA256
+```
+
+Expected evidence: the hash EQUALS the `revised approved inventory digest`
+printed at `ApprovePackageUpdate`.  Only `inventory.revised.json` (verified
+by this digest) authorizes the updated package bytes; the original
+`inventory.json` never does.
 
 **Post-approval native regression (one focused operation through the
 production authenticated client and launch resolver; fresh isolated
@@ -547,13 +560,16 @@ diagnostic database; microphone disabled; wake word disabled; no model
 inference):**
 
 ```powershell
+$NodeExe = 'D:\AETHER-A-Evidence-5b02b5d18c3c4e649c469a7920b63c6a\phase3-final-desktop-a26d2da4a9c54f3cad582ec0be6861a0\node-v22.22.3-win-x64\node.exe'
+& $NodeExe --version      # must print v22.22.3 (the pinned toolchain identity)
 cd <AETHER repo>\apps\desktop
 $env:AETHER_DEV_PYTHON = 'D:\AETHER-Phase5-Runtimes\py312\Scripts\python.exe'
-.\node_modules\.bin\tsx --test --test-concurrency=1 tests/package-update-regression.test.ts
+& $NodeExe .\node_modules\tsx\dist\cli.mjs --test --test-concurrency=1 tests/package-update-regression.test.ts
 ```
 
-Tooling is the PINNED local `tsx` from `node_modules` - `npx` network
-resolution is prohibited.  `AETHER_DEV_PYTHON` must name the explicit
+`$NodeExe` is the EXACT existing pinned Node executable (the preserved
+portable Node 22.22.3 toolchain) and the entry point is the LOCAL `tsx`
+from `node_modules` - ambient Node selection (`node`, `npx`) is prohibited.  `AETHER_DEV_PYTHON` must name the explicit
 provisioned runtime interpreter (absolute path); there is no repository-venv
 or system-Python fallback and no skip path: an unavailable interpreter, a
 wrong interpreter version, or a corrected module loading from outside that
@@ -561,10 +577,13 @@ interpreter's prefix all FAIL the test.  Expected evidence: `ok 1 -
 post-update native regression: one authenticated session survives the
 Summon refresh sequence and shuts down normally`, `# pass 1`, `# fail 0`,
 `# skipped 0`, exit code 0, and the `NATIVE-REGRESSION-EVIDENCE` JSON line
-(interpreter identity, corrected-module origin, attribute proof, request
-sequence - sanitized; preserve the console output as the acceptance
-evidence).  The operation is authenticate -> ping -> voice.config.get ->
-voice.task.pulse -> ping again on the original session -> normal shutdown.
+(interpreter identity, exact executable identity, exact site-packages
+module origin, attribute proof, request sequence and the shutdown record -
+sanitized; preserve the console output as the acceptance evidence).  The
+shutdown record is emitted only AFTER `client.stop()` completes and carries
+the actual observed exit evidence (method, exit code, signal, time).  The
+operation is authenticate -> ping -> voice.config.get -> voice.task.pulse ->
+ping again on the original session -> normal shutdown (verified).
 
 **Recovery (authorization boundary B again; only if the update must be
 undone):**
@@ -581,11 +600,15 @@ original approved entries)`; the per-run recovery record line (`per-run
 recovery records preserved: <n> (previous recovery evidence is never
 overwritten)`); exit code 0.  Every backup byte and the complete backup
 manifest are validated BEFORE any live package deletion; the replacement is
-staged and verified first and the swap is bounded and resumable (an
-interrupted replacement is completed by re-running this mode; a drifted
-staging area is refused with the live package byte-identical).  The bounded
-backup, the replaced-package evidence and every per-run recovery record are
-preserved.
+staged and verified first and the swap is bounded and resumable.  An
+interrupted replacement is completed by re-running this mode: continuation
+accounts for BOTH already-restored live directories and remaining staged
+directories, verifying each against the backup manifest before any further
+mutation (interruption before and after every top-level replacement,
+including after the final move but before completion recording).  Ambiguous
+mixed directories, missing members and drifted bytes are refused with the
+live package byte-identical.  The bounded backup, the replaced-package
+evidence and every per-run recovery record are preserved.
 
 ### E.8 Validation expectations (independent-review correction, 2026-12-09)
 
@@ -615,3 +638,10 @@ with code 2 and leaves the live package byte-identical:
   are suppressed during staging and verification; a pre-existing revised
   proposal refuses the apply before mutation; the corrected-module proof
   completes before the revised approval record is written.
+- **Recovery continuation:** after any interruption (before or after each
+  top-level replacement, including after the final move but before
+  completion recording) re-running the recovery completes the exact
+  restoration; both already-restored live directories and remaining staged
+  directories are verified against the backup manifest before any further
+  mutation; ambiguous mixed directories, missing members and drifted bytes
+  are refused with the live package byte-identical.

@@ -296,7 +296,16 @@ def _update_fixtures(tmp: Path) -> dict:
         "aether_os-0.1.dist-info/RECORD": b"aether/__init__.py,,\n",
         "aether_os-0.1.dist-info/INSTALLER": b"mock-installer\n",
     }
-    return {"package": package, "corrected": corrected, "dist_info": dist_info}
+    # The corrected wheel's installation metadata differs byte-for-byte from
+    # the approved one (real updates change RECORD/METADATA/INSTALLER), so
+    # continuation states exercise two coherent top-level groups.
+    updated_dist_info = {
+        "aether_os-0.1.dist-info/METADATA": b"Metadata-Version: 2.1\nName: aether-os\nVersion: 0.1.1\n",
+        "aether_os-0.1.dist-info/RECORD": b"aether/channel/voice_bridge.py,sha256=corrected,\n",
+        "aether_os-0.1.dist-info/INSTALLER": b"mock-installer-updated\n",
+    }
+    return {"package": package, "corrected": corrected, "dist_info": dist_info,
+            "updated_dist_info": updated_dist_info}
 
 
 def _write_tree(base: Path, files: dict[str, bytes]) -> None:
@@ -396,7 +405,7 @@ def package_update_scenario(tmp: Path) -> None:
                             capture_output=True, text=True, check=True).stdout.strip()
 
     wheel_files = dict(fx["corrected"])
-    wheel_files.update(fx["dist_info"])
+    wheel_files.update(fx["updated_dist_info"])
     wheel = root / "package-update" / "wheel" / "aether_os-0.1-py3-none-any.whl"
     _make_wheel(wheel, wheel_files)
 
@@ -574,8 +583,12 @@ def package_update_scenario(tmp: Path) -> None:
           "package-update: backup holds the exact pre-update package bytes")
     check(b"_follow_up_wire_value" in installed_bridge.read_bytes(),
           "package-update: corrected module installed in the package area")
-    check(revised.is_file() and applied["changed"]["updated"] == ["py312/site-packages/aether/channel/voice_bridge.py"],
-          "package-update: revised inventory binds the exact package delta")
+    check(revised.is_file() and applied["changed"]["updated"] == [
+        "py312/site-packages/aether/channel/voice_bridge.py",
+        "py312/site-packages/aether_os-0.1.dist-info/INSTALLER",
+        "py312/site-packages/aether_os-0.1.dist-info/METADATA",
+        "py312/site-packages/aether_os-0.1.dist-info/RECORD",
+    ], "package-update: revised inventory binds the exact package delta")
     revised_doc = json.loads(revised.read_text(encoding="utf-8"))
     check(revised_doc["schema"] == "aether.phase5.inventory-revised/1",
           "package-update: revised inventory is separately identified")
@@ -649,12 +662,13 @@ def package_update_scenario(tmp: Path) -> None:
            "--out", str(revised_approved), "--proof-record", str(proof_record)],
         expect=2, label="refusal: proof record not bound to this revised proposal is refused")
     proof_record.write_bytes(saved_proof)
-    run(update_args("approve-package-update", staged_digest)
-        + ["--revised-inventory", str(revised), "--proposal-digest", revised_digest,
-           "--out", str(revised_approved), "--proof-record", str(proof_record)],
-        expect=0, label="package-update: digest-bound revised approval written (proof completed first)")
+    out = run(update_args("approve-package-update", staged_digest)
+              + ["--revised-inventory", str(revised), "--proposal-digest", revised_digest,
+                 "--out", str(revised_approved), "--proof-record", str(proof_record)],
+              expect=0, label="package-update: digest-bound revised approval written (proof completed first)")
     approved_revised = json.loads((root / "manifests" / "inventory.revised.json").read_text(encoding="utf-8"))
-    check(approved_revised["approved"]["proposal_digest"] == revised_digest
+    check(sha(root / "manifests" / "inventory.revised.json") == json.loads(out).get("approved_revised_sha256")
+          and approved_revised["approved"]["proposal_digest"] == revised_digest
           and approved_revised["approved"]["source_commit"] == commit
           and approved_revised["approved"]["original_approved_inventory_sha256"] == sha(approved_inv),
           "package-update: revised approval binds package, source commit and the original approval")
@@ -726,6 +740,60 @@ def package_update_scenario(tmp: Path) -> None:
           and installed_bridge.read_bytes() == saved_installed,
           "package-update: recovered state matches the original approved baseline byte-for-byte")
 
+    # ---- interruption AFTER a completed top-level swap (review P0) -------
+    # State: `aether` already swapped in (live original; its old bytes are
+    # preserved in that run's replaced-evidence dir); the metadata top is
+    # NOT yet swapped (live updated, its staged original still waiting).
+    sim_replaced = root / "package-update" / "recovery-replaced-b"
+    _write_tree(sim_replaced, {k: v for k, v in fx["corrected"].items() if k.startswith("aether/")})
+    _write_tree(site, fx["updated_dist_info"])
+    staging = root / "package-update" / "recovery-staging"
+    _write_tree(staging, fx["dist_info"])
+    run(update_args("verify-package-update", staged_digest) + ["--revised-inventory", str(revised)],
+        expect=2, label="refusal: mixed replacement state is not accepted by verification")
+    out = run(recover_args(), expect=0,
+              label="package-update: recovery resumes an interruption after a completed swap and completes exact restoration")
+    check(out and installed_bridge.read_bytes() == saved_installed
+          and (site / "aether_os-0.1.dist-info" / "METADATA").read_bytes()
+          == fx["dist_info"]["aether_os-0.1.dist-info/METADATA"],
+          "package-update: exact original restoration after the completed-swap interruption")
+
+    # ---- interruption AFTER the final move, before completion recording --
+    (root / "package-update" / "recovery-staging").mkdir()
+    run(recover_args(), expect=0,
+        label="package-update: recovery completes after the final move before completion recording")
+    check(installed_bridge.read_bytes() == saved_installed,
+          "package-update: exact original restoration after the final-move interruption")
+
+    # ---- ambiguous mixed directory is refused (live unchanged) -----------
+    staging = root / "package-update" / "recovery-staging"
+    _write_tree(staging, fx["dist_info"])
+    _write_tree(staging, {"aether/channel/voice_bridge.py": fx["package"]["aether/channel/voice_bridge.py"]})
+    _write_tree(site, {"aether/channel/voice_bridge.py": fx["corrected"]["aether/channel/voice_bridge.py"]})
+    _write_tree(site, fx["updated_dist_info"])
+    run(recover_args(), expect=2,
+        label="refusal: ambiguous mixed replacement state within a top-level directory is refused")
+    check((site / "aether" / "channel" / "voice_bridge.py").read_bytes()
+          == fx["corrected"]["aether/channel/voice_bridge.py"]
+          and (site / "aether_os-0.1.dist-info" / "METADATA").read_bytes()
+          == fx["updated_dist_info"]["aether_os-0.1.dist-info/METADATA"],
+          "refusal: ambiguous mixed state leaves the live package byte-identical")
+    shutil.rmtree(staging)
+
+    # ---- missing continuation member is refused (live unchanged) ---------
+    staging = root / "package-update" / "recovery-staging"
+    shutil.rmtree(site / "aether")
+    _write_tree(staging, fx["dist_info"])
+    run(recover_args(), expect=2,
+        label="refusal: missing replacement member in continuation is refused")
+    check(not (site / "aether").exists()
+          and (site / "aether_os-0.1.dist-info" / "METADATA").read_bytes()
+          == fx["updated_dist_info"]["aether_os-0.1.dist-info/METADATA"],
+          "refusal: missing continuation member leaves the live package byte-identical")
+    shutil.rmtree(staging)
+    _write_tree(site, fx["package"])
+    _write_tree(site, fx["dist_info"])
+
     # ---- drifted replacement staging is refused (live byte-identical) -----
     shutil.copytree(backup_root / "aether", staging / "aether")
     (staging / "aether" / "channel" / "voice_bridge.py").write_bytes(b"drifted staging")
@@ -739,8 +807,11 @@ def package_update_scenario(tmp: Path) -> None:
               label="package-update: recovery is repeatable (backup evidence preserved)")
     check(backup_manifest.is_file() and sha(backup_manifest) == applied["backup_manifest_sha256"],
           "package-update: backup evidence preserved through recovery")
-    check(len(list((root / "package-update").glob("recovery-record-*.json"))) >= 2,
+    check(len(list((root / "package-update").glob("recovery-record-*.json"))) >= 4,
           "package-update: previous recovery evidence is preserved (per-run recovery records)")
+    check((root / "package-update" / "recovery-replaced-b").is_dir()
+          and (root / "package-update" / "recovery-replaced-interrupted").is_dir(),
+          "package-update: replaced-package evidence is preserved (per-run evidence directories)")
 
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="p5-seq-demo-") as tmp:

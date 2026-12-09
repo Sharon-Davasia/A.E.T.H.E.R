@@ -27,13 +27,21 @@
  * disabled: no microphone device is ever opened.  Incidental bytecode
  * writes are suppressed (PYTHONDONTWRITEBYTECODE).
  *
- * Owner runs this after `ApprovePackageUpdate`, e.g. (Windows PowerShell):
+ * Owner runs this after `ApprovePackageUpdate`, using the EXACT pinned
+ * portable Node executable (Node 22.22.3, the preserved Phase-3 toolchain)
+ * and the LOCAL tsx entry point - ambient Node selection (`node`, `npx`) is
+ * prohibited (Windows PowerShell):
+ *   $NodeExe = 'D:\AETHER-A-Evidence-5b02b5d18c3c4e649c469a7920b63c6a\phase3-final-desktop-a26d2da4a9c54f3cad582ec0be6861a0\node-v22.22.3-win-x64\node.exe'
+ *   & $NodeExe --version   # must print v22.22.3 (the pinned toolchain identity)
  *   $env:AETHER_DEV_PYTHON = 'D:\AETHER-Phase5-Runtimes\py312\Scripts\python.exe'
- *   .\node_modules\.bin\tsx --test --test-concurrency=1 tests/package-update-regression.test.ts
+ *   & $NodeExe .\node_modules\tsx\dist\cli.mjs --test --test-concurrency=1 tests/package-update-regression.test.ts
+ *
+ * Shutdown evidence is recorded only AFTER `client.stop()` completes, from
+ * the observed child-process termination (method, exit code, signal).
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -62,13 +70,14 @@ function probePython(): ProbedRuntime {
   );
   assert.ok(isAbsolute(supplied), 'AETHER_DEV_PYTHON must be an absolute path');
   const probeCode = [
-    'import json, sys',
+    'import json, site, sys',
     'import aether.channel.voice_bridge as voice_bridge',
     'import aether.channel.service as service  # noqa: F401 - importability proof',
     'print(json.dumps({',
     '  "version": ".".join(str(p) for p in sys.version_info[:3]),',
     '  "prefix": sys.prefix,',
     '  "executable": sys.executable,',
+    '  "site_packages": [str(p) for p in site.getsitepackages()],',
     '  "voice_bridge": voice_bridge.__file__,',
     '  "corrected_attr": hasattr(voice_bridge.VoiceBridge, "_follow_up_wire_value"),',
     '}))',
@@ -77,6 +86,7 @@ function probePython(): ProbedRuntime {
     version?: string;
     prefix?: string;
     executable?: string;
+    site_packages?: string[];
     voice_bridge?: string;
     corrected_attr?: boolean;
   };
@@ -94,22 +104,29 @@ function probePython(): ProbedRuntime {
     );
   }
   assert.match(probe.version ?? '', /^3\.12\./, 'the provisioned runtime must be Python 3.12.x');
-  assert.ok(probe.prefix && probe.voice_bridge, 'probe did not report prefix/module origin');
-  // Installed corrected module origin: the module must load from THIS
-  // interpreter's prefix (its site-packages), never a shadow/repo copy.
-  const origin = resolve(probe.voice_bridge);
-  const prefix = resolve(probe.prefix);
+  assert.ok(probe.executable && probe.prefix && probe.voice_bridge && probe.site_packages,
+    'probe did not report executable/prefix/module origin/site-packages');
+  // Actual executable identity: the interpreter that answered must BE the
+  // supplied provisioned executable (no substitution, no ambient selection).
+  assert.equal(
+    realpathSync(probe.executable), realpathSync(supplied),
+    'the supplied interpreter executed a DIFFERENT executable than AETHER_DEV_PYTHON',
+  );
+  // Exact expected site-packages module origin: the corrected module must
+  // load from THIS interpreter's site-packages, never a shadow/repo copy.
+  const origin = realpathSync(probe.voice_bridge);
+  const siteRoots = probe.site_packages.map((entry) => realpathSync(entry) + sep);
   assert.ok(
-    origin === prefix || origin.startsWith(prefix + sep),
+    siteRoots.some((siteRoot) => origin.startsWith(siteRoot)),
     `aether.channel.voice_bridge loads from outside the supplied interpreter's ` +
-      `prefix (got ${origin}, prefix ${prefix}) - repository-venv/system-Python ` +
-      `copies are prohibited`,
+      `site-packages (got ${origin}; site-packages ${siteRoots.join(', ')}) - ` +
+      `repository-venv/system-Python copies are prohibited`,
   );
   assert.equal(probe.corrected_attr, true, 'corrected attribute VoiceBridge._follow_up_wire_value missing');
   return {
     executable: supplied,
     version: probe.version as string,
-    prefix,
+    prefix: resolve(probe.prefix as string),
     voiceBridgeOrigin: origin,
     correctedAttr: true,
   };
@@ -148,6 +165,7 @@ test(
       // 1. Authenticate (the real MAGIC/key/challenge bootstrap).
       const started = await client.start();
       assert.equal(started.state, 'ready', started.message);
+      const observed = client.observeReadySession();
       const session = client.sessionMarker();
 
       // 2. Ping.
@@ -174,6 +192,15 @@ test(
       assert.match(finalPong, /Authenticated control ping completed/);
       assert.equal(client.sessionMarker(), session);
 
+      // 6. Normal shutdown through the owned child-process lifecycle -
+      //    recorded ONLY after it has occurred, with actual exit evidence.
+      await client.stop();
+      const termination = observed?.termination();
+      assert.ok(termination && termination.exitObserved,
+        'shutdown completed without observed exit evidence');
+      assert.equal(termination.method, 'normal_exit');
+      assert.equal(termination.exitCode, 0);
+
       // Sanitized native regression evidence for preservation.
       console.log(`NATIVE-REGRESSION-EVIDENCE ${JSON.stringify({
         interpreter: sanitize(probed.executable),
@@ -182,15 +209,21 @@ test(
         corrected_attribute: 'aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value',
         sequence: [
           'authenticate', 'ping', 'voice.config.get', 'voice.task.pulse',
-          'ping(original session)', 'normal shutdown',
+          'ping(original session)', 'normal shutdown verified',
         ],
+        shutdown: {
+          method: termination.method,
+          exit_code: termination.exitCode,
+          signal: termination.signal,
+          observed_at: termination.at,
+        },
         session_marker_stable: true,
         microphone: 'disabled',
         wake_word: 'disabled',
         model_inference: false,
       })}`);
     } finally {
-      // 6. Normal shutdown through the owned child-process lifecycle.
+      // Safety: stop is idempotent and covers assertion failures mid-sequence.
       await client.stop();
       rmSync(root, { recursive: true, force: true });
     }

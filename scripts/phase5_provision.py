@@ -1235,37 +1235,108 @@ def _validate_staged_tree(staging: Path, expected: list[dict]) -> None:
         _refuse(f"replacement member missing: {missing[0]}")
 
 
+def _verify_replacement_state(
+    site_packages: Path, staging: Path, expected: list[dict]
+) -> tuple[set[str], set[str]]:
+    """Continuation preflight: account for BOTH already-restored live
+    directories and remaining staged directories, verifying each group
+    against the independently verified original backup manifest BEFORE any
+    further mutation.  Each top-level directory must be coherently RESTORED
+    (its live bytes match the manifest exactly) or PENDING (its staged
+    replacement matches exactly); ambiguous mixed directories, missing
+    members and drifted bytes refuse with the live package byte-identical.
+
+    Returns ``(restored_tops, pending_tops)``."""
+    member_states: dict[str, str] = {}
+    for member in expected:
+        rel = member["path"]
+        _safe_member_path(rel)
+        live = site_packages / rel
+        staged = staging / rel
+        live_match = (
+            live.is_file()
+            and not _is_reparse_point(live)
+            and live.stat().st_size == member["size"]
+            and _sha256_file(live) == member["sha256"]
+        )
+        staged_present = staged.exists()
+        staged_match = (
+            staged.is_file()
+            and not _is_reparse_point(staged)
+            and staged.stat().st_size == member["size"]
+            and _sha256_file(staged) == member["sha256"]
+        )
+        if live_match:
+            if staged_present and not staged_match:
+                _refuse(f"drifted replacement state (staged copy drifted beside restored live): {rel}")
+            state = "restored"
+        elif staged_match:
+            state = "pending"
+        elif staged_present:
+            _refuse(f"drifted replacement state: {rel}")
+        elif live.exists():
+            _refuse(f"drifted replacement state (live bytes match nothing verified): {rel}")
+        else:
+            _refuse(f"replacement member missing: {rel}")
+        top = PurePosixPath(rel).parts[0]
+        previous = member_states.get(top)
+        if previous is not None and previous != state:
+            _refuse(f"ambiguous mixed replacement state for: {top}")
+        member_states[top] = state
+    want = {m["path"] for m in expected}
+    for path in _iter_files(staging, set()):
+        if _is_reparse_point(path):
+            _refuse(f"reparse point in the staged replacement: {path}")
+        rel = path.relative_to(staging).as_posix()
+        if rel not in want:
+            _refuse(f"unexpected member in the staged replacement: {rel}")
+    restored = {top for top, state in member_states.items() if state == "restored"}
+    pending = set(member_states) - restored
+    return restored, pending
+
+
 def _swap_package_area(
-    site_packages: Path, expected: list[dict], staging: Path, replaced: Path
+    site_packages: Path,
+    expected: list[dict],
+    staging: Path,
+    replaced: Path,
+    restored: set[str] | None = None,
 ) -> None:
-    """Bounded, resumable swap: every live package-area top-level entry is
-    preserved under `replaced` (recovery evidence) and the staged entries are
-    moved into place.  Re-running completes an interrupted swap entry by
-    entry; every preflight refusal leaves the live package byte-identical."""
-    tops = _package_tops([m["path"] for m in expected])
+    """Bounded, resumable swap: every live package-area top-level entry that
+    still needs replacement is preserved under `replaced` (per-run recovery
+    evidence) and its staged entry is moved into place.  Already-restored
+    entries (verified against the backup manifest) are left untouched and
+    their byte-identical staged duplicates are discarded.  An interruption
+    is resumed entry by entry; every refusal leaves the live package
+    byte-identical."""
+    restored = restored or set()
+    expected_tops = _package_tops([m["path"] for m in expected])
     live_tops = {
         child.name
         for child in site_packages.iterdir()
         if child.name == "aether" or child.name.startswith("aether_os-")
     }
-    for name in sorted(tops | live_tops):
+    for name in sorted(expected_tops | live_tops):
         live = site_packages / name
         staged = staging / name
-        prior = replaced / name
-        if prior.exists() and not staged.exists():
-            # This entry already swapped during an interrupted run; the
-            # final verification judges its bytes.
+        if name in restored:
+            # Already restored and verified; a remaining staged copy is a
+            # byte-identical duplicate of verified live bytes - discard it.
+            if staged.is_dir():
+                shutil.rmtree(staged)
+            elif staged.exists():
+                staged.unlink()
             continue
         if live.exists():
-            if prior.exists():
-                _refuse(f"replaced evidence area already holds: {name}")
             if _is_reparse_point(live):
                 _refuse(f"reparse point in the package area: {name}")
             replaced.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(live), str(prior))
+            if (replaced / name).exists():
+                _refuse(f"replaced evidence area already holds: {name}")
+            shutil.move(str(live), str(replaced / name))
         if staged.exists():
             shutil.move(str(staged), str(live))
-        elif not live.exists():
+        elif name in expected_tops and not live.exists():
             _refuse(f"interrupted replacement cannot complete: {name} is unavailable")
 
 
@@ -1686,6 +1757,7 @@ def cmd_approve_package_update(args: argparse.Namespace) -> None:
     out.write_text(json.dumps(revised, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({
         "approved_revised": str(out),
+        "approved_revised_sha256": _sha256_file(out),
         "proposal_digest": expected,
         "source_commit": extra["record"]["source"]["commit"],
         "changed": reconciliation["changed"],
@@ -1772,15 +1844,15 @@ def cmd_recover_package_update(args: argparse.Namespace) -> None:
     staging = workspace / "recovery-staging"
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     resumed = staging.exists()
-    if resumed:
-        _validate_staged_tree(staging, backup_files)
-        prior = sorted(workspace.glob("recovery-replaced-*"))
-        replaced = prior[-1] if prior else workspace / f"recovery-replaced-{stamp}"
-    else:
+    if not resumed:
         _fill_staging(staging, backup_files, dir_from=backup_dir)
-        replaced = workspace / f"recovery-replaced-{stamp}"
+    # Continuation preflight: both already-restored live directories and
+    # remaining staged directories are verified against the backup manifest
+    # before any further mutation (ambiguous/missing/drifted refuse here).
+    restored, _pending = _verify_replacement_state(site_packages, staging, backup_files)
+    replaced = workspace / f"recovery-replaced-{stamp}"
 
-    _swap_package_area(site_packages, backup_files, staging, replaced)
+    _swap_package_area(site_packages, backup_files, staging, replaced, restored)
     if staging.is_dir() and not any(staging.iterdir()):
         staging.rmdir()
 
@@ -1805,7 +1877,7 @@ def cmd_recover_package_update(args: argparse.Namespace) -> None:
         "backup_manifest_sha256": _sha256_file(backup_manifest_path),
         "restored_files": len(backup_files),
         "resumed_interrupted_replacement": resumed,
-        "replaced_evidence": replaced.name,
+        "replaced_evidence": replaced.name if replaced.is_dir() else None,
         "changed_vs_approved": unchanged,
     })
     print(json.dumps({
