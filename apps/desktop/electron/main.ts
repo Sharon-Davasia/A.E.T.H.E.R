@@ -167,8 +167,6 @@ function createTray(): void {
   const instance = new Tray(icon);
   instance.setToolTip('AETHER');
   const rebuild = (): void => {
-    const micState = voiceDesktop?.provider.micState.state ?? 'DISABLED';
-    const micOn = micState === 'GRANTED';
     instance.setContextMenu(
       Menu.buildFromTemplate([
         {
@@ -188,26 +186,9 @@ function createTray(): void {
           },
         },
         {
-          label: `Microphone: ${micOn ? 'on (click to disable)' : 'off (click to enable)'}`,
-          click: () => {
-            void (async () => {
-              if (!voiceDesktop) return;
-              if (micOn) {
-                await backend.voiceRequest('voice.mic.revoke', {}).catch(() => undefined);
-                voiceDesktop.provider.revokeConsent('microphone disabled from tray');
-              } else {
-                voiceDesktop.provider.requestConsent();
-                const remote = (await backend.voiceRequest('voice.mic.authorize', {}).catch(
-                  () => undefined,
-                )) as { status?: string } | undefined;
-                if (remote && remote.status === 'ready') voiceDesktop.provider.grantConsent();
-                else voiceDesktop.provider.noteDeviceUnavailable('microphone unavailable');
-              }
-              rebuild();
-            })();
-          },
+          label: 'Microphone controls: open dashboard',
+          enabled: false,
         },
-        { label: `Voice status: ${micState}`, enabled: false },
         { type: 'separator' },
         {
           label: 'Quit AETHER',
@@ -1066,6 +1047,8 @@ function registerIpc(): void {
       if (role === 'dashboard') validateMetadataGates(channel);
     },
     metadataOnly,
+    // P5-N20: explicit device selection for controlled PTT acceptance.
+    pttOnlyDeviceSelector: process.env.AETHER_PTT_DEVICE_SELECTOR ?? null,
     backendRequest: (kind, payload) => backend.voiceRequest(kind, payload),
     broadcast: (payload) => {
       for (const target of [ambientBrowserWindow, mainWindow]) {

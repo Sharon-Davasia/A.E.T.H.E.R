@@ -35,6 +35,12 @@ export interface VoiceDesktopDeps {
   validateInvoke: (event: IpcMainInvokeEvent, channel: string) => void;
   /** Metadata-only launch mode (Native-04). */
   metadataOnly: boolean;
+  /**
+   * P5-N20: production main always supplies an explicit selector or null.
+   * Null refuses physical capture. Omission preserves existing injected
+   * test callers; it is never selected by the production main process.
+   */
+  pttOnlyDeviceSelector?: string | null;
   /** Broadcast a voice event to the ambient surface. */
   broadcast: (payload: unknown) => void;
   /**
@@ -175,6 +181,7 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     // behind a pending authorization.  An invalid payload is refused by the
     // transaction itself (fail-closed, nothing applied).
     let disablesCapture = false;
+    let rejectedAutomaticListening = false;
     try {
       const candidate = parseVoiceSettings({
         ...provider.currentSettings,
@@ -182,6 +189,27 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
           ? (raw as Record<string, unknown>)
           : {}),
       });
+      // P5-N20: controlled PTT must never activate automatic listening.
+      if (
+        deps.pttOnlyDeviceSelector !== undefined &&
+        (candidate.wakeWordEnabled || candidate.followUpEnabled)
+      ) {
+        if (
+          provider.currentSettings.microphoneEnabled &&
+          !candidate.microphoneEnabled
+        ) {
+          // Refuse automatic listening, but preserve explicit privacy release.
+          raw = { microphoneEnabled: false };
+          rejectedAutomaticListening = true;
+        } else {
+          return {
+            accepted: false,
+            settings: provider.currentSettings,
+            ptt: ptt.state,
+            reason: 'wake and follow-up are disabled for controlled PTT',
+          };
+        }
+      }
       // P5-N17: only an actual privacy-RELEASING TRANSITION marks a pending
       // privacy operation; unrelated output-only updates never do.
       disablesCapture =
@@ -200,7 +228,17 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     // with evidence -> field-by-field readback -> local state + actual
     // shortcut registration).  Success and rollback are never claimed
     // without evidence; concurrent changes serialize.
-    return runExclusive(() => settingsTransaction.apply(raw, privacyToken));
+    return runExclusive(async () => {
+      const result = await settingsTransaction.apply(raw, privacyToken);
+      if (!rejectedAutomaticListening) return result;
+      return {
+        ...result,
+        accepted: false,
+        reason: result.accepted
+          ? 'automatic listening refused; microphone disabled'
+          : `automatic listening refused; ${result.reason ?? 'microphone disable not verified'}`,
+      };
+    });
   });
 
   /**
@@ -306,12 +344,114 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
         };
       }
       const epoch = epochAtRequest;
+
+      // P5-N20: no implicit default-device fallback in production.
+      const authorizationPayload: Record<string, unknown> = {};
+
+      if (deps.pttOnlyDeviceSelector !== undefined) {
+        const selector = deps.pttOnlyDeviceSelector?.trim() ?? '';
+
+        const refuse = (reason: string) => ({
+          ...provider.micState,
+          backend: { status: 'refused', reason },
+        });
+
+        if (
+          selector.length === 0 ||
+          selector.length > 128 ||
+          !selector.includes(',')
+        ) {
+          return refuse('explicit_microphone_device_required');
+        }
+
+        if (
+          epoch !== privacyEpoch ||
+          provider.shutdownPending ||
+          provider.privacyPending
+        ) {
+          return refuse('privacy_authority_changed');
+        }
+
+        if (
+          provider.currentSettings.wakeWordEnabled ||
+          provider.currentSettings.followUpEnabled ||
+          !provider.currentSettings.pushToTalkEnabled ||
+          !ptt.state.configured ||
+          ptt.state.pressed
+        ) {
+          return refuse('controlled_ptt_prerequisites_unmet');
+        }
+
+        try {
+          const config = await deps.backendRequest(
+            'voice.config.get', {}
+          ) as {
+            status?: string;
+            config?: { followUpEnabled?: unknown };
+          } | null;
+
+          if (
+            config?.status !== 'ready' ||
+            config.config?.followUpEnabled !== false
+          ) {
+            return refuse('follow_up_disablement_unverified');
+          }
+
+          const health = parseRuntimeHealthResponse(
+            await deps.backendRequest('voice.health', {})
+          );
+
+          if (!health.ok) {
+            return refuse('voice_runtime_health_unverified');
+          }
+
+          const wake = health.components.filter(
+            entry => entry.component.startsWith('wake_word.')
+          );
+
+          if (
+            wake.length !== 1 ||
+            wake[0].component !== 'wake_word.disabled' ||
+            wake[0].state !== 'UNAVAILABLE'
+          ) {
+            return refuse('wake_word_disablement_unverified');
+          }
+
+          if (!health.components.some(
+            entry =>
+              entry.component === 'microphone.sounddevice' &&
+              entry.state === 'AVAILABLE'
+          )) {
+            return refuse('physical_microphone_runtime_unavailable');
+          }
+        } catch {
+          return refuse('privacy_preflight_unavailable');
+        }
+
+        // A revocation or shutdown may have occurred during readback.
+        if (
+          epoch !== privacyEpoch ||
+          provider.shutdownPending ||
+          provider.privacyPending ||
+          !provider.currentSettings.microphoneEnabled ||
+          !provider.currentSettings.pushToTalkEnabled ||
+          provider.currentSettings.wakeWordEnabled ||
+          provider.currentSettings.followUpEnabled ||
+          !ptt.state.configured ||
+          ptt.state.pressed
+        ) {
+          return refuse('privacy_authority_changed');
+        }
+
+        authorizationPayload.deviceId = selector;
+      }
+
       provider.requestConsent();
       // Capture authority lives in the backend voice session: the local view
       // mirrors the authoritative result and never invents success.
       let remote: { status?: string; reason?: string } | undefined;
       try {
-        remote = (await deps.backendRequest('voice.mic.authorize', {})) as
+        remote = (await deps.backendRequest('voice.mic.authorize', authorizationPayload)) as
           | { status?: string; reason?: string }
           | undefined;
       } catch (err) {
