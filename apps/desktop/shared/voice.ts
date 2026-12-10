@@ -52,6 +52,20 @@ export interface VoiceSettings {
   resourcePolicy: ResourcePolicy;
 }
 
+/**
+ * P5-N14 (WP6): the settings-flow outcome.  ``accepted`` is true ONLY when
+ * the actual runtime accepted the change (push-to-talk registration plus the
+ * authoritative backend ``voice.config.set`` with readback); a refusal keeps
+ * ``reason`` bounded and the local view reverted.
+ */
+export interface VoiceApplyResult {
+  accepted: boolean;
+  settings: VoiceSettings;
+  ptt: { configured: boolean; accelerator: string; pressed: boolean; conflict: boolean };
+  config?: Record<string, unknown> | null;
+  reason?: string;
+}
+
 export function defaultVoiceSettings(): VoiceSettings {
   return {
     microphoneEnabled: false,
@@ -59,7 +73,7 @@ export function defaultVoiceSettings(): VoiceSettings {
     wakeWordEnabled: false,
     pushToTalkEnabled: false,
     pushToTalkShortcut: '',
-    followUpEnabled: true,
+    followUpEnabled: false,
     followUpWindowSeconds: 6,
     dndEnabled: false,
     quietMode: false,

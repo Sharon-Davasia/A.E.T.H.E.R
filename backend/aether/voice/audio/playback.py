@@ -82,6 +82,9 @@ class SoundDevicePlaybackSink:
         # Last real playback failure (bounded); cleared by a successful
         # write.  Health reports it honestly as an active failure (P5-N02).
         self._last_error: str | None = None
+        #: P5-N08/N12: True while an intentional stop/interrupt aborts the
+        #: active stream (never a device failure).
+        self._interrupting = False
         # One persistent managed output stream (WP9/G): the device is opened
         # once per audio format and reused across phrases instead of being
         # reopened for every short chunk.  ``interrupt`` closes it; the next
@@ -128,7 +131,12 @@ class SoundDevicePlaybackSink:
         )
 
     def interrupt(self) -> bool:
-        """Abort the active device stream; True when a stream was stopped."""
+        """Abort the active device stream; True when a stream was stopped.
+
+        P5-N08/N12: an intentional abort is flagged so a write that fails
+        BECAUSE of this abort is never recorded as a device failure.
+        """
+        self._interrupting = True
         stream = self._active_stream
         self._active_stream = None
         self._stream_key = None
@@ -146,6 +154,8 @@ class SoundDevicePlaybackSink:
         self.interrupt()
 
     def play(self, chunk: SynthesizedChunk) -> PlaybackReceipt:
+        # A fresh write: any earlier intentional abort has been observed.
+        self._interrupting = False
         if not self._enabled:
             self._last_error = "speech output is disabled by configuration"
             raise RuntimeError("speech output is disabled by configuration")
@@ -191,7 +201,10 @@ class SoundDevicePlaybackSink:
         except Exception:
             # Device failure mid-stream: close the managed stream so a later
             # chunk can reopen it; playback never claims played here.
-            self._last_error = "audio device write failed"
+            # P5-N08/N12: a write aborted by an INTENTIONAL stop is not a
+            # device failure - the fault latch stays clear.
+            if not self._interrupting:
+                self._last_error = "audio device write failed"
             self.interrupt()
             raise
 
@@ -233,6 +246,11 @@ class PlaybackEngine:
         self._state = SpeechPlaybackState.IDLE
         self._active: SynthesizedChunk | None = None
         self._generation = 0
+        #: P5-N08/N12: True while a deliberate Stop/interrupt aborts the
+        #: active device write.  The aborted write's exception is retired as
+        #: intentional cancellation ("aborted by intentional stop") - never
+        #: a generic device failure.
+        self._interrupting = False
         self._session_id: str | None = None
         self._revoked = False
         self._played: list[SynthesizedChunk] = []
@@ -276,7 +294,13 @@ class PlaybackEngine:
         self._state = SpeechPlaybackState.REVOKED
 
     def interrupt(self) -> bool:
-        """Abort the ACTIVE output stream (barge-in); True when one was active."""
+        """Abort the ACTIVE output stream (barge-in); True when one was active.
+
+        P5-N08/N12: a deliberate interruption flags the in-flight write so
+        its abort retires as intentional cancellation, never a device
+        failure.
+        """
+        self._interrupting = True
         stop = getattr(self._sink if self._sink is not None else self._output, "interrupt", None)
         active = self._active is not None
         confirmed = bool(stop()) or not active if callable(stop) else not active
@@ -288,6 +312,8 @@ class PlaybackEngine:
     # -- queue control ---------------------------------------------------------
 
     def enqueue(self, chunk: SynthesizedChunk) -> None:
+        # New speech: any earlier intentional abort has been observed.
+        self._interrupting = False
         if self._revoked:
             raise PlaybackError(
                 VoiceFailure(
@@ -356,6 +382,20 @@ class PlaybackEngine:
         try:
             receipt = self._output(chunk)
         except Exception as exc:
+            if self._interrupting:
+                # P5-N08/N12: the write was aborted by a deliberate Stop /
+                # interrupt - retire the exact chunk as intentional
+                # cancellation WITHOUT a device failure.
+                self._interrupting = False
+                self._retire(
+                    chunk,
+                    SpeechChunkState.STOPPED,
+                    PlaybackPhase.INTERRUPTED,
+                    "aborted by intentional stop",
+                    frames_written=0,
+                )
+                self._active = None
+                return chunk
             self._state = SpeechPlaybackState.DEVICE_FAILED
             self._retire(
                 chunk,

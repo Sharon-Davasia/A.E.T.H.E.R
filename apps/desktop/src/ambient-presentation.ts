@@ -28,6 +28,28 @@ export interface ConversationPresentation {
   hasAnswer: boolean;
   operationId: string | null;
   terminal: boolean;
+  /** WP4 (P5-N10): bounded visual acknowledgment for a pending operation
+   *  (<=200 chars) - never a substantive answer, never a completed claim. */
+  ackText?: string | null;
+  /** WP2 (P5-N12): true at ADMITSSION of a new operation - stale settlement
+   *  state from earlier operations is cleared exactly here. */
+  admission?: boolean;
+}
+
+/**
+ * WP2 (P5-N12): a presentation for a DIFFERENT operation than the currently
+ * displayed one is a stale update from an older operation and must never
+ * paint - the next request must never inherit the previous settlement.
+ */
+export function isStalePresentation(
+  presentation: ConversationPresentation,
+  currentOperationId: string | null,
+): boolean {
+  return (
+    presentation.operationId !== null &&
+    currentOperationId !== null &&
+    presentation.operationId !== currentOperationId
+  );
 }
 
 /**
@@ -48,9 +70,28 @@ export function describeVoiceEvent(payload: unknown): ConversationPresentation |
   };
   switch (state) {
     case 'loading':
-      return { text: 'loading…', settlement: null, hasAnswer: false, operationId, terminal: false };
-    case 'generating':
-      return { text: 'generating…', settlement: null, hasAnswer: false, operationId, terminal: false };
+      return {
+        text: 'loading…',
+        settlement: null,
+        hasAnswer: false,
+        operationId,
+        terminal: false,
+        admission: true,
+      };
+    case 'generating': {
+      // WP4 (P5-N10): the immediate visual acknowledgment replaces the
+      // bare "generating..." placeholder while the answer is pending.
+      const rawAck = payload.ackText;
+      const ack = typeof rawAck === 'string' && rawAck.length > 0 ? rawAck.slice(0, 200) : null;
+      return {
+        text: ack ?? 'generating…',
+        settlement: null,
+        hasAnswer: false,
+        operationId,
+        terminal: false,
+        ackText: ack,
+      };
+    }
     case 'completed': {
       // The text response stays visible; the speech line reports the honest
       // operation-bound speech state (a drained receipt never claims

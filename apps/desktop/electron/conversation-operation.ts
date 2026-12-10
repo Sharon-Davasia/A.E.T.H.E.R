@@ -89,6 +89,10 @@ export interface ConversationView {
   speechFailure?: string | null;
   /** P5-N04: bounded sanitized speech detail (<=64 chars, ours only). */
   speechDetail?: string | null;
+  /** WP4 (P5-N10): bounded visual acknowledgment text for the pending
+   *  operation (<=200 chars, ours only) - shown immediately while the
+   *  answer generates; bound to the exact operation. */
+  ackText?: string | null;
   /** Bounded sanitized failure reason (approved vocabulary/code only). */
   failure: string | null;
 }
@@ -212,6 +216,9 @@ export class ConversationOperationOwner {
     // its force once the exact operation identity becomes available.
     const cancelling = this.active.cancelling;
 
+    const rawAck = (envelope as { ack?: unknown } | null)?.ack;
+    const ackText =
+      typeof rawAck === 'string' && rawAck.length > 0 ? rawAck.slice(0, 200) : null;
     const pending = envelope as { responsePending?: boolean; operationId?: string } | null;
     const operationId =
       pending && pending.responsePending === true && typeof pending.operationId === 'string'
@@ -267,7 +274,10 @@ export class ConversationOperationOwner {
         return { submitted: true, text, view: this.supersededView(operationId, text, null), superseded: true };
       }
     } else {
-      this.emit({ state: 'generating', operationId, text, response: null, speech: null, failure: null });
+      this.emit({
+        state: 'generating', operationId, text, response: null, speech: null,
+        failure: null, ackText,
+      });
     }
     const view = await this.collect(operationId, generation, text, null);
     return { submitted: true, text, view, superseded: view.failure === 'superseded' };

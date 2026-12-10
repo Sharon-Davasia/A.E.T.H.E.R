@@ -76,27 +76,137 @@ _INJECTION_MARKERS = (
     "password file",
 )
 
-# Phrases that map to the bounded Phase 5 intent vocabulary.
+# Bounded command vocabulary (P5-N06/N07).  Each marker fires ONLY in
+# command position - the request heads its utterance after natural address
+# and politeness prefixes are removed.  A marker mentioned inside ordinary
+# prose ("the review process", "open source", "what is the status of ...")
+# never routes: substring containment anywhere in the text is exactly the
+# brittle behaviour this replaces.
 _INTENT_PATTERNS: tuple[tuple[str, VoiceIntentKind], ...] = (
-    ("interrupt", VoiceIntentKind.INTERRUPT_SPEECH),
-    ("stop talking", VoiceIntentKind.INTERRUPT_SPEECH),
-    ("quiet", VoiceIntentKind.INTERRUPT_SPEECH),
-    ("pause", VoiceIntentKind.PAUSE_TASK),
-    ("stop the", VoiceIntentKind.STOP_TASK),
-    ("cancel the", VoiceIntentKind.STOP_TASK),
-    ("resume", VoiceIntentKind.RESUME_TASK),
-    ("do not disturb", VoiceIntentKind.DND_ENABLE),
     ("turn on do not disturb", VoiceIntentKind.DND_ENABLE),
     ("disable do not disturb", VoiceIntentKind.DND_DISABLE),
+    ("do not disturb", VoiceIntentKind.DND_ENABLE),
     ("suppress notification", VoiceIntentKind.NOTIFICATION_SUPPRESS),
     ("silence notification", VoiceIntentKind.NOTIFICATION_SUPPRESS),
+    ("look at the code", VoiceIntentKind.CODE_INSPECTION),
+    ("stop talking", VoiceIntentKind.INTERRUPT_SPEECH),
+    ("stop the", VoiceIntentKind.STOP_TASK),
+    ("cancel the", VoiceIntentKind.STOP_TASK),
+    ("interrupt", VoiceIntentKind.INTERRUPT_SPEECH),
+    ("quiet", VoiceIntentKind.INTERRUPT_SPEECH),
+    ("pause", VoiceIntentKind.PAUSE_TASK),
+    ("resume", VoiceIntentKind.RESUME_TASK),
     ("open", VoiceIntentKind.OPEN_REGISTERED_FOLDER),
     ("inspect", VoiceIntentKind.CODE_INSPECTION),
     ("review", VoiceIntentKind.CODE_INSPECTION),
-    ("look at the code", VoiceIntentKind.CODE_INSPECTION),
     ("help", VoiceIntentKind.HELP),
     ("status", VoiceIntentKind.STATUS),
-    ("what is", VoiceIntentKind.STATUS),
+)
+
+#: Single-word command verbs need an OBJECT-shaped continuation (or none):
+#: "resume the build" is a command, "resuming the process is tricky" is not,
+#: "quiet neighbourhoods are nice" is not.
+_OBJECT_INTRODUCERS = frozenset(
+    {
+        "the", "a", "an", "my", "this", "that", "these", "those", "it",
+        "up", "out", "in", "on", "off", "all", "please", "now", "down",
+    }
+)
+_SINGLE_WORD_COMMANDS = frozenset(
+    {"interrupt", "quiet", "pause", "resume", "open", "inspect", "review", "help", "status"}
+)
+
+#: Natural address and politeness prefixes ("Aether, please open ...").
+_ADDRESS_PREFIXES = (
+    "aether,",
+    "aether",
+    "hey aether",
+    "ok aether",
+    "okay aether",
+    "please",
+    "kindly",
+    "can you",
+    "could you",
+    "would you",
+    "will you",
+    "i want you to",
+    "i would like you to",
+    "i'd like you to",
+    "i need you to",
+)
+
+#: Question and explanation constructions: ordinary conversation (P5-N06).
+#: Questions, explanations, comparisons and conceptual discussions route to
+#: the verified local model - NEVER to a command route.
+_CONVERSATIONAL_HEADS = (
+    "what",
+    "why",
+    "how",
+    "when",
+    "where",
+    "who",
+    "which",
+    "whose",
+    "explain",
+    "explaining",
+    "describe",
+    "describing",
+    "compare",
+    "comparing",
+    "contrast",
+    "contrasting",
+    "discuss",
+    "discussing",
+    "define",
+    "defining",
+    "elaborate",
+    "elaborating",
+    "tell me",
+    "talk about",
+    "talk me through",
+    "walk me through",
+    "teach me",
+    "summarize",
+    "summarise",
+    "outline",
+    "give me an overview",
+    "give me a summary",
+    "help me understand",
+    "help me learn",
+    "help me figure out",
+    "help me see",
+    "help me get",
+    "may i ask",
+    "let us discuss",
+    "let's discuss",
+    "let us talk",
+    "let's talk",
+    "i wonder",
+    "i am curious",
+    "is it true",
+    "do you know",
+)
+
+#: "open <abstract object>" is conversation, not folder navigation.
+_ABSTRACT_OPEN_OBJECTS = (
+    "a discussion",
+    "the discussion",
+    "a conversation",
+    "the conversation",
+    "a debate",
+    "the debate",
+    "a dialogue",
+    "an argument",
+    "a topic",
+    "the topic",
+    "source",
+    "source software",
+    "source code",
+    "up a discussion",
+    "up a conversation",
+    "up a debate",
+    "up the discussion",
+    "up the conversation",
 )
 
 _AMBIGUOUS_REFERENCES = ("that file", "that folder", "that project", "it", "that one")
@@ -340,7 +450,9 @@ class VoiceIntentRouter:
             ambiguity=AmbiguityReport(),
         )
         disposition = (
-            IntentDisposition.INFORMATIONAL
+            IntentDisposition.CONVERSATIONAL
+            if kind is VoiceIntentKind.CONVERSATIONAL_QUERY
+            else IntentDisposition.INFORMATIONAL
             if kind in {VoiceIntentKind.HELP, VoiceIntentKind.STATUS}
             else IntentDisposition.PROPOSED
         )
@@ -404,9 +516,48 @@ class VoiceIntentRouter:
         return None
 
     def _classify(self, lowered: str) -> VoiceIntentKind:
+        """Conservative, context-sensitive intent recognition (P5-N06/N07).
+
+        Command vocabulary fires ONLY in command position (the request heads
+        its utterance after natural address/politeness prefixes).  Ordinary
+        questions, explanations, comparisons and conceptual discussions -
+        however they mention command words in prose - are conversation for
+        the verified local model, never a command route and never an
+        automatically authorized action.
+        """
+        core = stripped = lowered.strip(" .!?\u2019'")
+        changed = True
+        while changed:
+            changed = False
+            for prefix in _ADDRESS_PREFIXES:
+                if core.startswith(prefix + " ") or core.startswith(prefix + ","):
+                    core = core[len(prefix) :].lstrip(" ,")
+                    changed = True
+        # 1. Natural conversational constructions (questions, explanations,
+        #    comparisons, conceptual discussions).
+        for head in _CONVERSATIONAL_HEADS:
+            if core == head or core.startswith(head + " ") or core.startswith(head + ","):
+                return VoiceIntentKind.CONVERSATIONAL_QUERY
+        # 2. Bounded commands in command position only.
         for marker, kind in _INTENT_PATTERNS:
-            if marker in lowered:
-                return kind
+            if not (core == marker or core.startswith(marker + " ") or core.startswith(marker + ",")):
+                continue
+            if marker in _SINGLE_WORD_COMMANDS and core != marker:
+                rest = core[len(marker) :].lstrip(" ,")
+                first = rest.split(" ", 1)[0].strip(" .,!?")
+                if marker == "help" and rest in {"me", "me please"}:
+                    return VoiceIntentKind.HELP
+                if marker == "open":
+                    for abstract in _ABSTRACT_OPEN_OBJECTS:
+                        if rest == abstract or rest.startswith(abstract + " "):
+                            return VoiceIntentKind.CONVERSATIONAL_QUERY
+                if first and first not in _OBJECT_INTRODUCERS:
+                    continue
+            return kind
+        # 3. A question mark is ordinary conversation unless a command
+        #    already matched above ("stop the build?").
+        if "?" in stripped:
+            return VoiceIntentKind.CONVERSATIONAL_QUERY
         return VoiceIntentKind.UNKNOWN
 
     def _extract_parameters(self, kind: VoiceIntentKind, text: str) -> dict[str, str]:

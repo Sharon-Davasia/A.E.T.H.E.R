@@ -98,7 +98,11 @@ function ptWireBackend(
 export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
   const mediaPolicy = new MediaPermissionPolicy();
   const provider = new VoiceProvider(mediaPolicy);
-  const ptt = new PushToTalkManager(deps.registrar);
+  // P5-N14 (WP6): bounded capture duration.  Electron global shortcuts
+  // report triggers, not key releases - this manager does NOT claim genuine
+  // key-release semantics (no native evidence); the timeout is a safety
+  // valve so a missed release or forgotten toggle never records forever.
+  const ptt = new PushToTalkManager(deps.registrar, { releaseAfterMs: 30_000 });
   // P5-B04: ONE owned bounded conversation-operation lifecycle serves the
   // typed/summon route and the push-to-talk route.  State views
   // (loading/generating/completed/failed/cancelled) are broadcast so the
@@ -116,6 +120,7 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
         speech: view.speech,
         speechFailure: view.speechFailure ?? null,
         speechDetail: view.speechDetail ?? null,
+        ackText: view.ackText ?? null,
         failure: view.failure,
       });
     },
@@ -159,9 +164,76 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     return parseRuntimeHealthResponse(raw);
   });
 
-  ipcMain.handle('desktop:voice-settings', (event, raw: unknown) => {
+  ipcMain.handle('desktop:voice-settings', async (event, raw: unknown) => {
     guard(event, 'desktop:voice-settings');
-    return provider.applySettings(raw);
+    // P5-N14 (WP6): the dashboard settings flow performs the ACTUAL
+    // integrations - push-to-talk registration (with honest conflict
+    // reporting) and the authoritative backend voice.config.set with a
+    // readback.  Successful settings are displayed only when the runtime
+    // accepted them; a refusal reverts the local view.
+    const before = provider.currentSettings;
+    let local;
+    try {
+      local = provider.applySettings(raw);
+    } catch (err) {
+      return {
+        accepted: false,
+        settings: before,
+        ptt: ptt.state,
+        reason: err instanceof Error ? err.message : 'invalid settings',
+      };
+    }
+    // Actual shortcut registration: configure when explicitly enabled with
+    // an accelerator, unregister otherwise.  A conflict is reported and the
+    // previous binding is left untouched (never silently rebound).
+    let pttState = ptt.state;
+    if (local.pushToTalkEnabled && local.pushToTalkShortcut.trim() !== '') {
+      const ok = ptt.configure(local.pushToTalkShortcut);
+      pttState = ptt.state;
+      if (!ok) {
+        provider.applySettings(before);
+        return {
+          accepted: false,
+          settings: provider.currentSettings,
+          ptt: pttState,
+          reason: 'push-to-talk accelerator could not be registered (invalid or conflicting)',
+        };
+      }
+    } else if (before.pushToTalkShortcut !== '' || ptt.state.configured) {
+      ptt.disable();
+      pttState = ptt.state;
+    }
+    // Authoritative backend configuration + readback.
+    try {
+      const applied = (await deps.backendRequest('voice.config.set', {
+        wakePhrase: local.wakePhrase,
+        followUpWindowSeconds: local.followUpWindowSeconds,
+        followUpEnabled: local.followUpEnabled,
+        resourcePolicy: local.resourcePolicy,
+        quietMode: local.quietMode,
+        doNotDisturb: local.dndEnabled,
+      })) as { status?: string; applied?: Record<string, unknown> } | undefined;
+      if (!applied || applied.status !== 'ready') {
+        throw new Error('backend refused the settings change');
+      }
+      const readback = (await deps.backendRequest('voice.config.get', {})) as
+        | { status?: string; config?: Record<string, unknown> }
+        | undefined;
+      if (!readback || readback.status !== 'ready') {
+        throw new Error('backend configuration readback unavailable');
+      }
+      return { accepted: true, settings: local, ptt: pttState, config: readback.config ?? null };
+    } catch (err) {
+      // The runtime did not accept the change: revert the local view so a
+      // successful-looking state is never displayed.
+      provider.applySettings(before);
+      return {
+        accepted: false,
+        settings: provider.currentSettings,
+        ptt: pttState,
+        reason: err instanceof Error ? err.message : 'settings were not accepted by the runtime',
+      };
+    }
   });
 
   ipcMain.handle('desktop:voice-mic-enable', async (event) => {

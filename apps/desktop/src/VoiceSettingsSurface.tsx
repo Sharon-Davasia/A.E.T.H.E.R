@@ -27,6 +27,9 @@ interface VoiceSettingsSurfaceProps {
   onRefreshHealth: () => void;
   busy: boolean;
   onApply: (update: Partial<VoiceSettings>) => void;
+  // P5-N14 (WP6): an unaccepted settings change is never displayed as
+  // successful - the bounded reason is shown instead.
+  applyError?: string | null;
   onEnableMicrophone: () => void;
   onDisableMicrophone: () => void;
   onRevokeConsent: () => void;
@@ -34,6 +37,7 @@ interface VoiceSettingsSurfaceProps {
 
 export function VoiceSettingsSurface(props: VoiceSettingsSurfaceProps): React.JSX.Element {
   const settings = props.settings ?? defaultVoiceSettings();
+  const applyError = props.applyError ?? null;
   const [shortcut, setShortcut] = React.useState(settings.pushToTalkShortcut);
   const [wakePhrase, setWakePhrase] = React.useState(settings.wakePhrase);
   const [followUp, setFollowUp] = React.useState(String(settings.followUpWindowSeconds));
@@ -93,6 +97,12 @@ export function VoiceSettingsSurface(props: VoiceSettingsSurfaceProps): React.JS
           Allow microphone capture at all (off by default)
         </label>
       </div>
+
+      {applyError !== null ? (
+        <p className="settings-apply-error" role="alert">
+          settings not applied: {applyError.slice(0, 200)}
+        </p>
+      ) : null}
 
       <div className="settings-grid">
         <label>

@@ -15,7 +15,8 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { describeCancellation, describeVoiceEvent } from '../src/ambient-presentation';
+import {
+  isStalePresentation, describeCancellation, describeVoiceEvent } from '../src/ambient-presentation';
 
 test('P5-N04 presentation: generation progress payloads are consumed', () => {
   const loading = describeVoiceEvent({
@@ -33,6 +34,8 @@ test('P5-N04 presentation: generation progress payloads are consumed', () => {
     hasAnswer: false,
     operationId: 'op-1',
     terminal: false,
+    // P5-N12: loading IS the admission point of the operation.
+    admission: true,
   });
   const generating = describeVoiceEvent({
     kind: 'voice-recognition',
@@ -274,4 +277,41 @@ test('P5-N04 fix: the ambient Stop handler never writes the reply (structural)',
     handler.includes('describeCancellation(result, boundOperation)'),
     'the settlement is bound to the exact operation',
   );
+});
+
+
+// ---------------------------------------------------------------------------
+// P5-N12: stale settlement state never carries over to the next request;
+// stale updates from older operations are rejected.
+// ---------------------------------------------------------------------------
+
+test('admission of a new operation clears stale settlement state', () => {
+  const admission = describeVoiceEvent({ kind: 'voice-recognition', state: 'loading' });
+  assert.ok(admission !== null);
+  assert.strictEqual(admission.admission, true);
+  assert.strictEqual(admission.terminal, false);
+  assert.strictEqual(admission.settlement, null);
+});
+
+test('stale updates from older operations are rejected', () => {
+  const older = describeVoiceEvent({
+    kind: 'voice-recognition',
+    state: 'completed',
+    operationId: 'op-old',
+    response: 'the earlier answer',
+    speech: 'discarded',
+  });
+  assert.ok(older !== null);
+  // While the current display belongs to op-new, an update for op-old must
+  // never paint (the next request keeps its own settlement state).
+  assert.strictEqual(isStalePresentation(older, 'op-new'), true);
+  assert.strictEqual(isStalePresentation(older, 'op-old'), false);
+  // With no operation displayed yet, a terminal update is not stale.
+  assert.strictEqual(isStalePresentation(older, null), false);
+});
+
+test('an admission presentation is never treated as stale', () => {
+  const admission = describeVoiceEvent({ kind: 'voice-recognition', state: 'loading' });
+  assert.ok(admission !== null);
+  assert.strictEqual(isStalePresentation(admission, 'op-old'), false);
 });

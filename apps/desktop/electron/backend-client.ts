@@ -504,7 +504,7 @@ export class BackendClient {
   async voiceRequest(kind: string, payload: unknown): Promise<unknown> {
     const replyKind = VOICE_REPLY_KINDS[kind];
     if (!replyKind) throw backendError(`unknown voice request kind: ${kind}`);
-    const response = await this.request(this.reviewSession(), kind, payload, [
+    const response = await this.request(await this.readySession(), kind, payload, [
       replyKind,
       'voice.error',
       'live.error',
@@ -518,6 +518,26 @@ export class BackendClient {
       throw backendError('backend channel is not ready');
     }
     return session;
+  }
+
+  /**
+   * P5-N13: bounded readiness handling for startup-sensitive requests.
+   * Authenticated channel enforcement is UNCHANGED - only a session that is
+   * still authenticating/starting is waited for, and only within the bound;
+   * shutdown or exit observation never waits, and an unready session past
+   * the bound still raises exactly 'backend channel is not ready'.
+   */
+  private async readySession(timeoutMs = 2_000): Promise<Session> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const session = this.active;
+      if (session && (session.shutdownRequested || session.exitObservation)) {
+        throw backendError('backend channel is not ready');
+      }
+      if (session && session.phase === 'ready') return session;
+      if (Date.now() >= deadline) throw backendError('backend channel is not ready');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
   }
 
   async ping(): Promise<string> {
@@ -886,12 +906,12 @@ export class BackendClient {
   // renderer never sees a nonce, binding or signature.
 
   async phase3GetLifecycle(): Promise<unknown> {
-    const session = this.reviewSession();
+    const session = await this.readySession();
     return this.request(session, 'phase3.get_lifecycle', {}, ['phase3.lifecycle', 'phase3.error']);
   }
 
   async phase3GetState(): Promise<unknown> {
-    const session = this.reviewSession();
+    const session = await this.readySession();
     return this.request(session, 'phase3.get_state', {}, ['phase3.state', 'phase3.error']);
   }
 

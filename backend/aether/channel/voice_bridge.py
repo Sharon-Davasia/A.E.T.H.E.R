@@ -1270,6 +1270,7 @@ class VoiceBridge:
                 "language": getattr(config, "stt_language", "en"),
                 "doNotDisturb": self._service.do_not_disturb,
                 "quietMode": self._service.quiet_mode,
+                "pronunciation": dict(self._service.presentation.pronunciation()),
             },
         }
 
@@ -1281,6 +1282,7 @@ class VoiceBridge:
             "resourcePolicy",
             "quietMode",
             "doNotDisturb",
+            "pronunciation",
         }
         data = self._require(payload, allowed, required=set())
         applied: dict[str, object] = {}
@@ -1323,6 +1325,24 @@ class VoiceBridge:
         if data.get("doNotDisturb") is not None:
             self._service.set_do_not_disturb(bool(data["doNotDisturb"]))
             applied["doNotDisturb"] = bool(data["doNotDisturb"])
+        if data.get("pronunciation") is not None:
+            # P5-N09: bounded owner pronunciation vocabulary (speech-only).
+            value = data["pronunciation"]
+            if not isinstance(value, dict) or len(value) > 32:
+                raise VoiceBridgeRefused("invalid_pronunciation")
+            for word, spoken in value.items():
+                if (
+                    not isinstance(word, str)
+                    or not 1 <= len(word.strip()) <= 32
+                    or not isinstance(spoken, str)
+                    or not 1 <= len(spoken) <= 64
+                    or any(ord(ch) < 32 for ch in spoken)
+                ):
+                    raise VoiceBridgeRefused("invalid_pronunciation")
+            self._service.set_pronunciation(
+                {str(k).strip().lower(): str(v) for k, v in value.items()}
+            )
+            applied["pronunciation"] = dict(self._service.presentation.pronunciation())
         return {"status": "ready", "applied": applied}
 
     def mic_authorize(self, payload: object) -> dict[str, object]:
@@ -1754,7 +1774,6 @@ class VoiceBridge:
             raise VoiceBridgeRefused("invalid_source")
         submission = self._submit_text(text, source=str(source))
         payload_out = self._submission_payload(submission)
-        route = submission.route
         # UNIFIED conversational path (item 4): the model operation is opened
         # by VoiceService._apply_routing through ONE hook — identically for
         # typed input and for informational requests from captured frames.
@@ -1765,11 +1784,19 @@ class VoiceBridge:
         if operation_id is not None:
             payload_out["responsePending"] = True
             payload_out["operationId"] = operation_id
-        elif route is not None and route.status is RouteStatus.INFORMATIONAL:
-            # Deterministic fallback preserves the address too (WP-F).
-            payload_out["response"] = self._service.present_conversational(
-                "local model runtime is not configured; this request was handled deterministically"
-            )
+            # WP4 (P5-N10): immediate visual acknowledgment, selected from
+            # bounded phrase families (never model inference) and bound to
+            # THIS exact operation.
+            ack = self._service.pending_ack_text
+            if ack:
+                payload_out["ack"] = str(ack)[:200]
+        elif submission.response:
+            # P5-N06: deterministic outcomes (conversation fallback, status,
+            # help, clarifications, refusals and capability refusals) carry
+            # the ONE canonical response - the exact substantive content the
+            # speech job speaks.  Displayed text and spoken content can never
+            # disagree, and the desktop never sees an empty response.
+            payload_out["response"] = submission.response
         return {"status": "ready", **payload_out}
 
     def transcript_submit(self, payload: object) -> dict[str, object]:

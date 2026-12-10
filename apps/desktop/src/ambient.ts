@@ -10,7 +10,7 @@
  */
 
 import './ambient.css';
-import { describeCancellation, describeVoiceEvent } from './ambient-presentation';
+import { describeCancellation, describeVoiceEvent, isStalePresentation } from './ambient-presentation';
 
 interface AmbientApi {
   getVoiceState: () => Promise<unknown>;
@@ -184,8 +184,16 @@ function render(): void {
     settlement.textContent = settlementText;
   };
   const applyPresentation = (
-    presentation: { text: string | null; settlement: string | null; hasAnswer: boolean; operationId: string | null; terminal: boolean },
+    presentation: { text: string | null; settlement: string | null; hasAnswer: boolean; operationId: string | null; terminal: boolean; admission?: boolean },
   ): void => {
+    // P5-N12: admission of a NEW operation clears stale settlement state;
+    // stale updates from older operations are rejected and never paint.
+    if (presentation.admission === true) {
+      currentOperationId = null;
+      paintSettlement('');
+    } else if (isStalePresentation(presentation, currentOperationId)) {
+      return;
+    }
     if (presentation.operationId !== null) currentOperationId = presentation.operationId;
     if (presentation.text !== null) {
       paintReply(presentation.text, presentation.hasAnswer);
@@ -239,6 +247,11 @@ function render(): void {
     event.preventDefault();
     const value = input.value.trim();
     if (!value || !api) return;
+    // P5-N12: a new request admits a new operation - stale settlement
+    // state ("stopped (the response had already completed)") never carries
+    // over to the next request.
+    currentOperationId = null;
+    paintSettlement('');
     paintReply('…', false);
     void (async () => {
       try {

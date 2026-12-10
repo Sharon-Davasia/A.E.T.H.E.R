@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import './style.css';
 import { ApprovalReviewSurface } from './ApprovalReviewSurface';
 import { VoiceSettingsSurface } from './VoiceSettingsSurface';
-import type { MicStateView, VoiceRuntimeHealthView, VoiceSettings } from '../shared/voice';
+import type { MicStateView, VoiceApplyResult, VoiceRuntimeHealthView, VoiceSettings } from '../shared/voice';
 import { isRuntimeHealthResponse } from '../shared/voice';
 import type { VoiceHealthStatus } from './VoiceSettingsSurface';
 import { LiveWorkflowSurface, stepMessage, type WorkflowView } from './LiveWorkflowSurface';
@@ -72,7 +72,7 @@ declare global {
       phase3RegisterProject: () => Promise<Phase3ProjectRegistration>;
       voiceGetState: () => Promise<{ settings: VoiceSettings; mic: MicStateView }>;
       voiceGetHealth: () => Promise<unknown>;
-      voiceApplySettings: (update: Partial<VoiceSettings>) => Promise<VoiceSettings>;
+      voiceApplySettings: (update: Partial<VoiceSettings>) => Promise<VoiceApplyResult>;
       voiceEnableMicrophone: () => Promise<MicStateView>;
       voiceDisableMicrophone: () => Promise<MicStateView>;
       voiceRevokeConsent: () => Promise<MicStateView>;
@@ -132,6 +132,9 @@ function App(): React.JSX.Element {
   const [voiceHealth, setVoiceHealth] = React.useState<VoiceRuntimeHealthView[]>([]);
   const [voiceHealthStatus, setVoiceHealthStatus] = React.useState<VoiceHealthStatus>('loading');
   const [voiceBusy, setVoiceBusy] = React.useState(false);
+  // P5-N14 (WP6): an unaccepted settings change is never displayed as
+  // successful - the bounded reason is surfaced instead.
+  const [voiceApplyError, setVoiceApplyError] = React.useState<string | null>(null);
   const healthRetryTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // P5-N02: runtime health is a REFRESHABLE validated retrieval with a
@@ -195,12 +198,16 @@ function App(): React.JSX.Element {
   async function voiceApply(update: Partial<VoiceSettings>): Promise<void> {
     setVoiceBusy(true);
     try {
-      const settings = await window.aetherDesktop.voiceApplySettings(update);
-      setVoiceSettings(settings);
+      const result = await window.aetherDesktop.voiceApplySettings(update);
+      // P5-N14 (WP6): success is displayed ONLY when the runtime accepted
+      // the change - a refusal reverts the view and surfaces the reason.
+      setVoiceSettings(result.settings);
+      setVoiceApplyError(result.accepted ? null : (result.reason ?? 'settings were not accepted'));
       const state = await window.aetherDesktop.voiceGetState() as { settings: VoiceSettings; mic: MicStateView };
       setVoiceMic(state.mic);
     } catch {
       // Settings refused or unavailable; typed interface remains usable.
+      setVoiceApplyError('settings were not accepted (runtime unavailable)');
     } finally {
       setVoiceBusy(false);
     }
@@ -795,6 +802,7 @@ function App(): React.JSX.Element {
       onRefreshHealth={refreshVoiceHealth}
       busy={voiceBusy}
       onApply={(update) => void voiceApply(update)}
+      applyError={voiceApplyError}
       onEnableMicrophone={() => void voiceMicAction('enable')}
       onDisableMicrophone={() => void voiceMicAction('disable')}
       onRevokeConsent={() => void voiceMicAction('revoke')}

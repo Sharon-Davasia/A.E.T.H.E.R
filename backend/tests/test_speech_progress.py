@@ -538,3 +538,86 @@ def test_unexpected_worker_exception_receives_honest_terminal_outcome() -> None:
     # Sanitized: the raw exception message never reaches the outcome.
     assert "raw internals" not in outcome["detail"]
     service.shutdown()
+
+
+class _RaisingAbortSink:
+    """SoundDevice-like sink: an interrupted write RAISES (P5-N08/N12)."""
+
+    def __init__(self, *, raise_on_interrupt: bool = True) -> None:
+        import threading
+
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.raise_on_interrupt = raise_on_interrupt
+        self.interrupted = False
+        self.plays = 0
+
+    def __call__(self, chunk):  # type: ignore[no-untyped-def]
+        self.entered.set()
+        self.release.wait(timeout=5.0)
+        self.plays += 1
+        if self.raise_on_interrupt and self.interrupted:
+            raise RuntimeError("device write aborted")
+        from aether.voice.audio.payload import PlaybackPhase, PlaybackReceipt
+
+        return PlaybackReceipt(
+            phase=PlaybackPhase.DRAINED,
+            frames_written=chunk.audio.frame_count,
+            detail="device stream drained",
+        )
+
+    def interrupt(self) -> bool:
+        self.interrupted = True
+        self.release.set()
+        return True
+
+
+def test_deliberate_stop_mid_write_is_intentional_cancellation_not_playback_error() -> None:
+    """P5-N08/N12: a deliberate Stop aborting the active device write is
+    verified intentional cancellation ("aborted by intentional stop") -
+    never a generic playback_error failure."""
+    sink = _RaisingAbortSink()
+    service = _voice(output=sink)
+    service.start()
+    service.enable_microphone("s-1")
+    job = service.speak_presented("Hello there. Sir")
+    assert isinstance(job, str)
+    assert sink.entered.wait(timeout=5.0), "playback did not start"
+    ack = service.interrupt_speech()
+    assert ack is not None
+    outcome = _await_terminal(service, job)
+    assert outcome is not None
+    assert outcome["stage"] == "discarded"
+    assert outcome["outcome"] == "cancelled"
+    assert outcome["failure"] is None
+    records = [r for r in service._playback.records if r.detail == "aborted by intentional stop"]
+    assert records, "intentional abort was not retired with its exact reason"
+    service.shutdown()
+
+
+class _UnexpectedFailureSink:
+    """SoundDevice-like sink failing unexpectedly (no interruption at all)."""
+
+    def __init__(self) -> None:
+        self.plays = 0
+
+    def __call__(self, chunk):  # type: ignore[no-untyped-def]
+        self.plays += 1
+        raise RuntimeError("device write failed unexpectedly")
+
+
+def test_unexpected_write_failure_still_reports_playback_error() -> None:
+    """A GENUINE unexpected device failure keeps the playback_error outcome -
+    only verified intentional cancellation is reclassified (P5-N08/N12)."""
+    sink = _UnexpectedFailureSink()
+    service = _voice(output=sink)
+    service.start()
+    service.enable_microphone("s-1")
+    job = service.speak_presented("Hello there. Sir")
+    assert isinstance(job, str)
+    outcome = _await_terminal(service, job)
+    assert outcome is not None
+    assert outcome["stage"] == "failed"
+    assert outcome["outcome"] == "failed"
+    assert outcome["failure"] == "playback_error"
+    service.shutdown()

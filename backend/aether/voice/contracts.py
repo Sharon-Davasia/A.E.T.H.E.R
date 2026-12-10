@@ -175,7 +175,7 @@ class VoiceConfig(StrictContract):
 
     # Follow-up window (Work Package E): 6 second default per the Master
     # Specification, separately configurable and disableable.
-    follow_up_enabled: bool = True
+    follow_up_enabled: bool = False
     follow_up_window_seconds: float = Field(default=6.0, ge=0.5, le=60.0)
     follow_up_max_extensions: int = Field(default=3, ge=0, le=10)
     follow_up_max_total_seconds: float = Field(default=60.0, ge=1.0, le=600.0)

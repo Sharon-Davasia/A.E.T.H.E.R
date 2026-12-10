@@ -77,7 +77,11 @@ from aether.voice.permissions import (
     MicrophonePermissionError,
     MicrophonePermissionState,
 )
-from aether.voice.presentation import PresentationLayer, ResponseKind
+from aether.voice.presentation import (
+    AcknowledgementPolicy,
+    PresentationLayer,
+    ResponseKind,
+)
 from aether.voice.refinement import RefinementMode, RefinementResult, Vocabulary, refine
 from aether.voice.resources import AdmissionDenied, ResourceGovernor
 from aether.voice.routing import RouteResult, RouteStatus, VoiceActionGateway, VoiceActionPorts
@@ -89,6 +93,17 @@ from aether.voice.workers import (
 )
 
 RECOGNITION_WAIT_SECONDS = 30.0
+
+#: Audible ack delay (WP4, P5-N10): short slow-response acknowledgments aim
+#: at the ~1 s target where measured hardware permits; 700 ms keeps the ack
+#: well clear of fast answers, which skip it entirely.
+_ACK_DELAY_SECONDS = 0.7
+
+
+def _default_ack_scheduler(delay: float, fn: Callable[[], None]) -> object:
+    timer = threading.Timer(delay, fn)
+    timer.daemon = True
+    return timer
 
 
 class StaleRecognition(Exception):
@@ -153,6 +168,11 @@ class TextSubmission:
     detail: str
     clarification_prompt: str | None = None
     session_id: str | None = None
+    #: Canonical personalised response text (P5-N06): for non-model outcomes
+    #: this is EXACTLY the substantive content spoken by its speech job -
+    #: display and speech can never disagree.  ``None`` when a model
+    #: operation was opened instead (the answer arrives later).
+    response: str | None = None
 
 
 @dataclass(frozen=True)
@@ -193,6 +213,7 @@ class VoiceService:
         vad_detector_factory: Callable[[], object] | None = None,
         vocabulary: Vocabulary | None = None,
         presentation: PresentationLayer | None = None,
+        ack_scheduler: Callable[[float, Callable[[], None]], object] | None = None,
         acquire_frames: bool = True,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
@@ -219,6 +240,20 @@ class VoiceService:
         self._vad_detector_factory = vad_detector_factory
         self._vocabulary = vocabulary or Vocabulary()
         self._presentation = presentation or PresentationLayer()
+        # WP4 (P5-N10): deterministic acknowledgment policy - phrase
+        # bookkeeping only, never model inference, no caching.
+        self._ack_policy = AcknowledgementPolicy(
+            preferred_address=self._presentation.config.preferred_address
+        )
+        #: Bounded audible-ack scheduler (injectable for deterministic
+        #: tests).  The default is a daemon ``threading.Timer``.
+        self._ack_scheduler = ack_scheduler or _default_ack_scheduler
+        self._pending_ack: dict[str, object] | None = None
+        self._pending_ack_handle: object | None = None
+        #: When set, the lifecycle returns here after the current response
+        #: finishes speaking (a clarification prompt is spoken AND the state
+        #: still awaits the owner's clarification - P5-N06).
+        self._post_speech_state: VoiceLifecycleState | None = None
         self._last_refinement: RefinementResult | None = None
         self._last_presented_text: str | None = None
         # Owned pipeline workers (blocker 3/4): real capture acquisition and
@@ -244,6 +279,9 @@ class VoiceService:
         # deterministic answers (unit tests, model-less launches).
         self._conversation_submit: Callable[[str, str, int], str | None] | None = None
         self._last_conversation_operation: str | None = None
+        #: Canonical text of the most recent DETERMINISTIC response (P5-N06):
+        #: exactly the substantive content spoken by its speech job.
+        self._last_deterministic_response: str | None = None
         # Production acquires frames from the REAL adapter on the owned
         # capture worker.  Deterministic unit tests may set
         # ``acquire_frames=False`` to drive the explicit ``push_frame`` seam
@@ -292,6 +330,7 @@ class VoiceService:
         return self._lifecycle.state
 
     def shutdown(self) -> bool:
+        self._cancel_pending_ack("shutdown")
         """Controlled shutdown: release device, buffers, sessions, callbacks.
 
         Returns True only when every owned worker stopped and the capture
@@ -693,7 +732,10 @@ class VoiceService:
         refusal and ambiguity detection all apply exactly as for captured
         audio.  Text can never carry authorization weight.
         """
+        self._cancel_pending_ack("new request")
+        self._post_speech_state = None
         self._last_conversation_operation = None
+        self._last_deterministic_response = None
         session = self._session if self._session is not None else self._begin_session(session_id)
         if source == "voice":
             report = ConfidenceReport()
@@ -734,6 +776,7 @@ class VoiceService:
                 else None
             ),
             session_id=session.session_id,
+            response=self._last_deterministic_response,
         )
 
     def _transcribe_and_route(
@@ -1006,10 +1049,17 @@ class VoiceService:
                 routed.clarification.clarification_prompt if routed.clarification else None
             ) or "Please clarify."
             self._record("clarification", prompt, session.session_id)
-            self._speak(
-                self.present_conversational(prompt, kind=ResponseKind.CLARIFICATION),
-                session,
+            presented = self.present_conversational(
+                prompt, kind=ResponseKind.CLARIFICATION
             )
+            # P5-N06: the canonical displayed text IS the spoken content.
+            self._last_deterministic_response = presented
+            # After the prompt speaks, the state RETURNS to
+            # CLARIFICATION_REQUIRED - the request still awaits the owner's
+            # clarification (the earlier state only persisted because the
+            # prompt's speech failed).
+            self._post_speech_state = VoiceLifecycleState.CLARIFICATION_REQUIRED
+            self._speak(presented, session)
             return
         if routed.disposition is IntentDisposition.REFUSED:
             self._record(
@@ -1017,6 +1067,17 @@ class VoiceService:
                 routed.failure.message if routed.failure else "intent refused",
                 session.session_id,
             )
+            # P5-N06: refusals are non-model responses too - the canonical
+            # refusal is BOTH displayed and spoken (never silent, never a
+            # capability-unavailable chain).
+            refusal = (
+                routed.failure.message
+                if routed.failure is not None
+                else "Request refused."
+            )
+            presented = self.present_conversational(refusal, kind=ResponseKind.ERROR)
+            self._last_deterministic_response = presented
+            self._speak(presented, session)
             self._to_idle()
             return
         if routed.disposition is IntentDisposition.DICTATION:
@@ -1077,7 +1138,23 @@ class VoiceService:
                 return
             self._last_conversation_operation = operation_id
             if operation_id is None:
+                # Deterministic outcome (P5-N06/N11): no model operation was
+                # opened - an honest fallback is spoken AND displayed as ONE
+                # canonical string; never "answering through the model".
+                if routed.intent.kind is VoiceIntentKind.CONVERSATIONAL_QUERY:
+                    presented = self.present_conversational(
+                        "local model runtime is not configured; "
+                        "this request was handled deterministically",
+                        kind=ResponseKind.CONVERSATION,
+                    )
+                self._last_deterministic_response = presented
                 self._speak(presented, session)
+            else:
+                self._last_deterministic_response = None
+                # WP4: visual ack is immediate (envelope reads
+                # pending_ack_text); the audible half is armed for THIS
+                # exact operation only.
+                self._arm_ack(operation_id, session, routed.intent.utterance)
             return
         if self._lifecycle.state in (
             VoiceLifecycleState.LISTENING,
@@ -1120,10 +1197,11 @@ class VoiceService:
             if result.status.value == "UNAVAILABLE"
             else ResponseKind.TASK_UPDATE
         )
-        self._speak(
-            self.present_conversational(self._response_text(result), kind=kind),
-            session,
-        )
+        presented = self.present_conversational(self._response_text(result), kind=kind)
+        # P5-N06: deterministic route outcomes (including capability
+        # refusals) display exactly what they speak.
+        self._last_deterministic_response = presented
+        self._speak(presented, session)
 
     def _service_scoped(self, intent: VoiceIntent) -> RouteResult:
         """Speech/notification-scoped intents execute inside this service.
@@ -1183,6 +1261,86 @@ class VoiceService:
         content never pass through here.
         """
         return self._presentation.conversational(text, kind=kind)
+
+    # ------------------------------------------------------------------
+    # WP4 (P5-N10): deterministic contextual acknowledgments.
+    # ------------------------------------------------------------------
+
+    @property
+    def pending_ack_text(self) -> str | None:
+        """Visual ack text for the operation awaiting a model answer.
+
+        Returned synchronously in the submit envelope (target < 200 ms);
+        selected from bounded phrase families - never model inference.
+        """
+        if self._pending_ack is None:
+            return None
+        return str(self._pending_ack["text"])
+
+    def _arm_ack(self, operation_id: str, session: ListeningSession, utterance: str) -> None:
+        """Arm the contextual ack for ONE exact operation.
+
+        The visual half is immediate (envelope); the audible half fires at
+        ``_ACK_DELAY_SECONDS`` ONLY if the operation is still awaiting its
+        answer - a fast response, Stop, session replacement or shutdown
+        cancels it first (exact-operation binding, never a stale ack).
+        """
+        self._cancel_pending_ack("superseded")
+        ack_text = self._ack_policy.select(utterance)
+        self._pending_ack = {"operation_id": operation_id, "text": ack_text}
+        handle = self._ack_scheduler(
+            _ACK_DELAY_SECONDS, lambda: self._fire_ack(operation_id, session)
+        )
+        self._pending_ack_handle = handle
+        # A scheduler may hand back a startable timer.
+        if handle is not None and hasattr(handle, "start"):
+            handle.start()
+
+    def _cancel_pending_ack(self, reason: str) -> None:
+        handle = self._pending_ack_handle
+        self._pending_ack_handle = None
+        had = self._pending_ack is not None
+        self._pending_ack = None
+        if handle is not None and hasattr(handle, "cancel"):
+            handle.cancel()
+        if had and reason != "superseded":
+            self._record("ack_cancelled", reason, None)
+
+    def _fire_ack(self, operation_id: str, session: ListeningSession) -> None:
+        with self._dispatch_lock:
+            pending = self._pending_ack
+            if pending is None or pending["operation_id"] != operation_id:
+                return
+            self._pending_ack = None
+            self._pending_ack_handle = None
+            # Skip when the answer already arrived (fast responses) or this
+            # operation is no longer the one awaiting an answer.
+            if self._last_conversation_operation != operation_id:
+                return
+            # Quiet mode, DND and session replacement suppress audible
+            # acknowledgments; the visual half already served the owner.
+            if self.do_not_disturb or self.quiet_mode or self._session is not session:
+                return
+            if self._lifecycle.state is VoiceLifecycleState.SPEAKING:
+                return
+        self._speak(str(pending["text"]), session)
+
+    @property
+    def presentation(self) -> PresentationLayer:
+        """The presentation layer (personality + speech-only pronunciation)."""
+        return self._presentation
+
+    def set_pronunciation(self, vocabulary: dict[str, str]) -> None:
+        """Install the bounded owner pronunciation vocabulary (P5-N09).
+
+        Speech-only: displayed answers, code, documents and structured
+        receipts keep their canonical form and meaning is never changed.
+        """
+        from dataclasses import replace
+
+        self._presentation = PresentationLayer(
+            replace(self._presentation.config, pronunciation=dict(vocabulary))
+        )
 
     @property
     def last_presented_text(self) -> str | None:
@@ -1249,6 +1407,9 @@ class VoiceService:
     def speak_presented(self, text: str) -> str | None:
         """Speak one ALREADY personalised conversational answer (WP-F).
 
+        WP4 (P5-N10): the arriving answer SUPERSEDES any pending contextual
+        acknowledgment - a fast response never leaves a stale ack behind.
+
         Used when an asynchronous model answer arrives: personalization has
         already happened exactly once in :meth:`present_conversational`, so
         this path never personalizes a second time.  Without an active
@@ -1259,6 +1420,7 @@ class VoiceService:
         scheduled.  Text presentation is independent of speech completion:
         this method never raises into the conversational settlement.
         """
+        self._cancel_pending_ack("answer arrived")
         session = self._session
         if session is None:
             self._last_presented_text = text
@@ -1322,6 +1484,9 @@ class VoiceService:
                 VoiceLifecycleState.LISTENING,
                 VoiceLifecycleState.FOLLOW_UP_LISTENING,
                 VoiceLifecycleState.IDLE,
+                # A clarification prompt speaks from CLARIFICATION_REQUIRED
+                # through the same legal path (P5-N06 display==spoken).
+                VoiceLifecycleState.CLARIFICATION_REQUIRED,
             }:
                 self._transition(VoiceLifecycleState.IDLE)
                 self._transition(VoiceLifecycleState.PROCESSING)
@@ -1332,17 +1497,16 @@ class VoiceService:
             # WP8/G: the DISPLAYED response keeps the canonical form; only the
             # spoken rendering is normalized (acronyms, units, filenames, IPs).
             # Substantive meaning is never changed.
-            from aether.voice.speakable import for_speech
+            from aether.voice.speakable import for_speech, join_sentences, partition_sentences
 
-            spoken_text = for_speech(text)
-            request = SynthesisRequest(
-                request_id=str(uuid4()),
-                session_id=session.session_id,
-                generation=speech_generation,
-                text=spoken_text[: self.config.tts_max_chars],
-                voice_id=self.config.tts_voice_id,
-                created_at=self._clock(),
+            # P5-N09: speech-only pronunciation normalization (built-in
+            # acronyms + the bounded owner vocabulary); the displayed text
+            # keeps the canonical answer unchanged.
+            spoken_text = for_speech(
+                text, pronunciation=self._presentation.pronunciation()
             )
+            base_text = spoken_text[: self.config.tts_max_chars]
+            sentences = partition_sentences(base_text) or [base_text]
             admit_id = str(uuid4())
             try:
                 self._governor.admit(admit_id, "tts")
@@ -1357,8 +1521,100 @@ class VoiceService:
                 )
                 self._to_idle()
                 return
+            # WP5 (P5-N11): sentence-level incremental synthesis and
+            # playback with bounded buffers - first audio starts after the
+            # first sentence instead of the complete synthesis.  The
+            # partition is exact and the canonical final text stays
+            # authoritative; a cancelled operation synthesizes NOTHING
+            # further, and a mid-stream failure falls back to a complete
+            # single-stream synthesis of the remaining text.
+            expected: list[tuple[str, int]] = []
+            used_complete_fallback = False
             try:
-                chunks = self._tts.synthesize(request)
+                for index, sentence in enumerate(sentences):
+                    if token.cancelled:
+                        self._record(
+                            "speech_discarded",
+                            "speech job cancelled during synthesis; result discarded",
+                            session.session_id,
+                        )
+                        self._set_speech_outcome(
+                            job_id,
+                            "discarded",
+                            "cancelled",
+                            detail="cancelled during synthesis",
+                        )
+                        return
+                    request = SynthesisRequest(
+                        request_id=str(uuid4()),
+                        session_id=session.session_id,
+                        generation=speech_generation,
+                        text=sentence,
+                        voice_id=self.config.tts_voice_id,
+                        created_at=self._clock(),
+                    )
+                    try:
+                        piece = self._tts.synthesize(request)
+                    except TtsError:
+                        if index == 0:
+                            raise
+                        # Complete-response fallback (WP5): the REMAINING
+                        # text is synthesized as ONE stream so the response
+                        # is never omitted halfway.
+                        request = SynthesisRequest(
+                            request_id=str(uuid4()),
+                            session_id=session.session_id,
+                            generation=speech_generation,
+                            text=join_sentences(sentences[index:]),
+                            voice_id=self.config.tts_voice_id,
+                            created_at=self._clock(),
+                        )
+                        piece = self._tts.synthesize(request)
+                        used_complete_fallback = True
+                    if token.cancelled:
+                        # Revocation/cancellation landing mid-synthesis is
+                        # revalidated BEFORE any playback (item 3/F).
+                        self._record(
+                            "speech_discarded",
+                            "speech job cancelled during synthesis; result discarded",
+                            session.session_id,
+                        )
+                        self._set_speech_outcome(
+                            job_id,
+                            "discarded",
+                            "cancelled",
+                            detail="cancelled during synthesis",
+                        )
+                        return
+                    if index == 0:
+                        self._transition(VoiceLifecycleState.SPEAKING)
+                        self._set_speech_outcome(job_id, "playing", "pending")
+                    # P5-N04: every synthesized chunk is expected accounting
+                    # against the ACTUAL receipts - nothing is ever dropped
+                    # from the truth table.
+                    for chunk in piece:
+                        expected.append((chunk.event.chunk_id, chunk.audio.frame_count))
+                    for chunk in piece[: self.config.max_pending_syntheses]:
+                        try:
+                            self._playback.enqueue(chunk)
+                        except PlaybackError as exc:
+                            self._record("playback_error", exc.failure.message, session.session_id)
+                            self._set_speech_outcome(
+                                job_id,
+                                "failed",
+                                "failed",
+                                failure="playback_error",
+                                detail=exc.failure.message,
+                            )
+                            return
+                    # Bounded incremental playback: this sentence plays
+                    # before the next sentence is synthesized.
+                    if not self._drain_playback(session, job_id):
+                        return
+                    if used_complete_fallback:
+                        # The fallback stream already carried every
+                        # remaining sentence exactly once - never duplicate.
+                        break
             except TtsError as exc:
                 self._record("tts_unavailable", exc.failure.message, session.session_id)
                 # Missing speech runtime must not disable typed responses.
@@ -1375,37 +1631,6 @@ class VoiceService:
                 return
             finally:
                 self._governor.release(admit_id)
-            if token.cancelled:
-                self._record(
-                    "speech_discarded",
-                    "speech job cancelled during synthesis; result discarded",
-                    session.session_id,
-                )
-                self._set_speech_outcome(
-                    job_id, "discarded", "cancelled", detail="cancelled during synthesis"
-                )
-                return
-            self._transition(VoiceLifecycleState.SPEAKING)
-            self._set_speech_outcome(job_id, "playing", "pending")
-            # P5-N04: the terminal outcome is derived from THIS job's exact
-            # chunk identities and the sinks' ACTUAL receipts - an exhausted
-            # queue is never proof of successful playback.  Every synthesized
-            # chunk is expected accounting; anything that does not reach a
-            # drained receipt with complete frames keeps the job incomplete.
-            expected = [(chunk.event.chunk_id, chunk.audio.frame_count) for chunk in chunks]
-            for chunk in chunks[: self.config.max_pending_syntheses]:
-                try:
-                    self._playback.enqueue(chunk)
-                except PlaybackError as exc:
-                    self._record("playback_error", exc.failure.message, session.session_id)
-                    self._set_speech_outcome(
-                        job_id,
-                        "failed",
-                        "failed",
-                        failure="playback_error",
-                        detail=exc.failure.message,
-                    )
-                    break
             self._play_next_chunks(session, job_id=job_id, expected=expected, token=token)
 
         # Final admission and enqueue form ONE indivisible dispatch decision
@@ -1454,7 +1679,15 @@ class VoiceService:
     # Reasons the playback boundary records when speech is stopped, revoked
     # or invalidated (its own lifecycle story - never a sink's receipt).
     _PLAYBACK_CANCEL_REASONS = frozenset(
-        {"stopped", "consent revoked", "session replaced", "shutdown"}
+        {
+            "stopped",
+            "consent revoked",
+            "session replaced",
+            "shutdown",
+            # P5-N08/N12: a write aborted by a deliberate Stop/interrupt is
+            # verified intentional cancellation - never a playback error.
+            "aborted by intentional stop",
+        }
     )
 
     def _derive_playback_outcome(
@@ -1558,14 +1791,9 @@ class VoiceService:
                     detail=f"speech worker failed ({type(exc).__name__})",
                 )
 
-    def _play_next_chunks(
-        self,
-        session: ListeningSession,
-        job_id: str | None = None,
-        *,
-        expected: list[tuple[str, int]] | None = None,
-        token: CancelledToken | None = None,
-    ) -> None:
+    def _drain_playback(self, session: ListeningSession, job_id: str | None = None) -> bool:
+        """Play every queued chunk; False when a genuine playback error was
+        recorded (its terminal outcome is already set)."""
         while True:
             try:
                 played = self._playback.play_next()
@@ -1580,9 +1808,21 @@ class VoiceService:
                         detail=exc.failure.message,
                     )
                 self._to_idle()
-                return
+                return False
             if played is None:
                 break
+        return True
+
+    def _play_next_chunks(
+        self,
+        session: ListeningSession,
+        job_id: str | None = None,
+        *,
+        expected: list[tuple[str, int]] | None = None,
+        token: CancelledToken | None = None,
+    ) -> None:
+        if not self._drain_playback(session, job_id):
+            return
         if job_id is not None:
             current = self._speech_outcomes.get(job_id)
             if current is None or current.get("outcome") == "pending":
@@ -1604,6 +1844,7 @@ class VoiceService:
                 self._record("followup_error", exc.failure.message, session.session_id)
                 window = None
             if window is not None:
+                self._post_speech_state = None
                 self._transition(VoiceLifecycleState.FOLLOW_UP_LISTENING)
                 # The follow-up window runs REAL authorized capture (WP-I):
                 # transitioning the state without an open capture stream would
@@ -1629,6 +1870,13 @@ class VoiceService:
                     session.session_id,
                 )
                 return
+            if self._post_speech_state is VoiceLifecycleState.CLARIFICATION_REQUIRED:
+                self._post_speech_state = None
+                self._to_idle()
+                if self._lifecycle.state is VoiceLifecycleState.IDLE:
+                    self._transition(VoiceLifecycleState.PROCESSING)
+                    self._transition(VoiceLifecycleState.CLARIFICATION_REQUIRED)
+                return
             self._to_idle()
         elif self._lifecycle.state not in {
             VoiceLifecycleState.IDLE,
@@ -1642,6 +1890,7 @@ class VoiceService:
     # ------------------------------------------------------------------
 
     def interrupt_speech(self) -> CancellationAck:
+        self._cancel_pending_ack("stopped")
         """Barge-in / Stop: stop pending speech only (never task execution).
 
         In-flight synthesis is signalled cooperatively too: a TTS result
@@ -1756,6 +2005,7 @@ class VoiceService:
     def set_do_not_disturb(self, enabled: bool) -> None:
         self._notifications.set_do_not_disturb(enabled)
         if enabled:
+            self._cancel_pending_ack("do not disturb enabled")
             self._follow_up.close(reason="do-not-disturb enabled")
             self._record("dnd", "do-not-disturb enabled; follow-up listening closed")
         else:
@@ -1764,6 +2014,7 @@ class VoiceService:
     def set_quiet_mode(self, enabled: bool) -> None:
         self._notifications.set_quiet_mode(enabled)
         if enabled:
+            self._cancel_pending_ack("quiet mode enabled")
             self._playback.stop()
             self._follow_up.close(reason="quiet mode enabled")
             self._record("quiet", "quiet mode enabled")

@@ -752,8 +752,17 @@ exact digests**.
 
 ### The procedure (every mode invocation carries BOTH `-Baseline*Inventory` paths)
 
-Baseline pair for the next successor after the Phase 5-B acceptance package
-(`D:\AETHER-Phase5-Runtimes\package-update\transactions\p5b-2026-12-10-fd796a9\`):
+Baseline pair for the next successor after the focused N04 correction
+package (`D:\AETHER-Phase5-Runtimes\package-update\transactions\p5b-2026-12-10-5736346\`)
+- **the current baseline**:
+
+- `-BaselineApprovedInventory` = `...\p5b-2026-12-10-5736346\inventory.approved.json` (SHA-256 `2b2239f832528ada08c882640e77161936607f0896f6d0dae047fd9de9396710`)
+- `-BaselineProposalInventory` = `...\p5b-2026-12-10-5736346\inventory.proposed.json` (SHA-256 `4df615a30b473afae8372861b07d16716e470b8960ff36351ec569ba08eba774`)
+
+Superseded baseline pair (Phase 5-B acceptance package
+`...\p5b-2026-12-10-fd796a9\`) - preserved as history; its approvals are
+never overwritten and it remains the baseline binding of the earlier
+transaction's own evidence:
 
 - `-BaselineApprovedInventory` = `...\p5b-2026-12-10-fd796a9\inventory.approved.json` (SHA-256 `95f8bb8fcfab247452a53d2dbf83c69b1ef16103c9b8e60e2b2e9f5c327155b6`)
 - `-BaselineProposalInventory` = `...\p5b-2026-12-10-fd796a9\inventory.proposed.json` (SHA-256 `60b2b5819c0447ba5c75ba09760abf555f1f2ba43b9ad30955a99069ee3dff2c`)
@@ -762,10 +771,10 @@ Baseline pair for the next successor after the Phase 5-B acceptance package
 $Python = 'D:\AETHER-Phase5-Runtimes\py312\Scripts\python.exe'
 $Root   = 'D:\AETHER-Phase5-Runtimes'
 $Txn    = 'p5b-next-<date>-<commit>'
-$BaseApproved  = 'D:\AETHER-Phase5-Runtimes\package-update\transactions\p5b-2026-12-10-fd796a9\inventory.approved.json'
-$BaseProposal  = 'D:\AETHER-Phase5-Runtimes\package-update\transactions\p5b-2026-12-10-fd796a9\inventory.proposed.json'
-$ApprovedSha   = '95f8bb8fcfab247452a53d2dbf83c69b1ef16103c9b8e60e2b2e9f5c327155b6'
-$ProposalSha   = '60b2b5819c0447ba5c75ba09760abf555f1f2ba43b9ad30955a99069ee3dff2c'
+$BaseApproved  = 'D:\AETHER-Phase5-Runtimes\package-update\transactions\p5b-2026-12-10-5736346\inventory.approved.json'
+$BaseProposal  = 'D:\AETHER-Phase5-Runtimes\package-update\transactions\p5b-2026-12-10-5736346\inventory.proposed.json'
+$ApprovedSha   = '2b2239f832528ada08c882640e77161936607f0896f6d0dae047fd9de9396710'
+$ProposalSha   = '4df615a30b473afae8372861b07d16716e470b8960ff36351ec569ba08eba774'
 $Commit        = '<reviewed successor commit>'
 $NewProposalSha = '<approve step output>'
 
@@ -841,12 +850,61 @@ configured (llama.cpp Qwen serving, provisioned Kokoro + SoundDevice):
    No diagnostic override (e.g. `AETHER_VOICE_TTS_ENGINE=kokoro`, backend
    `--voice-af-sarah`) may be active for this acceptance.
 
+### 8.1 Native push-to-talk-only acceptance procedure (P5-N14, owner consent)
+
+The microphone stays DISABLED by default; capture happens ONLY inside
+explicitly authorized push-to-talk listening intervals.  Wake-word capture
+is disabled and follow-up capture is disabled for this acceptance.  No
+general keyboard logging exists and no permissions beyond this consent are
+requested.  Electron's media-permission policy stays deny-all; capture runs
+through the backend's explicit PTT interval.
+
+1. Settings (Voice view): confirm `microphoneEnabled` off, `wakeWordEnabled`
+   off, `followUpEnabled` off.  Set the push-to-talk shortcut and SAVE -
+   the settings flow reports success ONLY after the actual accelerator
+   registration succeeded; a conflicting shortcut reports its conflict and
+   the previous binding stays in force.
+2. Press the registered shortcut ONCE (Electron global shortcuts report
+   triggers, NOT key releases - this manager does not claim genuine
+   key-release semantics; the bounded 30 s capture timeout is a safety
+   valve against a missed release).  Speak one short sentence, e.g.
+   `Aether, explain what photosynthesis is in one sentence.`  Press the
+   shortcut again to end the interval (toggle) or let the bound expire.
+3. Acceptance requires ALL of:
+   - the recognized transcript displayed (untrusted evidence, never
+     authorization);
+   - a genuine Qwen response (not a canned string) displayed as the
+     canonical answer;
+   - the response physically spoken through the provisioned playback
+     device;
+   - the recording released at interval end: the capture stream is closed
+     (no capture outside the authorized interval), the microphone state
+     returns to released, and no recording buffer outlives the operation.
+4. Repeat with a deliberate Stop mid-response: the speech line reports the
+   intentional cancellation (`discarded`/`cancelled`, reason
+   `aborted by intentional stop`) and NEVER `playback_error`; the capture
+   is released immediately on cancellation, disable, consent revocation and
+   shutdown (verify each by triggering it and confirming the release).
+5. Record per section 5 evidence plus the transcript, the conversation
+   result hash and the microphone release verification.
+
 ## 9. Remaining Phase 5 acceptance blockers (at this candidate)
 
 - Owner-native execution of this correction candidate on Windows (this
   sandbox is Linux): the full suites + the conversational acceptance of
   section 8 - genuine Qwen displayed in Summon and dynamically spoken
   through Kokoro WITHOUT overrides - remain owner acceptance actions.
-- The native layer-2 wrapper engine tests (PowerShell host execution of
-  `powershell-wrapper-args.test.ts`) and `package-update-regression.test.ts`
-  are reported native-unexecuted here and must run on the owner machine.
+- The native push-to-talk-only acceptance of section 8.1 (owner consent
+  scope) and the native layer-2 wrapper engine tests (PowerShell host
+  execution of `powershell-wrapper-args.test.ts`) plus
+  `package-update-regression.test.ts` are reported native-unexecuted here
+  and must run on the owner machine.
+- Model TOKEN streaming into incremental synthesis is an explicit remaining
+  blocker: the verified model port produces one full-text completion
+  (`generate_text`), so incremental responsiveness is implemented at the
+  sentence level (bounded incremental synthesis/playback) plus the
+  deterministic acknowledgment layer, without weakening the architecture.
+- Genuine key-release semantics for push-to-talk cannot be claimed from
+  this evidence (Electron global shortcuts report triggers only); the
+  bounded capture timeout and explicit toggle stand in until native
+  evidence exists.

@@ -148,6 +148,11 @@ def test_genuinely_ambiguous_actions_still_clarify_through_a_legal_path() -> Non
         assert submission.clarification_prompt, text
         # The lifecycle reached CLARIFICATION_REQUIRED LEGALLY (no exception,
         # never forced) and no model call was made for an ambiguous action.
+        # P5-N06: the clarification prompt SPEAKS (it previously crashed on
+        # an illegal lifecycle path) and the state RETURNS to
+        # CLARIFICATION_REQUIRED once it has been spoken - the request still
+        # awaits the owner's clarification.
+        assert service.await_speech()
         assert service.state is VoiceLifecycleState.CLARIFICATION_REQUIRED
     assert model.calls == []
 

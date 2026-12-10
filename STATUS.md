@@ -1,4 +1,114 @@
 
+## Phase 5 Native Conversation, Responsiveness and Microphone Integration — WP1–WP7 (2026-12-07 UTC)
+
+One coherent candidate on top of the accepted N04 baseline `5736346`, pushed
+to PR #40 (not merged).  Microphone privacy, correct intent classification
+and native reliability are prioritized; responsiveness changes are bounded
+and independently testable.  The Dec 10 2026 native-accepted behaviours
+(Qwen inference, Kokoro without overrides, full playback, Summon
+visibility, health, interruption, canonical response preservation,
+subsequent speech) are preserved.
+
+**WP1 (P5-N06/N07) intent + presentation.**  The owner-reported
+misclassification ("Aether, explain the difference between artificial
+intelligence and human intelligence in approximately 100 words." answered
+with the capability-unavailable chain and `request failed (empty_response)`)
+was REPRODUCED first as a defect family: the exact quote classified
+correctly at baseline, but a variant battery pinned the brittle substring
+class ("what is"->STATUS, "open" inside prose->OPEN_REGISTERED_FOLDER,
+"review" in "the review process"->CODE_INSPECTION, "help me understand"->HELP).
+The classifier now matches bounded command markers ONLY in command position
+(after natural address/politeness prefixes), with collocation carve-outs
+("open a discussion", "open source") and question/explanation heads
+(explain/compare/tell me/what/why/how...) routing to conversation; "what
+is"->STATUS is dropped.  Effectful requests still clarify (never
+auto-authorized); injection refusal, spoken-confirmation refusal and
+ambiguity handling are unchanged.  Non-model responses (deterministic
+fallback, status/help, clarifications, refusals, capability refusals) now
+carry ONE canonical response - `TextSubmission.response` is exactly the
+substantive content its speech job speaks - so display and speech can never
+disagree and the desktop envelope never arrives empty; refusals speak the
+canonical refusal.  A spoken clarification prompt returns the lifecycle to
+CLARIFICATION_REQUIRED (it previously only stayed there because the
+prompt's speech crashed on an illegal transition).
+
+**WP2 (P5-N08/N12/N13).**  A deliberate Stop aborting the active device
+write is now verified INTENTIONAL cancellation: the chunk retires
+STOPPED/INTERRUPTED with reason `aborted by intentional stop` (added to
+`_PLAYBACK_CANCEL_REASONS`) without raising `PlaybackError`; genuine
+unexpected device failures keep the `failed`/`playback_error` outcome.
+Stale settlement state is cleared at admission of a new operation and
+stale updates from older operations never paint (`isStalePresentation`).
+The startup readiness race is handled by a bounded (2 s) readiness wait for
+still-authenticating sessions only - authenticated channel enforcement,
+shutdown/exit-terminal fast-fail and the exact failure string are unchanged.
+
+**WP3 (P5-N09).**  Speech-only pronunciation normalization: "AI" renders
+"A. I." (was "A I"), common technical acronyms added, and a bounded
+owner-configurable vocabulary (<=32 entries, `PersonalityConfig.pronunciation`
++ `voice.config` `pronunciation` key) overrides built-ins.  Displayed
+answers, code, documents and receipts keep the canonical text; meaning is
+never changed; Kokoro assets and the `af_sarah` default are untouched.
+
+**WP4 (P5-N10).**  Deterministic contextual acknowledgments ("Of course,
+Sir. Let me explain that for you." etc.) from bounded phrase families keyed
+by request shape with rotation and varied address - pure phrase
+bookkeeping, never model inference, no caching.  The visual ack returns in
+the submit envelope synchronously (<200 ms measured); the audible ack is
+armed at 700 ms for the EXACT operation only and is skipped for fast
+responses (the arriving answer disarms it), cancelled by Stop, new request,
+session replacement, shutdown, quiet mode and DND.  Phrases claim no
+research, files, execution, approval or completed work.
+
+**WP5 (P5-N11).**  Sentence-level incremental synthesis and playback with
+bounded buffers: exact sentence partition (nothing duplicated or omitted),
+natural boundaries (acronyms like "A. I." never split), first audio starts
+after the first sentence instead of the complete synthesis (Linux
+measurement evidence only - no native performance claims), cancellation
+between sentences synthesizes nothing further, and a mid-stream synthesis
+failure falls back to ONE complete stream of the remaining text.  Per-chunk
+receipt accounting, immediate interruption and the canonical final text
+are unchanged.  Model TOKEN streaming is an EXPLICIT REMAINING BLOCKER
+(the verified model port is a single full-text `generate_text` await); the
+acknowledgment layer covers the perceived-latency gap without weakening
+the architecture.
+
+**WP6 (P5-N14).**  Settings-to-runtime integration completed: the
+`desktop:voice-settings` flow now performs the ACTUAL push-to-talk
+registration (honest conflict reporting, previous binding preserved) and
+the authoritative backend `voice.config.set` with readback; success is
+displayed ONLY when the runtime accepted the change (a refusal reverts the
+view with a bounded reason).  `followUpEnabled` now defaults to OFF
+(backend `VoiceConfig.follow_up_enabled=False` and desktop default) for the
+consented PTT-only acceptance; microphone/wake stay off by default.  The
+PTT manager gets a bounded 30 s capture timeout (missed-release safety
+valve; no genuine key-release semantics are claimed from Electron global
+shortcuts).  Capture remains deny-all at the Electron media layer and only
+within explicitly authorized PTT intervals.  The native PTT-only acceptance
+procedure is documented in `docs/engineering/PHASE5_PARTB_RUNTIME_READINESS.md`
+section 8.1.
+
+**WP7.**  Section 7 records the NEW explicit successor baseline pair
+(`p5b-2026-12-10-5736346`, approved `2b2239f832528ada08c882640e77161936607f0896f6d0dae047fd9de9396710`,
+proposal `4df615a30b473afae8372861b07d16716e470b8960ff36351ec569ba08eba774`)
+with the mechanism unchanged and the previous pair preserved as history;
+no dependency reinstall, model download, manifest edit or overwritten
+approval.
+
+Evidence at this candidate (Linux workspace; native Windows execution
+remains the owner's acceptance step and is reported SEPARATELY): backend
+2419 tests = 2408 passed / 11 skipped (Windows/env-gated) / 0 failed /
+0 errors (30 new focused regressions: 9 intent/recognition, 6
+acknowledgements, 5 sentence synthesis, 6 pronunciation, 2 intentional-
+stop, plus 2 extended existing); apps/desktop 376 tests = 371 passed /
+1 failed (`package-update-regression.test.ts`, the known fail-closed
+native path) / 4 skipped (native-unexecuted); apps/vscode-extension 15/15
+passed; ruff and tsc clean.  Native-unexecuted on this machine: the
+package-update regression suite (fails closed without the Windows
+provisioned runtime), the PowerShell wrapper engine layers, the section 8
+conversational acceptance and the section 8.1 PTT-only acceptance.
+
+
 ## Focused N04 Corrections — speech outcome truthfulness (2026-12-07 UTC)
 
 Independent review of candidate `f8f13a4` reproduced three N04 defects;
