@@ -1,0 +1,234 @@
+/**
+ * Authoritative settings transaction (P5-N14 correction 2).
+ *
+ * ONE serialized, fail-closed settings operation:
+ *
+ * 1. validate the requested values WITHOUT mutating anything;
+ * 2. privacy-releasing changes (microphone/follow-up disable) terminate any
+ *    active capture interval and reach the authoritative backend FIRST;
+ * 3. apply the backend-owned fields (`voice.config.set`) and require the
+ *    `applied` evidence for every requested field;
+ * 4. verify the authoritative readback (`voice.config.get`) FIELD BY FIELD;
+ * 5. only after authoritative acceptance, apply the local provider state and
+ *    the actual shortcut registration.
+ *
+ * Partial failure, backend disconnection, registration conflict and readback
+ * mismatch are handled explicitly.  Success and successful rollback are
+ * reported ONLY with evidence.  Concurrent calls are serialized.
+ */
+
+import { parseVoiceSettings, type VoiceSettings } from '../shared/voice.js';
+import type { PushToTalkManager, PttState } from './push-to-talk.js';
+
+export interface SettingsTransactionDeps {
+  backendRequest: (kind: string, payload: Record<string, unknown>) => Promise<unknown>;
+  provider: {
+    readonly currentSettings: VoiceSettings;
+    applySettings(update: unknown): VoiceSettings;
+  };
+  ptt: PushToTalkManager;
+}
+
+export interface SettingsTransactionResult {
+  accepted: boolean;
+  settings: VoiceSettings;
+  ptt: PttState;
+  /** The authoritative readback (evidence) when it was obtained. */
+  config?: Record<string, unknown> | null;
+  /** Rollback evidence: never claimed without a verified readback. */
+  rollback?: 'verified' | 'not-required' | 'unverified';
+  reason?: string;
+}
+
+const BACKEND_FIELDS = [
+  'wakePhrase',
+  'followUpWindowSeconds',
+  'followUpEnabled',
+  'resourcePolicy',
+  'quietMode',
+  'doNotDisturb',
+] as const;
+
+function backendPayload(settings: VoiceSettings): Record<string, unknown> {
+  return {
+    wakePhrase: settings.wakePhrase,
+    followUpWindowSeconds: settings.followUpWindowSeconds,
+    followUpEnabled: settings.followUpEnabled,
+    resourcePolicy: settings.resourcePolicy,
+    quietMode: settings.quietMode,
+    doNotDisturb: settings.dndEnabled,
+  };
+}
+
+function numbersAgree(requested: unknown, observed: unknown): boolean {
+  if (typeof requested !== 'number' || typeof observed !== 'number') return false;
+  return Math.abs(requested - observed) < 1e-6;
+}
+
+function fieldsAgree(
+  requested: Record<string, unknown>,
+  observed: Record<string, unknown>,
+): string[] {
+  const mismatched: string[] = [];
+  for (const field of BACKEND_FIELDS) {
+    const want = requested[field];
+    const got = observed[field];
+    const agree = field === 'followUpWindowSeconds' ? numbersAgree(want, got) : want === got;
+    if (!agree) mismatched.push(field);
+  }
+  return mismatched;
+}
+
+export function createSettingsTransaction(
+  deps: SettingsTransactionDeps,
+): { apply(update: unknown): Promise<SettingsTransactionResult> } {
+  // ONE serialized settings operation at a time (explicit concurrency).
+  let chain: Promise<unknown> = Promise.resolve();
+
+  async function applyConfigSet(payload: Record<string, unknown>): Promise<void> {
+    const applied = (await deps.backendRequest('voice.config.set', payload)) as
+      | { status?: string; applied?: Record<string, unknown> }
+      | undefined;
+    if (!applied || applied.status !== 'ready') {
+      // Refusals are VISIBLE: the authoritative reason surfaces verbatim.
+      const reason = (applied as { reason?: string } | undefined)?.reason;
+      throw new Error(
+        reason && reason.length > 0 ? reason : 'backend refused the settings change',
+      );
+    }
+    const evidence = applied.applied ?? {};
+    for (const field of Object.keys(payload)) {
+      if (!(field in evidence)) throw new Error(`backend applied no evidence for ${field}`);
+    }
+  }
+
+  async function readback(): Promise<Record<string, unknown>> {
+    const response = (await deps.backendRequest('voice.config.get', {})) as
+      | { status?: string; config?: Record<string, unknown> }
+      | undefined;
+    if (!response || response.status !== 'ready' || !response.config) {
+      throw new Error('backend configuration readback unavailable');
+    }
+    return response.config;
+  }
+
+  async function rollbackTo(
+    previous: VoiceSettings,
+  ): Promise<'verified' | 'unverified'> {
+    try {
+      await applyConfigSet(backendPayload(previous));
+      const observed = await readback();
+      return fieldsAgree(backendPayload(previous), observed).length === 0
+        ? 'verified'
+        : 'unverified';
+    } catch {
+      return 'unverified';
+    }
+  }
+
+  async function perform(update: unknown): Promise<SettingsTransactionResult> {
+    const before = deps.provider.currentSettings;
+    // 1. Validate WITHOUT mutating anything.
+    let candidate: VoiceSettings;
+    try {
+      candidate = parseVoiceSettings({ ...before, ...(update as Record<string, unknown>) });
+    } catch (err) {
+      return {
+        accepted: false,
+        settings: before,
+        ptt: deps.ptt.state,
+        rollback: 'not-required',
+        reason: err instanceof Error ? err.message : 'invalid settings',
+      };
+    }
+
+    // 2. Privacy-releasing CHANGES reach the authoritative backend FIRST and
+    //    terminate any active capture interval immediately.
+    const disablingCapture = before.microphoneEnabled && !candidate.microphoneEnabled;
+    const disablingFollowUp = before.followUpEnabled && !candidate.followUpEnabled;
+    if ((disablingCapture || disablingFollowUp) && deps.ptt.state.pressed) {
+      deps.ptt.cancel(disablingCapture ? 'microphone disabled' : 'follow-up disabled');
+    }
+    if (disablingCapture) {
+      // Release of active capture, pending audio and recognition authority.
+      const released = await deps.backendRequest('voice.mic.revoke', {}).catch(() => undefined);
+      const ok = (released as { status?: string } | undefined)?.status === 'ready';
+      // Privacy direction: the LOCAL disable applies even when the backend
+      // release cannot be verified; success is never claimed without it.
+      deps.provider.applySettings({ microphoneEnabled: false });
+      if (!ok) {
+        return {
+          accepted: false,
+          settings: deps.provider.currentSettings,
+          ptt: deps.ptt.state,
+          rollback: 'not-required',
+          reason: 'microphone release could not be verified with the backend',
+        };
+      }
+    }
+
+    // 3.-4. Actual backend application with evidence, then field-by-field
+    //       authoritative readback verification.
+    let observed: Record<string, unknown>;
+    try {
+      await applyConfigSet(backendPayload(candidate));
+      observed = await readback();
+    } catch (err) {
+      return {
+        accepted: false,
+        settings: disablingCapture ? deps.provider.currentSettings : before,
+        ptt: deps.ptt.state,
+        rollback: 'not-required',
+        reason: err instanceof Error ? err.message : 'backend unavailable',
+      };
+    }
+    const mismatched = fieldsAgree(backendPayload(candidate), observed);
+    if (mismatched.length > 0) {
+      const rollback = await rollbackTo(before);
+      return {
+        accepted: false,
+        settings: deps.provider.currentSettings,
+        ptt: deps.ptt.state,
+        config: observed,
+        rollback,
+        reason: `authoritative readback mismatch: ${mismatched.join(', ')}`,
+      };
+    }
+
+    // 5. Only NOW do local state and actual shortcut registration change.
+    const local = deps.provider.applySettings(candidate);
+    let pttState = deps.ptt.state;
+    const wantShortcut =
+      candidate.pushToTalkEnabled && candidate.pushToTalkShortcut.trim() !== '';
+    if (wantShortcut) {
+      const bound = deps.ptt.configure(candidate.pushToTalkShortcut);
+      pttState = deps.ptt.state;
+      if (!bound) {
+        // Registration conflict/invalid: previous binding stays; the
+        // backend settings transaction is rolled back with evidence.
+        deps.provider.applySettings(before);
+        const rollback = await rollbackTo(before);
+        return {
+          accepted: false,
+          settings: deps.provider.currentSettings,
+          ptt: pttState,
+          config: observed,
+          rollback,
+          reason: 'push-to-talk accelerator could not be registered (invalid or conflicting)',
+        };
+      }
+    } else if (deps.ptt.state.configured) {
+      deps.ptt.disable();
+      pttState = deps.ptt.state;
+    }
+    return { accepted: true, settings: local, ptt: pttState, config: observed, rollback: 'not-required' };
+  }
+
+  return {
+    apply(update: unknown): Promise<SettingsTransactionResult> {
+      const run = chain.then(() => perform(update));
+      chain = run.then(() => undefined, () => undefined);
+      return run;
+    },
+  };
+}

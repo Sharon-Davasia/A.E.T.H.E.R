@@ -853,40 +853,63 @@ configured (llama.cpp Qwen serving, provisioned Kokoro + SoundDevice):
 ### 8.1 Native push-to-talk-only acceptance procedure (P5-N14, owner consent)
 
 The microphone stays DISABLED by default; capture happens ONLY inside
-explicitly authorized push-to-talk listening intervals.  Wake-word capture
-is disabled and follow-up capture is disabled for this acceptance.  No
-general keyboard logging exists and no permissions beyond this consent are
-requested.  Electron's media-permission policy stays deny-all; capture runs
-through the backend's explicit PTT interval.
+explicitly authorized push-to-talk intervals.  Wake-word capture is
+disabled and follow-up capture is disabled for this acceptance - neither
+may auto-activate at any point, including after acknowledgment speech,
+typed responses, consent grant or a completed push-to-talk cycle.  No
+general keyboard logging exists.  Electron's media-permission policy stays
+deny-all; capture runs through the backend's explicit PTT interval.  Run
+the sequence EXACTLY in this order:
 
-1. Settings (Voice view): confirm `microphoneEnabled` off, `wakeWordEnabled`
-   off, `followUpEnabled` off.  Set the push-to-talk shortcut and SAVE -
-   the settings flow reports success ONLY after the actual accelerator
-   registration succeeded; a conflicting shortcut reports its conflict and
-   the previous binding stays in force.
-2. Press the registered shortcut ONCE (Electron global shortcuts report
-   triggers, NOT key releases - this manager does not claim genuine
-   key-release semantics; the bounded 30 s capture timeout is a safety
-   valve against a missed release).  Speak one short sentence, e.g.
-   `Aether, explain what photosynthesis is in one sentence.`  Press the
-   shortcut again to end the interval (toggle) or let the bound expire.
-3. Acceptance requires ALL of:
-   - the recognized transcript displayed (untrusted evidence, never
-     authorization);
-   - a genuine Qwen response (not a canned string) displayed as the
-     canonical answer;
-   - the response physically spoken through the provisioned playback
-     device;
-   - the recording released at interval end: the capture stream is closed
-     (no capture outside the authorized interval), the microphone state
-     returns to released, and no recording buffer outlives the operation.
-4. Repeat with a deliberate Stop mid-response: the speech line reports the
-   intentional cancellation (`discarded`/`cancelled`, reason
-   `aborted by intentional stop`) and NEVER `playback_error`; the capture
-   is released immediately on cancellation, disable, consent revocation and
-   shutdown (verify each by triggering it and confirming the release).
-5. Record per section 5 evidence plus the transcript, the conversation
-   result hash and the microphone release verification.
+1. **Output-only acceptance first.**  Without any microphone configured or
+   consent granted, verify typed conversation, display text, physical
+   speech output, pronunciation policy and WAV cleanup.  The microphone
+   must remain disabled and unopened throughout.
+2. **Reviewed process-scoped sounddevice microphone configuration.**  Add
+   the process-scoped `sounddevice` microphone device configuration (by
+   device enumeration/ID, not a global system change) and restart the
+   backend.  Review the exact device selection before any capture.
+3. **Wake OFF and authoritative follow-up OFF verification.**  Confirm in
+   the authoritative `voice.config.get` readback (not only the local UI)
+   that `wakeWordEnabled` is false and `followUpEnabled` is false - the
+   readback must reflect the LIVE follow-up window manager's operating
+   state, which must stay disabled for this acceptance and never
+   auto-activate.
+4. **Explicit PTT registration.**  Set the push-to-talk shortcut and SAVE.
+   The settings transaction must report success ONLY after the actual
+   accelerator registration succeeded and the authoritative readback
+   agreed field by field; a conflicting or invalid shortcut reports its
+   conflict and the previous binding stays in force.
+5. **Microphone setting enabled + separate in-app capture consent.**  Enable
+   the microphone setting (which reaches the backend and the device
+   policy), THEN grant the separate in-app capture consent as its own
+   explicit step.  Consent alone must not open the capture device: no
+   recording may start until the first push-to-talk trigger is admitted.
+6. **Confirmed idle state without capture before the first trigger.**  With
+   consent granted and before pressing anything, confirm the idle state:
+   no capture interval is open, no recording indicator is shown, and the
+   backend logs no capture activity.
+7. **Controlled PTT-only recording, release, transcript, genuine local
+   model response, physical speech and WAV cleanup.**  Press the
+   registered shortcut ONCE (Electron global shortcuts report triggers,
+   NOT key releases - this manager does not claim genuine key-release
+   semantics; the bounded capture timeout is the explicit, documented
+   toggle fallback).  Speak a short phrase and trigger again to release
+   (or let the bounded timeout release).  The recording indicator appears
+   ONLY after authoritative capture admission; verify the transcript, the
+   genuine local model response (no synthetic substitute), physical
+   speech output of that response, and post-run WAV cleanup.
+8. **Cancellation/disable/revocation/shutdown verification.**  In separate
+   runs: cancel an active capture (Esc/Stop), disable the microphone
+   setting while capturing, revoke consent while capturing, and shut the
+   app down while capturing.  Each must terminate the active capture
+   interval AND propagate the cancellation to the authoritative backend;
+   no recording may continue or be resumed by a stale timer afterwards.
+
+The owner may stop at any step and retry after correction.  This
+repository does not execute native microphone acceptance in this
+environment and invents no native results: all automated evidence here is
+Linux-only test evidence, never a native Windows acceptance claim.
 
 ## 9. Remaining Phase 5 acceptance blockers (at this candidate)
 

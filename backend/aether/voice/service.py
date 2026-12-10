@@ -250,6 +250,9 @@ class VoiceService:
         self._ack_scheduler = ack_scheduler or _default_ack_scheduler
         self._pending_ack: dict[str, object] | None = None
         self._pending_ack_handle: object | None = None
+        #: Admission claim for the ONE ack allowed to speak (correction 4):
+        #: checked inside ``_speak``'s dispatch-lock admission.
+        self._ack_claim: str | None = None
         #: When set, the lifecycle returns here after the current response
         #: finishes speaking (a clarification prompt is spoken AND the state
         #: still awaits the owner's clarification - P5-N06).
@@ -1297,6 +1300,11 @@ class VoiceService:
             handle.start()
 
     def _cancel_pending_ack(self, reason: str) -> None:
+        # The claim is the ack's admission ticket: clearing it here makes
+        # every cancellation path (Stop, new request, answer arrival, DND,
+        # quiet, shutdown, privacy events) indivisible relative to the ack's
+        # speak admission (P5-N14 correction 4).
+        self._ack_claim = None
         handle = self._pending_ack_handle
         self._pending_ack_handle = None
         had = self._pending_ack is not None
@@ -1323,7 +1331,18 @@ class VoiceService:
                 return
             if self._lifecycle.state is VoiceLifecycleState.SPEAKING:
                 return
-        self._speak(str(pending["text"]), session)
+            # P5-N14 correction 4: the claim is admitted HERE; ``_speak``
+            # re-checks it inside its own dispatch-lock admission so a Stop,
+            # supersession, shutdown or arriving answer racing the gap can
+            # never let a stale acknowledgment speak.
+            self._ack_claim = operation_id
+        self._speak(
+            str(pending["text"]),
+            session,
+            canonical=False,
+            kind="ack",
+            ack_operation=operation_id,
+        )
 
     @property
     def presentation(self) -> PresentationLayer:
@@ -1437,7 +1456,16 @@ class VoiceService:
             )
             return None
 
-    def _speak(self, text: str, session: ListeningSession, *, wait: bool = False) -> str | None:
+    def _speak(
+        self,
+        text: str,
+        session: ListeningSession,
+        *,
+        wait: bool = False,
+        canonical: bool = True,
+        kind: str = "response",
+        ack_operation: str | None = None,
+    ) -> str | None:
         """Synthesize and play a bounded response on the OWNED synthesis worker.
 
         ``text`` is the canonical personalised response computed exactly once
@@ -1594,23 +1622,32 @@ class VoiceService:
                     # from the truth table.
                     for chunk in piece:
                         expected.append((chunk.event.chunk_id, chunk.audio.frame_count))
-                    for chunk in piece[: self.config.max_pending_syntheses]:
-                        try:
-                            self._playback.enqueue(chunk)
-                        except PlaybackError as exc:
-                            self._record("playback_error", exc.failure.message, session.session_id)
-                            self._set_speech_outcome(
-                                job_id,
-                                "failed",
-                                "failed",
-                                failure="playback_error",
-                                detail=exc.failure.message,
-                            )
+                    # P5-N14 correction 4: ALL produced chunks are drained
+                    # in bounded batches - nothing is omitted or duplicated
+                    # beyond the queue bound; exact receipt accounting holds.
+                    remaining = list(piece)
+                    while remaining:
+                        batch = remaining[: self.config.max_pending_syntheses]
+                        del remaining[: len(batch)]
+                        for chunk in batch:
+                            try:
+                                self._playback.enqueue(chunk)
+                            except PlaybackError as exc:
+                                self._record(
+                                    "playback_error", exc.failure.message, session.session_id
+                                )
+                                self._set_speech_outcome(
+                                    job_id,
+                                    "failed",
+                                    "failed",
+                                    failure="playback_error",
+                                    detail=exc.failure.message,
+                                )
+                                return
+                        # Bounded incremental playback: this batch plays
+                        # before the next one is enqueued.
+                        if not self._drain_playback(session, job_id):
                             return
-                    # Bounded incremental playback: this sentence plays
-                    # before the next sentence is synthesized.
-                    if not self._drain_playback(session, job_id):
-                        return
                     if used_complete_fallback:
                         # The fallback stream already carried every
                         # remaining sentence exactly once - never duplicate.
@@ -1631,7 +1668,13 @@ class VoiceService:
                 return
             finally:
                 self._governor.release(admit_id)
-            self._play_next_chunks(session, job_id=job_id, expected=expected, token=token)
+            self._play_next_chunks(
+                session,
+                job_id=job_id,
+                expected=expected,
+                token=token,
+                open_follow_up=kind != "ack",
+            )
 
         # Final admission and enqueue form ONE indivisible dispatch decision
         # relative to cancellation (item 3): validation is never released
@@ -1653,7 +1696,26 @@ class VoiceService:
                     detail="speech not admitted at the dispatch boundary",
                 )
                 return None
-            self._last_presented_text = text
+            # P5-N14 correction 4: an acknowledgment's admission is
+            # INDIVISIBLE with its enqueue relative to cancellation,
+            # operation replacement and arriving substantive answers - the
+            # claim is re-checked under the SAME dispatch lock.
+            if ack_operation is not None and self._ack_claim != ack_operation:
+                self._record(
+                    "ack_discarded",
+                    "acknowledgment superseded before speaking",
+                    session.session_id,
+                )
+                self._set_speech_outcome(
+                    job_id,
+                    "discarded",
+                    "cancelled",
+                    detail="acknowledgment superseded before speaking",
+                )
+                return None
+            if canonical:
+                # An acknowledgment never overwrites the canonical answer.
+                self._last_presented_text = text
             self._set_speech_outcome(job_id, "scheduled", "pending")
             try:
                 _, future = self._synthesis_stage.submit(job_id, speech_generation, run)
@@ -1820,6 +1882,7 @@ class VoiceService:
         *,
         expected: list[tuple[str, int]] | None = None,
         token: CancelledToken | None = None,
+        open_follow_up: bool = True,
     ) -> None:
         if not self._drain_playback(session, job_id):
             return
@@ -1833,9 +1896,17 @@ class VoiceService:
                     expected or [], token
                 )
                 self._set_speech_outcome(job_id, stage, outcome, failure=failure, detail=detail)
-        self._playback_done(session)
+        self._playback_done(session, open_follow_up=open_follow_up)
 
-    def _playback_done(self, session: ListeningSession) -> None:
+    def _playback_done(
+        self, session: ListeningSession, *, open_follow_up: bool = True
+    ) -> None:
+        if not open_follow_up:
+            # Acknowledgment speech NEVER acquires follow-up capture
+            # authority (P5-N14 correction 4).
+            self._post_speech_state = None
+            self._to_idle()
+            return
         if self._lifecycle.state is VoiceLifecycleState.SPEAKING:
             # Open the configurable follow-up window after a response.
             try:
@@ -2010,6 +2081,23 @@ class VoiceService:
             self._record("dnd", "do-not-disturb enabled; follow-up listening closed")
         else:
             self._record("dnd", "do-not-disturb disabled")
+
+    def set_follow_up_runtime(self, *, enabled: bool, window_seconds: float) -> None:
+        """Apply follow-up bounds to config AND the LIVE manager (P5-N14).
+
+        The authoritative configuration and the actual operating state are
+        updated as ONE step - readback can never describe a stale manager.
+        """
+        with self._dispatch_lock:
+            self.config = self.config.model_copy(
+                update={
+                    "follow_up_enabled": bool(enabled),
+                    "follow_up_window_seconds": float(window_seconds),
+                }
+            )
+            self._follow_up.reconfigure(
+                enabled=bool(enabled), window_seconds=float(window_seconds)
+            )
 
     def set_quiet_mode(self, enabled: bool) -> None:
         self._notifications.set_quiet_mode(enabled)

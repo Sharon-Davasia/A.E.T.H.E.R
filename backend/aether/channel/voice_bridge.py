@@ -46,6 +46,7 @@ from aether.voice.contracts import (
     CancellationScope,
     RuntimeHealth,
     VoiceIntentKind,
+    VoiceResourcePolicy,
 )
 from aether.voice.routing import RouteResult, RouteStatus
 from aether.voice.service import TextSubmission, VoiceService, VoiceServiceError
@@ -1240,6 +1241,15 @@ class VoiceBridge:
         }
 
     @staticmethod
+    def _interval_evidence(value: object) -> str | None:
+        """Echo the desktop's exact capture-interval identity (evidence)."""
+        if value is None:
+            return None
+        if isinstance(value, str) and 0 < len(value) <= 64:
+            return value
+        raise VoiceBridgeRefused("invalid_interval_id")
+
+    @staticmethod
     def _follow_up_wire_value(value: float | int) -> float | int:
         """Response-boundary serialisation of the follow-up duration.
 
@@ -1262,9 +1272,9 @@ class VoiceBridge:
             "config": {
                 "wakePhrase": config.wake_phrase,
                 "followUpWindowSeconds": self._follow_up_wire_value(
-                    config.follow_up_window_seconds
+                    self._service.follow_up.window_seconds
                 ),
-                "followUpEnabled": config.follow_up_enabled,
+                "followUpEnabled": self._service.follow_up.enabled,
                 "resourcePolicy": config.resource_policy.value,
                 "microphonePermission": self._service.permissions.state.value,
                 "language": getattr(config, "stt_language", "en"),
@@ -1301,23 +1311,35 @@ class VoiceBridge:
         if follow is not None and not isinstance(follow, bool):
             raise VoiceBridgeRefused("invalid_follow_up_enabled")
         if window is not None or follow is not None:
-            # The window manager owns live windows; reconfiguration closes
-            # the current window and the new bounds apply from the next one.
-            self._service.follow_up.close(reason="follow-up window reconfigured")
+            # P5-N14 correction 3: the LIVE FollowUpWindowManager and the
+            # authoritative configuration update as ONE step - the window
+            # manager owns live windows; reconfiguration closes the current
+            # window and the new bounds apply from the next one.  Readback
+            # therefore represents actual operating state.
+            next_window = (
+                float(window)
+                if window is not None
+                else self._service.config.follow_up_window_seconds
+            )
+            next_enabled = (
+                bool(follow) if follow is not None else self._service.follow_up.enabled
+            )
+            self._service.set_follow_up_runtime(
+                enabled=next_enabled, window_seconds=next_window
+            )
             if window is not None:
-                self._service.config = self._service.config.model_copy(
-                    update={"follow_up_window_seconds": float(window)}
-                )
                 applied["followUpWindowSeconds"] = self._follow_up_wire_value(window)
             if follow is not None:
-                self._service.config = self._service.config.model_copy(
-                    update={"follow_up_enabled": bool(follow)}
-                )
                 applied["followUpEnabled"] = bool(follow)
         policy = data.get("resourcePolicy")
         if policy is not None:
             if not isinstance(policy, str) or policy not in _VALID_POLICIES:
                 raise VoiceBridgeRefused("invalid_resource_policy")
+            # P5-N14 correction 2: the policy change is ACTUALLY APPLIED to
+            # the runtime configuration - never reported without effect.
+            self._service.config = self._service.config.model_copy(
+                update={"resource_policy": VoiceResourcePolicy(policy)}
+            )
             applied["resourcePolicy"] = policy
         if data.get("quietMode") is not None:
             self._service.set_quiet_mode(bool(data["quietMode"]))
@@ -1407,9 +1429,14 @@ class VoiceBridge:
         return {"status": "ready", "state": self._service.state.value}
 
     def ptt_press(self, payload: object) -> dict[str, object]:
-        self._require(payload, set())
+        data = self._require(payload, {"intervalId"}, required=set())
+        interval = self._interval_evidence(data.get("intervalId"))
         self._service.ptt_press()
-        return {"status": "ready", "state": self._service.state.value}
+        return {
+            "status": "ready",
+            "state": self._service.state.value,
+            "intervalId": interval,
+        }
 
     def ptt_release(self, payload: object) -> dict[str, object]:
         """Release PTT: recognition runs on the owned worker (item 1/3).
@@ -1418,7 +1445,8 @@ class VoiceBridge:
         assistant response and speech state are delivered through the
         bounded operation registry (``voice.conversation.result``).
         """
-        self._require(payload, set())
+        data = self._require(payload, {"intervalId"}, required=set())
+        interval = self._interval_evidence(data.get("intervalId"))
         service = self._service
         session = service.session
         generation = session.generation if session is not None else 0
@@ -1447,6 +1475,7 @@ class VoiceBridge:
                 "status": "ready",
                 "processing": False,
                 "operationId": operation_id,
+                "intervalId": interval,
                 "transcription": None,
                 "route": self._route_payload(service.last_route),
             }
@@ -1454,15 +1483,26 @@ class VoiceBridge:
             "status": "ready",
             "processing": True,
             "operationId": operation_id,
+            "intervalId": interval,
             "transcription": None,
             "route": self._route_payload(service.last_route),
         }
 
     def ptt_cancel(self, payload: object) -> dict[str, object]:
-        """Stop control: cancel CAPTURE and recognition, not merely speech."""
-        self._require(payload, set())
+        """Stop control: cancel CAPTURE and recognition, not merely speech.
+
+        The exact capture-interval identity is accepted and echoed for
+        evidence (P5-N14 correction 1); the authoritative cancellation acts
+        on the live capture regardless of which interval requested it.
+        """
+        data = self._require(payload, {"intervalId"}, required=set())
+        interval = self._interval_evidence(data.get("intervalId"))
         ack = self._service.cancel_listening()
-        return {"status": "ready", "cancellation": self._ack_payload(ack)}
+        return {
+            "status": "ready",
+            "intervalId": interval,
+            "cancellation": self._ack_payload(ack),
+        }
 
     def _submit_conversation(self, text: str, session_id: str, generation: int) -> str | None:
         """The ONE conversational boundary shared by typed and captured input."""

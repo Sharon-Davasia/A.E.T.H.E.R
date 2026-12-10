@@ -1,3 +1,69 @@
+## 2026-12-10 — Phase 5 P5-N14 focused pre-deployment corrections (review of d01bf10)
+
+**One bounded corrective commit on top of `d01bf10d2be3dbc217fd6123a78743aa0c833095`, PR #40 (UNMERGED).**
+
+- **Correction 1 (critical, `push-to-talk.ts`):** capture intervals are OWNED - exact
+  interval identity on every event/state, a retained cancellable timeout bound to that
+  identity (a stale timer is inert against a newer interval), disable/reconfigure/
+  cancellation/revocation/shutdown terminate the interval AND propagate the
+  cancellation to the backend, same-accelerator configuration is idempotent, and an
+  invalid or conflicting replacement preserves the previous registration.  No
+  key-release claims; the bounded toggle fallback is kept; no global hooks or
+  keylogging; no new dependencies.
+- **Correction 2 (critical, settings + consent):** `settings-transaction.ts` implements
+  ONE serialized fail-closed authoritative settings operation: non-mutating validation,
+  privacy releases first (`ptt.cancel` + `voice.mic.revoke`), `voice.config.set` with
+  per-field `applied` evidence, field-by-field authoritative readback, explicit
+  partial-failure/disconnection/conflict/mismatch handling, and rollback reported ONLY
+  with evidence (`verified`/`unverified`).  Local state and actual shortcut
+  registration change only after authoritative acceptance.  The mic-enable entry point
+  refuses backend authorization when the local microphone-enable prerequisite is
+  absent; the backend `mic_authorize`/`enable_microphone` path never opens the capture
+  device (capture opens only at `ptt_press`); Electron's unconditional media denial and
+  the trusted-IPC sender/focus/metadata-only restrictions are preserved.
+- **Correction 3 (follow-up/wake):** `voice.config.set` drives the LIVE
+  `FollowUpWindowManager` through a new `reconfigure()` (config and operating state
+  update as one step; the current window closes and the new bounds apply from the next
+  window); `voice.config.get` readback reflects actual operating state.  `resourcePolicy`
+  is actually applied to the runtime configuration.  Follow-up and wake remain OFF for
+  the next owner acceptance and never auto-activate; readiness 8.1 is rewritten to the
+  exact 8-step owner sequence (output-only first; reviewed process-scoped sounddevice
+  configuration; wake OFF + authoritative follow-up OFF; explicit PTT registration;
+  mic setting + separate in-app consent; confirmed idle without capture; controlled
+  PTT-only record/release/transcript/genuine local model response/speech/WAV cleanup;
+  cancellation/disable/revocation/shutdown verification).
+- **Correction 4 (`_fire_ack` + synthesis):** acknowledgment admission is now
+  INDIVISIBLE with its enqueue relative to cancellation, operation replacement and
+  arriving answers (an `_ack_claim` is set under the dispatch lock and re-checked inside
+  `_speak`'s locked admission; every cancellation path clears it).  An ack never
+  overwrites canonical presented text (`canonical=False`), never acquires follow-up
+  capture authority (`open_follow_up=False` on its playback completion), and cannot
+  delay the answer.  `piece[:max_pending_syntheses]` omission is fixed: ALL produced
+  chunks drain in bounded batches (no omission or duplication beyond the queue bound),
+  preserving receipt accounting, cancellation ownership and truthful device-failure
+  reporting.
+- **Correction 5 (evidence):** production-wiring regressions - 10 new backend tests
+  (`test_phase5_p5n14_corrections.py`: deterministic ack-vs-Stop and ack-vs-answer
+  race reproducers at the production `_speak` admission seam, ack canonical/follow-up
+  independence, multi-chunk fallback piece beyond the queue bound, live follow-up
+  manager + readback, resourcePolicy application, interval-identity evidence) and 12
+  new desktop tests (`p5n14-corrections.test.ts`: owned interval identity, stale-timer
+  inertness, disable/reconfigure/shutdown cancellation propagation, idempotent
+  same-accelerator configuration, conflict preservation, fail-closed settings
+  transaction: privacy-release ordering, refusal visibility, readback-mismatch
+  rollback evidence, registration-conflict rollback, serialized concurrent settings
+  operations).  All previously accepted tests are preserved unchanged.
+
+**Evidence (Linux only; native Windows = owner acceptance, separate):** backend
+**2429 = 2418 passed / 11 skipped / 0 failed**; desktop **388 = 383 passed / 1 failed
+(`package-update-regression.test.ts` fail-closed without the native provisioning
+environment) / 4 skipped**; `ruff check backend/` clean; `tsc --noEmit` clean.
+Native microphone acceptance is NOT executed in this environment and no native results
+are invented.  Model token streaming and the Electron key-release limitation remain
+explicitly outstanding.
+
+---
+
 
 ## Phase 5 Native Conversation, Responsiveness and Microphone Integration — WP1–WP7 (2026-12-07 UTC)
 

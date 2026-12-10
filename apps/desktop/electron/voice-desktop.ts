@@ -23,6 +23,7 @@ import {
   type VoiceSettings,
 } from '../shared/voice';
 import { performVoiceStop } from './voice-stop';
+import { createSettingsTransaction } from './settings-transaction';
 import { ConversationOperationOwner } from './conversation-operation';
 import { performSummonSubmit, shouldBroadcastSummon, summonReply } from './voice-summon';
 import { NotificationPolicyView, type FocusObservationView, type NotificationRequestView } from '../shared/notification-policy';
@@ -64,13 +65,34 @@ function ptWireBackend(
   ptt: PushToTalkManager,
   backendRequest: (kind: string, payload: Record<string, unknown>) => Promise<unknown>,
   conversationOps: ConversationOperationOwner,
+  broadcast: (payload: unknown) => void,
 ): void {
-  const safe = (kind: string): void => {
-    void backendRequest(kind, {}).catch(() => undefined);
-  };
   ptt.onEvent((event) => {
-    if (event.type === 'press') safe('voice.ptt.press');
-    else if (event.type === 'release') {
+    const intervalId = event.intervalId;
+    const note = (state: string, reason?: string): void => {
+      broadcast({ kind: 'voice-ptt', state, intervalId, reason: reason ?? null });
+    };
+    if (event.type === 'press') {
+      void (async () => {
+        try {
+          const response = (await backendRequest('voice.ptt.press', { intervalId })) as
+            | { status?: string }
+            | undefined;
+          if (response && response.status === 'ready') {
+            // Authoritative capture admission: only NOW is recording shown.
+            note('recording');
+            return;
+          }
+          note('refused', 'capture admission refused');
+          ptt.cancel('capture-admission-refused');
+        } catch {
+          note('refused', 'capture admission unavailable');
+          ptt.cancel('capture-admission-unavailable');
+        }
+      })();
+      return;
+    }
+    if (event.type === 'release') {
       // Recognized text, assistant response and speech state are delivered
       // through the OWNED bounded conversation-operation lifecycle (P5-B04):
       // the released operation is adopted with exact identity, its result is
@@ -78,9 +100,10 @@ function ptWireBackend(
       // present a stale completion.  No duplicate poll loop.
       void (async () => {
         try {
-          const response = (await backendRequest('voice.ptt.release', {})) as
+          const response = (await backendRequest('voice.ptt.release', { intervalId })) as
             | { operationId?: string; text?: string | null; speech?: string | null }
             | undefined;
+          note('released');
           const operationId = response?.operationId;
           if (typeof operationId !== 'string' || operationId.length === 0) return;
           await conversationOps.adoptForRecognition(operationId, {
@@ -88,10 +111,18 @@ function ptWireBackend(
             speech: response?.speech ?? null,
           });
         } catch {
-          /* bounded: the PTT path never throws into the shortcut manager */
+          // Refusals are VISIBLE (bounded), never swallowed silently.
+          note('refused', 'release refused by the backend');
         }
       })();
-    } else safe('voice.ptt.cancel');
+      return;
+    }
+    // Cancellation (Stop, disable, reconfigure, revocation, shutdown,
+    // release timeout): always propagated to the authoritative backend.
+    void backendRequest('voice.ptt.cancel', { intervalId }).then(
+      () => note('cancelled', event.reason),
+      () => note('refused', 'cancellation could not be confirmed'),
+    );
   });
 }
 
@@ -128,7 +159,7 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
   // Push-to-talk drives the ACTUAL recording lifecycle in the backend voice
   // service (native capture): press starts capture, release closes and
   // transcribes the segment, cancellation discards it (WP4).
-  ptWireBackend(ptt, deps.backendRequest, conversationOps);
+  ptWireBackend(ptt, deps.backendRequest, conversationOps, deps.broadcast);
   const notifications = new NotificationPolicyView();
   const ambient = new AmbientWindowManager(deps.createAmbientShell, deps.now);
 
@@ -164,80 +195,32 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     return parseRuntimeHealthResponse(raw);
   });
 
+  const settingsTransaction = createSettingsTransaction({
+    backendRequest: deps.backendRequest,
+    provider,
+    ptt,
+  });
   ipcMain.handle('desktop:voice-settings', async (event, raw: unknown) => {
     guard(event, 'desktop:voice-settings');
-    // P5-N14 (WP6): the dashboard settings flow performs the ACTUAL
-    // integrations - push-to-talk registration (with honest conflict
-    // reporting) and the authoritative backend voice.config.set with a
-    // readback.  Successful settings are displayed only when the runtime
-    // accepted them; a refusal reverts the local view.
-    const before = provider.currentSettings;
-    let local;
-    try {
-      local = provider.applySettings(raw);
-    } catch (err) {
-      return {
-        accepted: false,
-        settings: before,
-        ptt: ptt.state,
-        reason: err instanceof Error ? err.message : 'invalid settings',
-      };
-    }
-    // Actual shortcut registration: configure when explicitly enabled with
-    // an accelerator, unregister otherwise.  A conflict is reported and the
-    // previous binding is left untouched (never silently rebound).
-    let pttState = ptt.state;
-    if (local.pushToTalkEnabled && local.pushToTalkShortcut.trim() !== '') {
-      const ok = ptt.configure(local.pushToTalkShortcut);
-      pttState = ptt.state;
-      if (!ok) {
-        provider.applySettings(before);
-        return {
-          accepted: false,
-          settings: provider.currentSettings,
-          ptt: pttState,
-          reason: 'push-to-talk accelerator could not be registered (invalid or conflicting)',
-        };
-      }
-    } else if (before.pushToTalkShortcut !== '' || ptt.state.configured) {
-      ptt.disable();
-      pttState = ptt.state;
-    }
-    // Authoritative backend configuration + readback.
-    try {
-      const applied = (await deps.backendRequest('voice.config.set', {
-        wakePhrase: local.wakePhrase,
-        followUpWindowSeconds: local.followUpWindowSeconds,
-        followUpEnabled: local.followUpEnabled,
-        resourcePolicy: local.resourcePolicy,
-        quietMode: local.quietMode,
-        doNotDisturb: local.dndEnabled,
-      })) as { status?: string; applied?: Record<string, unknown> } | undefined;
-      if (!applied || applied.status !== 'ready') {
-        throw new Error('backend refused the settings change');
-      }
-      const readback = (await deps.backendRequest('voice.config.get', {})) as
-        | { status?: string; config?: Record<string, unknown> }
-        | undefined;
-      if (!readback || readback.status !== 'ready') {
-        throw new Error('backend configuration readback unavailable');
-      }
-      return { accepted: true, settings: local, ptt: pttState, config: readback.config ?? null };
-    } catch (err) {
-      // The runtime did not accept the change: revert the local view so a
-      // successful-looking state is never displayed.
-      provider.applySettings(before);
-      return {
-        accepted: false,
-        settings: provider.currentSettings,
-        ptt: pttState,
-        reason: err instanceof Error ? err.message : 'settings were not accepted by the runtime',
-      };
-    }
+    // P5-N14 correction 2: ONE serialized, fail-closed authoritative
+    // settings transaction (validate -> privacy release -> backend apply
+    // with evidence -> field-by-field readback -> local state + actual
+    // shortcut registration).  Success and rollback are never claimed
+    // without evidence; concurrent changes serialize.
+    return settingsTransaction.apply(raw);
   });
 
   ipcMain.handle('desktop:voice-mic-enable', async (event) => {
     guard(event, 'desktop:voice-mic-enable');
+    // P5-N14 correction 2: backend capture authorization is NOT requested
+    // when the local microphone-enable prerequisite is absent; explicit
+    // consent alone never opens the capture device.
+    if (!provider.currentSettings.microphoneEnabled) {
+      return {
+        ...provider.noteDeviceUnavailable('microphone setting is disabled; enable it before consent'),
+        backend: { status: 'refused', reason: 'microphone_setting_disabled' },
+      };
+    }
     provider.requestConsent();
     // Capture authority lives in the backend voice session: the local view
     // mirrors the authoritative result and never invents success.
