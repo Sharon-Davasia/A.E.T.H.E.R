@@ -86,7 +86,7 @@ function fieldsAgree(
 
 export function createSettingsTransaction(
   deps: SettingsTransactionDeps,
-): { apply(update: unknown): Promise<SettingsTransactionResult> } {
+): { apply(update: unknown, privacyToken?: number): Promise<SettingsTransactionResult> } {
   // ONE serialized settings operation at a time (explicit concurrency).
   let chain: Promise<unknown> = Promise.resolve();
 
