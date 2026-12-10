@@ -1,3 +1,85 @@
+## 2026-12-10 — Phase 5 P5-N16 privacy lifecycle and settlement closure (review of 5aa35eb)
+
+**One narrowly scoped corrective commit on top of `5aa35eb5f30a1fa48883dfffe2cd7ce078cb3916`, PR #40 (UNMERGED).**  A focused lifecycle correction - WP1-WP7 functionality and the P5-N15 cross-language interval contract and integration harness are preserved unchanged.
+
+- **Immediate privacy invalidation (critical).**  The validated disable/
+  revoke/shutdown now invalidates capture authority SYNCHRONOUSLY at the
+  user's request - authority epoch, local consent, the live PTT interval
+  and the capture-admission gate - BEFORE any queued backend
+  reconciliation.  Previously `applyPrivacyRelease()` bumped the epoch only
+  inside the serialized queue, so a revoke issued while authorization was
+  awaiting its backend response left the local state REQUESTED, did not
+  dispatch revocation, let `voice.ptt.press` transmit, and the late
+  authorization returned GRANTED.  Now: the epoch is captured at the USER'S
+  REQUEST in the mic-enable handler; a late authorization can never return
+  GRANTED (refused `privacy_release_during_authorization` + compensating
+  revoke); the settings-based microphone disable applies the same protocol
+  through a side-effect-free validated pre-check; shutdown applies it
+  too; and PTT press NEVER transmits a capture admission request when
+  local microphone enablement or valid consent is absent or a privacy
+  release/shutdown is pending (`VoiceProvider.captureAdmissionAllowed`).
+  The backend remains the final capture authority; trusted IPC,
+  metadata-only restrictions and the Chromium media denial are unchanged.
+- **Closed-interval response suppression (high).**  `ptt-wiring.ts` no
+  longer decides staleness by `highestSeen > intervalId`: each interval
+  carries an exact phase (`open`/`released`/`closed`) with ownership.
+  A delayed admission response for an interval that has ALREADY CLOSED
+  (release, cancellation, revocation, disable, shutdown, replacement) can
+  never return it to recording - with or without a replacement - and never
+  touches a newer interval's state.  An intentional release keeps its
+  phase while its settlement is in flight: recognition-operation adoption
+  after a completed release is processed even when a newer interval
+  exists (a press only supersedes OPEN intervals).  Presentation notes
+  remain stale-suppressed for older intervals (zero regression of a newer
+  presentation).
+- **Truthful cancellation and privacy settlement (high).**  The desktop
+  presents `cancelled` ONLY for authoritative
+  `cancellation.outcome == CANCELLATION_ACKNOWLEDGED`; a
+  `CANCELLATION_REQUESTED` outcome presents as `cancelling` (settling),
+  and unavailable/malformed/unverified/still-settling outcomes stay
+  distinguishable.  Verified device closure (`mic.revoke` and the
+  settings-based disable path) requires EXPLICIT `settled: true` - a
+  missing settlement field is never success.  Backend `_stop_capture`
+  review: a no-op stop never converts an unresolved capture into verified
+  closure (including a device-close failure on the no-op call itself); a
+  failed worker stop is retained and retried; `cancel_listening` measures
+  settlement after a bounded 0.25 s wait for cancelled recognition jobs to
+  unwind (teardown races never mislabel an acknowledged cancellation; the
+  Stop-responsiveness contract < 1.0 s during blocked recognition is
+  preserved and still accepted).
+- **Mandatory targeted tests (P0-4).**  `apps/desktop/tests/
+  p5n16-privacy-lifecycle.test.ts` runs 11 cases against the ACTUAL
+  `createVoiceDesktop()` IPC handler closures through a narrow injectable
+  registration seam (`VoiceDesktopDeps.ipcHandle` + an inert 'electron'
+  import stub) - never a direct backend-request race substitute: deferred
+  authorization + actual revoke handler; synchronous invalidation before
+  authorization resolves; no PTT admission during pending privacy release;
+  late authorization never GRANTED; settings-based disable while
+  authorization pending; shutdown during pending authorization; late
+  admission after close without replacement; late admission after
+  replacement; valid release + recognition adoption preserved; cancellation
+  requested vs acknowledged vs malformed; revocation settled=false/missing
+  never verified; backend disconnect unverified and cannot restore capture
+  authority.  `backend/tests/test_phase5_p5n16_privacy_settlement.py`
+  covers the 6 settlement-closure cases (no-op closure honesty, failed
+  stop retention/retry, real-cycle recovery, bounded-unwind ACKNOWLEDGED,
+  genuinely-settling REQUESTED, wire outcome payloads).  The real
+  authenticated cross-language integration harness is preserved and rerun.
+
+**Evidence (Linux only; native Windows = owner acceptance, separate):**
+backend **2438 = 2427 passed / 11 skipped / 0 failed**; desktop **406 =
+401 passed / 1 failed (`package-update-regression.test.ts` fail-closed
+without the native provisioning environment) / 4 skipped** (incl. the
+preserved cross-language integration harness and the 11 new P5-N16 cases,
+green); vscode 15/15; `ruff check backend/` clean; `tsc --noEmit` clean.
+Model token streaming and the Electron key-release limitation remain
+explicitly outstanding; no dependency, manifest, model or installation
+changes; immutable successor baseline preserved (transaction
+`p5b-2026-12-10-5736346`, approved inventory `2b2239f8…`, proposal
+`4df615a3…`).
+
+---
+
 ## 2026-12-10 — Phase 5 P5-N15 final cross-language integration correction (review of 2cdda0f)
 
 **One narrowly scoped corrective commit on top of `2cdda0f4b940825da11bdb452bd6528538ace72f`, PR #40 (UNMERGED).**

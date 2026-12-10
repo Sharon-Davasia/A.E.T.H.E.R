@@ -93,6 +93,13 @@ export function describePttEvent(
         line: `capture cancelled (interval ${intervalId}${reason ? `: ${reason}` : ''})`,
         intervalId,
       };
+    case 'cancelling':
+      // P5-N16 (P0-3): CANCELLATION_REQUESTED is presented as IN FLIGHT,
+      // never as completed cancellation.
+      return {
+        line: `capture cancellation requested (interval ${intervalId}) - settling`,
+        intervalId,
+      };
     case 'refused':
       return {
         line: `capture refused${reason ? ` (${reason})` : ''} (interval ${intervalId})`,

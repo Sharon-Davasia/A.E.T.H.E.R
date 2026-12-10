@@ -697,6 +697,10 @@ test('rollback after a privacy-releasing change never restores the disable direc
       if (kind === 'voice.config.get') {
         return { status: 'ready', config: { ...lastSet } };
       }
+      if (kind === 'voice.mic.revoke') {
+        // The real wire reports explicit settlement evidence (P5-N16).
+        return { status: 'ready', settled: true, scope: 'microphone_capture' };
+      }
       return { status: 'ready' };
     },
     provider: provider as never,

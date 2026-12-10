@@ -18,6 +18,7 @@ import { MediaPermissionPolicy, VoiceProvider, type VoiceProviderEvent } from '.
 import { PushToTalkManager, type ShortcutRegistrar } from './push-to-talk';
 import {
   parseRuntimeHealthResponse,
+  parseVoiceSettings,
   voiceAllowedInMetadataOnly,
   type MicStateView,
   type VoiceSettings,
@@ -46,6 +47,13 @@ export interface VoiceDesktopDeps {
   registrar: ShortcutRegistrar;
   createAmbientShell: (options: AmbientWindowOptions) => AmbientShell;
   now?: () => number;
+  /**
+   * P5-N16 (P0-4): narrow Electron IPC registration seam.  Production
+   * passes nothing (ipcMain.handle).  Tests inject a recorder here and
+   * invoke the ACTUAL production handler closures - the same closures
+   * Electron invokes - with no security bypass.
+   */
+  ipcHandle?: (channel: string, handler: (event: IpcMainInvokeEvent, ...args: never[]) => unknown) => void;
 }
 
 export interface VoiceDesktop {
@@ -65,6 +73,8 @@ export interface VoiceDesktop {
 export { ptWireBackend };
 
 export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
+  const handle: NonNullable<VoiceDesktopDeps['ipcHandle']> =
+    deps.ipcHandle ?? ((channel, handler) => void ipcMain.handle(channel, handler as never));
   const mediaPolicy = new MediaPermissionPolicy();
   const provider = new VoiceProvider(mediaPolicy);
   // P5-N14 (WP6): bounded capture duration.  Electron global shortcuts
@@ -113,12 +123,12 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     deps.validateInvoke(event, channel);
   };
 
-  ipcMain.handle('desktop:voice-state', (event) => {
+  handle('desktop:voice-state', (event) => {
     guard(event, 'desktop:voice-state');
     return { settings: provider.currentSettings, mic: provider.micState };
   });
 
-  ipcMain.handle('desktop:voice-health', async (event) => {
+  handle('desktop:voice-health', async (event) => {
     guard(event, 'desktop:voice-health');
     // Real component health from the composed backend voice service, under
     // ONE validated contract (P5-N02): the IPC boundary validates the wire
@@ -144,10 +154,11 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     );
     return next;
   };
-  // Consent-authorization race guard (P5-N15 P0-3): a privacy release
-  // increments the epoch; an authorization whose backend round-trip raced a
-  // disable/revocation/settings change/shutdown can never re-establish
-  // capture authority.
+  // Consent-authorization race guard (P5-N15 P0-3, P5-N16 P0-1): a privacy
+  // release increments the epoch SYNCHRONOUSLY at the user's validated
+  // request - before any queued reconciliation - so an authorization whose
+  // backend round-trip raced a disable/revocation/settings change/shutdown
+  // can never re-establish capture authority.
   let privacyEpoch = 0;
 
   const settingsTransaction = createSettingsTransaction({
@@ -155,8 +166,31 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     provider,
     ptt,
   });
-  ipcMain.handle('desktop:voice-settings', async (event, raw: unknown) => {
+  handle('desktop:voice-settings', async (event, raw: unknown) => {
     guard(event, 'desktop:voice-settings');
+    // P5-N16 (P0-1): side-effect-free validation decides FIRST whether the
+    // user's change disables microphone capture.  A validated
+    // privacy-releasing change invalidates capture authority
+    // SYNCHRONOUSLY - before the serialized transaction, never postponed
+    // behind a pending authorization.  An invalid payload is refused by the
+    // transaction itself (fail-closed, nothing applied).
+    let disablesCapture = false;
+    try {
+      const candidate = parseVoiceSettings({
+        ...provider.currentSettings,
+        ...(typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+          ? (raw as Record<string, unknown>)
+          : {}),
+      });
+      disablesCapture = !candidate.microphoneEnabled;
+    } catch {
+      disablesCapture = false;
+    }
+    if (disablesCapture) {
+      invalidatePrivacyAuthority('microphone disabled by settings', () =>
+        provider.disableMicrophone('microphone disabled by settings'),
+      );
+    }
     // P5-N14 correction 2: ONE serialized, fail-closed authoritative
     // settings transaction (validate -> privacy release -> backend apply
     // with evidence -> field-by-field readback -> local state + actual
@@ -166,26 +200,41 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
   });
 
   /**
-   * P5-N15 (P0-3): ONE fail-closed privacy lifecycle shared by every
-   * microphone-disable and consent-revocation entry point.  Local capture
-   * admission authority is removed IMMEDIATELY, the applicable capture
-   * interval is terminated (its cancellation propagates to the backend),
-   * and the authoritative revocation is requested - never reported as
-   * verified when unavailable or still settling, and communication errors
-   * are surfaced, never suppressed.
+   * P5-N15 (P0-3), P5-N16 (P0-1): ONE fail-closed privacy lifecycle shared
+   * by every microphone-disable and consent-revocation entry point.  The
+   * local invalidation is SYNCHRONOUS at the user's validated request -
+   * epoch, local capture admission authority, the live capture interval and
+   * the admission gate - and is NEVER postponed behind a pending
+   * authorization or any other queued operation.  Only the backend
+   * reconciliation is serialized (where necessary), and it can never
+   * restore what the synchronous step removed.
    */
-  const applyPrivacyRelease = async (
+  const invalidatePrivacyAuthority = (
     reason: string,
     local: () => MicStateView,
-  ): Promise<Record<string, unknown>> => {
+  ): MicStateView => {
     privacyEpoch += 1;
+    provider.markPrivacyPending();
     ptt.cancel(reason);
-    const localState = local();
+    provider.endCaptureActivity();
+    return local();
+  };
+
+  /**
+   * Authoritative backend reconciliation of a validated privacy release.
+   * Verified device closure requires EXPLICIT ``settled: true`` evidence -
+   * a missing settlement field is never success - and communication errors
+   * are surfaced, never suppressed.
+   */
+  const reconcilePrivacyBackend = async (
+    localState: MicStateView,
+  ): Promise<Record<string, unknown>> => {
     try {
       const remote = (await deps.backendRequest('voice.mic.revoke', {})) as
         | { status?: string; reason?: string; settled?: boolean }
         | undefined;
-      const verified = remote?.status === 'ready' && remote.settled !== false;
+      provider.clearPrivacyPending();
+      const verified = remote?.status === 'ready' && remote.settled === true;
       return {
         ...localState,
         verified,
@@ -201,6 +250,7 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
             },
       };
     } catch (err) {
+      provider.clearPrivacyPending();
       return {
         ...localState,
         verified: false,
@@ -212,8 +262,13 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     }
   };
 
-  ipcMain.handle('desktop:voice-mic-enable', async (event) => {
+  handle('desktop:voice-mic-enable', async (event) => {
     guard(event, 'desktop:voice-mic-enable');
+    // P5-N16 (P0-1): the authority epoch is captured at the USER'S REQUEST,
+    // before any queueing.  A privacy invalidation at ANY later point -
+    // including while this authorization awaits its backend response -
+    // invalidates the grant.
+    const epochAtRequest = privacyEpoch;
     return runExclusive(async () => {
       // P5-N14 correction 2: backend capture authorization is NOT requested
       // when the local microphone-enable prerequisite is absent; explicit
@@ -226,7 +281,7 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
           backend: { status: 'refused', reason: 'microphone_setting_disabled' },
         };
       }
-      const epoch = privacyEpoch;
+      const epoch = epochAtRequest;
       provider.requestConsent();
       // Capture authority lives in the backend voice session: the local view
       // mirrors the authoritative result and never invents success.
@@ -262,27 +317,31 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     });
   });
 
-  ipcMain.handle('desktop:voice-mic-disable', async (event) => {
+  handle('desktop:voice-mic-disable', async (event) => {
     guard(event, 'desktop:voice-mic-disable');
-    return runExclusive(() =>
-      applyPrivacyRelease('microphone disabled', () =>
-        provider.disableMicrophone('microphone disabled'),
-      ),
+    // P5-N16 (P0-1): the disable invalidates capture authority
+    // SYNCHRONOUSLY; only the backend reconciliation is serialized.
+    const localState = invalidatePrivacyAuthority('microphone disabled', () =>
+      provider.disableMicrophone('microphone disabled'),
     );
+    return runExclusive(() => reconcilePrivacyBackend(localState));
   });
 
-  ipcMain.handle('desktop:voice-mic-revoke', async (event) => {
+  handle('desktop:voice-mic-revoke', async (event) => {
     guard(event, 'desktop:voice-mic-revoke');
+    // P5-N16 (P0-1): the user's validated revocation invalidates capture
+    // authority SYNCHRONOUSLY - epoch, local consent, the live capture
+    // interval and the admission gate - BEFORE any queued backend work.  A
+    // pending authorization can never restore consent afterwards.
+    const localState = invalidatePrivacyAuthority('consent revoked', () =>
+      provider.revokeConsent('user revoked microphone consent'),
+    );
     // Revocation reaches the active capture adapter in the backend session:
     // stream stopped, pending buffers discarded, playback stopped.
-    return runExclusive(() =>
-      applyPrivacyRelease('consent revoked', () =>
-        provider.revokeConsent('user revoked microphone consent'),
-      ),
-    );
+    return runExclusive(() => reconcilePrivacyBackend(localState));
   });
 
-  ipcMain.handle('desktop:voice-ptt-configure', (event, raw: unknown) => {
+  handle('desktop:voice-ptt-configure', (event, raw: unknown) => {
     guard(event, 'desktop:voice-ptt-configure');
     // Serialized with settings/consent (P5-N15 P0-4): PTT configuration can
     // never race an incompatible settings transaction.
@@ -293,7 +352,7 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     });
   });
 
-  ipcMain.handle('desktop:voice-ptt-disable', (event) => {
+  handle('desktop:voice-ptt-disable', (event) => {
     guard(event, 'desktop:voice-ptt-disable');
     return runExclusive(async () => {
       ptt.disable();
@@ -301,7 +360,7 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     });
   });
 
-  ipcMain.handle('desktop:voice-notification', async (event, raw: unknown) => {
+  handle('desktop:voice-notification', async (event, raw: unknown) => {
     guard(event, 'desktop:voice-notification');
     // WP8: the AUTHENTICATIVE presentation decision lives in the backend
     // notification policy (bound to trusted task events and user settings).
@@ -326,7 +385,7 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     return { ...handleNotification(notifications, raw), source: 'local-fallback' };
   });
 
-  ipcMain.handle('desktop:voice-notification-state', async (event) => {
+  handle('desktop:voice-notification-state', async (event) => {
     guard(event, 'desktop:voice-notification-state');
     const remote = (await deps.backendRequest('voice.config.get', {}).catch(() => undefined)) as
       | { config?: { doNotDisturb?: boolean; quietMode?: boolean } }
@@ -347,26 +406,26 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     };
   });
 
-  ipcMain.handle('desktop:voice-task-pulse', async (event) => {
+  handle('desktop:voice-task-pulse', async (event) => {
     guard(event, 'desktop:voice-task-pulse');
     // Bound to authoritative backend task events — never a placeholder timer
     // or invented completion (WP7).
     return deps.backendRequest('voice.task.pulse', {});
   });
 
-  ipcMain.handle('desktop:voice-summon-show', (event) => {
+  handle('desktop:voice-summon-show', (event) => {
     guard(event, 'desktop:voice-summon-show');
     ambient.summon();
     return { mode: ambient.current };
   });
 
-  ipcMain.handle('desktop:voice-summon-hide', (event) => {
+  handle('desktop:voice-summon-hide', (event) => {
     guard(event, 'desktop:voice-summon-hide');
     ambient.hide();
     return { mode: ambient.current };
   });
 
-  ipcMain.handle('desktop:voice-summon-submit', async (event, raw: unknown) => {
+  handle('desktop:voice-summon-submit', async (event, raw: unknown) => {
     guard(event, 'desktop:voice-summon-submit');
     const outcome = await performSummonSubmit(conversationOps, raw);
     // P0-3: the presentation seam publishes only OWNED outcomes - a
@@ -377,7 +436,7 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     return summonReply(outcome);
   });
 
-  ipcMain.handle('desktop:voice-cancel', async (event) => {
+  handle('desktop:voice-cancel', async (event) => {
     guard(event, 'desktop:voice-cancel');
     // Explicit backend cancellation (item 5): active speech AND listening
     // are cancelled even when push-to-talk is not currently pressed, and
@@ -412,7 +471,7 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     };
   });
 
-  ipcMain.handle('desktop:voice-ambient-options', (event) => {
+  handle('desktop:voice-ambient-options', (event) => {
     guard(event, 'desktop:voice-ambient-options');
     return { mode: ambient.current, hasWindow: ambient.hasWindow };
   });
@@ -424,6 +483,13 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     ambient,
     notifications,
     shutdown(): void {
+      // P5-N16 (P0-1): shutdown applies the SAME authority protocol -
+      // synchronous invalidation first, so no pending authorization or
+      // settings operation can ever re-establish capture authority.
+      invalidatePrivacyAuthority('shutdown', () => {
+        provider.markShutdownPending();
+        return provider.disableMicrophone('shutdown');
+      });
       ptt.shutdown();
       ambient.shutdown();
       provider.shutdown();

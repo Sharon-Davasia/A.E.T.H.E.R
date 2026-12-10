@@ -668,6 +668,31 @@ class VoiceService:
         self._capture = CaptureWorker(self._microphone, on_frame=self.push_frame, on_error=on_error)
         self._capture.start()
 
+    #: Bounded wait for cancelled recognition jobs to unwind before the
+    #: cancellation acknowledgement reports settlement (P5-N16, P0-3).
+    #: Kept well under the Stop-responsiveness contract (< 1.0s during a
+    #: blocked recognition): an interrupted teardown completes in
+    #: milliseconds; a genuinely blocked job is reported REQUESTED after
+    #: this bound instead of blocking the Stop.
+    RECOGNITION_SETTLE_WAIT_SECONDS = 0.25
+
+    def _await_recognition_settlement(self) -> int:
+        """Poll the recognition stage boundedly; return jobs still active.
+
+        Teardown of an interrupted recognition/speech run completes within
+        milliseconds; a job still active after the bound is genuinely
+        settling and is reported as such (CANCELLATION_REQUESTED), never
+        falsely acknowledged.
+        """
+        import time as _time
+
+        deadline = _time.monotonic() + self.RECOGNITION_SETTLE_WAIT_SECONDS
+        while True:
+            remaining = self._recognition_stage.active
+            if remaining == 0 or _time.monotonic() >= deadline:
+                return remaining
+            _time.sleep(0.02)
+
     def _stop_capture(self) -> bool:
         """Stop the capture worker and close the actual capture stream.
 
@@ -678,10 +703,14 @@ class VoiceService:
         self._recognition_stage.cancel_all()
         self._segmenter = None
         capture = self._capture
-        self._capture = None
         stopped = True
         if capture is not None:
             stopped = capture.stop()
+            if stopped:
+                self._capture = None
+            # A worker that failed to stop is RETAINED so a later stop can
+            # retry; dropping the reference here would leave the capture
+            # unresolved forever.
         closed = True
         try:
             self._microphone.close()
@@ -692,6 +721,16 @@ class VoiceService:
             # Only a stop that actually had a capture records settlement -
             # a later no-op stop must never mask a still-settling worker.
             self._last_capture_settlement = settled
+        else:
+            # P5-N16 (P0-3): a no-op stop NEVER converts an unresolved
+            # capture into verified closure.  With no active capture the
+            # settlement reflects the outstanding state of the last real
+            # capture attempt (and this call's device-close result).
+            settled = self._last_capture_settlement and closed
+            if not closed:
+                # A device-close failure on THIS call is a real failure and
+                # must be recorded as an unresolved settlement.
+                self._last_capture_settlement = False
         return settled
 
     def _open_capture(self, session: ListeningSession) -> None:
@@ -2074,7 +2113,11 @@ class VoiceService:
         #    cancellation authority remains strictly separate.
         self.interrupt_speech()
         self._synthesis_stage.cancel_all()
-        remaining = self._recognition_stage.active
+        # P5-N16 (P0-3): settlement is measured AFTER a bounded wait for the
+        # cancelled jobs to actually unwind - a teardown race must never
+        # mislabel an acknowledged cancellation as merely requested, and a
+        # job that genuinely outlives the bound stays honestly REQUESTED.
+        remaining = self._await_recognition_settlement()
         verified = capture_settled and remaining == 0
         return CancellationAck(
             ack_id=str(uuid4()),

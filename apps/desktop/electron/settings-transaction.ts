@@ -177,8 +177,14 @@ export function createSettingsTransaction(
     }
     if (disablingCapture) {
       // Release of active capture, pending audio and recognition authority.
-      const released = await deps.backendRequest('voice.mic.revoke', {}).catch(() => undefined);
-      const ok = (released as { status?: string } | undefined)?.status === 'ready';
+      const released = (await deps.backendRequest('voice.mic.revoke', {}).catch(
+        () => undefined,
+      )) as { status?: string; settled?: boolean } | undefined;
+      // P5-N16 (P0-3): verified device closure requires EXPLICIT
+      // ``settled: true`` evidence.  A missing settlement field is never
+      // success; requested/unavailable/malformed/still-settling outcomes
+      // stay distinguishable in the refusal reason.
+      const ok = released?.status === 'ready' && released?.settled === true;
       // Privacy direction: the LOCAL disable applies even when the backend
       // release cannot be verified; success is never claimed without it.
       deps.provider.applySettings({ microphoneEnabled: false });
@@ -188,7 +194,10 @@ export function createSettingsTransaction(
           settings: deps.provider.currentSettings,
           ptt: deps.ptt.state,
           rollback: 'not-required',
-          reason: 'microphone release could not be verified with the backend',
+          reason:
+            released?.status === 'ready'
+              ? 'microphone release settled state is not verified; device closure not confirmed'
+              : 'microphone release could not be verified with the backend',
         };
       }
     }

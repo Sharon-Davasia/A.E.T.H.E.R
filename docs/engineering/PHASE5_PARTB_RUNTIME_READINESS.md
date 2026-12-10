@@ -931,3 +931,41 @@ Linux-only test evidence, never a native Windows acceptance claim.
   this evidence (Electron global shortcuts report triggers only); the
   bounded capture timeout and explicit toggle stand in until native
   evidence exists.
+
+### 9.1 P5-N16 privacy lifecycle and settlement closure (Linux evidence)
+
+- **Interval phase/ownership validation.**  Every capture interval carries
+  an exact phase (`open` / `released` / `closed`); a delayed admission
+  response for an interval that has closed (release, cancellation,
+  revocation, disable, shutdown or replacement) can NEVER return it to
+  recording - with or without a replacement interval.  An intentional
+  release keeps its phase while its settlement is in flight, so
+  recognition-operation adoption after a completed release is processed
+  even when a newer interval exists.
+- **Cancellation settlement vocabulary.**  The wire cancellation payload
+  carries `cancellation.outcome` (`CANCELLATION_REQUESTED` |
+  `CANCELLATION_ACKNOWLEDGED` | ...).  The desktop presents `cancelled`
+  ONLY for an authoritative `CANCELLATION_ACKNOWLEDGED`; a requested
+  cancellation presents as `cancelling` (settling), and unavailable,
+  malformed, unverified and still-settling outcomes stay distinguishable
+  (`unverified` / `refused`).  The backend measures settlement after a
+  bounded wait (0.25 s) for cancelled recognition jobs to unwind - a
+  teardown race never mislabels an acknowledged cancellation, and a job
+  genuinely still settling reports `CANCELLATION_REQUESTED`.
+- **Verified device closure requires explicit settlement.**  `mic.revoke`
+  and the settings-based microphone-disable path report verified device
+  closure only on an explicit `settled: true`; a missing settlement field
+  is never success.  A no-op stop can never convert an unresolved capture
+  into verified closure; a failed worker stop is retained and retried.
+- **Synchronous privacy invalidation.**  A validated disable/revoke/
+  shutdown invalidates capture authority synchronously at the user's
+  request - authority epoch, local consent, the live interval and the
+  admission gate - before any queued backend reconciliation.  A pending
+  authorization can never return GRANTED after any privacy release, and
+  PTT press never transmits a capture admission request without local
+  microphone enablement and valid consent, or while a privacy release or
+  shutdown is pending.  The backend remains the final capture authority;
+  trusted IPC validation, metadata-only restrictions and the Chromium
+  media denial are unchanged.
+- This evidence is Linux integration evidence and remains separate from
+  native Windows acceptance.
