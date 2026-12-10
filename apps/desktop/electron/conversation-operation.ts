@@ -38,6 +38,7 @@
 import {
   isPendingSpeechStage,
   parseSpeechProgressView,
+  unobservedSpeechView,
   type SpeechProgressView,
 } from '../shared/voice';
 
@@ -426,6 +427,13 @@ export class ConversationOperationOwner {
     let completedResponse: string | null = null;
     let speechView: SpeechProgressView | null = null;
     let speechWaitStarted: number | null = null;
+    // P5-N04 (focused review): CHANGED intermediate speech states are
+    // emitted while the completed canonical text stays visible.  begin()/
+    // submit() emit with a null speech view, so the emitted key starts
+    // 'none' and every actual speech-view change produces one emission.
+    const speechKey = (view: SpeechProgressView | null): string =>
+      view === null ? 'none' : `${view.stage}|${view.outcome}|${view.failure ?? ''}|${view.detail ?? ''}`;
+    let emittedSpeechKey = 'none';
     for (;;) {
       if (!this.owned(generation)) {
         // Superseded across an async boundary: a stale result is never
@@ -434,14 +442,16 @@ export class ConversationOperationOwner {
       }
       if (completedResponse !== null) {
         if (speechWaitStarted !== null && this.now() - speechWaitStarted >= this.speechGraceMs) {
-          // Honest boundary: the speech outcome was not observed in time.
-          // The completed text remains presented; no audibility claim.
+          // Honest boundary: the speech outcome was NOT OBSERVED in time.
+          // The completed text remains presented; the speech outcome is
+          // rendered as the local terminal 'unobserved' - never a stale
+          // pending stage and never an invented outcome.
           const view = this.completedView(
             operationId,
             text,
             completedResponse,
-            speechView,
-            'speech outcome not observed before the collection boundary',
+            unobservedSpeechView(),
+            null,
           );
           this.finish(generation, view);
           return view;
@@ -498,7 +508,24 @@ export class ConversationOperationOwner {
       // fabricated speech state).
       const parsedSpeech = parseSpeechProgressView(polledRecord.speech);
       if (parsedSpeech !== null) speechView = parsedSpeech;
+      const speechChanged = speechKey(speechView) !== emittedSpeechKey;
       if (state === 'pending' || state === 'loading' || state === 'generating') {
+        if (speechChanged && speechView !== null) {
+          // Intermediate speech progress before text completion is EMITTED
+          // (never swallowed): the honest in-flight view carries the
+          // operation-bound speech stage.
+          this.emit({
+            state: 'generating',
+            operationId,
+            text,
+            response: null,
+            speech: speechView.stage,
+            speechFailure: speechView.failure,
+            speechDetail: speechView.detail,
+            failure: null,
+          });
+          emittedSpeechKey = speechKey(speechView);
+        }
         continue;
       }
       const cancellingNow = this.active !== null && this.active.cancelling;
@@ -533,6 +560,13 @@ export class ConversationOperationOwner {
               return view;
             }
             this.emit(this.completedView(operationId, text, canonical, speechView, null));
+            emittedSpeechKey = speechKey(speechView);
+          } else if (speechChanged) {
+            // P5-N04 (focused review): every CHANGED intermediate speech
+            // state (synthesizing -> playing -> ...) is emitted while the
+            // completed canonical text stays visible.
+            this.emit(this.completedView(operationId, text, completedResponse, speechView, null));
+            emittedSpeechKey = speechKey(speechView);
           }
           continue;
         }

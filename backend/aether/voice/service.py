@@ -30,7 +30,12 @@ from uuid import uuid4
 
 from aether.voice.audio.frames import AudioFrame, AudioSegment
 from aether.voice.audio.microphone import MicrophoneAdapter, MicrophoneError
-from aether.voice.audio.playback import PlaybackEngine, PlaybackError
+from aether.voice.audio.payload import PlaybackPhase
+from aether.voice.audio.playback import (
+    ChunkPlaybackRecord,
+    PlaybackEngine,
+    PlaybackError,
+)
 from aether.voice.audio.stt import SpeechToText, SttError
 from aether.voice.audio.tts import SpeechSynthesizer, TtsError
 from aether.voice.audio.vad import SpeechSegmenter, VadError, make_segmenter
@@ -76,7 +81,12 @@ from aether.voice.presentation import PresentationLayer, ResponseKind
 from aether.voice.refinement import RefinementMode, RefinementResult, Vocabulary, refine
 from aether.voice.resources import AdmissionDenied, ResourceGovernor
 from aether.voice.routing import RouteResult, RouteStatus, VoiceActionGateway, VoiceActionPorts
-from aether.voice.workers import CancelledToken, CaptureWorker, StageExecutor
+from aether.voice.workers import (
+    CancelledToken,
+    CaptureWorker,
+    StageExecutor,
+    StageJobCancelled,
+)
 
 RECOGNITION_WAIT_SECONDS = 30.0
 
@@ -1377,6 +1387,12 @@ class VoiceService:
                 return
             self._transition(VoiceLifecycleState.SPEAKING)
             self._set_speech_outcome(job_id, "playing", "pending")
+            # P5-N04: the terminal outcome is derived from THIS job's exact
+            # chunk identities and the sinks' ACTUAL receipts - an exhausted
+            # queue is never proof of successful playback.  Every synthesized
+            # chunk is expected accounting; anything that does not reach a
+            # drained receipt with complete frames keeps the job incomplete.
+            expected = [(chunk.event.chunk_id, chunk.audio.frame_count) for chunk in chunks]
             for chunk in chunks[: self.config.max_pending_syntheses]:
                 try:
                     self._playback.enqueue(chunk)
@@ -1390,10 +1406,7 @@ class VoiceService:
                         detail=exc.failure.message,
                     )
                     break
-            else:
-                self._play_next_chunks(session, job_id=job_id)
-                return
-            self._play_next_chunks(session, job_id=job_id)
+            self._play_next_chunks(session, job_id=job_id, expected=expected, token=token)
 
         # Final admission and enqueue form ONE indivisible dispatch decision
         # relative to cancellation (item 3): validation is never released
@@ -1417,14 +1430,142 @@ class VoiceService:
                 return None
             self._last_presented_text = text
             self._set_speech_outcome(job_id, "scheduled", "pending")
-            _, future = self._synthesis_stage.submit(job_id, speech_generation, run)
+            try:
+                _, future = self._synthesis_stage.submit(job_id, speech_generation, run)
+            except Exception as exc:
+                # The owned stage rejected the job (closed, duplicate or
+                # saturated): an honest terminal outcome, never a job left
+                # pending forever (P5-N04).
+                self._set_speech_outcome(
+                    job_id,
+                    "failed",
+                    "failed",
+                    failure="scheduling_failed",
+                    detail=f"speech worker rejected the job ({type(exc).__name__})",
+                )
+                return None
             self._last_speech_future = future
+            future.add_done_callback(lambda f: self._speech_job_finished(job_id, f))
         if wait:
             with contextlib.suppress(Exception):
                 future.result(timeout=RECOGNITION_WAIT_SECONDS)
         return job_id
 
-    def _play_next_chunks(self, session: ListeningSession, job_id: str | None = None) -> None:
+    # Reasons the playback boundary records when speech is stopped, revoked
+    # or invalidated (its own lifecycle story - never a sink's receipt).
+    _PLAYBACK_CANCEL_REASONS = frozenset(
+        {"stopped", "consent revoked", "session replaced", "shutdown"}
+    )
+
+    def _derive_playback_outcome(
+        self,
+        expected: list[tuple[str, int]],
+        token: CancelledToken | None,
+    ) -> tuple[str, str, str | None, str]:
+        """The truthful terminal speech outcome for ONE job (P5-N04).
+
+        Successful completion requires every one of the job's exact chunk
+        identities to carry a DRAINED receipt with COMPLETE frame accounting.
+        Interrupted, failed, stale, discarded, empty or partially played
+        output is never reported as successful completion.
+        """
+        if not expected:
+            return (
+                "failed",
+                "failed",
+                "no_audio_produced",
+                "the speech pipeline produced no audio output",
+            )
+        expected_ids = {chunk_id for chunk_id, _ in expected}
+        terminal: dict[str, ChunkPlaybackRecord] = {}
+        for record in self._playback.records:
+            if record.chunk_id in expected_ids:
+                terminal[record.chunk_id] = record
+        incomplete: list[ChunkPlaybackRecord | None] = []
+        cancelled = bool(token is not None and token.cancelled)
+        for chunk_id, frames in expected:
+            record = terminal.get(chunk_id)
+            if (
+                record is not None
+                and record.phase is PlaybackPhase.DRAINED
+                and record.frames_written == frames
+            ):
+                continue
+            if record is not None and record.detail in self._PLAYBACK_CANCEL_REASONS:
+                cancelled = True
+            incomplete.append(record)
+        if not incomplete:
+            # A drained SOFTWARE receipt: the device stream accepted and
+            # drained the frames - physical audibility is never claimed.
+            return (
+                "drained",
+                "completed",
+                None,
+                "device stream drained (software receipt; audibility not verified)",
+            )
+        if cancelled:
+            return ("discarded", "cancelled", None, "cancelled before playback completed")
+        if any(
+            record is not None and record.phase is PlaybackPhase.FAILED for record in incomplete
+        ):
+            return ("failed", "failed", "playback_error", "the playback device failed while speaking")
+        return (
+            "failed",
+            "failed",
+            "playback_incomplete",
+            "playback incomplete (interrupted, partially played or not played)",
+        )
+
+    def _speech_job_finished(self, job_id: str, future: Future[Any]) -> None:
+        """Honest terminal outcomes for workers that never settled the job.
+
+        A queued worker cancelled before its body ran (``StageJobCancelled``
+        or a dropped future) is reported as cancelled/discarded; an
+        unexpected worker exception is reported as a bounded failure - never
+        a speech job left pending forever (P5-N04).
+        """
+        current = self._speech_outcomes.get(job_id)
+        if current is None or current.get("outcome") != "pending":
+            return
+        if future.cancelled():
+            self._set_speech_outcome(
+                job_id, "discarded", "cancelled", detail="cancelled before the speech worker ran"
+            )
+            return
+        with contextlib.suppress(Exception):
+            exc = future.exception()
+            if exc is None:
+                self._set_speech_outcome(
+                    job_id,
+                    "failed",
+                    "failed",
+                    failure="scheduling_failed",
+                    detail="the speech worker ended without a terminal outcome",
+                )
+            elif isinstance(exc, StageJobCancelled):
+                self._set_speech_outcome(
+                    job_id,
+                    "discarded",
+                    "cancelled",
+                    detail="cancelled before the speech worker ran",
+                )
+            else:
+                self._set_speech_outcome(
+                    job_id,
+                    "failed",
+                    "failed",
+                    failure="scheduling_failed",
+                    detail=f"speech worker failed ({type(exc).__name__})",
+                )
+
+    def _play_next_chunks(
+        self,
+        session: ListeningSession,
+        job_id: str | None = None,
+        *,
+        expected: list[tuple[str, int]] | None = None,
+        token: CancelledToken | None = None,
+    ) -> None:
         while True:
             try:
                 played = self._playback.play_next()
@@ -1445,15 +1586,13 @@ class VoiceService:
         if job_id is not None:
             current = self._speech_outcomes.get(job_id)
             if current is None or current.get("outcome") == "pending":
-                # A drained SOFTWARE receipt: the device stream accepted and
-                # drained the frames - physical audibility is never claimed.
-                # An earlier failure is terminal and is never overwritten.
-                self._set_speech_outcome(
-                    job_id,
-                    "drained",
-                    "completed",
-                    detail="device stream drained (software receipt; audibility not verified)",
+                # P5-N04: the terminal outcome is derived from the exact
+                # job's chunk identities and actual receipts.  An earlier
+                # failure is terminal and is never overwritten.
+                stage, outcome, failure, detail = self._derive_playback_outcome(
+                    expected or [], token
                 )
+                self._set_speech_outcome(job_id, stage, outcome, failure=failure, detail=detail)
         self._playback_done(session)
 
     def _playback_done(self, session: ListeningSession) -> None:

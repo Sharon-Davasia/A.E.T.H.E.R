@@ -32,6 +32,15 @@ declare global {
 const root = document.getElementById('root');
 const api = window.aetherAmbient;
 
+// P5-N04 (focused review): the canonical response is NEVER erased by a
+// cancellation.  Conversation content lives in the reply; cancellation and
+// speech settlement live on their own line.  The state survives render()
+// rebuilds (theme / reduced-motion toggles).
+let replyText = '';
+let settlementText = '';
+let replyHasAnswer = false;
+let currentOperationId: string | null = null;
+
 type Theme = 'light' | 'dark';
 
 function applyTheme(theme: Theme): void {
@@ -126,7 +135,14 @@ function render(): void {
   const reply = document.createElement('div');
   reply.className = 'ambient-reply';
   reply.setAttribute('aria-live', 'polite');
+  reply.textContent = replyText;
   panel.appendChild(reply);
+
+  const settlement = document.createElement('div');
+  settlement.className = 'ambient-settlement';
+  settlement.setAttribute('aria-live', 'polite');
+  settlement.textContent = settlementText;
+  panel.appendChild(settlement);
 
   const controls = document.createElement('div');
   controls.className = 'ambient-controls';
@@ -157,6 +173,28 @@ function render(): void {
 
   applyTheme(settings.theme);
   applyReducedMotion(settings.reduced);
+
+  const paintReply = (text: string, hasAnswer: boolean): void => {
+    replyText = text;
+    replyHasAnswer = hasAnswer;
+    reply.textContent = replyText;
+  };
+  const paintSettlement = (text: string): void => {
+    settlementText = text;
+    settlement.textContent = settlementText;
+  };
+  const applyPresentation = (
+    presentation: { text: string | null; settlement: string | null; hasAnswer: boolean; operationId: string | null; terminal: boolean },
+  ): void => {
+    if (presentation.operationId !== null) currentOperationId = presentation.operationId;
+    if (presentation.text !== null) {
+      paintReply(presentation.text, presentation.hasAnswer);
+    } else if (presentation.terminal && !replyHasAnswer) {
+      // Nothing to preserve: stale progress text is cleared honestly.
+      paintReply('(no answer)', false);
+    }
+    if (presentation.settlement !== null) paintSettlement(presentation.settlement);
+  };
 
   const refresh = async (): Promise<void> => {
     if (!api) {
@@ -201,28 +239,42 @@ function render(): void {
     event.preventDefault();
     const value = input.value.trim();
     if (!value || !api) return;
-    reply.textContent = '…';
+    paintReply('…', false);
     void (async () => {
       try {
         const response = await api.submitSummon(value);
-        reply.textContent = text(response);
+        const presentation = describeVoiceEvent({
+          ...(typeof response === 'object' && response !== null ? response : {}),
+          kind: 'voice-recognition',
+        });
+        if (presentation !== null) {
+          applyPresentation(presentation);
+        } else {
+          paintReply(typeof response === 'string' && response.length > 0 ? response : text(response), typeof response === 'string' && response.length > 0);
+        }
         input.value = '';
         await refresh();
       } catch {
-        reply.textContent = 'request failed';
+        paintReply('request failed', false);
       }
     })();
   });
   cancel.addEventListener('click', () => {
     // P5-N04: 'cancelled' is displayed only after the AUTHORITATIVE
-    // cancellation settlement - never before it, never unverified.
-    reply.textContent = 'cancelling…';
+    // cancellation settlement - never before it, never unverified.  The
+    // canonical response stays visible: cancellation and speech settlement
+    // are displayed SEPARATELY, bound to the exact operation in flight at
+    // this moment - never inferred merely from this local request.
+    const boundOperation = currentOperationId;
+    paintSettlement('cancelling…');
     void (async () => {
       try {
         const result = await api?.cancelVoice();
-        reply.textContent = describeCancellation(result);
+        if (currentOperationId !== boundOperation) return;
+        paintSettlement(describeCancellation(result, boundOperation));
       } catch {
-        reply.textContent = 'cancellation requested (settlement not observed)';
+        if (currentOperationId !== boundOperation) return;
+        paintSettlement('cancellation requested (settlement not observed)');
       }
     })();
   });
@@ -231,10 +283,12 @@ function render(): void {
     api.onVoiceEvent((payload) => {
       // P5-N04: conversation progress payloads are CONSUMED - the reply
       // area presents the operation-bound generation/synthesis/playback/
-      // completion/failure/cancellation states as they settle.
+      // completion/failure states as they settle, while cancellation and
+      // speech settlement render SEPARATELY (a completed answer is never
+      // erased).
       const presentation = describeVoiceEvent(payload);
       if (presentation !== null) {
-        reply.textContent = presentation.text;
+        applyPresentation(presentation);
       }
       void refresh();
     });

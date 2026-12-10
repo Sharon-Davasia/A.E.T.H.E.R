@@ -438,9 +438,20 @@ export type SpeechStage =
   | 'playing'
   | 'drained'
   | 'discarded'
-  | 'failed';
+  | 'failed'
+  /** Local-only terminal marker: the observation deadline expired before
+   * any speech outcome was observed.  Never accepted from the wire (the
+   * backend vocabulary is closed and never emits it). */
+  | 'unobserved';
 
-export type SpeechOutcome = 'none' | 'pending' | 'completed' | 'failed' | 'cancelled';
+export type SpeechOutcome =
+  | 'none'
+  | 'pending'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  /** Local-only: the speech outcome was never observed (see 'unobserved'). */
+  | 'unobserved';
 
 export interface SpeechProgressView {
   stage: SpeechStage;
@@ -473,7 +484,25 @@ export const SPEECH_FAILURES: ReadonlySet<string> = new Set([
   'playback_error',
   'scheduling_failed',
   'not_scheduled',
+  // P5-N04 (focused review): honest receipt-derived outcomes - interrupted,
+  // stale, discarded, empty or partially played output is never completion.
+  'playback_incomplete',
+  'no_audio_produced',
 ]);
+
+/**
+ * The honest terminal view rendered when the speech observation deadline
+ * expires without an observed outcome (P5-N04).  Synthesized locally by the
+ * collector - never parsed from the wire.
+ */
+export function unobservedSpeechView(): SpeechProgressView {
+  return {
+    stage: 'unobserved',
+    outcome: 'unobserved',
+    failure: null,
+    detail: 'speech outcome not observed before the collection boundary',
+  };
+}
 
 /** Pending speech stages keep a completed text response under observation. */
 export function isPendingSpeechStage(stage: string | null): boolean {
@@ -526,6 +555,8 @@ export function speechProgressLine(
       return 'speech: discarded (cancelled)';
     case 'failed':
       return `speech: failed${view.failure ? ` (${view.failure})` : ''}`;
+    case 'unobserved':
+      return 'speech: outcome not observed before the collection boundary';
     default:
       return null;
   }

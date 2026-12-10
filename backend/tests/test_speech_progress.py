@@ -287,3 +287,254 @@ def test_model_failure_reports_no_speech_and_bounded_failure_code() -> None:
         "operation_failed",
     }
     service.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# P5-N04 fix (focused review): a FALSE successful playback outcome is never
+# reported.  The terminal job outcome is derived from the exact job's chunk
+# identities and the sinks' ACTUAL receipts - interrupted, failed, stale,
+# discarded, empty or partially played output must never become successful
+# completion, and cancelled queued workers / unexpected worker exceptions
+# receive honest terminal speech outcomes.
+# ---------------------------------------------------------------------------
+
+
+def _await_terminal(service, job, timeout_seconds=5.0):  # type: ignore[no-untyped-def]
+    """Poll the speech outcome until it leaves 'pending' (bounded)."""
+    import time
+
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        outcome = service.speech_outcome(job)
+        if outcome is not None and outcome["outcome"] != "pending":
+            return outcome
+        time.sleep(0.02)
+    return service.speech_outcome(job)
+
+
+class _ReceiptSink:
+    """Scripted sink returning a FIXED receipt for every chunk."""
+
+    def __init__(self, phase, frames_written, *, fixed_frames=None, detail="scripted"):  # type: ignore[no-untyped-def]
+        from aether.voice.audio.payload import PlaybackPhase
+
+        self.played: list[object] = []
+        self._phase = phase
+        self._frames = frames_written
+        self._fixed_frames = fixed_frames
+        self._detail = detail
+        self._phase_ref = PlaybackPhase
+
+    def __call__(self, chunk):  # type: ignore[no-untyped-def]
+        from aether.voice.audio.payload import PlaybackReceipt
+
+        frames = (
+            self._fixed_frames
+            if self._fixed_frames is not None
+            else (
+                self._frames
+                if self._frames >= 0
+                else chunk.audio.frame_count
+            )
+        )
+        if self._phase is self._phase_ref.DRAINED and frames == chunk.audio.frame_count:
+            self.played.append(chunk)
+        return PlaybackReceipt(phase=self._phase, frames_written=frames, detail=self._detail)
+
+
+class _EmptyTTS:
+    """Synthesis adapter that produces NO audio (empty output)."""
+
+    def synthesize(self, request):  # type: ignore[no-untyped-def]
+        return []
+
+    def health(self):  # type: ignore[no-untyped-def]
+        return _SyntheticTTS().health()
+
+
+class _CrashingTTS:
+    """Synthesis adapter raising an UNEXPECTED worker exception."""
+
+    def synthesize(self, request):  # type: ignore[no-untyped-def]
+        raise ValueError("raw internals must never leak")
+
+    def health(self):  # type: ignore[no-untyped-def]
+        return _SyntheticTTS().health()
+
+
+class _BlockingTTS:
+    """Synthesis adapter that blocks until released (cancellation races)."""
+
+    def __init__(self) -> None:
+        import threading
+
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self._inner = _SyntheticTTS()
+
+    def synthesize(self, request):  # type: ignore[no-untyped-def]
+        self.entered.set()
+        self.release.wait(timeout=5.0)
+        return self._inner.synthesize(request)
+
+    def health(self):  # type: ignore[no-untyped-def]
+        return self._inner.health()
+
+
+class _BlockingSink:
+    """Playback sink that blocks in play() until interrupted (barge-in)."""
+
+    def __init__(self) -> None:
+        import threading
+
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.played: list[object] = []
+
+    def __call__(self, chunk):  # type: ignore[no-untyped-def]
+        from aether.voice.audio.payload import PlaybackPhase, PlaybackReceipt
+
+        self.entered.set()
+        self.release.wait(timeout=5.0)
+        return PlaybackReceipt(
+            phase=PlaybackPhase.INTERRUPTED, frames_written=0, detail="interrupted by stop"
+        )
+
+    def interrupt(self) -> bool:
+        self.release.set()
+        return True
+
+
+def test_interrupted_receipt_never_reports_successful_completion() -> None:
+    """Exact reviewer repro: a sink returning INTERRUPTED(frames=0) must not
+    settle the job as drained/completed."""
+    from aether.voice.audio.payload import PlaybackPhase
+
+    sink = _ReceiptSink(PlaybackPhase.INTERRUPTED, 0)
+    service = _voice(output=sink)
+    service.start()
+    service.enable_microphone("s-1")
+    job = service.speak_presented("Hello there. Sir")
+    assert isinstance(job, str)
+    assert service.await_speech(timeout_seconds=5.0)
+    outcome = service.speech_outcome(job)
+    assert outcome is not None
+    assert outcome["stage"] != "drained"
+    assert outcome["outcome"] != "completed"
+    assert outcome["outcome"] == "failed"
+    assert outcome["failure"] == "playback_incomplete"
+    assert sink.played == [], "interrupted frames were never played"
+    service.shutdown()
+
+
+def test_failed_receipt_never_reports_successful_completion() -> None:
+    from aether.voice.audio.payload import PlaybackPhase
+
+    sink = _ReceiptSink(PlaybackPhase.FAILED, 0, detail="device refused")
+    service = _voice(output=sink)
+    service.start()
+    service.enable_microphone("s-1")
+    job = service.speak_presented("Hello there. Sir")
+    assert isinstance(job, str)
+    assert service.await_speech(timeout_seconds=5.0)
+    outcome = service.speech_outcome(job)
+    assert outcome is not None
+    assert outcome["stage"] == "failed"
+    assert outcome["outcome"] == "failed"
+    assert outcome["failure"] == "playback_error"
+    service.shutdown()
+
+
+def test_partial_frame_accounting_never_reports_drained() -> None:
+    """A drained receipt with FEWER frames than the payload requires is
+    partial playback - successful completion is never reported."""
+    from aether.voice.audio.payload import PlaybackPhase
+
+    sink = _ReceiptSink(PlaybackPhase.DRAINED, -1, fixed_frames=3)  # short of any real payload
+    service = _voice(output=sink)
+    service.start()
+    service.enable_microphone("s-1")
+    job = service.speak_presented("Hello there. Sir")
+    assert isinstance(job, str)
+    assert service.await_speech(timeout_seconds=5.0)
+    outcome = service.speech_outcome(job)
+    assert outcome is not None
+    assert outcome["outcome"] != "completed"
+    assert outcome["failure"] == "playback_incomplete"
+    service.shutdown()
+
+
+def test_zero_chunks_never_report_successful_completion() -> None:
+    """Empty synthesis output is honest failure - never drained/completed."""
+    service = _voice(tts=_EmptyTTS())
+    service.start()
+    service.enable_microphone("s-1")
+    job = service.speak_presented("Hello there. Sir")
+    assert isinstance(job, str)
+    assert service.await_speech(timeout_seconds=5.0)
+    outcome = service.speech_outcome(job)
+    assert outcome is not None
+    assert outcome["stage"] == "failed"
+    assert outcome["outcome"] == "failed"
+    assert outcome["failure"] == "no_audio_produced"
+    service.shutdown()
+
+
+def test_cancellation_during_playback_reports_cancelled_not_completed() -> None:
+    sink = _BlockingSink()
+    service = _voice(output=sink)
+    service.start()
+    service.enable_microphone("s-1")
+    job = service.speak_presented("Hello there. Sir")
+    assert isinstance(job, str)
+    assert sink.entered.wait(timeout=5.0), "playback did not start"
+    ack = service.interrupt_speech()
+    assert ack is not None
+    outcome = _await_terminal(service, job)
+    assert outcome is not None
+    assert outcome["outcome"] != "completed"
+    assert outcome["outcome"] == "cancelled"
+    assert outcome["stage"] == "discarded"
+    service.shutdown()
+
+
+def test_cancelled_queued_worker_receives_honest_terminal_outcome() -> None:
+    """A queued speech job cancelled before its worker runs is reported as
+    cancelled/discarded - never left pending, never a failure, never
+    completed."""
+    tts = _BlockingTTS()
+    service = _voice(tts=tts, output=RecordingOutput())
+    service.start()
+    service.enable_microphone("s-1")
+    first = service.speak_presented("first answer")
+    assert isinstance(first, str)
+    assert tts.entered.wait(timeout=5.0), "first synthesis did not start"
+    second = service.speak_presented("second answer")
+    assert isinstance(second, str)
+    service.interrupt_speech()
+    tts.release.set()
+    first_outcome = _await_terminal(service, first)
+    second_outcome = _await_terminal(service, second)
+    assert first_outcome is not None and second_outcome is not None
+    assert first_outcome["outcome"] == "cancelled"
+    assert second_outcome["outcome"] == "cancelled"
+    assert second_outcome["detail"] == "cancelled before the speech worker ran"
+    service.shutdown()
+
+
+def test_unexpected_worker_exception_receives_honest_terminal_outcome() -> None:
+    service = _voice(tts=_CrashingTTS())
+    service.start()
+    service.enable_microphone("s-1")
+    job = service.speak_presented("Hello there. Sir")
+    assert isinstance(job, str)
+    outcome = _await_terminal(service, job)
+    assert outcome is not None
+    assert outcome["stage"] == "failed"
+    assert outcome["outcome"] == "failed"
+    assert outcome["failure"] == "scheduling_failed"
+    assert outcome["detail"] is not None
+    assert "ValueError" in outcome["detail"]
+    # Sanitized: the raw exception message never reaches the outcome.
+    assert "raw internals" not in outcome["detail"]
+    service.shutdown()

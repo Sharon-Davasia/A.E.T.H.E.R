@@ -52,11 +52,17 @@ class PlaybackError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class ChunkPlaybackRecord:
-    """Auditable playback state per synthesized chunk (WP1.3 distinctions)."""
+    """Auditable playback state per synthesized chunk (WP1.3 distinctions).
+
+    ``frames_written`` is the sink's ACTUAL frame accounting for the receipt
+    (P5-N04): a terminal record must carry complete frame accounting before
+    any speech outcome may report the chunk as successfully drained.
+    """
 
     chunk_id: str
     phase: PlaybackPhase
     detail: str = ""
+    frames_written: int = 0
 
 
 class SoundDevicePlaybackSink:
@@ -351,7 +357,13 @@ class PlaybackEngine:
             receipt = self._output(chunk)
         except Exception as exc:
             self._state = SpeechPlaybackState.DEVICE_FAILED
-            self._retire(chunk, SpeechChunkState.FAILED, PlaybackPhase.FAILED, type(exc).__name__)
+            self._retire(
+                chunk,
+                SpeechChunkState.FAILED,
+                PlaybackPhase.FAILED,
+                type(exc).__name__,
+                frames_written=0,
+            )
             self._active = None
             raise PlaybackError(
                 VoiceFailure(
@@ -370,10 +382,16 @@ class PlaybackEngine:
                 if phase is PlaybackPhase.INTERRUPTED
                 else SpeechChunkState.FAILED
             )
-            self._retire(chunk, state, phase, receipt.detail)
+            self._retire(chunk, state, phase, receipt.detail, frames_written=receipt.frames_written)
             self._active = None
             return chunk
-        self._retire(chunk, SpeechChunkState.PLAYED, PlaybackPhase.DRAINED, receipt.detail)
+        self._retire(
+            chunk,
+            SpeechChunkState.PLAYED,
+            PlaybackPhase.DRAINED,
+            receipt.detail,
+            frames_written=receipt.frames_written,
+        )
         self._played.append(chunk)
         self._active = None
         return chunk
@@ -445,9 +463,13 @@ class PlaybackEngine:
         state: SpeechChunkState,
         phase: PlaybackPhase,
         detail: str = "",
+        *,
+        frames_written: int = 0,
     ) -> None:
         chunk.event.state = state
-        self._records.append(ChunkPlaybackRecord(chunk.event.chunk_id, phase, detail))
+        self._records.append(
+            ChunkPlaybackRecord(chunk.event.chunk_id, phase, detail, frames_written)
+        )
 
 
 class RecordingOutput:

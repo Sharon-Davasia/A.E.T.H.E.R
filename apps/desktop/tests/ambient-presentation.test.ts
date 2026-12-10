@@ -11,6 +11,10 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 import { describeCancellation, describeVoiceEvent } from '../src/ambient-presentation';
 
 test('P5-N04 presentation: generation progress payloads are consumed', () => {
@@ -23,7 +27,13 @@ test('P5-N04 presentation: generation progress payloads are consumed', () => {
     speech: null,
     failure: null,
   });
-  assert.deepEqual(loading, { text: 'loading…', operationId: 'op-1', terminal: false });
+  assert.deepEqual(loading, {
+    text: 'loading…',
+    settlement: null,
+    hasAnswer: false,
+    operationId: 'op-1',
+    terminal: false,
+  });
   const generating = describeVoiceEvent({
     kind: 'voice-recognition',
     operationId: 'op-1',
@@ -101,7 +111,15 @@ test('P5-N04 presentation: cancellation and failure states are honest', () => {
     speech: null,
     failure: null,
   });
-  assert.deepEqual(cancelled, { text: 'cancelled', operationId: 'op-1', terminal: true });
+  // P5-N04 focused review: a cancellation NEVER touches the canonical
+  // reply - it renders on its own settlement line.
+  assert.deepEqual(cancelled, {
+    text: null,
+    settlement: 'cancelled',
+    hasAnswer: false,
+    operationId: 'op-1',
+    terminal: true,
+  });
   const failed = describeVoiceEvent({
     kind: 'voice-recognition',
     operationId: 'op-1',
@@ -151,5 +169,109 @@ test('P5-N04 stop: the display reflects the AUTHORITATIVE settlement only', () =
       settlement: { state: 'failed', failure: 'operation_timeout' },
     }),
     'stopped (operation_timeout)',
+  );
+});
+
+
+// ---------------------------------------------------------------------------
+// P5-N04 focused-review defects: completed text preserved during Stop;
+// cancellation and speech settlement displayed SEPARATELY; settlement bound
+// to the exact operation - never inferred from a mere local request.
+// ---------------------------------------------------------------------------
+
+test('P5-N04 fix: a completed answer survives cancellation - settlement renders separately', () => {
+  const completed = describeVoiceEvent({
+    kind: 'voice-recognition',
+    operationId: 'op-1',
+    state: 'completed',
+    text: 'hi',
+    response: 'Good day, Sir.',
+    speech: 'drained',
+    speechFailure: null,
+    speechDetail: 'device stream drained (software receipt; audibility not verified)',
+    failure: null,
+  });
+  assert.equal(completed?.hasAnswer, true);
+  assert.ok(completed.text.startsWith('Good day, Sir.'));
+
+  // The Stop settlement arriving afterwards never replaces the reply.
+  const cancelled = describeVoiceEvent({
+    kind: 'voice-recognition',
+    operationId: 'op-1',
+    state: 'cancelled',
+    text: 'hi',
+    response: null,
+    speech: null,
+    failure: null,
+  });
+  assert.equal(cancelled?.text, null, 'the canonical reply is left unchanged');
+  assert.equal(cancelled?.settlement, 'cancelled');
+});
+
+test('P5-N04 fix: a cancellation-driven speech settlement renders separately from the answer', () => {
+  const settled = describeVoiceEvent({
+    kind: 'voice-recognition',
+    operationId: 'op-1',
+    state: 'completed',
+    text: 'hi',
+    response: 'Good day, Sir.',
+    speech: 'discarded',
+    speechFailure: null,
+    speechDetail: 'cancelled by stop',
+    failure: null,
+  });
+  assert.equal(settled?.text, 'Good day, Sir.', 'the answer is the reply, verbatim');
+  assert.equal(settled?.settlement, 'speech: discarded (cancelled)');
+  assert.equal(settled?.hasAnswer, true);
+});
+
+test('P5-N04 fix: the Stop settlement is bound to the exact operation', () => {
+  // A settlement for the awaited operation is applied.
+  assert.equal(
+    describeCancellation(
+      { settlement: { state: 'cancelled', failure: null, operationId: 'op-1' } },
+      'op-1',
+    ),
+    'cancelled',
+  );
+  // A settlement for a DIFFERENT operation is never applied to the current
+  // conversation - and a local Stop request alone never shows 'cancelled'.
+  assert.equal(
+    describeCancellation(
+      { settlement: { state: 'cancelled', failure: null, operationId: 'op-other' } },
+      'op-1',
+    ),
+    'cancellation settlement is for a different operation (not applied)',
+  );
+  // Completed settlement on the exact operation stays honest.
+  assert.equal(
+    describeCancellation(
+      { settlement: { state: 'completed', failure: null, operationId: 'op-1' } },
+      'op-1',
+    ),
+    'stopped (the response had already completed)',
+  );
+  // An unbound call (no expected id) keeps the previous honest mapping.
+  assert.equal(describeCancellation({ settlement: 'not_pending' }), 'no request in flight');
+});
+
+test('P5-N04 fix: the ambient Stop handler never writes the reply (structural)', () => {
+  // The real renderer source: the Stop handler may write ONLY the
+  // settlement line; `reply.textContent` assignments live outside it.
+  const source = readFileSync(
+    resolve(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'ambient.ts'),
+    'utf8',
+  );
+  const handlerStart = source.indexOf("cancel.addEventListener('click'");
+  assert.ok(handlerStart >= 0, 'the Stop handler exists');
+  const handler = source.slice(handlerStart, source.indexOf('if (api) {', handlerStart));
+  assert.ok(handler.includes('paintSettlement'), 'the settlement line carries the Stop display');
+  assert.ok(
+    !handler.includes('reply.textContent') && !handler.includes('paintReply'),
+    'the Stop handler never replaces the canonical reply',
+  );
+  assert.ok(
+    handler.includes('describeCancellation(result, boundOperation)'),
+    'the settlement is bound to the exact operation',
   );
 });

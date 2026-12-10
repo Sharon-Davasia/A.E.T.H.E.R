@@ -1,4 +1,42 @@
 
+## Focused N04 Corrections — speech outcome truthfulness (2026-12-07 UTC)
+
+Independent review of candidate `f8f13a4` reproduced three N04 defects;
+corrected in one narrow commit on PR #40 (not merged).  The reviewed Kokoro
+default-voice correction, Summon presentation correction and explicit
+successor baseline paths are PRESERVED untouched.  **1. False successful
+playback outcome:** `VoiceService._play_next_chunks` no longer equates an
+exhausted queue with successful playback - the terminal job outcome is
+derived from the exact job's chunk identities and the sinks' ACTUAL
+receipts, and drained/completed requires DRAINED receipts with complete
+frame accounting for every chunk.  Interrupted, failed, stale, discarded,
+empty (`no_audio_produced`) or partially played (`playback_incomplete`)
+output is never successful completion; cancelled queued workers
+(`StageJobCancelled`/dropped futures) and unexpected worker exceptions get
+honest terminal outcomes (bounded `scheduling_failed`, raw exception text
+never leaked).  Negative regressions cover interrupted receipts, failed
+receipts, partial frame accounting, zero chunks, cancellation during
+playback, cancelled queued workers and crashing workers.  **2. Intermediate
+progress:** the collector EMITS every changed intermediate speech state
+(scheduled/synthesizing/playing/...) while the completed canonical text
+stays visible, and renders the honest local terminal `unobserved` outcome
+when the speech observation deadline expires (never a stale pending
+stage).  **3. Stop preserves completed text:** the ambient Stop handler
+writes ONLY the separate settlement line (bound to the exact operation via
+the settlement's `operationId`); a cancellation never erases a completed
+answer, and cancellation is never inferred from a bare local request.
+
+Evidence at this correction candidate (Linux workspace; native Windows
+execution remains the owner's acceptance step): backend/tests 2389 tests =
+2378 passed / 11 skipped / 0 failed / 0 errors (includes 7 focused
+negative regressions); apps/desktop 373 tests = 368 passed / 1 failed
+(`package-update-regression.test.ts`, the known fail-closed native path) /
+4 skipped (native-unexecuted: CPython 3.12.10 prerequisite, backend
+observation-id bridge test, P0-1 + P5-N05 wrapper engine layers);
+apps/vscode-extension 15/15 passed; provisioning sequence demo 174/174
+passed; ruff and tsc clean.
+
+
 ## Native Speech Integration Corrections — P5-N01…P5-N05 (2026-12-07 UTC)
 
 Five native acceptance findings against candidate `fd796a9` corrected in one

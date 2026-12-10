@@ -16,7 +16,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export interface ConversationPresentation {
-  text: string;
+  /** Reply content; ``null`` leaves the canonical reply UNCHANGED (P5-N04:
+   *  a cancellation never erases an already completed answer). */
+  text: string | null;
+  /**
+   * Cancellation / speech-settlement line, displayed SEPARATELY from the
+   * reply so a completed canonical response always stays visible.
+   */
+  settlement: string | null;
+  /** True when the reply text carries the canonical answer. */
+  hasAnswer: boolean;
   operationId: string | null;
   terminal: boolean;
 }
@@ -39,26 +48,44 @@ export function describeVoiceEvent(payload: unknown): ConversationPresentation |
   };
   switch (state) {
     case 'loading':
-      return { text: 'loading…', operationId, terminal: false };
+      return { text: 'loading…', settlement: null, hasAnswer: false, operationId, terminal: false };
     case 'generating':
-      return { text: 'generating…', operationId, terminal: false };
+      return { text: 'generating…', settlement: null, hasAnswer: false, operationId, terminal: false };
     case 'completed': {
       // The text response stays visible; the speech line reports the honest
       // operation-bound speech state (a drained receipt never claims
       // audibility; a failed speech never retracts the answer).
-      const speechLine = speechProgressLine(speech);
       const base = response !== null && response.length > 0 ? response : '(no answer)';
+      const hasAnswer = response !== null && response.length > 0;
+      if (speech.stage === 'discarded') {
+        // A cancellation-driven speech settlement is displayed SEPARATELY;
+        // the canonical response stays visible (P5-N04 focused review).
+        return {
+          text: base,
+          settlement: speechProgressLine(speech),
+          hasAnswer,
+          operationId,
+          terminal: true,
+        };
+      }
+      const speechLine = speechProgressLine(speech);
       return {
         text: speechLine === null ? base : `${base}\n${speechLine}`,
+        settlement: null,
+        hasAnswer,
         operationId,
         terminal: speech.stage !== 'scheduled' && speech.stage !== 'synthesizing' && speech.stage !== 'playing',
       };
     }
     case 'cancelled':
-      return { text: 'cancelled', operationId, terminal: true };
+      // The canonical reply is left UNCHANGED: cancellation is displayed on
+      // its own settlement line and never erases a completed answer.
+      return { text: null, settlement: 'cancelled', hasAnswer: false, operationId, terminal: true };
     case 'failed':
       return {
         text: `request failed${failure ? ` (${failure})` : ''}`,
+        settlement: null,
+        hasAnswer: false,
         operationId,
         terminal: true,
       };
@@ -73,12 +100,28 @@ export function describeVoiceEvent(payload: unknown): ConversationPresentation |
  * boundary: a settled view, 'not_observed' (bound expired) or 'not_pending'
  * (nothing was in flight).
  */
-export function describeCancellation(result: unknown): string {
+export function describeCancellation(
+  result: unknown,
+  expectedOperationId?: string | null,
+): string {
   if (!isRecord(result)) return 'cancellation requested (settlement not observed)';
   const settlement = result.settlement;
   if (settlement === 'not_pending') return 'no request in flight';
   if (settlement === 'not_observed') return 'cancellation requested (settlement not observed)';
   if (isRecord(settlement) && typeof settlement.state === 'string') {
+    // Bind the settlement to the EXACT operation this display is waiting
+    // for: a settlement for a different operation is never applied to the
+    // current conversation, and cancellation is never inferred merely from
+    // the local Stop request.
+    const settledId = typeof settlement.operationId === 'string' ? settlement.operationId : null;
+    if (
+      settledId !== null &&
+      expectedOperationId !== undefined &&
+      expectedOperationId !== null &&
+      settledId !== expectedOperationId
+    ) {
+      return 'cancellation settlement is for a different operation (not applied)';
+    }
     switch (settlement.state) {
       case 'cancelled':
         return 'cancelled';

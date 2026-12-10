@@ -686,6 +686,11 @@ test('P5-N04: at the speech-collection boundary the text stands with an honest u
     assert.equal(view.state, 'completed');
     assert.equal(view.response, 'Good day, Sir.');
     assert.equal(
+      view.speech,
+      'unobserved',
+      'the honest terminal outcome is rendered - never a stale pending stage',
+    );
+    assert.equal(
       view.speechDetail,
       'speech outcome not observed before the collection boundary',
     );
@@ -736,4 +741,77 @@ test('P5-N04: Stop exposes the AUTHORITATIVE settlement through awaitSettlement'
   // never a fabricated cancellation.
   const idle = await owner.awaitSettlement(50);
   assert.equal(idle?.state, 'cancelled');
+});
+
+
+// ---------------------------------------------------------------------------
+// P5-N04 focused-review defects: intermediate speech progress is EMITTED
+// (never swallowed) while the completed canonical text stays visible.
+// ---------------------------------------------------------------------------
+
+test('P5-N04 fix: EVERY changed intermediate speech state is emitted with the canonical text retained', async () => {
+  // Exact reviewer repro: sequential speech states scheduled -> synthesizing
+  // -> playing -> drained must each produce an emitted view.
+  const speechView = (stage: string, outcome: string, detail: string | null = null) => ({
+    state: 'completed',
+    response: 'Good day, Sir.',
+    speech: { stage, outcome, failure: null, detail },
+  });
+  const { backendRequest } = backend({
+    submit: { status: 'ready', responsePending: true, operationId: 'op-seq' },
+    results: [
+      speechView('scheduled', 'pending'),
+      speechView('synthesizing', 'pending'),
+      speechView('playing', 'pending'),
+      speechView('drained', 'completed', 'device stream drained (software receipt; audibility not verified)'),
+    ],
+  });
+  const { owner, views } = ownerWith(backendRequest);
+  const outcome = await owner.submit('Hello Aether.');
+  assert.ok(outcome.submitted);
+  const completedViews = views.filter((v) => v.state === 'completed');
+  const stages = completedViews.map((v) => v.speech);
+  assert.deepEqual(
+    stages,
+    ['scheduled', 'synthesizing', 'playing', 'drained'],
+    `every changed intermediate speech state is emitted (saw: ${stages.join(' -> ')})`,
+  );
+  for (const view of completedViews) {
+    assert.equal(view.response, 'Good day, Sir.', 'the canonical text stays visible');
+    assert.equal(view.operationId, 'op-seq');
+  }
+  if (outcome.submitted) {
+    assert.equal(outcome.view.speech, 'drained');
+    assert.equal(outcome.view.response, 'Good day, Sir.');
+  }
+});
+
+test('P5-N04 fix: intermediate speech progress before text completion is emitted too', async () => {
+  const { backendRequest } = backend({
+    submit: { status: 'ready', responsePending: true, operationId: 'op-early' },
+    results: [
+      { state: 'generating', response: null, speech: { stage: 'scheduled', outcome: 'pending', failure: null, detail: null } },
+      { state: 'completed', response: 'Good day, Sir.', speech: { stage: 'playing', outcome: 'pending', failure: null, detail: null } },
+      {
+        state: 'completed',
+        response: 'Good day, Sir.',
+        speech: {
+          stage: 'drained',
+          outcome: 'completed',
+          failure: null,
+          detail: 'device stream drained (software receipt; audibility not verified)',
+        },
+      },
+    ],
+  });
+  const { owner, views } = ownerWith(backendRequest);
+  const outcome = await owner.submit('Hello Aether.');
+  assert.ok(outcome.submitted);
+  const observed = views.map((v) => `${v.state}/${v.speech ?? 'none'}`);
+  assert.ok(
+    observed.includes('generating/scheduled'),
+    `the pre-completion speech change is emitted (saw: ${observed.join(', ')})`,
+  );
+  assert.ok(observed.includes('completed/playing'), 'post-completion changes are emitted');
+  assert.ok(observed.includes('completed/drained'), 'the terminal speech outcome is emitted');
 });

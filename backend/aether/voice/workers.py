@@ -31,6 +31,15 @@ DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 MAX_PENDING_JOBS = 16
 
 
+class StageJobCancelled(RuntimeError):
+    """A queued stage job was cancelled BEFORE its worker body ran.
+
+    Distinct from any unexpected worker failure: the owning layer reports
+    this honestly as a cancelled/discarded job, never as a crash and never
+    as silent disappearance (P5-N04).
+    """
+
+
 class CancelledToken:
     """Cooperative cancellation token shared with running stage work."""
 
@@ -106,7 +115,7 @@ class StageExecutor:
 
             def guarded() -> Any:
                 if job.token.cancelled:
-                    raise RuntimeError("stage job cancelled before execution")
+                    raise StageJobCancelled("stage job cancelled before execution")
                 return fn(job.token)
 
             future = self._pool.submit(guarded)
@@ -264,4 +273,5 @@ __all__ = [
     "CaptureWorker",
     "StageExecutor",
     "StageJob",
+    "StageJobCancelled",
 ]

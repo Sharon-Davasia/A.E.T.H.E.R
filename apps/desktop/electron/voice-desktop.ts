@@ -308,7 +308,14 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
           ? 'not_pending'
           : settled === null
             ? 'not_observed'
-            : { state: settled.state, failure: settled.failure ?? null },
+            : {
+                state: settled.state,
+                failure: settled.failure ?? null,
+                // Exact-operation binding (P5-N04): the settlement is bound
+                // to the settled operation so the presentation layer can
+                // never apply it to a different conversation.
+                operationId: settled.operationId ?? null,
+              },
     };
   });
 
