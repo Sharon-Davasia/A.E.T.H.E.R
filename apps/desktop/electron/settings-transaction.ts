@@ -25,6 +25,11 @@ export interface SettingsTransactionDeps {
   provider: {
     readonly currentSettings: VoiceSettings;
     applySettings(update: unknown): VoiceSettings;
+    /** P5-N17: a verified privacy reconciliation settles its own pending
+     * operation (older tokens settle nothing). */
+    settlePrivacyPending?(token: number): void;
+    /** P5-N17: nothing applies locally or binds shortcuts after shutdown. */
+    readonly shutdownPending?: boolean;
   };
   ptt: PushToTalkManager;
 }
@@ -152,7 +157,10 @@ export function createSettingsTransaction(
     };
   }
 
-  async function perform(update: unknown): Promise<SettingsTransactionResult> {
+  async function perform(
+    update: unknown,
+    privacyToken?: number,
+  ): Promise<SettingsTransactionResult> {
     const before = deps.provider.currentSettings;
     // 1. Validate WITHOUT mutating anything.
     let candidate: VoiceSettings;
@@ -185,6 +193,11 @@ export function createSettingsTransaction(
       // success; requested/unavailable/malformed/still-settling outcomes
       // stay distinguishable in the refusal reason.
       const ok = released?.status === 'ready' && released?.settled === true;
+      // P5-N17: a VERIFIED reconciliation settles the pending privacy
+      // operation it owns; an older token settles nothing.
+      if (ok && privacyToken !== undefined) {
+        deps.provider.settlePrivacyPending?.(privacyToken);
+      }
       // Privacy direction: the LOCAL disable applies even when the backend
       // release cannot be verified; success is never claimed without it.
       deps.provider.applySettings({ microphoneEnabled: false });
@@ -260,6 +273,21 @@ export function createSettingsTransaction(
       };
     }
 
+    // P5-N17 (Correction 3): a transaction that resumes after shutdown must
+    // never re-register global shortcuts, re-establish capture authority or
+    // publish new active microphone state.  The authoritative change is
+    // rolled back with explicit evidence and nothing is applied locally.
+    if (deps.provider.shutdownPending === true) {
+      const rollback = await rollbackTo(baseline, before, privacy);
+      return {
+        accepted: false,
+        settings: deps.provider.currentSettings,
+        ptt: deps.ptt.state,
+        rollback,
+        reason: 'shutdown in progress; settings were not applied locally',
+      };
+    }
+
     // 5. Only NOW do local state and actual shortcut registration change.
     const local = deps.provider.applySettings(candidate);
     let pttState = deps.ptt.state;
@@ -292,8 +320,8 @@ export function createSettingsTransaction(
   }
 
   return {
-    apply(update: unknown): Promise<SettingsTransactionResult> {
-      const run = chain.then(() => perform(update));
+    apply(update: unknown, privacyToken?: number): Promise<SettingsTransactionResult> {
+      const run = chain.then(() => perform(update, privacyToken));
       chain = run.then(() => undefined, () => undefined);
       return run;
     },

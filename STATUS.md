@@ -1,3 +1,78 @@
+## 2026-12-10 — Phase 5 P5-N17 focused privacy recovery and late settlement correction (review of a13b6e2)
+
+**One narrowly scoped corrective commit on top of `a13b6e2087afdd11d29fb015c12a3c12e30645b6`, PR #40 (UNMERGED).**  P5-N14/N15/N16 corrections, the authenticated integration harness and all accepted tests are preserved and rerun.
+
+- **Correction 1 - settings privacy reconciliation settles its own pending
+  operation.**  `VoiceProvider` pending privacy state is now OWNED by a
+  settlement token: `markPrivacyPending()` returns the token; only a
+  VERIFIED reconciliation (`settled: true`) settles exactly its own token;
+  an older reconciliation can never clear a newer pending release; an
+  unverified release is never silently settled and can never be bypassed
+  by a subsequent enable (the mic-enable handler refuses with
+  `privacy_release_pending` while the release is unsettled - fresh explicit
+  authorization restores capture authority only when the applicable
+  privacy prerequisites are settled).  The settings transaction receives
+  the handler's token and settles it on verified revocation (the exact
+  repro: verified disable -> re-enable -> fresh consent -> PTT admission
+  now recovers).  Privacy operations are marked ONLY on an actual
+  privacy-releasing TRANSITION (`before && !candidate` microphone
+  enablement) - unrelated output-only settings updates never become
+  permanently pending.  The capture gate is unchanged (never weakened);
+  synchronous invalidation and the explicit `settled: true` rule are
+  retained.
+- **Correction 2 - released-interval adoption is bound to the privacy
+  authority generation.**  `VoiceProvider` tracks an authority GENERATION
+  bumped by every privacy invalidation (revoke/disable/pending release/
+  shutdown).  The production PTT wiring binds each release's processing to
+  the generation in force when the release began: a delayed release reply
+  after a verified revoke (or settings disable, or shutdown) produces NO
+  stale `voice-ptt released` note and NO stale recognition adoption - even
+  when no shortcut interval remains pressed.  Legitimate completed-release
+  adoption without privacy invalidation is preserved, including the
+  accepted newer-interval coexistence case, and no broad cancellation of
+  typed tasks or previously approved effectful operations is introduced.
+- **Correction 3 - shutdown boundary.**  A settings transaction that
+  resumes after shutdown (deferred authoritative readback) applies nothing
+  locally, re-registers no global shortcut, publishes no new active
+  microphone state, and rolls back the authoritative change with explicit
+  evidence (`shutdown in progress; settings were not applied locally`).
+  The mic-enable and ptt-configure handlers also refuse after shutdown.
+  Proven through a deterministic deferred-readback test against the actual
+  IPC handler.
+- **Mandatory focused tests (extended actual-handler suite).**  The
+  P5-N16 actual-handler regression suite (`apps/desktop/tests/
+  p5n16-privacy-lifecycle.test.ts`) is extended by 10 P5-N17 cases driven
+  through the REAL settings and consent IPC handlers (initial conditions
+  not established exclusively through direct provider mutation): full
+  default-state settings enable -> consent -> PTT admission; verified
+  disable -> re-enable -> fresh consent -> PTT admission recovery;
+  output-only update neutrality; unverified revocation not bypassable;
+  older-vs-newer reconciliation ownership; released interval + verified
+  revoke / settings disable / shutdown -> no stale adoption; legitimate
+  completed-release adoption preserved; shutdown during deferred readback.
+  Reproduction on the unfixed candidate captured first (8 of 10 cases fail
+  exactly as the review reports - including the stale
+  `voice-recognition op-stale-1 generating` broadcast and the stuck
+  `privacyPending=true`), then all 21 cases pass.
+
+**Evidence (Linux only; native Windows = owner acceptance, separate):**
+backend **2438 = 2427 passed / 11 skipped / 0 failed**; desktop **416 =
+411 passed / 1 failed (`package-update-regression.test.ts` fail-closed
+without the native provisioning environment) / 4 skipped** (incl. the
+preserved cross-language integration harness - rerun green - and the 21
+actual-handler cases); vscode 15/15; `ruff check backend/` clean;
+`tsc --noEmit` clean.  Sandbox note (environment recovery, not a
+deliverable change): the platform container was recycled mid-task and the
+non-persisted environments were rebuilt from the project metadata -
+`backend/.venv` (python3.11, `-e backend[dev]`, plus the project's own
+declared build backend `hatchling` so the wheel-packaging check runs as
+before) and `node_modules` via `npm ci` from the committed lockfiles; no
+manifest, dependency or installation-change.  Immutable successor baseline
+preserved (transaction `p5b-2026-12-10-5736346`, approved inventory
+`2b2239f8…`, proposal `4df615a3…`).
+
+---
+
 ## 2026-12-10 — Phase 5 P5-N16 privacy lifecycle and settlement closure (review of 5aa35eb)
 
 **One narrowly scoped corrective commit on top of `5aa35eb5f30a1fa48883dfffe2cd7ce078cb3916`, PR #40 (UNMERGED).**  A focused lifecycle correction - WP1-WP7 functionality and the P5-N15 cross-language interval contract and integration harness are preserved unchanged.

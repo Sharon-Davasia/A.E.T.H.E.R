@@ -182,21 +182,25 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
           ? (raw as Record<string, unknown>)
           : {}),
       });
-      disablesCapture = !candidate.microphoneEnabled;
+      // P5-N17: only an actual privacy-RELEASING TRANSITION marks a pending
+      // privacy operation; unrelated output-only updates never do.
+      disablesCapture =
+        provider.currentSettings.microphoneEnabled && !candidate.microphoneEnabled;
     } catch {
       disablesCapture = false;
     }
+    let privacyToken: number | undefined;
     if (disablesCapture) {
-      invalidatePrivacyAuthority('microphone disabled by settings', () =>
+      privacyToken = invalidatePrivacyAuthority('microphone disabled by settings', () =>
         provider.disableMicrophone('microphone disabled by settings'),
-      );
+      ).token;
     }
     // P5-N14 correction 2: ONE serialized, fail-closed authoritative
     // settings transaction (validate -> privacy release -> backend apply
     // with evidence -> field-by-field readback -> local state + actual
     // shortcut registration).  Success and rollback are never claimed
     // without evidence; concurrent changes serialize.
-    return runExclusive(() => settingsTransaction.apply(raw));
+    return runExclusive(() => settingsTransaction.apply(raw, privacyToken));
   });
 
   /**
@@ -212,12 +216,13 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
   const invalidatePrivacyAuthority = (
     reason: string,
     local: () => MicStateView,
-  ): MicStateView => {
+  ): { state: MicStateView; token: number } => {
     privacyEpoch += 1;
-    provider.markPrivacyPending();
+    // P5-N17: the pending privacy operation is OWNED by a settlement token.
+    const token = provider.markPrivacyPending();
     ptt.cancel(reason);
     provider.endCaptureActivity();
-    return local();
+    return { state: local(), token };
   };
 
   /**
@@ -228,13 +233,17 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
    */
   const reconcilePrivacyBackend = async (
     localState: MicStateView,
+    privacyToken: number,
   ): Promise<Record<string, unknown>> => {
     try {
       const remote = (await deps.backendRequest('voice.mic.revoke', {})) as
         | { status?: string; reason?: string; settled?: boolean }
         | undefined;
-      provider.clearPrivacyPending();
       const verified = remote?.status === 'ready' && remote.settled === true;
+      // P5-N17: only a VERIFIED reconciliation settles its own pending
+      // privacy operation; an older token settles nothing, and an unverified
+      // release is never silently settled.
+      if (verified) provider.settlePrivacyPending(privacyToken);
       return {
         ...localState,
         verified,
@@ -250,7 +259,7 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
             },
       };
     } catch (err) {
-      provider.clearPrivacyPending();
+      // Unverified: the pending privacy operation stays pending (P5-N17).
       return {
         ...localState,
         verified: false,
@@ -264,6 +273,21 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
 
   handle('desktop:voice-mic-enable', async (event) => {
     guard(event, 'desktop:voice-mic-enable');
+    // P5-N17 (Correction 3): nothing re-establishes capture authority
+    // after shutdown.
+    if (provider.shutdownPending) {
+      return { ...provider.micState, backend: { status: 'refused', reason: 'shutdown' } };
+    }
+    // P5-N17 (Correction 1): fresh explicit authorization can restore
+    // legitimate capture authority ONLY when the applicable privacy
+    // prerequisites are settled - an unverified release is never silently
+    // bypassed by a subsequent enable.
+    if (provider.privacyPending) {
+      return {
+        ...provider.micState,
+        backend: { status: 'refused', reason: 'privacy_release_pending' },
+      };
+    }
     // P5-N16 (P0-1): the authority epoch is captured at the USER'S REQUEST,
     // before any queueing.  A privacy invalidation at ANY later point -
     // including while this authorization awaits its backend response -
@@ -321,10 +345,10 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     guard(event, 'desktop:voice-mic-disable');
     // P5-N16 (P0-1): the disable invalidates capture authority
     // SYNCHRONOUSLY; only the backend reconciliation is serialized.
-    const localState = invalidatePrivacyAuthority('microphone disabled', () =>
+    const { state: localState, token } = invalidatePrivacyAuthority('microphone disabled', () =>
       provider.disableMicrophone('microphone disabled'),
     );
-    return runExclusive(() => reconcilePrivacyBackend(localState));
+    return runExclusive(() => reconcilePrivacyBackend(localState, token));
   });
 
   handle('desktop:voice-mic-revoke', async (event) => {
@@ -333,16 +357,21 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     // authority SYNCHRONOUSLY - epoch, local consent, the live capture
     // interval and the admission gate - BEFORE any queued backend work.  A
     // pending authorization can never restore consent afterwards.
-    const localState = invalidatePrivacyAuthority('consent revoked', () =>
+    const { state: localState, token } = invalidatePrivacyAuthority('consent revoked', () =>
       provider.revokeConsent('user revoked microphone consent'),
     );
     // Revocation reaches the active capture adapter in the backend session:
     // stream stopped, pending buffers discarded, playback stopped.
-    return runExclusive(() => reconcilePrivacyBackend(localState));
+    return runExclusive(() => reconcilePrivacyBackend(localState, token));
   });
 
   handle('desktop:voice-ptt-configure', (event, raw: unknown) => {
     guard(event, 'desktop:voice-ptt-configure');
+    // P5-N17 (Correction 3): no shortcut is ever re-registered after
+    // shutdown.
+    if (provider.shutdownPending) {
+      return { ...ptt.state, configured: false };
+    }
     // Serialized with settings/consent (P5-N15 P0-4): PTT configuration can
     // never race an incompatible settings transaction.
     return runExclusive(async () => {

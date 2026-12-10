@@ -39,17 +39,28 @@ interface DesktopHarness {
   resolveAuth: (value: unknown) => void;
   rejectAuth: (err: Error) => void;
   deferredPresses: Array<(value: unknown) => void>;
+  deferredRevokes: Array<(value: unknown) => void>;
   setMicRevoke: (value: unknown) => void;
   setCancelResponse: (fn: (payload: Record<string, unknown>) => unknown) => void;
   setReleaseResponse: (fn: (payload: Record<string, unknown>) => unknown) => void;
   armDeferredAuth: () => void;
   armDeferredPress: () => void;
   disarmDeferredPress: () => void;
+  armDeferredMicRevoke: () => void;
+  armDeferredConfigGet: (skipCalls: number) => void;
+  resolveConfigGet: (value?: unknown) => void;
   callsOf: (kind: string) => Array<Sent>;
+  triggerCount: () => number;
   invoke: (channel: string, ...args: unknown[]) => Promise<unknown>;
 }
 
-function makeDesktop(): DesktopHarness {
+/**
+ * `precondition: false` builds the DEFAULT application state (microphone
+ * disabled, no shortcut) so tests can establish every initial condition
+ * through the REAL settings/consent IPC handlers instead of direct
+ * provider mutation.
+ */
+function makeDesktop(options?: { precondition?: boolean }): DesktopHarness {
   const handlers = new Map<string, Handler>();
   const sent: Array<Sent> = [];
   const broadcasts: Array<Record<string, unknown>> = [];
@@ -82,8 +93,13 @@ function makeDesktop(): DesktopHarness {
   });
   const configEcho: Record<string, unknown> = {};
   const deferredPresses: Array<(value: unknown) => void> = [];
+  const deferredRevokes: Array<(value: unknown) => void> = [];
+  const deferredConfigGets: Array<(value: unknown) => void> = [];
+  let configGetCalls = 0;
+  let deferConfigGetWhen = 0;
   let deferPress = false;
   let deferAuth = false;
+  let deferMicRevoke = false;
 
   const backendRequest = async (
     kind: string,
@@ -98,7 +114,14 @@ function makeDesktop(): DesktopHarness {
         authDeferral = { resolve: resolveDeferred, reject: rejectDeferred };
       });
     }
-    if (kind === 'voice.mic.revoke') return micRevokeResponse;
+    if (kind === 'voice.mic.revoke') {
+      if (deferMicRevoke) {
+        return new Promise((resolveDeferred) => {
+          deferredRevokes.push(resolveDeferred);
+        });
+      }
+      return micRevokeResponse;
+    }
     if (kind === 'voice.ptt.press') {
       if (deferPress) {
         return new Promise((resolveDeferred) => {
@@ -113,7 +136,17 @@ function makeDesktop(): DesktopHarness {
       Object.assign(configEcho, payload);
       return { status: 'ready', applied: { ...payload } };
     }
-    if (kind === 'voice.config.get') return { status: 'ready', config: { ...configEcho } };
+    if (kind === 'voice.config.get') {
+      configGetCalls += 1;
+      // Single-shot deferral: exactly the (skip+1)-th readback is deferred;
+      // later readbacks (e.g. a rollback verification) run normally.
+      if (deferConfigGetWhen > 0 && configGetCalls === deferConfigGetWhen + 1) {
+        return new Promise((resolveDeferred) => {
+          deferredConfigGets.push(resolveDeferred);
+        });
+      }
+      return { status: 'ready', config: { ...configEcho } };
+    }
     if (kind === 'voice.conversation.result') {
       return {
         status: 'ready',
@@ -149,14 +182,16 @@ function makeDesktop(): DesktopHarness {
     },
   });
 
-  // Precondition of the consent flow: the microphone setting must be
-  // explicitly enabled (the authorization handler refuses otherwise -
-  // production reaches this state through the settings transaction).
-  desktop.provider.applySettings({ microphoneEnabled: true });
-  // Precondition of the shortcut trigger: the accelerator is configured on
-  // the REAL manager (exactly what the production ptt-configure handler
-  // calls), which registers the trigger callback on the fake registrar.
-  assert.equal(desktop.ptt.configure('CommandOrControl+Shift+Space'), true);
+  if (options?.precondition !== false) {
+    // Precondition of the consent flow: the microphone setting must be
+    // explicitly enabled (the authorization handler refuses otherwise -
+    // production reaches this state through the settings transaction).
+    desktop.provider.applySettings({ microphoneEnabled: true });
+    // Precondition of the shortcut trigger: the accelerator is configured on
+    // the REAL manager (exactly what the production ptt-configure handler
+    // calls), which registers the trigger callback on the fake registrar.
+    assert.equal(desktop.ptt.configure('CommandOrControl+Shift+Space'), true);
+  }
 
   return {
     handlers,
@@ -175,6 +210,7 @@ function makeDesktop(): DesktopHarness {
       authDeferral = null;
     },
     deferredPresses,
+    deferredRevokes,
     setMicRevoke: (value: unknown) => {
       micRevokeResponse = value;
     },
@@ -193,7 +229,19 @@ function makeDesktop(): DesktopHarness {
     disarmDeferredPress: () => {
       deferPress = false;
     },
+    armDeferredMicRevoke: () => {
+      deferMicRevoke = true;
+    },
+    armDeferredConfigGet: (skipCalls: number) => {
+      deferConfigGetWhen = skipCalls;
+    },
+    resolveConfigGet: (value?: unknown) => {
+      assert.ok(deferredConfigGets.length > 0, 'no deferred config readback is awaiting a response');
+      const resolveDeferred = deferredConfigGets.shift();
+      resolveDeferred!(value ?? { status: 'ready', config: { ...configEcho } });
+    },
     callsOf: (kind: string) => sent.filter((entry) => entry.kind === kind),
+    triggerCount: () => triggers.length,
     invoke: async (channel: string, ...args: unknown[]) => {
       const handler = handlers.get(channel);
       assert.ok(handler, `handler ${channel} was not registered`);
@@ -572,6 +620,352 @@ test('backend disconnect stays unverified and cannot restore capture authority',
     h.trigger();
     await sleep(10);
     assert.equal(h.callsOf('voice.ptt.press').length, 0);
+  } finally {
+    h.desktop.shutdown();
+  }
+});
+
+// ==========================================================================
+// P5-N17: focused privacy recovery and late settlement correction.  The
+// initial conditions below are established through the REAL settings and
+// consent IPC handlers (never exclusively through direct provider
+// mutation), per the review mandate.
+// ==========================================================================
+
+test('default-state settings enable -> explicit consent -> PTT admission (real settings IPC handlers)', async () => {
+  const h = makeDesktop({ precondition: false });
+  try {
+    // Default application state: microphone disabled, no shortcut bound.
+    const settings = (await h.invoke('desktop:voice-settings', {
+      microphoneEnabled: true,
+      pushToTalkEnabled: true,
+      pushToTalkShortcut: 'CommandOrControl+Shift+Space',
+    })) as Record<string, unknown>;
+    assert.equal(settings.accepted, true, JSON.stringify(settings));
+    assert.equal(h.desktop.ptt.state.configured, true);
+
+    const enable = (await h.invoke('desktop:voice-mic-enable')) as Record<string, unknown>;
+    assert.equal((enable.backend as Record<string, unknown>).status, 'ready');
+    assert.equal(h.desktop.provider.micState.state, 'GRANTED');
+    assert.equal(h.desktop.provider.captureAdmissionAllowed, true);
+
+    h.trigger(); // the registered shortcut: capture admission is transmitted
+    await sleep(10);
+    assert.equal(h.callsOf('voice.ptt.press').length, 1, JSON.stringify(h.broadcasts));
+    assert.equal(h.desktop.provider.micState.activity, 'recording');
+  } finally {
+    h.desktop.shutdown();
+  }
+});
+
+test('verified settings disable -> re-enable -> fresh consent -> PTT admission recovers (privacy reconciliation settles its own pending operation)', async () => {
+  const h = makeDesktop({ precondition: false });
+  try {
+    await h.invoke('desktop:voice-settings', {
+      microphoneEnabled: true,
+      pushToTalkEnabled: true,
+      pushToTalkShortcut: 'CommandOrControl+Shift+Space',
+    });
+    const first = (await h.invoke('desktop:voice-mic-enable')) as Record<string, unknown>;
+    assert.equal((first.backend as Record<string, unknown>).status, 'ready');
+
+    // Settings disable WITH verified settlement (the real wire returns
+    // explicit settled evidence).
+    const disable = (await h.invoke('desktop:voice-settings', {
+      microphoneEnabled: false,
+    })) as Record<string, unknown>;
+    assert.equal(disable.accepted, true, JSON.stringify(disable));
+
+    // Re-enable through settings, grant fresh explicit consent: the
+    // verified reconciliation must have settled ITS OWN pending privacy
+    // operation so legitimate capture authority can be restored.
+    const reenable = (await h.invoke('desktop:voice-settings', {
+      microphoneEnabled: true,
+    })) as Record<string, unknown>;
+    assert.equal(reenable.accepted, true, JSON.stringify(reenable));
+    assert.equal(
+      h.desktop.provider.privacyPending,
+      false,
+      'a verified privacy reconciliation never settled its own pending operation',
+    );
+    const enable = (await h.invoke('desktop:voice-mic-enable')) as Record<string, unknown>;
+    assert.equal((enable.backend as Record<string, unknown>).status, 'ready');
+    assert.equal(h.desktop.provider.captureAdmissionAllowed, true);
+
+    h.trigger();
+    await sleep(10);
+    assert.equal(
+      h.callsOf('voice.ptt.press').length,
+      1,
+      `capture admission never transmitted after verified recovery: ${JSON.stringify(h.broadcasts)}`,
+    );
+  } finally {
+    h.desktop.shutdown();
+  }
+});
+
+test('an ordinary output-only settings update never becomes a permanently pending privacy operation', async () => {
+  const h = makeDesktop({ precondition: false });
+  try {
+    await h.invoke('desktop:voice-settings', {
+      microphoneEnabled: true,
+      pushToTalkEnabled: true,
+      pushToTalkShortcut: 'CommandOrControl+Shift+Space',
+    });
+    await h.invoke('desktop:voice-settings', { microphoneEnabled: false });
+
+    // An unrelated OUTPUT-ONLY update while the microphone is already
+    // disabled must not mark a privacy operation at all.
+    const outputOnly = (await h.invoke('desktop:voice-settings', {
+      quietMode: true,
+    })) as Record<string, unknown>;
+    assert.equal(outputOnly.accepted, true, JSON.stringify(outputOnly));
+    assert.equal(
+      h.desktop.provider.privacyPending,
+      false,
+      'an output-only settings update became a permanently pending privacy operation',
+    );
+
+    await h.invoke('desktop:voice-settings', { microphoneEnabled: true });
+    const enable = (await h.invoke('desktop:voice-mic-enable')) as Record<string, unknown>;
+    assert.equal((enable.backend as Record<string, unknown>).status, 'ready');
+    h.trigger();
+    await sleep(10);
+    assert.equal(h.callsOf('voice.ptt.press').length, 1, JSON.stringify(h.broadcasts));
+  } finally {
+    h.desktop.shutdown();
+  }
+});
+
+test('an unverified revocation cannot be silently bypassed by a subsequent enable', async () => {
+  const h = makeDesktop({ precondition: false });
+  try {
+    await h.invoke('desktop:voice-settings', {
+      microphoneEnabled: true,
+      pushToTalkEnabled: true,
+      pushToTalkShortcut: 'CommandOrControl+Shift+Space',
+    });
+    await h.invoke('desktop:voice-mic-enable');
+
+    // The revocation reconciliation FAILS to verify (settled: false).
+    h.setMicRevoke({ status: 'ready', settled: false, reason: 'worker stop timed out' });
+    const revoke = (await h.invoke('desktop:voice-mic-revoke')) as Record<string, unknown>;
+    assert.equal(revoke.verified, false);
+
+    // A subsequent enable must NOT silently bypass the unsettled release.
+    const enable = (await h.invoke('desktop:voice-mic-enable')) as Record<string, unknown>;
+    const backend = enable.backend as Record<string, unknown>;
+    assert.notEqual(backend.status, 'ready', 'an unverified release was silently bypassed by an enable');
+    assert.equal(h.desktop.provider.captureAdmissionAllowed, false);
+    h.trigger();
+    await sleep(10);
+    assert.equal(h.callsOf('voice.ptt.press').length, 0);
+
+    // A RETRY with explicit settlement reconciles honestly and recovers.
+    h.setMicRevoke({ status: 'ready', settled: true });
+    const retry = (await h.invoke('desktop:voice-mic-revoke')) as Record<string, unknown>;
+    assert.equal(retry.verified, true);
+    const fresh = (await h.invoke('desktop:voice-mic-enable')) as Record<string, unknown>;
+    assert.equal((fresh.backend as Record<string, unknown>).status, 'ready');
+    h.trigger();
+    await sleep(10);
+    assert.equal(h.callsOf('voice.ptt.press').length, 1);
+  } finally {
+    h.desktop.shutdown();
+  }
+});
+
+test('an older privacy reconciliation never clears a newer pending privacy release', async () => {
+  const h = makeDesktop({ precondition: false });
+  try {
+    await h.invoke('desktop:voice-settings', {
+      microphoneEnabled: true,
+      pushToTalkEnabled: true,
+      pushToTalkShortcut: 'CommandOrControl+Shift+Space',
+    });
+    await h.invoke('desktop:voice-mic-enable');
+
+    h.armDeferredMicRevoke();
+    const disablePromise = h.invoke('desktop:voice-mic-disable'); // OLDER reconciliation
+    const revokePromise = h.invoke('desktop:voice-mic-revoke'); // NEWER pending release
+    assert.equal(h.desktop.provider.privacyPending, true);
+    await sleep(10);
+    assert.equal(h.deferredRevokes.length, 1, 'the older reconciliation is still in flight');
+
+    // The OLDER reconciliation completes VERIFIED - it must never clear
+    // the NEWER pending privacy release.
+    h.deferredRevokes[0]({ status: 'ready', settled: true });
+    const disableResult = (await disablePromise) as Record<string, unknown>;
+    assert.equal(disableResult.verified, true);
+    assert.equal(
+      h.desktop.provider.privacyPending,
+      true,
+      'an older reconciliation cleared a newer pending privacy release',
+    );
+
+    // The NEWER reconciliation settles its own operation.
+    await sleep(10);
+    assert.equal(h.deferredRevokes.length, 2);
+    h.deferredRevokes[1]({ status: 'ready', settled: true });
+    const revokeResult = (await revokePromise) as Record<string, unknown>;
+    assert.equal(revokeResult.verified, true);
+    assert.equal(h.desktop.provider.privacyPending, false);
+  } finally {
+    h.desktop.shutdown();
+  }
+});
+
+async function releaseWithDeferredReply(
+  h: DesktopHarness,
+): Promise<{ first: number; pendingRelease: Array<(value: unknown) => void> }> {
+  await h.invoke('desktop:voice-settings', {
+    microphoneEnabled: true,
+    pushToTalkEnabled: true,
+    pushToTalkShortcut: 'CommandOrControl+Shift+Space',
+  });
+  const enable = (await h.invoke('desktop:voice-mic-enable')) as Record<string, unknown>;
+  assert.equal((enable.backend as Record<string, unknown>).status, 'ready');
+  h.trigger(); // interval 1 admitted
+  await sleep(10);
+  const first = h.desktop.ptt.state.intervalId as number;
+  const pendingRelease: Array<(value: unknown) => void> = [];
+  h.setReleaseResponse(
+    () =>
+      new Promise((resolveDeferred) => {
+        pendingRelease.push(resolveDeferred);
+      }),
+  );
+  h.trigger(); // release interval 1; its reply is deferred
+  await sleep(10);
+  assert.equal(pendingRelease.length, 1);
+  return { first, pendingRelease };
+}
+
+const staleReleaseReply = (intervalId: number): unknown => ({
+  status: 'ready',
+  intervalId,
+  operationId: 'op-stale-1',
+  text: 'old transcript',
+  speech: 'old transcript',
+});
+
+test('released interval awaiting its reply + verified revoke -> delayed release produces NO stale adoption', async () => {
+  const h = makeDesktop({ precondition: false });
+  try {
+    const { first, pendingRelease } = await releaseWithDeferredReply(h);
+    const revoke = (await h.invoke('desktop:voice-mic-revoke')) as Record<string, unknown>;
+    assert.equal(revoke.verified, true);
+
+    pendingRelease[0](staleReleaseReply(first));
+    await sleep(30);
+    const adopted = h.broadcasts.filter(
+      (entry) => entry.kind === 'voice-recognition' && entry.operationId === 'op-stale-1',
+    );
+    assert.equal(adopted.length, 0, `stale adoption after verified revocation: ${JSON.stringify(adopted)}`);
+    const releasedNotes = h.broadcasts.filter(
+      (entry) => entry.kind === 'voice-ptt' && entry.state === 'released',
+    );
+    assert.equal(releasedNotes.length, 0, `stale release note after verified revocation: ${JSON.stringify(releasedNotes)}`);
+  } finally {
+    h.desktop.shutdown();
+  }
+});
+
+test('the same: a settings-based microphone disable invalidates outstanding release adoption', async () => {
+  const h = makeDesktop({ precondition: false });
+  try {
+    const { first, pendingRelease } = await releaseWithDeferredReply(h);
+    const disable = (await h.invoke('desktop:voice-settings', {
+      microphoneEnabled: false,
+    })) as Record<string, unknown>;
+    assert.equal(disable.accepted, true, JSON.stringify(disable));
+
+    pendingRelease[0](staleReleaseReply(first));
+    await sleep(30);
+    const adopted = h.broadcasts.filter(
+      (entry) => entry.kind === 'voice-recognition' && entry.operationId === 'op-stale-1',
+    );
+    assert.equal(adopted.length, 0, `stale adoption after settings disable: ${JSON.stringify(adopted)}`);
+  } finally {
+    h.desktop.shutdown();
+  }
+});
+
+test('the same: shutdown invalidates outstanding release adoption', async () => {
+  const h = makeDesktop({ precondition: false });
+  try {
+    const { first, pendingRelease } = await releaseWithDeferredReply(h);
+    h.desktop.shutdown();
+
+    pendingRelease[0](staleReleaseReply(first));
+    await sleep(30);
+    const adopted = h.broadcasts.filter(
+      (entry) => entry.kind === 'voice-recognition' && entry.operationId === 'op-stale-1',
+    );
+    assert.equal(adopted.length, 0, `stale adoption after shutdown: ${JSON.stringify(adopted)}`);
+  } finally {
+    h.desktop.shutdown();
+  }
+});
+
+test('legitimate completed-release adoption without privacy invalidation remains functional', async () => {
+  const h = makeDesktop({ precondition: false });
+  try {
+    const { first, pendingRelease } = await releaseWithDeferredReply(h);
+    pendingRelease[0](staleReleaseReply(first));
+    await sleep(30);
+    const adopted = h.broadcasts.filter(
+      (entry) => entry.kind === 'voice-recognition' && entry.operationId === 'op-stale-1',
+    );
+    assert.ok(
+      adopted.length > 0,
+      `legitimate release adoption was suppressed without any privacy invalidation: ${JSON.stringify(h.broadcasts)}`,
+    );
+  } finally {
+    h.desktop.shutdown();
+  }
+});
+
+test('shutdown during a deferred settings readback cannot resurrect shortcuts or capture authority', async () => {
+  const h = makeDesktop({ precondition: false });
+  try {
+    // Defer the POST-apply authoritative readback (2nd voice.config.get).
+    h.armDeferredConfigGet(1);
+    const settingsPromise = h.invoke('desktop:voice-settings', {
+      microphoneEnabled: true,
+      pushToTalkEnabled: true,
+      pushToTalkShortcut: 'CommandOrControl+Shift+Space',
+      quietMode: true,
+    });
+    for (let i = 0; i < 100 && h.callsOf('voice.config.set').length === 0; i += 1) {
+      await sleep(10);
+    }
+    assert.equal(h.callsOf('voice.config.set').length, 1);
+
+    // Shutdown lands while the transaction is awaiting its readback.
+    h.desktop.shutdown();
+    h.resolveConfigGet(); // the readback now arrives, AGREEING with the apply
+
+    const result = (await settingsPromise) as Record<string, unknown>;
+    assert.equal(result.accepted, false, JSON.stringify(result));
+    assert.match(String(result.reason), /shutdown/);
+    assert.equal(
+      h.desktop.ptt.state.configured,
+      false,
+      'a resuming settings transaction re-registered the shortcut after shutdown',
+    );
+    assert.notEqual(h.desktop.provider.micState.state, 'GRANTED');
+    assert.equal(h.desktop.provider.micState.activity, 'idle');
+    assert.equal(
+      h.triggerCount(),
+      0,
+      'a resuming settings transaction registered the shortcut after shutdown',
+    );
+    assert.equal(h.callsOf('voice.ptt.press').length, 0);
+    const recording = h.broadcasts.filter(
+      (entry) => entry.kind === 'voice-ptt' && entry.state === 'recording',
+    );
+    assert.equal(recording.length, 0, JSON.stringify(recording));
   } finally {
     h.desktop.shutdown();
   }

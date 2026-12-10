@@ -967,5 +967,20 @@ Linux-only test evidence, never a native Windows acceptance claim.
   shutdown is pending.  The backend remains the final capture authority;
   trusted IPC validation, metadata-only restrictions and the Chromium
   media denial are unchanged.
+- **P5-N17 privacy recovery and late settlement.**  A verified privacy
+  reconciliation settles ITS OWN owned pending privacy operation (token);
+  an older reconciliation never clears a newer pending release, an
+  unverified release is never silently settled or bypassed by a subsequent
+  enable (`privacy_release_pending` refusal), and unrelated output-only
+  settings updates never mark privacy operations (only an actual
+  privacy-releasing TRANSITION does).  Microphone-derived release
+  processing binds to the privacy AUTHORITY GENERATION in force when the
+  release began: any revoke/disable/shutdown voids outstanding adoption
+  authority even when no shortcut interval remains pressed, while
+  legitimate completed-release adoption (including newer-interval
+  coexistence) is preserved and typed tasks are untouched.  A settings
+  transaction that resumes after shutdown applies nothing locally,
+  registers no shortcut and rolls back the authoritative change with
+  explicit evidence.
 - This evidence is Linux integration evidence and remains separate from
   native Windows acceptance.

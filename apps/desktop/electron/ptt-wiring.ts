@@ -27,6 +27,13 @@ export interface PttCaptureProvider {
    * (minimal test doubles) keep the pre-gate behaviour.
    */
   readonly captureAdmissionAllowed?: boolean;
+  /**
+   * P5-N17: the privacy authority generation.  Microphone-derived release
+   * processing binds to the generation in force when the release began;
+   * any revoke/disable/shutdown that intervenes invalidates the adoption
+   * authority - even when no shortcut interval remains pressed.
+   */
+  readonly authorityGeneration?: number;
 }
 
 /** Exact per-interval lifecycle phase (P5-N16, P0-2). */
@@ -122,6 +129,11 @@ export function ptWireBackend(
     }
 
     if (event.type === 'release') {
+      // P5-N17: bind this release's processing to the privacy authority
+      // generation in force right now.
+      const authorityGen = provider?.authorityGeneration ?? 0;
+      const authorityIntact = (): boolean =>
+        (provider?.authorityGeneration ?? 0) === authorityGen;
       if (phase(intervalId) === 'open') phases.set(intervalId, 'released');
       // A release whose press was never transmitted (admission gate) or
       // whose interval already closed sends nothing and processes nothing.
@@ -141,6 +153,10 @@ export function ptWireBackend(
           // interval exists - legitimate completed-release processing is
           // never suppressed.
           if (phase(intervalId) !== 'released') return;
+          // P5-N17: a privacy invalidation (revoke, disable, shutdown) that
+          // intervened since this release began voids its microphone-derived
+          // processing: no note and NO stale recognition adoption.
+          if (!authorityIntact()) return;
           provider?.endCaptureActivity(intervalId);
           if (
             !isRecord(response) ||
@@ -167,6 +183,7 @@ export function ptWireBackend(
           // Unverified settlement is shown honestly - never a silent
           // swallow and never a false 'cancelled'.
           if (phase(intervalId) !== 'released') return;
+          if (!authorityIntact()) return;
           provider?.endCaptureActivity(intervalId);
           note('unverified', intervalId, 'release settlement could not be confirmed');
         }
