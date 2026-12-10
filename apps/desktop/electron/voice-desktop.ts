@@ -16,7 +16,12 @@ import {
 } from './ambient-window';
 import { MediaPermissionPolicy, VoiceProvider, type VoiceProviderEvent } from './voice-provider';
 import { PushToTalkManager, type ShortcutRegistrar } from './push-to-talk';
-import { voiceAllowedInMetadataOnly, type MicStateView, type VoiceSettings } from '../shared/voice';
+import {
+  parseRuntimeHealthResponse,
+  voiceAllowedInMetadataOnly,
+  type MicStateView,
+  type VoiceSettings,
+} from '../shared/voice';
 import { performVoiceStop } from './voice-stop';
 import { ConversationOperationOwner } from './conversation-operation';
 import { performSummonSubmit, shouldBroadcastSummon, summonReply } from './voice-summon';
@@ -109,6 +114,8 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
         text: view.text,
         response: view.response,
         speech: view.speech,
+        speechFailure: view.speechFailure ?? null,
+        speechDetail: view.speechDetail ?? null,
         failure: view.failure,
       });
     },
@@ -139,8 +146,17 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
 
   ipcMain.handle('desktop:voice-health', async (event) => {
     guard(event, 'desktop:voice-health');
-    // Real component health from the composed backend voice service.
-    return deps.backendRequest('voice.health', {});
+    // Real component health from the composed backend voice service, under
+    // ONE validated contract (P5-N02): the IPC boundary validates the wire
+    // shape and returns the validated union - or an honest bounded refusal.
+    // An unreachable backend is 'unavailable' (retryable), never silent.
+    let raw: unknown;
+    try {
+      raw = await deps.backendRequest('voice.health', {});
+    } catch {
+      return { ok: false, reason: 'unavailable' } as const;
+    }
+    return parseRuntimeHealthResponse(raw);
   });
 
   ipcMain.handle('desktop:voice-settings', (event, raw: unknown) => {
@@ -276,11 +292,24 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     // Stop = exact-op cancellation; a completion racing the cancellation is
     // rejected and the cancelled state stands).  Task-cancellation
     // authority stays separate.
+    // P5-N04: the Stop presentation must reflect the AUTHORITATIVE
+    // cancellation settlement - never an immediate unverified 'cancelled'.
+    const wasActive = conversationOps.isBusy();
     const pendingConversationOperationId = conversationOps.beginCancellation();
-    return performVoiceStop(deps.backendRequest, {
+    const outcome = await performVoiceStop(deps.backendRequest, {
       localPttCancel: () => ptt.cancel('ipc-cancel'),
       pendingConversationOperationId,
     });
+    const settled = wasActive ? await conversationOps.awaitSettlement(5_000) : undefined;
+    return {
+      ...outcome,
+      settlement:
+        settled === undefined
+          ? 'not_pending'
+          : settled === null
+            ? 'not_observed'
+            : { state: settled.state, failure: settled.failure ?? null },
+    };
   });
 
   ipcMain.handle('desktop:voice-ambient-options', (event) => {

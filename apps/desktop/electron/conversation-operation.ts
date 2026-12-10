@@ -35,6 +35,12 @@
  * Pure module (no Electron dependency) so the lifecycle is testable.
  */
 
+import {
+  isPendingSpeechStage,
+  parseSpeechProgressView,
+  type SpeechProgressView,
+} from '../shared/voice';
+
 export type ConversationState = 'loading' | 'generating' | 'completed' | 'failed' | 'cancelled';
 
 /** The approved bounded runtime failure-code vocabulary (B05, mirrored
@@ -78,6 +84,10 @@ export interface ConversationView {
   response: string | null;
   /** Speech stage state (for the recognition path). */
   speech: string | null;
+  /** P5-N04: bounded sanitized speech failure label (vocabulary only). */
+  speechFailure?: string | null;
+  /** P5-N04: bounded sanitized speech detail (<=64 chars, ours only). */
+  speechDetail?: string | null;
   /** Bounded sanitized failure reason (approved vocabulary/code only). */
   failure: string | null;
 }
@@ -98,6 +108,9 @@ export interface ConversationOperationOptions {
   onState: (view: ConversationView) => void;
   /** Poll cadence per attempt. Default 250 ms. */
   pollIntervalMs?: number;
+  /** P5-N04: bounded observation window for the speech outcome after the
+   *  TEXT result completed (text completion is independent of speech). */
+  speechGraceMs?: number;
   /** Safety deadline per operation. Default 300 s (exceeds the
    *  supervisor's 90 s startup allowance plus real generation).  At the
    *  deadline the exact operation is cancelled first; ownership is
@@ -109,6 +122,7 @@ export interface ConversationOperationOptions {
 
 const DEFAULT_POLL_MS = 250;
 const DEFAULT_CAP_MS = 300_000;
+const DEFAULT_SPEECH_GRACE_MS = 60_000;
 
 function canonicalText(envelope: Record<string, unknown> | null | undefined): string | null {
   if (!envelope || typeof envelope !== 'object') return null;
@@ -130,12 +144,16 @@ export class ConversationOperationOwner {
   private generationCounter = 0;
   private readonly pollIntervalMs: number;
   private readonly safetyCapMs: number;
+  private readonly speechGraceMs: number;
+  private lastTerminal: ConversationView | null = null;
+  private settlementWaiters: Array<(view: ConversationView | null) => void> = [];
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => number;
 
   constructor(private readonly options: ConversationOperationOptions) {
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_MS;
     this.safetyCapMs = options.safetyCapMs ?? DEFAULT_CAP_MS;
+    this.speechGraceMs = options.speechGraceMs ?? DEFAULT_SPEECH_GRACE_MS;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.now = options.now ?? (() => Date.now());
   }
@@ -327,8 +345,33 @@ export class ConversationOperationOwner {
       return false;
     }
     this.active = null;
+    this.lastTerminal = view;
+    const waiters = this.settlementWaiters;
+    this.settlementWaiters = [];
     this.emit(view);
+    for (const waiter of waiters) waiter(view);
     return true;
+  }
+
+  /**
+   * P5-N04: await the authoritative cancellation/terminal settlement of the
+   * operation owned at call time (bounded).  Returns the terminal view, the
+   * last settled view when the operation already settled, or null when the
+   * bound expires without a settlement - never a fabricated 'cancelled'.
+   */
+  async awaitSettlement(boundMs: number): Promise<ConversationView | null> {
+    if (this.active === null) return this.lastTerminal;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.settlementWaiters = this.settlementWaiters.filter((w) => w !== waiter);
+        resolve(null);
+      }, boundMs);
+      const waiter = (view: ConversationView | null): void => {
+        clearTimeout(timer);
+        resolve(view);
+      };
+      this.settlementWaiters.push(waiter);
+    });
   }
 
   private emit(view: ConversationView): void {
@@ -348,6 +391,25 @@ export class ConversationOperationOwner {
    * settles - the bounded backend registry provides the settlement.
    * Transport hiccups retry; nothing is abandoned silently.
    */
+  private completedView(
+    operationId: string,
+    text: string | null,
+    response: string,
+    speechView: SpeechProgressView | null,
+    speechDetailOverride: string | null,
+  ): ConversationView {
+    return {
+      state: 'completed',
+      operationId,
+      text,
+      response,
+      speech: speechView?.stage ?? null,
+      speechFailure: speechView?.failure ?? null,
+      speechDetail: speechDetailOverride ?? speechView?.detail ?? null,
+      failure: null,
+    };
+  }
+
   private async collect(
     operationId: string,
     generation: number,
@@ -356,13 +418,35 @@ export class ConversationOperationOwner {
   ): Promise<ConversationView> {
     const started = this.now();
     let deadline = false;
+    // P5-N04: the TEXT result is collected to completion exactly as before
+    // (P0-3 deadline semantics preserved); once the text completed, its
+    // answer STAYS visible while the operation-bound speech outcome is
+    // observed within a bounded grace - text completion is independent of
+    // speech completion and speech failure never retracts the answer.
+    let completedResponse: string | null = null;
+    let speechView: SpeechProgressView | null = null;
+    let speechWaitStarted: number | null = null;
     for (;;) {
       if (!this.owned(generation)) {
         // Superseded across an async boundary: a stale result is never
         // presented and a stale view is never emitted.
         return this.supersededView(operationId, text, speech);
       }
-      if (deadline) {
+      if (completedResponse !== null) {
+        if (speechWaitStarted !== null && this.now() - speechWaitStarted >= this.speechGraceMs) {
+          // Honest boundary: the speech outcome was not observed in time.
+          // The completed text remains presented; no audibility claim.
+          const view = this.completedView(
+            operationId,
+            text,
+            completedResponse,
+            speechView,
+            'speech outcome not observed before the collection boundary',
+          );
+          this.finish(generation, view);
+          return view;
+        }
+      } else if (deadline) {
         // Safety deadline already reached: ownership stays with this
         // collector until the admitted operation is cancelled or its
         // settlement is honestly accounted for.
@@ -409,25 +493,58 @@ export class ConversationOperationOwner {
       }
       const polledRecord: Record<string, unknown> = polled ?? {};
       const state = typeof polledRecord.state === 'string' ? polledRecord.state : 'unavailable';
-      const polledSpeech = typeof polledRecord.speech === 'string' ? polledRecord.speech : null;
+      // P5-N04: the operation-bound speech view is parsed under the closed
+      // vocabulary; an unknown shape keeps the last known view (never a
+      // fabricated speech state).
+      const parsedSpeech = parseSpeechProgressView(polledRecord.speech);
+      if (parsedSpeech !== null) speechView = parsedSpeech;
       if (state === 'pending' || state === 'loading' || state === 'generating') {
         continue;
       }
-      if (this.active !== null && this.active.cancelling) {
-        // Cancellation race: a completion (or any other terminal) that
-        // arrives after Stop is REJECTED - the cancelled state stands.
-        const view: ConversationView = {
-          state: 'cancelled', operationId, text, response: null, speech, failure: null,
-        };
+      const cancellingNow = this.active !== null && this.active.cancelling;
+      if (state === 'completed') {
+        const canonical: string = canonicalText(polledRecord) ?? completedResponse ?? '';
+        if (cancellingNow && completedResponse === null) {
+          // P0-2 preserved exactly: a TEXT completion racing Stop is
+          // REJECTED - the cancelled state stands.
+          const view: ConversationView = {
+            state: 'cancelled', operationId, text, response: null, speech, failure: null,
+          };
+          this.finish(generation, view);
+          return view;
+        }
+        if (isPendingSpeechStage(speechView?.stage ?? null)) {
+          // P5-N04: text completion is INDEPENDENT from speech completion.
+          // The answer is presented immediately and stays visible while the
+          // speech outcome settles (bounded grace) - a later speech failure
+          // never retracts the text.
+          if (completedResponse === null) {
+            completedResponse = canonical;
+            speechWaitStarted = this.now();
+            if (cancellingNow) {
+              // Stop accepted before the text completed: the speech was
+              // cancelled - reported honestly, the text stays visible.
+              speechView = {
+                stage: 'discarded', outcome: 'cancelled', failure: null,
+                detail: 'cancelled by stop',
+              };
+              const view = this.completedView(operationId, text, canonical, speechView, null);
+              this.finish(generation, view);
+              return view;
+            }
+            this.emit(this.completedView(operationId, text, canonical, speechView, null));
+          }
+          continue;
+        }
+        const view = this.completedView(operationId, text, canonical, speechView, null);
         this.finish(generation, view);
         return view;
       }
-      if (state === 'completed') {
+      if (cancellingNow) {
+        // Cancellation race: any other terminal that arrives after Stop is
+        // REJECTED - the cancelled state stands (P0-2 preserved).
         const view: ConversationView = {
-          state: 'completed', operationId, text,
-          response: canonicalText(polledRecord) ?? '',
-          speech: polledSpeech ?? speech,
-          failure: null,
+          state: 'cancelled', operationId, text, response: null, speech, failure: null,
         };
         this.finish(generation, view);
         return view;

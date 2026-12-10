@@ -15,12 +15,16 @@ import type {
   VoiceRuntimeHealthView,
   VoiceSettings,
 } from '../shared/voice';
-import { defaultVoiceSettings } from '../shared/voice';
+import { defaultVoiceSettings, healthRowPresentation } from '../shared/voice';
+
+export type VoiceHealthStatus = 'loading' | 'ready' | 'unavailable' | 'malformed';
 
 interface VoiceSettingsSurfaceProps {
   settings: VoiceSettings | null;
   mic: MicStateView | null;
   health: VoiceRuntimeHealthView[];
+  healthStatus: VoiceHealthStatus;
+  onRefreshHealth: () => void;
   busy: boolean;
   onApply: (update: Partial<VoiceSettings>) => void;
   onEnableMicrophone: () => void;
@@ -209,18 +213,45 @@ export function VoiceSettingsSurface(props: VoiceSettingsSurfaceProps): React.JS
       <div className="runtime-health-block">
         <div className="label">VOICE RUNTIME HEALTH</div>
         <ul aria-live="polite">
-          {props.health.length === 0 ? <li>No runtime health reported yet.</li> : null}
-          {props.health.map((entry) => (
-            <li key={entry.component}>
-              <span className={`health-${entry.state.toLowerCase()}`}>{entry.state}</span>{' '}
-              {entry.component}
-              {entry.detail ? ` — ${entry.detail}` : ''}
+          {props.healthStatus === 'loading' ? (
+            <li>Checking runtime health…</li>
+          ) : null}
+          {props.healthStatus === 'unavailable' ? (
+            <li className="health-fail">
+              Runtime health unavailable (backend not reachable){' '}
+              <button type="button" onClick={props.onRefreshHealth}>
+                Retry
+              </button>
             </li>
-          ))}
+          ) : null}
+          {props.healthStatus === 'malformed' ? (
+            <li className="health-fail">
+              Runtime health response refused (malformed){' '}
+              <button type="button" onClick={props.onRefreshHealth}>
+                Retry
+              </button>
+            </li>
+          ) : null}
+          {props.healthStatus === 'ready' && props.health.length === 0 ? (
+            <li>No runtime components reported.</li>
+          ) : null}
+          {props.healthStatus === 'ready'
+            ? props.health.map((entry) => {
+                const row = healthRowPresentation(entry, props.mic);
+                return (
+                  <li key={entry.component}>
+                    <span className={`health-${row.tone}`}>{row.headline}</span> {row.label}
+                    {row.note ? ` — ${row.note}` : ''}
+                  </li>
+                );
+              })
+            : null}
         </ul>
         <p className="ambient-note">
-          Unavailable runtimes are reported honestly; nothing is downloaded automatically and typed
-          interaction keeps working without speech.
+          Availability reports dependency and asset verification only — synthesis and playback
+          outcomes are reported with each response, never inferred from assets. Unavailable runtimes
+          are reported honestly; nothing is downloaded automatically and typed interaction keeps
+          working without speech.
         </p>
       </div>
     </section>

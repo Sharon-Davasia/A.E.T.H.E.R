@@ -56,6 +56,13 @@ export function ambientWindowOptions(role: AmbientRole): AmbientWindowOptions {
 
 export interface AmbientShell {
   show(): void;
+  /**
+   * P5-N01: reliably PRESENT the panel on explicit user interaction -
+   * visible, raised above other application windows and focused.  The raise
+   * is TRANSIENT: never permanent always-on-top, never unsolicited focus
+   * stealing (presentation is only ever called from an explicit summon).
+   */
+  present(): void;
   hide(): void;
   destroy(): void;
   setIgnoreMouseEvents(ignore: boolean): void;
@@ -90,8 +97,10 @@ export class AmbientWindowManager {
     this.clearAutoHide();
     this.ensureWindow('summon');
     this.state = 'summon';
+    // Explicit interaction (P5-N01): the panel becomes interactable and is
+    // reliably presented ABOVE the dashboard - ordering matters.
     this.window?.setIgnoreMouseEvents(false);
-    this.window?.show();
+    this.window?.present();
   }
 
   /** Task Pulse: informational regions stay click-through. */

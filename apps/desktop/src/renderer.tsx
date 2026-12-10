@@ -4,6 +4,8 @@ import './style.css';
 import { ApprovalReviewSurface } from './ApprovalReviewSurface';
 import { VoiceSettingsSurface } from './VoiceSettingsSurface';
 import type { MicStateView, VoiceRuntimeHealthView, VoiceSettings } from '../shared/voice';
+import { isRuntimeHealthResponse } from '../shared/voice';
+import type { VoiceHealthStatus } from './VoiceSettingsSurface';
 import { LiveWorkflowSurface, stepMessage, type WorkflowView } from './LiveWorkflowSurface';
 import { Phase3Surface } from './Phase3Surface';
 import type { Phase3AppSearch, Phase3Lifecycle, Phase3Outcome, Phase3Prepared, Phase3ProjectContext, Phase3ProjectContextArm, Phase3ProjectContextView, Phase3ProjectRegistration, Phase3Snapshot, Phase3State, Phase3Window } from '../shared/phase3';
@@ -69,7 +71,7 @@ declare global {
       phase3ResumeTask: (taskId: string) => Promise<Phase3Outcome>;
       phase3RegisterProject: () => Promise<Phase3ProjectRegistration>;
       voiceGetState: () => Promise<{ settings: VoiceSettings; mic: MicStateView }>;
-      voiceGetHealth: () => Promise<{ components: VoiceRuntimeHealthView[] }>;
+      voiceGetHealth: () => Promise<unknown>;
       voiceApplySettings: (update: Partial<VoiceSettings>) => Promise<VoiceSettings>;
       voiceEnableMicrophone: () => Promise<MicStateView>;
       voiceDisableMicrophone: () => Promise<MicStateView>;
@@ -128,26 +130,67 @@ function App(): React.JSX.Element {
   const [voiceSettings, setVoiceSettings] = React.useState<VoiceSettings | null>(null);
   const [voiceMic, setVoiceMic] = React.useState<MicStateView | null>(null);
   const [voiceHealth, setVoiceHealth] = React.useState<VoiceRuntimeHealthView[]>([]);
+  const [voiceHealthStatus, setVoiceHealthStatus] = React.useState<VoiceHealthStatus>('loading');
   const [voiceBusy, setVoiceBusy] = React.useState(false);
+  const healthRetryTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // P5-N02: runtime health is a REFRESHABLE validated retrieval with a
+  // bounded retry (backend readiness), an honest unavailable state and an
+  // honest malformed-response state - failures are never swallowed.
+  const loadVoiceHealth = React.useCallback((attempt: number) => {
+    void (async () => {
+      try {
+        const raw = (await window.aetherDesktop.voiceGetHealth()) as unknown;
+        const parsed = isRuntimeHealthResponse(raw)
+          ? raw
+          : ({ ok: false, reason: 'malformed_health_response' } as const);
+        if (!parsed.ok) {
+          setVoiceHealth([]);
+          setVoiceHealthStatus(parsed.reason === 'unavailable' ? 'unavailable' : 'malformed');
+          if (attempt < 3) {
+            healthRetryTimer.current = setTimeout(() => loadVoiceHealth(attempt + 1), 1000 * 2 ** attempt);
+          }
+          return;
+        }
+        setVoiceHealth(parsed.components);
+        setVoiceHealthStatus('ready');
+      } catch {
+        setVoiceHealth([]);
+        setVoiceHealthStatus('unavailable');
+        if (attempt < 3) {
+          healthRetryTimer.current = setTimeout(() => loadVoiceHealth(attempt + 1), 1000 * 2 ** attempt);
+        }
+      }
+    })();
+  }, []);
+
+  const refreshVoiceHealth = React.useCallback(() => {
+    if (healthRetryTimer.current !== null) clearTimeout(healthRetryTimer.current);
+    setVoiceHealthStatus('loading');
+    loadVoiceHealth(0);
+  }, [loadVoiceHealth]);
 
   React.useEffect(() => {
     let active = true;
     void (async () => {
       try {
-        const [state, health] = await Promise.all([
-          window.aetherDesktop.voiceGetState() as Promise<{ settings: VoiceSettings; mic: MicStateView }>,
-          window.aetherDesktop.voiceGetHealth() as Promise<{ components: VoiceRuntimeHealthView[] }>,
-        ]);
+        const state = (await window.aetherDesktop.voiceGetState()) as {
+          settings: VoiceSettings;
+          mic: MicStateView;
+        };
         if (!active) return;
         setVoiceSettings(state.settings);
         setVoiceMic(state.mic);
-        setVoiceHealth(health.components ?? []);
       } catch {
         // Voice state unavailable (e.g. metadata-only launch); typed UI stands.
       }
     })();
-    return () => { active = false; };
-  }, []);
+    loadVoiceHealth(0);
+    return () => {
+      active = false;
+      if (healthRetryTimer.current !== null) clearTimeout(healthRetryTimer.current);
+    };
+  }, [loadVoiceHealth]);
 
   async function voiceApply(update: Partial<VoiceSettings>): Promise<void> {
     setVoiceBusy(true);
@@ -748,6 +791,8 @@ function App(): React.JSX.Element {
       settings={voiceSettings}
       mic={voiceMic}
       health={voiceHealth}
+      healthStatus={voiceHealthStatus}
+      onRefreshHealth={refreshVoiceHealth}
       busy={voiceBusy}
       onApply={(update) => void voiceApply(update)}
       onEnableMicrophone={() => void voiceMicAction('enable')}

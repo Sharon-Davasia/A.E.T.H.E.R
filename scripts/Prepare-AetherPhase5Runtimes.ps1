@@ -81,6 +81,13 @@
   .\Prepare-AetherPhase5Runtimes.ps1 -Mode RecoverPackageUpdate -PythonExe ... `
       -Transaction p5b-2026-12-07 -ExpectedApprovedDigest <current-approved-sha256> `
       -ExpectedBaselineProposalDigest <preceding-baseline-proposal-sha256>
+  # SUBSEQUENT transactions (P5-N05) additionally pass the EXPLICIT paths
+  # to the PRECEDING transaction's outputs on EVERY mode invocation:
+  #   -BaselineProposalInventory <prev-transaction>/inventory.proposed.json
+  #   -BaselineApprovedInventory <prev-transaction>/inventory.approved.json
+  # (each bound by its own digest parameter above).  Without these paths the
+  # baseline falls back to manifests/inventory.revised.* which is correct
+  # ONLY for the first successor after the manifests installation.
 #>
 [CmdletBinding()]
 param(
@@ -105,10 +112,19 @@ param(
     [string]$Transaction = '',
     [string]$ExpectedApprovedDigest = '',
     # Successor transactions only: the digest of the PRECEDING baseline
-    # proposal (sha256(inventory.revised.proposed.json)).  This is a
+    # proposal (sha256 of the baseline proposal inventory).  This is a
     # DIFFERENT immutable artifact from -ProposalDigest (the NEW successor
     # proposal being reviewed and approved) and the two are never conflated.
-    [string]$ExpectedBaselineProposalDigest = ''
+    [string]$ExpectedBaselineProposalDigest = '',
+    # Subsequent successor transactions (P5-N05): EXPLICIT paths to the
+    # PRECEDING baseline pair - the immediately preceding transaction's own
+    # outputs (inventory.proposed.json / inventory.approved.json).  The
+    # manifests/inventory.revised.* files represent the PRECEDING
+    # installation and no longer authorize the current package bytes once a
+    # transaction namespace exists.  Each path carries its OWN exact digest
+    # binding above; the two are never conflated and never copied over.
+    [string]$BaselineProposalInventory = '',
+    [string]$BaselineApprovedInventory = ''
 )
 
 Set-StrictMode -Version Latest
@@ -286,15 +302,33 @@ if ($Mode -in @('StagePackageUpdate', 'ApplyPackageUpdate', 'VerifyPackageUpdate
             Refuse 'a successor transaction requires -ExpectedApprovedDigest (the exact current approved inventory SHA-256)'
         }
         if ($ExpectedBaselineProposalDigest -notmatch '^[0-9a-f]{64}$') {
-            Refuse 'a successor transaction requires -ExpectedBaselineProposalDigest (the exact PRECEDING baseline proposal SHA-256: sha256(inventory.revised.proposed.json))'
+            Refuse 'a successor transaction requires -ExpectedBaselineProposalDigest (the exact PRECEDING baseline proposal SHA-256: sha256 of the baseline proposal inventory)'
+        }
+        if (($BaselineProposalInventory -eq '') -xor ($BaselineApprovedInventory -eq '')) {
+            Refuse 'specify BOTH -BaselineProposalInventory and -BaselineApprovedInventory (the preceding baseline pair), or neither (the manifests/inventory.revised.* fallback for the first successor)'
+        }
+        # P5-N05: the complete baseline is verified against EXPLICIT paths
+        # before any mutation.  The fallback pair covers only the first
+        # successor (whose baseline is the manifests installation); every
+        # subsequent transaction binds the PREVIOUS transaction's outputs.
+        $baselineProposal = Join-Path $manifestDir 'inventory.revised.proposed.json'
+        $baselineApproved = Join-Path $manifestDir 'inventory.revised.json'
+        if ($BaselineProposalInventory -ne '') {
+            foreach ($candidate in @($BaselineProposalInventory, $BaselineApprovedInventory)) {
+                if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+                    Refuse "preceding baseline inventory not found: ${candidate}"
+                }
+            }
+            $baselineProposal = (Resolve-Path -LiteralPath $BaselineProposalInventory).Path
+            $baselineApproved = (Resolve-Path -LiteralPath $BaselineApprovedInventory).Path
         }
         $updateWorkspace = Join-Path (Join-Path $RuntimeRoot 'package-update') (Join-Path 'transactions' $Transaction)
         $revisedProposal = Join-Path $updateWorkspace 'inventory.proposed.json'
         $revisedApproved = Join-Path $updateWorkspace 'inventory.approved.json'
         $updateArgs = @(
             '--root', $RuntimeRoot, '--site-packages', $sitePackages,
-            '--proposed-inventory', (Join-Path $manifestDir 'inventory.revised.proposed.json'),
-            '--approved-inventory', (Join-Path $manifestDir 'inventory.revised.json'),
+            '--proposed-inventory', $baselineProposal,
+            '--approved-inventory', $baselineApproved,
             '--env-proposed', $envProposed,
             '--expected-proposal-digest', $ExpectedBaselineProposalDigest.ToLowerInvariant(),
             '--expected-env-digest', $ORIGINAL_ENV_SHA256,

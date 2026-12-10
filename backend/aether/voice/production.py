@@ -45,7 +45,13 @@ from aether.voice.audio.microphone import (
 )
 from aether.voice.audio.playback import PlaybackEngine, SoundDevicePlaybackSink
 from aether.voice.audio.stt import SpeechToText, WhisperCppSTT
-from aether.voice.audio.tts import KokoroTTS, PiperTTS, SpeechSynthesizer, synthesizer_for
+from aether.voice.audio.tts import (
+    KokoroTTS,
+    PiperTTS,
+    SpeechSynthesizer,
+    resolve_kokoro_voice_id,
+    synthesizer_for,
+)
 from aether.voice.audio.vad import SileroVAD
 from aether.voice.audio.wake_word import DisabledWakeWord, EnergyWakeWord, OpenWakeWordDetector
 from aether.voice.contracts import TtsEngine, VadEngine, VoiceConfig, WakeWordEngine
@@ -234,7 +240,12 @@ def build_production_voice_service(
             runtime_path=kokoro_path,
             model_path=kokoro_weights_path,
             voices_path=kokoro_voice_path,
-            voice_id=config.tts_voice_id,
+            # P5-N03: engine-specific default voice resolution at the
+            # production configuration boundary.  The unresolved placeholder
+            # "default" resolves to the intended Kokoro default here - the
+            # synthesizer never receives the placeholder, and an explicit
+            # voice selection is preserved exactly.
+            voice_id=resolve_kokoro_voice_id(config.tts_voice_id),
         ),
         piper=PiperTTS(
             executable=piper_runtime,

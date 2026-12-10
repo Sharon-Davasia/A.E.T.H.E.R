@@ -174,11 +174,10 @@ function createTray(): void {
         {
           label: 'Summon',
           click: () => {
+            // P5-N01: Summon presents the Summon panel ONLY.  Raising the
+            // dashboard here covered the panel (the observed bug: "Minimizing
+            // the dashboard exposed the Summon window").
             voiceDesktop?.ambient.summon();
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              // Summon is the explicit interaction path from Ghost.
-              mainWindow.show();
-            }
           },
         },
         {
@@ -1105,6 +1104,15 @@ function registerIpc(): void {
       window.on('closed', () => { ambientBrowserWindow = undefined; });
       const shell: AmbientShell = {
         show: () => window.show(),
+        present: () => {
+          // P5-N01: transient raise + focus on explicit summon - visible and
+          // usable above the dashboard, without permanent always-on-top.
+          window.setAlwaysOnTop(true);
+          window.show();
+          window.moveTop();
+          window.focus();
+          window.setAlwaysOnTop(false);
+        },
         hide: () => window.hide(),
         destroy: () => window.destroy(),
         setIgnoreMouseEvents: (ignore) => window.setIgnoreMouseEvents(ignore),

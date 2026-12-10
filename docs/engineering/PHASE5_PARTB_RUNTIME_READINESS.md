@@ -730,3 +730,123 @@ with code 2 and leaves the live package byte-identical:
   staged duplicates of already-restored directories are discarded after the
   swap, and missing members, unexpected members and drifted bytes refuse
   with the live package byte-identical.
+
+
+## 7. Corrected standard-user successor deployment procedure (P5-N05)
+
+The package-update engine's baseline for a **successor** transaction is the
+immediately PRECEDING approved package.  Once a successor has been approved
+and installed, `manifests/inventory.revised.*` describe the *previous*
+installation and no longer authorize the live package bytes - binding a new
+transaction to them fails the core's own package-entry verification.  The
+wrapper therefore binds the baseline pair from **explicit paths with separate
+exact digests**.
+
+### Authorization boundaries (distinct)
+
+| Actor | Authorizes | Never |
+|---|---|---|
+| Owner | The current approval digest (`-ExpectedApprovedDigest`), the baseline proposal digest (`-ExpectedBaselineProposalDigest`), the reviewed source commit + diff review, the NEW proposal digest (`-ProposalDigest`), the corrected-module proof, and the transaction identity | Runs staging/applies unreviewed; shares one digest across two roles |
+| Engine (`phase5_provision.py`) | Enforces every binding: complete baseline verification before mutation, per-package backup bound to the baseline pair, no-exclusion widening, immutable per-transaction evidence namespaces | Accepts a baseline that does not match the live package |
+| Standard-user operator | Runs Preflight/Stage/Approve/Verify/Recover with owner-supplied digests | Approves anything; supplies digest values of their own choosing |
+
+### The procedure (every mode invocation carries BOTH `-Baseline*Inventory` paths)
+
+Baseline pair for the next successor after the Phase 5-B acceptance package
+(`D:\AETHER-Phase5-Runtimes\package-update\transactions\p5b-2026-12-10-fd796a9\`):
+
+- `-BaselineApprovedInventory` = `...\p5b-2026-12-10-fd796a9\inventory.approved.json` (SHA-256 `95f8bb8fcfab247452a53d2dbf83c69b1ef16103c9b8e60e2b2e9f5c327155b6`)
+- `-BaselineProposalInventory` = `...\p5b-2026-12-10-fd796a9\inventory.proposed.json` (SHA-256 `60b2b5819c0447ba5c75ba09760abf555f1f2ba43b9ad30955a99069ee3dff2c`)
+
+```powershell
+$Python = 'D:\AETHER-Phase5-Runtimes\py312\Scripts\python.exe'
+$Root   = 'D:\AETHER-Phase5-Runtimes'
+$Txn    = 'p5b-next-<date>-<commit>'
+$BaseApproved  = 'D:\AETHER-Phase5-Runtimes\package-update\transactions\p5b-2026-12-10-fd796a9\inventory.approved.json'
+$BaseProposal  = 'D:\AETHER-Phase5-Runtimes\package-update\transactions\p5b-2026-12-10-fd796a9\inventory.proposed.json'
+$ApprovedSha   = '95f8bb8fcfab247452a53d2dbf83c69b1ef16103c9b8e60e2b2e9f5c327155b6'
+$ProposalSha   = '60b2b5819c0447ba5c75ba09760abf555f1f2ba43b9ad30955a99069ee3dff2c'
+$Commit        = '<reviewed successor commit>'
+$NewProposalSha = '<approve step output>'
+
+# 1. Preflight - complete baseline verified, nothing mutated (run per review)
+& .\Prepare-AetherPhase5Runtimes.ps1 -Mode PreflightPackageUpdate -PythonExe $Python `
+    -RuntimeRoot $Root -Transaction $Txn `
+    -ExpectedApprovedDigest $ApprovedSha -ExpectedBaselineProposalDigest $ProposalSha `
+    -BaselineApprovedInventory $BaseApproved -BaselineProposalInventory $BaseProposal `
+    -ExpectedSourceCommit $Commit
+
+# 2. Stage
+& .\Prepare-AetherPhase5Runtimes.ps1 -Mode StagePackageUpdate ... (same bindings + -ExpectedSourceCommit)
+
+# 3. Apply
+& .\Prepare-AetherPhase5Runtimes.ps1 -Mode ApplyPackageUpdate ... (same bindings + -ExpectedStagedDigest <stage output>)
+
+# 4. Verify
+& .\Prepare-AetherPhase5Runtimes.ps1 -Mode VerifyPackageUpdate ... (same bindings + -ExpectedStagedDigest)
+
+# 5. Owner proof + approval (owner only; the NEW proposal digest gets its own role)
+$Python -I -B -u scripts/phase5_provision.py import-proof --module aether.channel.voice_bridge `
+    --expect-attr "aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value" `
+    --approval "<Txn>\inventory.proposed.json" --record "<Txn>\import-proof-record.json"
+& .\Prepare-AetherPhase5Runtimes.ps1 -Mode ApprovePackageUpdate ... `
+    -ProposalDigest $NewProposalSha -ExpectedStagedDigest <stage> # owner-authenticated shell
+
+# 6. Recovery (any time) returns the immediately preceding approved package
+& .\Prepare-AetherPhase5Runtimes.ps1 -Mode RecoverPackageUpdate ... (same baseline bindings)
+```
+
+Rules the wrapper + engine enforce (all covered by tests):
+
+- **Both-or-neither** `-BaselineProposalInventory`/`-BaselineApprovedInventory`
+  (an incomplete pair is refused); both paths must exist and are resolved.
+- **Fallback** to `manifests/inventory.revised.*` exists ONLY for the first
+  successor transaction after the original package.
+- The NEW approval is written ONLY at
+  `<root>\package-update\transactions\<transaction>\inventory.approved.json`.
+  Nothing copies it over earlier manifests; every prior approval, proposal,
+  backup, staged wheel and diagnostic record survives byte-identical.
+- Backups/recovery bind the immediately preceding approved package
+  (`backup-manifest.json` records the baseline pair's exact digests).
+- No runtime reinstall, no exclusion widening, no administrator privileges.
+
+## 8. Native integrated conversation acceptance procedure (owner, Windows)
+
+Run against the corrected build WITHOUT any diagnostic voice override,
+with microphone and wake disabled (typed summon), the trained full pipeline
+configured (llama.cpp Qwen serving, provisioned Kokoro + SoundDevice):
+
+1. Build + restart per section 6; confirm the Voice view shows
+   microphone "intentionally disabled" (muted) and runtime/audio-output
+   AVAILABLE - component availability, not mic state.
+2. Summon (tray or wake phrase handler): the panel must appear visible,
+   usable and focused WITHOUT persistent always-on-top; the tray
+   `voice:summon` payload stays authoritative over the transient raise.
+3. Submit the typed prompt: `Hello Aether. Introduce yourself to me in two
+   short sentences.`  (harness: `voice.request.submit`
+   `{text, source:'typed'}`; poll `voice.conversation.result`).
+4. Acceptance requires ALL of:
+   - a genuine Qwen response DISPLAYED in the Summon panel (text
+     completion is independent of speech completion);
+   - the response dynamically spoken through Kokoro with the resolved
+     default voice `af_sarah` (the tested initial baseline, not a
+     permanent preference) - physically audible through the provisioned
+     playback device;
+   - the Speech block truthful at every stage (pending -> completed/
+     failed/cancelled); a drained receipt claims ONLY "device stream
+     drained (software receipt; audibility not verified)";
+   - if synthesis or playback fails: the completed text STAYS visible and
+     one bounded sanitized failure line is shown.
+5. Record per section 5 evidence plus the conversation result hash.
+   No diagnostic override (e.g. `AETHER_VOICE_TTS_ENGINE=kokoro`, backend
+   `--voice-af-sarah`) may be active for this acceptance.
+
+## 9. Remaining Phase 5 acceptance blockers (at this candidate)
+
+- Owner-native execution of this correction candidate on Windows (this
+  sandbox is Linux): the full suites + the conversational acceptance of
+  section 8 - genuine Qwen displayed in Summon and dynamically spoken
+  through Kokoro WITHOUT overrides - remain owner acceptance actions.
+- The native layer-2 wrapper engine tests (PowerShell host execution of
+  `powershell-wrapper-args.test.ts`) and `package-update-regression.test.ts`
+  are reported native-unexecuted here and must run on the owner machine.

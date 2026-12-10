@@ -171,8 +171,16 @@ def _fixture(tmp: Path) -> dict:
                                 capture_output=True, text=True, check=True).stdout.strip()
         return checkout, backend_src, commit
 
+    # Third/fourth generations for the CONSECUTIVE successor chain (P5-N05).
+    third = dict(corrected)
+    third["aether/channel/protocol.py"] = b"# protocol framing (third update)\n"
+    fourth = dict(third)
+    fourth["aether/core/config.py"] = b"# config (fourth update)\n"
+
     checkout1, src1, commit1 = _checkout("update-source-1", corrected)
     checkout2, src2, commit2 = _checkout("update-source-2", successor)
+    checkout3, src3, commit3 = _checkout("update-source-3", third)
+    checkout4, src4, commit4 = _checkout("update-source-4", fourth)
 
     wheel1 = root / "package-update" / "wheel" / "aether_os-0.1-py3-none-any.whl"
     files1 = dict(corrected)
@@ -182,6 +190,14 @@ def _fixture(tmp: Path) -> dict:
     files2 = dict(successor)
     files2.update(dist_info_2)
     _make_wheel(wheel2, files2)
+    wheel3 = root / "package-update" / "wheel" / "aether_os-0.1.3-py3-none-any.whl"
+    files3 = dict(third)
+    files3.update({**dist_info_2, "aether_os-0.1.dist-info/METADATA": b"Metadata-Version: 2.1\nName: aether-os\nVersion: 0.1.3\n"})
+    _make_wheel(wheel3, files3)
+    wheel4 = root / "package-update" / "wheel" / "aether_os-0.1.4-py3-none-any.whl"
+    files4 = dict(fourth)
+    files4.update({**dist_info_2, "aether_os-0.1.dist-info/METADATA": b"Metadata-Version: 2.1\nName: aether-os\nVersion: 0.1.4\n"})
+    _make_wheel(wheel4, files4)
 
     return {
         "root": root, "site": site, "proposed": proposed, "approved_inv": approved_inv,
@@ -189,8 +205,11 @@ def _fixture(tmp: Path) -> dict:
         "env_digest": sha(env_proposed),
         "checkout1": checkout1, "src1": src1, "commit1": commit1,
         "checkout2": checkout2, "src2": src2, "commit2": commit2,
-        "wheel1": wheel1, "wheel2": wheel2,
+        "checkout3": checkout3, "src3": src3, "commit3": commit3,
+        "checkout4": checkout4, "src4": src4, "commit4": commit4,
+        "wheel1": wheel1, "wheel2": wheel2, "wheel3": wheel3, "wheel4": wheel4,
         "package": package, "corrected": corrected, "successor": successor,
+        "third": third, "fourth": fourth,
     }
 
 
@@ -537,3 +556,190 @@ def test_baseline_metadata_and_provenance_shape_negative_regressions(tmp_path, c
         _forged_revised_approval(package_update=None),
         "revised approval has no baseline/package_update provenance bindings",
     )
+
+
+# ---------------------------------------------------------------------------
+# P5-N05: SUBSEQUENT successor deployment baseline.  Once a transaction
+# namespace holds the current approval, manifests/inventory.revised.* are the
+# PRECEDING installation and no longer authorize the current package bytes.
+# Consecutive successor transactions run through the ACTUAL deployment
+# argument path: the second successor binds the FIRST successor's own
+# transaction outputs by EXPLICIT paths with SEPARATE exact digest bindings,
+# preserving every prior approval, proposal, backup, staged wheel and
+# diagnostic record - and never copying the new approval over earlier
+# manifests.
+# ---------------------------------------------------------------------------
+
+
+def _chain_args(fx: dict, command: str, tx: str, baseline: dict) -> list[str]:
+    """The exact core argument construction the deployment wrapper emits.
+
+    ``baseline`` carries the explicit preceding pair:
+    ``proposal``/``approved`` paths with their OWN ``proposal_digest``/
+    ``approved_digest`` bindings - distinct from the NEW proposal digest
+    used only at approve.
+    """
+    args = [command, "--root", str(fx["root"]), "--site-packages", str(fx["site"])]
+    if command in {"stage-package-update", "apply-package-update",
+                   "verify-package-update", "approve-package-update"}:
+        args += ["--wheel", str(baseline["wheel"])]
+    args += [
+        "--proposed-inventory", str(baseline["proposal"]),
+        "--approved-inventory", str(baseline["approved"]),
+        "--env-proposed", str(fx["env_proposed"]),
+        "--expected-proposal-digest", baseline["proposal_digest"],
+        "--expected-env-digest", fx["env_digest"],
+        "--expected-approved-digest", baseline["approved_digest"],
+        "--transaction", tx,
+    ]
+    return args
+
+
+def _chain_update(fx: dict, tx: str, baseline: dict, *, checkout, source, commit) -> dict:
+    """One COMPLETE bounded successor transaction from an explicit baseline."""
+    root = fx["root"]
+    txn = root / "package-update" / "transactions" / tx
+    run([*_chain_args(fx, "preflight-package-update", tx, baseline),
+         "--checkout", str(checkout), "--source", str(source),
+         "--expected-source-commit", commit],
+        expect=0, label=f"{tx}: preflight verified the complete baseline before mutation")
+    out = run([*_chain_args(fx, "stage-package-update", tx, baseline),
+               "--checkout", str(checkout), "--source", str(source),
+               "--expected-source-commit", commit],
+              expect=0, label=f"{tx}: staged")
+    staged = json.loads(out)["staged_record_sha256"]
+    out = run([*_chain_args(fx, "apply-package-update", tx, baseline),
+               "--expected-staged-digest", staged,
+               "--out-revised", str(txn / "inventory.proposed.json")],
+              expect=0, label=f"{tx}: applied")
+    proposal_digest = json.loads(out)["revised_proposal_digest"]
+    run([*_chain_args(fx, "verify-package-update", tx, baseline),
+         "--expected-staged-digest", staged,
+         "--revised-inventory", str(txn / "inventory.proposed.json")],
+        expect=0, label=f"{tx}: independently verified")
+    proof = txn / "import-proof-record.json"
+    run(["import-proof", "--module", "aether.channel.voice_bridge",
+         "--expect-attr", "aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value",
+         "--approval", str(txn / "inventory.proposed.json"), "--record", str(proof)],
+        expect=0, label=f"{tx}: corrected-module proof bound",
+        pre=["-P", "-I", "-B", "-u"])
+    out = run([*_chain_args(fx, "approve-package-update", tx, baseline),
+               "--expected-staged-digest", staged,
+               "--revised-inventory", str(txn / "inventory.proposed.json"),
+               "--proposal-digest", proposal_digest,
+               "--out", str(txn / "inventory.approved.json"),
+               "--proof-record", str(proof)],
+              expect=0, label=f"{tx}: digest-bound owner approval written")
+    return {
+        "txn": txn, "staged": staged,
+        "proposal": txn / "inventory.proposed.json",
+        "approved": txn / "inventory.approved.json",
+        "proposal_digest": proposal_digest,
+        "approved_digest": sha(txn / "inventory.approved.json"),
+        "result": json.loads(out),
+    }
+
+
+def test_subsequent_successor_binds_explicit_preceding_baseline_paths(successor_root):
+    fx, _update1 = successor_root
+    root, site = fx["root"], fx["site"]
+    manifests_proposal = root / "manifests" / "inventory.revised.proposed.json"
+    manifests_approved = root / "manifests" / "inventory.revised.json"
+    manifests_bytes = (manifests_proposal.read_bytes(), manifests_approved.read_bytes())
+
+    # Precondition (ordering dependency made explicit): the previous test
+    # recovered its final transaction, so the live package matches the
+    # manifests installation again.
+    assert (site / "aether" / "channel" / "voice_bridge.py").read_bytes() == fx["corrected"][
+        "aether/channel/voice_bridge.py"
+    ]
+
+    # ---- Chain A: a successor transaction from the manifests baseline ----
+    baseline_a = {
+        "proposal": manifests_proposal,
+        "approved": manifests_approved,
+        "proposal_digest": sha(manifests_proposal),
+        "approved_digest": sha(manifests_approved),
+        "wheel": fx["wheel3"],
+    }
+    update_a = _chain_update(
+        fx, "tx-a", baseline_a,
+        checkout=fx["checkout3"], source=fx["src3"], commit=fx["commit3"],
+    )
+    assert (site / "aether" / "channel" / "protocol.py").read_bytes() == fx["third"][
+        "aether/channel/protocol.py"
+    ]
+
+    # ---- Negative: the explicit baseline pair is digest-bound exactly ----
+    bad = dict(baseline_a)
+    bad["proposal"] = update_a["proposal"]
+    bad["approved"] = update_a["approved"]
+    bad["proposal_digest"] = "0" * 64
+    bad["approved_digest"] = update_a["approved_digest"]
+    bad["wheel"] = fx["wheel4"]
+    out = run([*_chain_args(fx, "stage-package-update", "tx-bad", bad),
+               "--checkout", str(fx["checkout4"]), "--source", str(fx["src4"]),
+               "--expected-source-commit", fx["commit4"]],
+              expect=2, label="subsequent: a wrong baseline proposal digest refuses staging")
+    assert "original inventory.proposed.json digest mismatch" in out or "digest mismatch" in out
+    bad2 = dict(bad)
+    bad2["proposal_digest"] = update_a["proposal_digest"]
+    bad2["approved_digest"] = "0" * 64
+    out = run([*_chain_args(fx, "stage-package-update", "tx-bad2", bad2),
+               "--checkout", str(fx["checkout4"]), "--source", str(fx["src4"]),
+               "--expected-source-commit", fx["commit4"]],
+              expect=2, label="subsequent: a wrong baseline approved digest refuses staging")
+    assert "not bound to the exact current approved inventory digest" in out
+    assert not (root / "package-update" / "transactions" / "tx-bad").exists()
+    assert not (root / "package-update" / "transactions" / "tx-bad2").exists()
+
+    # ---- Chain B: the SUBSEQUENT successor binds tx-a's OWN outputs ------
+    baseline_b = {
+        "proposal": update_a["proposal"],
+        "approved": update_a["approved"],
+        "proposal_digest": update_a["proposal_digest"],
+        "approved_digest": update_a["approved_digest"],
+        "wheel": fx["wheel4"],
+    }
+    update_b = _chain_update(
+        fx, "tx-b", baseline_b,
+        checkout=fx["checkout4"], source=fx["src4"], commit=fx["commit4"],
+    )
+    assert (site / "aether" / "core" / "config.py").read_bytes() == fx["fourth"][
+        "aether/core/config.py"
+    ]
+
+    # Consecutive provenance: tx-b binds tx-a's approval, tx-a binds the
+    # manifests installation - each in its own namespace, exact digests.
+    doc_a = json.loads(update_a["approved"].read_text())
+    assert doc_a["approved"]["original_approved_inventory_sha256"] == sha(manifests_approved)
+    doc_b = json.loads(update_b["approved"].read_text())
+    assert doc_b["approved"]["original_approved_inventory_sha256"] == update_a["approved_digest"]
+    assert doc_b["approved"]["source_commit"] == fx["commit4"]
+
+    # Backup and recovery bind the IMMEDIATELY PRECEDING approved package.
+    backup_b = json.loads((update_b["txn"] / "backup" / "backup-manifest.json").read_text())
+    assert backup_b["baseline"]["approved_inventory_sha256"] == update_a["approved_digest"]
+    assert backup_b["baseline"]["proposal_digest"] == update_a["proposal_digest"]
+
+    # Preservation: every prior approval/proposal/backup record survives
+    # byte-identical, and the new approval is NEVER copied over the earlier
+    # manifests.
+    assert (manifests_proposal.read_bytes(), manifests_approved.read_bytes()) == manifests_bytes
+    assert update_a["proposal"].is_file() and update_a["approved"].is_file()
+    assert (update_a["txn"] / "backup" / "backup-manifest.json").is_file()
+    assert update_a["result"]["approved_revised_sha256"] == update_a["approved_digest"]
+    t2 = root / "package-update" / "transactions" / "t2"
+    assert (t2 / "inventory.approved.json").is_file() and (t2 / "backup" / "backup-manifest.json").is_file()
+
+    # ---- Recovery of tx-b returns the immediately preceding package ------
+    run(_chain_args(fx, "recover-package-update", "tx-b", baseline_b),
+        expect=0, label="tx-b: recovery restores the immediately preceding approved package")
+    assert (site / "aether" / "core" / "config.py").read_bytes() == fx["third"][
+        "aether/core/config.py"
+    ]
+    assert (site / "aether" / "channel" / "protocol.py").read_bytes() == fx["third"][
+        "aether/channel/protocol.py"
+    ]
+    records = sorted(p.name for p in update_b["txn"].glob("recovery-record-*.json"))
+    assert records, "per-run recovery record written"

@@ -223,6 +223,11 @@ class VoiceService:
         self._dispatch_lock = threading.RLock()
         self._last_recognition_future: Future[Any] | None = None
         self._last_speech_future: Future[Any] | None = None
+        # P5-N04: truthful per-job speech outcomes (bounded store).  The
+        # conversational text result is recorded independently of speech;
+        # this store reports what synthesis/playback ACTUALLY did - never an
+        # inferred or suppressed outcome.
+        self._speech_outcomes: dict[str, dict[str, str | None]] = {}
         # Unified conversational boundary: typed AND captured informational
         # requests invoke the shared production model through ONE hook
         # (registered by the channel bridge).  ``None`` keeps the
@@ -1194,27 +1199,73 @@ class VoiceService:
         """Operation id opened for the most recent informational request."""
         return self._last_conversation_operation
 
-    def speak_presented(self, text: str) -> bool:
+    def _set_speech_outcome(
+        self,
+        job_id: str,
+        stage: str,
+        outcome: str,
+        failure: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        """Record the truthful speech-progress view for one speech job.
+
+        The vocabulary is CLOSED (P5-N04): stages
+        ``scheduled|synthesizing|playing|drained|discarded|failed``,
+        outcomes ``pending|completed|failed|cancelled``, and failure labels
+        are bounded codes only - never raw runtime diagnostics.
+        """
+        self._speech_outcomes[job_id] = {
+            "stage": stage,
+            "outcome": outcome,
+            "failure": failure,
+            "detail": (detail or "")[:128] or None,
+        }
+        if len(self._speech_outcomes) > 32:
+            for stale in list(self._speech_outcomes)[: len(self._speech_outcomes) - 32]:
+                self._speech_outcomes.pop(stale, None)
+
+    def speech_outcome(self, job_id: str | None) -> dict[str, str | None] | None:
+        """The live truthful speech-progress view for one speech job (P5-N04).
+
+        A software playback receipt ("drained") reports that the device
+        stream accepted and drained the frames - it NEVER claims physical
+        audibility.
+        """
+        if not job_id:
+            return None
+        view = self._speech_outcomes.get(job_id)
+        return dict(view) if view is not None else None
+
+    def speak_presented(self, text: str) -> str | None:
         """Speak one ALREADY personalised conversational answer (WP-F).
 
         Used when an asynchronous model answer arrives: personalization has
         already happened exactly once in :meth:`present_conversational`, so
         this path never personalizes a second time.  Without an active
         session the typed/display path remains fully functional.
+
+        Returns the speech-job identity whose truthful outcome is reported
+        by :meth:`speech_outcome` (P5-N04), or ``None`` when speech was not
+        scheduled.  Text presentation is independent of speech completion:
+        this method never raises into the conversational settlement.
         """
         session = self._session
         if session is None:
             self._last_presented_text = text
-            return False
+            return None
         try:
             # Never block the shared model inference loop with TTS or
             # device playback: synthesis runs on the owned worker (item 1).
-            self._speak(text, session, wait=False)
-        except Exception:
-            return False
-        return True
+            return self._speak(text, session, wait=False)
+        except Exception as exc:
+            self._record(
+                "speech_refused",
+                f"speech scheduling failed: {type(exc).__name__}",
+                session.session_id,
+            )
+            return None
 
-    def _speak(self, text: str, session: ListeningSession, *, wait: bool = False) -> None:
+    def _speak(self, text: str, session: ListeningSession, *, wait: bool = False) -> str | None:
         """Synthesize and play a bounded response on the OWNED synthesis worker.
 
         ``text`` is the canonical personalised response computed exactly once
@@ -1238,12 +1289,22 @@ class VoiceService:
                         "speech job refused at the worker dispatch boundary",
                         session.session_id,
                     )
+                    self._set_speech_outcome(
+                        job_id,
+                        "discarded",
+                        "cancelled",
+                        detail="speech job refused at the worker dispatch boundary",
+                    )
                     return
             if token.cancelled:
                 self._record(
                     "speech_discarded", "speech job cancelled before synthesis", session.session_id
                 )
+                self._set_speech_outcome(
+                    job_id, "discarded", "cancelled", detail="cancelled before synthesis"
+                )
                 return
+            self._set_speech_outcome(job_id, "synthesizing", "pending")
             # Legal lifecycle entry for speech: asynchronous conversational
             # answers may arrive while listening/idle; follow the established
             # LISTENING -> IDLE -> PROCESSING -> SPEAKING path (never force).
@@ -1277,6 +1338,13 @@ class VoiceService:
                 self._governor.admit(admit_id, "tts")
             except AdmissionDenied as exc:
                 self._record("degraded_typed", exc.failure.message, session.session_id)
+                self._set_speech_outcome(
+                    job_id,
+                    "failed",
+                    "failed",
+                    failure="admission_denied",
+                    detail=exc.failure.message,
+                )
                 self._to_idle()
                 return
             try:
@@ -1284,6 +1352,15 @@ class VoiceService:
             except TtsError as exc:
                 self._record("tts_unavailable", exc.failure.message, session.session_id)
                 # Missing speech runtime must not disable typed responses.
+                # The speech outcome is recorded HONESTLY (P5-N04) with the
+                # bounded failure label and our sanitized message.
+                self._set_speech_outcome(
+                    job_id,
+                    "failed",
+                    "failed",
+                    failure="synthesis_unavailable",
+                    detail=exc.failure.message,
+                )
                 self._to_idle()
                 return
             finally:
@@ -1294,15 +1371,29 @@ class VoiceService:
                     "speech job cancelled during synthesis; result discarded",
                     session.session_id,
                 )
+                self._set_speech_outcome(
+                    job_id, "discarded", "cancelled", detail="cancelled during synthesis"
+                )
                 return
             self._transition(VoiceLifecycleState.SPEAKING)
+            self._set_speech_outcome(job_id, "playing", "pending")
             for chunk in chunks[: self.config.max_pending_syntheses]:
                 try:
                     self._playback.enqueue(chunk)
                 except PlaybackError as exc:
                     self._record("playback_error", exc.failure.message, session.session_id)
+                    self._set_speech_outcome(
+                        job_id,
+                        "failed",
+                        "failed",
+                        failure="playback_error",
+                        detail=exc.failure.message,
+                    )
                     break
-            self._play_next_chunks(session)
+            else:
+                self._play_next_chunks(session, job_id=job_id)
+                return
+            self._play_next_chunks(session, job_id=job_id)
 
         # Final admission and enqueue form ONE indivisible dispatch decision
         # relative to cancellation (item 3): validation is never released
@@ -1316,24 +1407,53 @@ class VoiceService:
                     "speech not admitted at the dispatch boundary",
                     session.session_id,
                 )
-                return
+                self._set_speech_outcome(
+                    job_id,
+                    "failed",
+                    "failed",
+                    failure="admission_denied",
+                    detail="speech not admitted at the dispatch boundary",
+                )
+                return None
             self._last_presented_text = text
+            self._set_speech_outcome(job_id, "scheduled", "pending")
             _, future = self._synthesis_stage.submit(job_id, speech_generation, run)
             self._last_speech_future = future
         if wait:
             with contextlib.suppress(Exception):
                 future.result(timeout=RECOGNITION_WAIT_SECONDS)
+        return job_id
 
-    def _play_next_chunks(self, session: ListeningSession) -> None:
+    def _play_next_chunks(self, session: ListeningSession, job_id: str | None = None) -> None:
         while True:
             try:
                 played = self._playback.play_next()
             except PlaybackError as exc:
                 self._record("playback_error", exc.failure.message, session.session_id)
+                if job_id is not None:
+                    self._set_speech_outcome(
+                        job_id,
+                        "failed",
+                        "failed",
+                        failure="playback_error",
+                        detail=exc.failure.message,
+                    )
                 self._to_idle()
                 return
             if played is None:
                 break
+        if job_id is not None:
+            current = self._speech_outcomes.get(job_id)
+            if current is None or current.get("outcome") == "pending":
+                # A drained SOFTWARE receipt: the device stream accepted and
+                # drained the frames - physical audibility is never claimed.
+                # An earlier failure is terminal and is never overwritten.
+                self._set_speech_outcome(
+                    job_id,
+                    "drained",
+                    "completed",
+                    detail="device stream drained (software receipt; audibility not verified)",
+                )
         self._playback_done(session)
 
     def _playback_done(self, session: ListeningSession) -> None:
@@ -1530,6 +1650,10 @@ class VoiceService:
             self._wake_word.health(),
             self._stt.health(),
             self._tts.health(),
+            # P5-N02: actual audio-output health is reported separately from
+            # component availability - asset verification never implies that
+            # synthesis or playback succeeded.
+            self._playback.health(),
         )
 
     @property

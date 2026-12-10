@@ -16,7 +16,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from aether.channel.voice_bridge import VerifiedModelPort
-from aether.voice.audio.tts import KokoroTTS, PiperTTS
+from aether.voice.audio.tts import (
+    KOKORO_DEFAULT_VOICE_ID,
+    KokoroTTS,
+    PiperTTS,
+    TtsError,
+    resolve_kokoro_voice_id,
+)
 from aether.voice.audio.vad import SileroVAD
 from aether.voice.audio.wake_word import OpenWakeWordDetector
 from aether.voice.presentation import PersonalityConfig, PresentationLayer, ResponseKind
@@ -438,3 +444,121 @@ def test_evaluation_harness_never_passes_synthetic_pcm_as_acoustic_success() -> 
     assert not report.acoustic_successes()
     assert word_error_rate("open the backend", "open the backend") == 0.0
     assert word_error_rate("open the backend", "close the backend") > 0.0
+
+
+# ---------------------------------------------------------------------------
+# P5-N03: engine-specific default voice resolution (production composition).
+#
+# The voice configuration default is the placeholder "default"; the Kokoro
+# engine default is the intended concrete voice "af_sarah".  The placeholder
+# must resolve at the PRODUCTION configuration boundary (never sent to
+# Kokoro), explicit valid selections must be preserved exactly, and an
+# unavailable explicit selection must be rejected honestly - never silently
+# substituted.
+# ---------------------------------------------------------------------------
+
+
+def _composed_kokoro(tmp_path: Path):
+    env: dict[str, str] = {
+        "AETHER_VOICE_MIC": "disabled",
+        "AETHER_VOICE_OUTPUT": "none",
+        "AETHER_VOICE_WAKE": "disabled",
+        "AETHER_VOICE_VAD": "energy",
+        "AETHER_VOICE_TTS": "kokoro",
+        "AETHER_VOICE_STT": "disabled",
+    }
+    _provision(tmp_path, env, "KOKORO_RUNTIME", "kokoro_runtime", "kokoro.runtime")
+    _provision(tmp_path, env, "KOKORO_MODEL", "kokoro_model.onnx", "kokoro.model")
+    _provision(tmp_path, env, "KOKORO_VOICE", "kokoro_voices.bin", "kokoro.voice")
+    return build_production_voice_service(env)
+
+
+def _request(text: str, voice_id: str = "default"):
+    from aether.voice.contracts import SynthesisRequest
+
+    return SynthesisRequest(
+        request_id="req-1",
+        session_id="sess-1",
+        generation=1,
+        text=text,
+        voice_id=voice_id,
+        created_at=_NOW,
+    )
+
+
+def _pcm_infer(captured: list[str]):
+    def infer(text: str, voice_id: str, speed: float) -> tuple[bytes, int]:
+        captured.append(voice_id)
+        return (b"\x00\x00" * 240, 24_000)
+
+    return infer
+
+
+def test_production_default_voice_resolves_to_intended_kokoro_default(tmp_path: Path) -> None:
+
+    built = _composed_kokoro(tmp_path)
+    try:
+        tts = built.service._tts
+        assert isinstance(tts, KokoroTTS)
+        # The production boundary resolved the placeholder BEFORE the adapter.
+        assert tts._voice_id == KOKORO_DEFAULT_VOICE_ID == "af_sarah"
+        captured: list[str] = []
+        tts._inference = _pcm_infer(captured)
+        output = tts.synthesize(_request("Hello there."))
+        # The request placeholder "default" reaches Kokoro as the resolved
+        # engine default - the unresolved placeholder is never sent.
+        assert captured == ["af_sarah"]
+        assert output
+    finally:
+        built.shutdown()
+
+
+def test_production_explicit_voice_selection_is_preserved_exactly(tmp_path: Path) -> None:
+    built = _composed_kokoro(tmp_path)
+    try:
+        tts = built.service._tts
+        assert isinstance(tts, KokoroTTS)
+        captured: list[str] = []
+        tts._inference = _pcm_infer(captured)
+        # Request-level explicit voice passes through exactly (no substitution).
+        tts.synthesize(_request("Hello there.", voice_id="am_adam"))
+        assert captured == ["am_adam"]
+        # Configuration-level explicit selection is preserved by resolution.
+        assert resolve_kokoro_voice_id("am_adam") == "am_adam"
+        assert resolve_kokoro_voice_id("bm_george") == "bm_george"
+        assert KokoroTTS(voice_id="am_adam")._voice_id == "am_adam"
+        # The placeholder resolves; empty resolves; nothing else changes.
+        assert resolve_kokoro_voice_id("default") == "af_sarah"
+        assert resolve_kokoro_voice_id("") == "af_sarah"
+    finally:
+        built.shutdown()
+
+
+def test_production_invalid_voice_selection_is_rejected_honestly(tmp_path: Path) -> None:
+    import pytest
+
+    built = _composed_kokoro(tmp_path)
+    try:
+        tts = built.service._tts
+        assert isinstance(tts, KokoroTTS)
+        seen: list[str] = []
+
+        def unavailable(text: str, voice_id: str, speed: float) -> tuple[bytes, int]:
+            seen.append(voice_id)
+            raise ValueError("Voice zz_unknown not found in available voices")
+
+        tts._inference = unavailable
+        with pytest.raises(TtsError) as excinfo:
+            tts.synthesize(_request("Hello there.", voice_id="zz_unknown"))
+        failure = excinfo.value.failure
+        # Honest bounded rejection naming the REQUESTED selection.
+        assert (
+            failure.message
+            == "requested voice is not available in the provisioned voice package"
+        )
+        assert failure.detail == "voice:zz_unknown"
+        # Never a silent substitution to the engine default.
+        assert seen == ["zz_unknown"]
+        assert "af_sarah" not in (failure.detail or "")
+    finally:
+        built.shutdown()

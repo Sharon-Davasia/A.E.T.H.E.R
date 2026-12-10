@@ -35,6 +35,8 @@ from aether.voice.contracts import (
     CancellationOutcome,
     CancellationScope,
     PlaybackStatus,
+    RuntimeComponentState,
+    RuntimeHealth,
     SpeechChunkState,
     SpeechPlaybackState,
     VoiceFailure,
@@ -71,6 +73,9 @@ class SoundDevicePlaybackSink:
     def __init__(self, *, enabled: bool = True, sample_rate_hz: int = 16_000) -> None:
         self._enabled = enabled
         self._sample_rate_hz = sample_rate_hz
+        # Last real playback failure (bounded); cleared by a successful
+        # write.  Health reports it honestly as an active failure (P5-N02).
+        self._last_error: str | None = None
         # One persistent managed output stream (WP9/G): the device is opened
         # once per audio format and reused across phrases instead of being
         # reopened for every short chunk.  ``interrupt`` closes it; the next
@@ -86,6 +91,35 @@ class SoundDevicePlaybackSink:
             return importlib.import_module("sounddevice")
         except ImportError:
             return None
+
+    def health(self) -> RuntimeHealth:
+        """Actual audio-output health (P5-N02).
+
+        Reports the REAL output path state only: dependency provisioned,
+        explicitly disabled by configuration, or an active playback failure.
+        Availability here is an output-path fact and NEVER a claim that any
+        synthesis succeeded or was audible.
+        """
+        from aether.voice.contracts import RuntimeComponentState, RuntimeHealth
+
+        if not self._enabled:
+            state = RuntimeComponentState.UNAVAILABLE
+            detail = "speech output disabled by configuration (intentional)"
+        elif self._last_error is not None:
+            state = RuntimeComponentState.FAULTED
+            detail = self._last_error[:256]
+        elif self._module() is None:
+            state = RuntimeComponentState.UNAVAILABLE
+            detail = "sounddevice runtime dependency is not provisioned"
+        else:
+            state = RuntimeComponentState.AVAILABLE
+            detail = "audio output path provisioned (no synthesis or audibility claimed)"
+        return RuntimeHealth(
+            component="audio_output",
+            state=state,
+            detail=detail,
+            checked_at=datetime.now(UTC),
+        )
 
     def interrupt(self) -> bool:
         """Abort the active device stream; True when a stream was stopped."""
@@ -107,13 +141,16 @@ class SoundDevicePlaybackSink:
 
     def play(self, chunk: SynthesizedChunk) -> PlaybackReceipt:
         if not self._enabled:
+            self._last_error = "speech output is disabled by configuration"
             raise RuntimeError("speech output is disabled by configuration")
         payload = chunk.audio
         if not payload.pcm:
             # Empty audio can never pass as played (WP1.3).
+            self._last_error = "audio payload is empty; nothing to play"
             raise RuntimeError("audio payload is empty; nothing to play")
         module = self._module()
         if module is None:
+            self._last_error = "sounddevice runtime dependency is not provisioned"
             raise RuntimeError("sounddevice runtime dependency is not provisioned")
         key = (payload.sample_rate_hz, payload.channels)
         stream: Any = self._active_stream
@@ -139,6 +176,7 @@ class SoundDevicePlaybackSink:
             stream.write(payload.pcm)
             # The write returns once the device has accepted every frame and
             # the sink-level drain has completed for this chunk.
+            self._last_error = None
             return PlaybackReceipt(
                 phase=PlaybackPhase.DRAINED,
                 frames_written=payload.frame_count,
@@ -147,6 +185,7 @@ class SoundDevicePlaybackSink:
         except Exception:
             # Device failure mid-stream: close the managed stream so a later
             # chunk can reopen it; playback never claims played here.
+            self._last_error = "audio device write failed"
             self.interrupt()
             raise
 
@@ -194,6 +233,23 @@ class PlaybackEngine:
         self._records: list[ChunkPlaybackRecord] = []
 
     # -- session binding ------------------------------------------------------
+
+    def health(self) -> RuntimeHealth:
+        """Actual audio-output health (P5-N02): delegate to the bound sink.
+
+        A sink without its own health contract is reported honestly as
+        unreported - never as a successful or failed device.  Playback
+        receipts are software-level facts and never claim audibility.
+        """
+        sink_health = getattr(self._sink, "health", None)
+        if callable(sink_health):
+            return sink_health()
+        return RuntimeHealth(
+            component="audio_output",
+            state=RuntimeComponentState.UNAVAILABLE,
+            detail="output sink exposes no health contract",
+            checked_at=datetime.now(UTC),
+        )
 
     def bind_session(self, session_id: str, generation: int) -> None:
         """Session replacement invalidates every buffered chunk."""

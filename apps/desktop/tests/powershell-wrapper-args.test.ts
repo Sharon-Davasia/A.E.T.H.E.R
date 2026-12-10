@@ -387,3 +387,169 @@ test(
     }
   },
 );
+
+// ---------------------------------------------------------------------------
+// P5-N05 - subsequent successor deployment baseline (structural, executed)
+// ---------------------------------------------------------------------------
+
+test('P5-N05 structural: explicit preceding baseline inventory parameters are declared', () => {
+  const params = region('param(', '\n)');
+  for (const name of ['BaselineProposalInventory', 'BaselineApprovedInventory']) {
+    assert.ok(params.includes(`$${name}`), `parameter declared: ${name}`);
+  }
+  assert.ok(
+    params.includes('[string]$BaselineProposalInventory') &&
+      params.includes('[string]$BaselineApprovedInventory'),
+    'both baseline inventory paths are string parameters',
+  );
+});
+
+test('P5-N05 structural: the baseline pair binds --proposed-inventory/--approved-inventory exactly, both-or-neither', () => {
+  const successor = region("if ($Transaction -ne '') {", '}\n}');
+  assert.ok(
+    successor.includes("if (($BaselineProposalInventory -eq '') -xor ($BaselineApprovedInventory -eq '')) {"),
+    'an incomplete baseline pair (exactly one path) is refused',
+  );
+  assert.ok(
+    successor.includes("Refuse 'specify BOTH -BaselineProposalInventory and -BaselineApprovedInventory"),
+    'the incomplete-pair refusal names both parameters',
+  );
+  assert.ok(
+    successor.includes("$baselineProposal = (Resolve-Path -LiteralPath $BaselineProposalInventory).Path"),
+    'the explicit proposal path is resolved and existence-checked',
+  );
+  assert.ok(
+    successor.includes("$baselineApproved = (Resolve-Path -LiteralPath $BaselineApprovedInventory).Path"),
+    'the explicit approved path is resolved and existence-checked',
+  );
+  assert.ok(
+    successor.includes("'--proposed-inventory', $baselineProposal"),
+    'the core receives --proposed-inventory bound to the EXPLICIT baseline proposal path',
+  );
+  assert.ok(
+    successor.includes("'--approved-inventory', $baselineApproved"),
+    'the core receives --approved-inventory bound to the EXPLICIT baseline approved path',
+  );
+  // The pair travels inside the shared $updateArgs construction, so EVERY
+  // mode (preflight/stage/apply/verify/approve/recover) sees it.  The
+  // successor's $updateArgs is built inside the successor branch; all modes
+  // concatenate $updateArgs (covered by the P0-1 mode test).
+  const successorArgs = successor.slice(successor.indexOf('$updateArgs = @('));
+  assert.ok(
+    successorArgs.includes("'--proposed-inventory', $baselineProposal") &&
+      successorArgs.includes("'--approved-inventory', $baselineApproved"),
+    'the baseline pair is part of $updateArgs for every update mode',
+  );
+});
+
+test('P5-N05 structural: manifests fallback is first-successor-only and no approval is ever copied over earlier manifests', () => {
+  const successor = region("if ($Transaction -ne '') {", '}\n}');
+  assert.ok(
+    successor.includes("$baselineProposal = Join-Path $manifestDir 'inventory.revised.proposed.json'") &&
+      successor.includes("$baselineApproved = Join-Path $manifestDir 'inventory.revised.json'"),
+    'the fallback pair names the EXISTING first-update manifests (no new names, no copies)',
+  );
+  assert.ok(
+    successor.includes('fallback pair covers only the first') &&
+      successor.includes("$BaselineProposalInventory -ne ''"),
+    'the fallback is explicitly first-successor-only; subsequent transactions bind the previous transaction outputs',
+  );
+  // Preservation: the wrapper writes approvals only at the transaction
+  // namespace; nothing writes inventory.approved.json into manifests.
+  const approve = region("if ($Mode -eq 'ApprovePackageUpdate') {", "if ($Mode -eq 'RecoverPackageUpdate') {");
+  assert.ok(
+    approve.includes("'--out', $revisedApproved") && !approve.includes("$manifestDir"),
+    'approve writes the new approval at its transaction path, never into manifests/',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// P5-N05 - real engine execution of the explicit-baseline pair (native)
+// ---------------------------------------------------------------------------
+
+test(
+  'P5-N05 engine: the actual wrapper passes the EXPLICIT baseline pair on every update mode and refuses an incomplete pair',
+  { skip: engineSkip },
+  () => {
+    const ps = shell as string;
+    const work = mkdtempSync(join(tmpdir(), 'aether-wrapper-p5n05-'));
+    try {
+      const runtime = join(work, 'runtime');
+      const argvLog = join(work, 'argv.log');
+      const venvPython = join(runtime, 'py312', 'Scripts', 'python.exe');
+      mkdirSync(join(runtime, 'py312', 'Scripts'), { recursive: true });
+      mkdirSync(join(runtime, 'py312', 'Lib', 'site-packages'), { recursive: true });
+      mkdirSync(join(runtime, 'manifests'), { recursive: true });
+      if (process.platform !== 'win32') {
+        writeFileSync(venvPython, posixStubScript());
+        chmodSync(venvPython, 0o755);
+      }
+      // A previous successor namespace: the explicitly bound baseline pair.
+      const baselineDir = join(runtime, 'package-update', 'transactions', 'p5b-2026-12-10-prev');
+      mkdirSync(baselineDir, { recursive: true });
+      writeFileSync(join(baselineDir, 'inventory.proposed.json'), '{}');
+      writeFileSync(join(baselineDir, 'inventory.approved.json'), '{}');
+      const txn = join(runtime, 'package-update', 'transactions', 'p5b-next');
+      mkdirSync(join(txn, 'wheel'), { recursive: true });
+      writeFileSync(join(txn, 'staged-record.json'), 'stub');
+      writeFileSync(join(txn, 'inventory.proposed.json'), '{}');
+      writeFileSync(join(txn, 'inventory.approved.json'), '{}');
+
+      const driver = join(work, 'driver.ps1');
+      writeFileSync(
+        driver,
+        [
+          `$ErrorActionPreference = 'Stop'`,
+          `$wrapper = '${WRAPPER.replace(/'/g, "''")}'`,
+          `$runtime = '${runtime.replace(/'/g, "''")}'`,
+          `$venvPython = '${venvPython.replace(/'/g, "''")}'`,
+          `$argvLog = '${argvLog.replace(/'/g, "''")}'`,
+          `$env:AETHER_TEST_ARGV_LOG = $argvLog`,
+          `$baselineProposal = '${join(baselineDir, 'inventory.proposed.json').replace(/'/g, "''")}'`,
+          `$baselineApproved = '${join(baselineDir, 'inventory.approved.json').replace(/'/g, "''")}'`,
+          `$baselineDigest = 'a'.PadLeft(64, 'a')`,
+          `$approvedDigest = 'b'.PadLeft(64, 'b')`,
+          `$newDigest = 'c'.PadLeft(64, 'c')`,
+          `$stagedDigest = 'd'.PadLeft(64, 'd')`,
+          `$commit = 'e'.PadLeft(40, 'e')`,
+          `function Invoke-Mode([string[]]$Arguments) {`,
+          `  & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $wrapper @Arguments`,
+          `}`,
+          `Write-Host '===STAGE==='`,
+          `Invoke-Mode @('-Mode','StagePackageUpdate','-PythonExe',$venvPython,'-RuntimeRoot',$runtime,'-Transaction','p5b-next','-ExpectedApprovedDigest',$approvedDigest,'-ExpectedBaselineProposalDigest',$baselineDigest,'-BaselineProposalInventory',$baselineProposal,'-BaselineApprovedInventory',$baselineApproved,'-ExpectedSourceCommit',$commit)`,
+          `Write-Host '===APPLY==='`,
+          `Invoke-Mode @('-Mode','ApplyPackageUpdate','-PythonExe',$venvPython,'-RuntimeRoot',$runtime,'-Transaction','p5b-next','-ExpectedApprovedDigest',$approvedDigest,'-ExpectedBaselineProposalDigest',$baselineDigest,'-BaselineProposalInventory',$baselineProposal,'-BaselineApprovedInventory',$baselineApproved,'-ExpectedStagedDigest',$stagedDigest)`,
+          `Write-Host '===RECOVER==='`,
+          `Invoke-Mode @('-Mode','RecoverPackageUpdate','-PythonExe',$venvPython,'-RuntimeRoot',$runtime,'-Transaction','p5b-next','-ExpectedApprovedDigest',$approvedDigest,'-ExpectedBaselineProposalDigest',$baselineDigest,'-BaselineProposalInventory',$baselineProposal,'-BaselineApprovedInventory',$baselineApproved)`,
+          `Write-Host '===MIXEDPAIR==='`,
+          `try {`,
+          `  Invoke-Mode @('-Mode','StagePackageUpdate','-PythonExe',$venvPython,'-RuntimeRoot',$runtime,'-Transaction','p5b-mixed','-ExpectedApprovedDigest',$approvedDigest,'-ExpectedBaselineProposalDigest',$baselineDigest,'-BaselineProposalInventory',$baselineProposal,'-ExpectedSourceCommit',$commit)`,
+          `  Write-Host 'MIXED-ACCEPTED'`,
+          `} catch {`,
+          `  Write-Host ('MIXED-REFUSED:' + $_.Exception.Message)`,
+          `}`,
+        ].join('\n'),
+      );
+      const run = spawnSync(ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', driver], {
+        encoding: 'utf8',
+        env: { ...process.env },
+        timeout: 180_000,
+      });
+      const output = `${run.stdout}\n${run.stderr}`;
+      assert.ok(!output.includes('MIXED-ACCEPTED'), `an incomplete baseline pair must refuse (${output})`);
+      assert.ok(output.includes('MIXED-REFUSED') || output.includes('requires BOTH'), `the refusal is explicit (${output})`);
+      const calls = parseStubLog(readFileSync(argvLog, 'utf8'));
+      for (const subcommand of ['stage-package-update', 'apply-package-update', 'recover-package-update']) {
+        const call = calls.find((args) => args.includes(subcommand));
+        assert.ok(call, `${subcommand} ran under the explicit baseline pair (${output})`);
+        const pair = call as string[];
+        assert.equal(pair[pair.indexOf('--proposed-inventory') + 1], join(baselineDir, 'inventory.proposed.json'));
+        assert.equal(pair[pair.indexOf('--approved-inventory') + 1], join(baselineDir, 'inventory.approved.json'));
+        assert.equal(pair[pair.indexOf('--expected-approved-digest') + 1], 'b'.repeat(64));
+        assert.equal(pair[pair.indexOf('--expected-proposal-digest') + 1], 'a'.repeat(64));
+      }
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  },
+);

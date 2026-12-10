@@ -1,4 +1,64 @@
 
+## Native Speech Integration Corrections — P5-N01…P5-N05 (2026-12-07 UTC)
+
+Five native acceptance findings against candidate `fd796a9` corrected in one
+narrow commit on PR #40 (not merged). **P5-N01 (Summon visibility):**
+`AmbientShell.present()` + `summon()` = `setIgnoreMouseEvents(false)` ->
+`present()` (input enable BEFORE presentation); the `createAmbientShell`
+factory presents via a transient raise sequence
+(`setAlwaysOnTop(true)` -> `show()` -> `moveTop()` -> `focus()` ->
+`setAlwaysOnTop(false)`) with no permanent always-on-top and no unsolicited
+focus stealing; the tray `voice:summon` command no longer calls
+`mainWindow.show()` - the payload remains authoritative. **P5-N02 (runtime
+health):** one validated backend/IPC/renderer contract
+`{component,state,kind,reason,detail}` (state AVAILABLE|UNAVAILABLE|
+DEGRADED|STOPPED|FAULTED; kind microphone|runtime|audio_output|capability)
+with bounded refresh/retry; microphone-intentionally-disabled, component
+unavailability, active runtime failure and audio-output health are distinct
+presentations; nothing infers successful synthesis from asset verification.
+**P5-N03 (Kokoro default voice):** `resolve_kokoro_voice_id()` resolves the
+engine-specific placeholder to the tested initial default `af_sarah` at the
+configuration boundary (TTS construction + production module); explicit
+valid selections are preserved; unavailable explicit selections fail honestly
+(`TtsError`, component `tts.kokoro`, detail `voice:<id>`) with no silent
+substitution and no weakened asset verification. **P5-N04 (honest
+speech/progress):** `speak_presented` returns a job identity; per-job speech
+outcome states (`not_scheduled|scheduled|synthesizing|playing|drained|
+discarded|failed` x `none|pending|completed|failed|cancelled`) with bounded
+sanitized failure detail (<=128 chars, no prompts/credentials/diagnostics);
+text completion is independent of speech completion - completed text is never
+withdrawn on speech failure and a drained receipt claims only "device stream
+drained (software receipt; audibility not verified)"; exact-operation
+ownership, generation checks, cancellation and stale-result protections are
+preserved. **P5-N05 (successor deployment baseline):** the wrapper's
+successor baseline binds the immediately PRECEDING approved package through
+explicit `-BaselineApprovedInventory`/`-BaselineProposalInventory` paths
+(both-or-neither, existence-checked, resolved) with separate exact digest
+bindings; `manifests/inventory.revised.*` remains the fallback for the first
+successor only; backups/recovery bind the preceding approved package; every
+prior approval/proposal/backup/staged-wheel/diagnostic record is preserved
+byte-identical and no approval is ever copied over earlier manifests.
+Consecutive successor transactions are tested end to end through the actual
+deployment argument path (`test_successor_update.py`, engine-level) plus
+wrapper structural and native-engine layers
+(`powershell-wrapper-args.test.ts`).
+
+Evidence at this candidate (this workspace is Linux - native Windows
+execution remains the owner's acceptance step): backend/tests 2382 tests =
+2370 passed / 12 skipped / 0 failed / 0 errors; apps/desktop 367 tests =
+362 passed / 1 failed (`package-update-regression.test.ts`, the known
+fail-closed native path requiring the owner's pinned CPython 3.12.10) /
+4 skipped (native-unexecuted: CPython 3.12.10 prerequisite, backend
+observation-id bridge test, P0-1 + P5-N05 wrapper engine layers);
+apps/vscode-extension 15/15 passed; provisioning sequence demo 174/174
+passed; ruff and tsc clean.  The native integrated conversational acceptance
+procedure (genuine Qwen displayed in Summon and dynamically spoken through
+Kokoro without diagnostic overrides) is documented in
+docs/engineering/PHASE5_PARTB_RUNTIME_READINESS.md section 8; the corrected
+standard-user successor deployment procedure with distinct authorization
+boundaries is section 7.
+
+
 ## Focused Independent Review Corrections — P0-1/P0-2/P0-3/P1-1/P1-2 (2026-12-07 UTC)
 
 Five focused findings against candidate `e959e84` corrected, one narrow

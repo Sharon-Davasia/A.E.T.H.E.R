@@ -59,7 +59,7 @@ function backend(
 
 function ownerWith(
   backendRequest: (kind: string, payload: Record<string, unknown>) => Promise<unknown>,
-  opts: { pollIntervalMs?: number; safetyCapMs?: number } = {},
+  opts: { pollIntervalMs?: number; safetyCapMs?: number; speechGraceMs?: number } = {},
 ): { owner: ConversationOperationOwner; views: ConversationView[] } {
   const views: ConversationView[] = [];
   const owner = new ConversationOperationOwner({
@@ -67,6 +67,7 @@ function ownerWith(
     onState: (view) => views.push(view),
     pollIntervalMs: opts.pollIntervalMs ?? 1,
     safetyCapMs: opts.safetyCapMs ?? 2_000,
+    speechGraceMs: opts.speechGraceMs,
     // Yield a macrotask per poll so test timers interleave (a zero-cost
     // async sleep would spin microtasks and starve the event loop).
     sleep: () => new Promise((resolve) => setImmediate(resolve)),
@@ -594,4 +595,145 @@ test('P1-1: arbitrary untrusted failure strings are rejected - never exposed', a
   if (outcome3.submitted) {
     assert.equal(outcome3.view.failure, 'unavailable');
   }
+});
+
+
+// ---------------------------------------------------------------------------
+// P5-N04: truthful speech presentation - text completion is independent from
+// speech completion; the operation-bound speech outcome is collected and
+// presented; a speech failure never retracts the completed text.
+// ---------------------------------------------------------------------------
+
+const SPEECH_RESULT = {
+  pendingSynthesis: {
+    state: 'completed',
+    response: 'Good day, Sir.',
+    speech: { stage: 'synthesizing', outcome: 'pending', failure: null, detail: null },
+  },
+  drained: {
+    state: 'completed',
+    response: 'Good day, Sir.',
+    speech: {
+      stage: 'drained',
+      outcome: 'completed',
+      failure: null,
+      detail: 'device stream drained (software receipt; audibility not verified)',
+    },
+  },
+  synthesisFailed: {
+    state: 'completed',
+    response: 'Good day, Sir.',
+    speech: {
+      stage: 'failed',
+      outcome: 'failed',
+      failure: 'synthesis_unavailable',
+      detail: 'requested voice is not available in the provisioned voice package',
+    },
+  },
+};
+
+test('P5-N04: the completed text is presented immediately and the speech outcome is collected', async () => {
+  const { backendRequest } = backend({
+    submit: { status: 'ready', responsePending: true, operationId: 'op-speech' },
+    results: [SPEECH_RESULT.pendingSynthesis, SPEECH_RESULT.pendingSynthesis, SPEECH_RESULT.drained],
+  });
+  const { owner, views } = ownerWith(backendRequest);
+  const outcome = await owner.submit('Hello Aether.');
+  assert.ok(outcome.submitted);
+  if (outcome.submitted) {
+    const view = outcome.view;
+    assert.equal(view.state, 'completed');
+    assert.equal(view.response, 'Good day, Sir.');
+    assert.equal(view.speech, 'drained');
+    assert.equal(view.speechFailure, null);
+  }
+  // An intermediate completed view presented the TEXT while speech ran.
+  const completedViews = views.filter((v) => v.state === 'completed');
+  assert.ok(completedViews.length >= 2, 'progress updates accompany the speech outcome');
+  assert.equal(completedViews[0].response, 'Good day, Sir.');
+  assert.equal(completedViews[0].speech, 'synthesizing');
+  assert.equal(completedViews[0].speechDetail, null);
+});
+
+test('P5-N04: a speech failure NEVER retracts the completed text (bounded failure only)', async () => {
+  const { backendRequest } = backend({
+    submit: { status: 'ready', responsePending: true, operationId: 'op-speech-fail' },
+    results: [SPEECH_RESULT.pendingSynthesis, SPEECH_RESULT.synthesisFailed],
+  });
+  const { owner } = ownerWith(backendRequest);
+  const outcome = await owner.submit('Hello Aether.');
+  assert.ok(outcome.submitted);
+  if (outcome.submitted) {
+    const view = outcome.view;
+    assert.equal(view.state, 'completed', 'text completion is independent of speech');
+    assert.equal(view.response, 'Good day, Sir.', 'the answer stays visible');
+    assert.equal(view.speech, 'failed');
+    assert.equal(view.speechFailure, 'synthesis_unavailable');
+    assert.ok((view.speechDetail ?? '').includes('provisioned voice package'));
+  }
+});
+
+test('P5-N04: at the speech-collection boundary the text stands with an honest unknown speech outcome', async () => {
+  const { backendRequest } = backend({
+    submit: { status: 'ready', responsePending: true, operationId: 'op-speech-slow' },
+    results: [SPEECH_RESULT.pendingSynthesis],
+  });
+  const { owner } = ownerWith(backendRequest, { speechGraceMs: 5 });
+  const outcome = await owner.submit('Hello Aether.');
+  assert.ok(outcome.submitted);
+  if (outcome.submitted) {
+    const view = outcome.view;
+    assert.equal(view.state, 'completed');
+    assert.equal(view.response, 'Good day, Sir.');
+    assert.equal(
+      view.speechDetail,
+      'speech outcome not observed before the collection boundary',
+    );
+  }
+});
+
+test('P5-N04: an unknown speech shape is never fabricated into a speech state', async () => {
+  const { backendRequest } = backend({
+    submit: { status: 'ready', responsePending: true, operationId: 'op-speech-legacy' },
+    results: [
+      {
+        state: 'completed',
+        response: 'Good day, Sir.',
+        speech: 'SPEAKING', // pre-contract lifecycle label: refused honestly
+      },
+    ],
+  });
+  const { owner } = ownerWith(backendRequest);
+  const outcome = await owner.submit('Hello Aether.');
+  assert.ok(outcome.submitted);
+  if (outcome.submitted) {
+    assert.equal(outcome.view.state, 'completed');
+    assert.equal(outcome.view.response, 'Good day, Sir.');
+    assert.equal(outcome.view.speech, null);
+  }
+});
+
+test('P5-N04: Stop exposes the AUTHORITATIVE settlement through awaitSettlement', async () => {
+  const { backendRequest } = backend({
+    submit: { status: 'ready', responsePending: true, operationId: 'op-cancel' },
+    results: [{ state: 'pending' }, { state: 'cancelled', response: null, speech: null }],
+  });
+  const { owner } = ownerWith(backendRequest);
+  const submission = owner.submit('Hello Aether.');
+  while (owner.current()?.operationId !== 'op-cancel') {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  const armed = owner.beginCancellation();
+  assert.equal(armed, 'op-cancel');
+  const settledPromise = owner.awaitSettlement(2_000);
+  const outcome = await submission;
+  assert.ok(outcome.submitted);
+  if (outcome.submitted) assert.equal(outcome.view.state, 'cancelled');
+  const settled = await settledPromise;
+  assert.ok(settled, 'the settlement is observed');
+  assert.equal(settled?.state, 'cancelled');
+  // A later Stop with nothing in flight returns the honest settled view -
+  // never a fabricated cancellation.
+  const idle = await owner.awaitSettlement(50);
+  assert.equal(idle?.state, 'cancelled');
 });

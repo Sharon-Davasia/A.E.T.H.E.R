@@ -693,8 +693,24 @@ pre,
 }
 
 .health-degraded,
-.health-stopped {
+.health-stopped,
+.health-warn {
   color: var(--color-warning);
+  font-weight: 600;
+}
+
+.health-ok {
+  color: var(--color-success);
+  font-weight: 600;
+}
+
+.health-fail {
+  color: var(--color-danger);
+  font-weight: 600;
+}
+
+.health-muted {
+  color: var(--color-text-secondary);
   font-weight: 600;
 }
 

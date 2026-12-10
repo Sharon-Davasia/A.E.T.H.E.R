@@ -10,6 +10,7 @@
  */
 
 import './ambient.css';
+import { describeCancellation, describeVoiceEvent } from './ambient-presentation';
 
 interface AmbientApi {
   getVoiceState: () => Promise<unknown>;
@@ -213,12 +214,28 @@ function render(): void {
     })();
   });
   cancel.addEventListener('click', () => {
-    void api?.cancelVoice();
-    reply.textContent = 'cancelled';
+    // P5-N04: 'cancelled' is displayed only after the AUTHORITATIVE
+    // cancellation settlement - never before it, never unverified.
+    reply.textContent = 'cancelling…';
+    void (async () => {
+      try {
+        const result = await api?.cancelVoice();
+        reply.textContent = describeCancellation(result);
+      } catch {
+        reply.textContent = 'cancellation requested (settlement not observed)';
+      }
+    })();
   });
 
   if (api) {
-    api.onVoiceEvent(() => {
+    api.onVoiceEvent((payload) => {
+      // P5-N04: conversation progress payloads are CONSUMED - the reply
+      // area presents the operation-bound generation/synthesis/playback/
+      // completion/failure/cancellation states as they settle.
+      const presentation = describeVoiceEvent(payload);
+      if (presentation !== null) {
+        reply.textContent = presentation.text;
+      }
       void refresh();
     });
   }

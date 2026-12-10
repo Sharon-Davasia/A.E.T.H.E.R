@@ -1109,6 +1109,8 @@ class VoiceBridge:
         self._model.set_response_listener(self._on_conversation_settled)
         self._conversation_results: dict[str, dict[str, object]] = {}
         self._conversation_meta: dict[str, tuple[str, int, float, str]] = {}
+        # P5-N04: operation -> speech-job identity (truthful speech outcome).
+        self._conversation_speech_jobs: dict[str, str] = {}
         self._conversation_lock = threading.Lock()
         # Unified conversational boundary (item 4): typed input AND captured
         # informational requests reach the shared production model through
@@ -1146,6 +1148,23 @@ class VoiceBridge:
 
     # -- request surface ----------------------------------------------
 
+    @staticmethod
+    def _component_kind(name: str) -> str:
+        """Health-contract component classification (P5-N02)."""
+        if "microphone" in name:
+            return "microphone"
+        if "output" in name or "playback" in name:
+            return "audio_output"
+        if name in {
+            "intent_routing",
+            "navigation_capability",
+            "coding_review",
+            "task_interruption",
+            "local_model",
+        }:
+            return "capability"
+        return "runtime"
+
     def health(self, payload: object) -> dict[str, object]:
         self._require(payload, set())
         components: list[dict[str, object]] = []
@@ -1154,48 +1173,64 @@ class VoiceBridge:
                 components.append(
                     {
                         "component": entry.component,
-                        "status": entry.state.value,
+                        # ONE validated health contract (P5-N02): the wire
+                        # component field is `state` (matching the desktop
+                        # VoiceRuntimeHealthView), plus an explicit kind
+                        # classification and the bounded machine reason.
+                        "state": entry.state.value,
+                        "kind": self._component_kind(entry.component),
+                        "reason": entry.reason.value if entry.reason is not None else None,
                         "detail": (entry.detail or "")[:256],
                     }
                 )
         components.append(
             {
                 "component": "intent_routing",
-                "status": "AVAILABLE",
+                "state": "AVAILABLE",
+                "kind": "capability",
+                "reason": None,
                 "detail": "typed and voice share one validated boundary",
             }
         )
         components.append(
             {
                 "component": "navigation_capability",
-                "status": "AVAILABLE" if self._navigation else "UNAVAILABLE",
+                "state": "AVAILABLE" if self._navigation else "UNAVAILABLE",
+                "kind": "capability",
+                "reason": None,
                 "detail": "registered-root navigation via trusted verifier",
             }
         )
         components.append(
             {
                 "component": "coding_review",
-                "status": "AVAILABLE" if self._coding else "UNAVAILABLE",
+                "state": "AVAILABLE" if self._coding else "UNAVAILABLE",
+                "kind": "capability",
+                "reason": None,
                 "detail": "scoped VS Code review workflow",
             }
         )
         components.append(
             {
                 "component": "task_interruption",
-                "status": "AVAILABLE" if self._tasks else "UNAVAILABLE",
+                "state": "AVAILABLE" if self._tasks else "UNAVAILABLE",
+                "kind": "capability",
+                "reason": None,
                 "detail": "authoritative persistent task lifecycle",
             }
         )
         components.append(
             {
                 "component": "local_model",
-                "status": "AVAILABLE" if self._model.available else "UNAVAILABLE",
+                "state": "AVAILABLE" if self._model.available else "UNAVAILABLE",
+                "kind": "capability",
+                "reason": None,
                 "detail": "verified model gateway bound"
                 if self._model.available
                 else "no verified model runtime configured",
             }
         )
-        states = {str(c["status"]) for c in components}
+        states = {str(c["state"]) for c in components}
         overall = "AVAILABLE" if "AVAILABLE" in states else "UNAVAILABLE"
         return {
             "status": overall.lower(),
@@ -1435,6 +1470,7 @@ class VoiceBridge:
                 continue
             self._conversation_meta.pop(op_id, None)
             self._conversation_results.pop(op_id, None)
+            self._conversation_speech_jobs.pop(op_id, None)
 
     def _open_operation(self, session_id: str, generation: int, scope: str) -> str:
         operation_id = str(uuid4())
@@ -1509,6 +1545,9 @@ class VoiceBridge:
                     str(getattr(error, "code", "") or "")
                 )
                 entry["detail"] = (str(getattr(error, "code", "") or "") or None)
+            # No speech was scheduled on this path: report that honestly
+            # instead of a lifecycle label that could imply speech state.
+            entry["speech"] = None
             self._conversation_results[operation_id] = entry
 
     def _on_conversation_settled(self, operation_id: str, outcome: object) -> None:
@@ -1536,7 +1575,8 @@ class VoiceBridge:
                     "response": self._service.present_conversational(
                         "the local model did not produce a conversational answer"
                     ),
-                    "speech": self._service.state.value,
+                    # Model failure: no speech was attempted (P5-N04).
+                    "speech": None,
                     # Bounded, sanitized observability (P5-B05): never raw
                     # stderr, prompts, keys or bootstrap data - only codes.
                     "failureCode": failure_code,
@@ -1558,7 +1598,7 @@ class VoiceBridge:
                     "state": "cancelled",
                     "text": source_text[:256] or None,
                     "response": None,
-                    "speech": self._service.state.value,
+                    "speech": None,
                 }
                 self._conversation_meta.setdefault(
                     operation_id, (session_id, generation, time.monotonic(), "conversation")
@@ -1584,14 +1624,43 @@ class VoiceBridge:
                 or live_now.generation != generation
             ):
                 return
-            with contextlib.suppress(Exception):
-                self._service.speak_presented(presented)
+            # P5-N04: text completion is INDEPENDENT from speech completion.
+            # The response is presented and recorded completed; speech is
+            # scheduled without exception suppression, and its truthful
+            # operation-bound outcome is reported alongside - never inferred,
+            # never a lifecycle label, never a physical-audibility claim.
+            try:
+                speech_job = self._service.speak_presented(presented)
+            except Exception as exc:  # speak_presented is total; belt only
+                speech_job = None
+                speech_view: dict[str, object] = {
+                    "stage": "failed",
+                    "outcome": "failed",
+                    "failure": "scheduling_failed",
+                    "detail": type(exc).__name__[:64],
+                }
+            else:
+                if speech_job is not None:
+                    self._conversation_speech_jobs[operation_id] = speech_job
+                    speech_view = dict(self._service.speech_outcome(speech_job) or {
+                        "stage": "scheduled",
+                        "outcome": "pending",
+                        "failure": None,
+                        "detail": None,
+                    })
+                else:
+                    speech_view = {
+                        "stage": "not_scheduled",
+                        "outcome": "none",
+                        "failure": None,
+                        "detail": "speech was not scheduled",
+                    }
             self._conversation_results[operation_id] = {
                 "status": "ready",
                 "state": "completed",
                 "text": source_text[:256] or None,
                 "response": presented,
-                "speech": self._service.state.value,
+                "speech": speech_view,
             }
             self._conversation_meta.setdefault(
                 operation_id, (session_id, generation, time.monotonic(), "conversation")
@@ -1624,8 +1693,17 @@ class VoiceBridge:
         with self._conversation_lock:
             self._prune_conversation_registry()
             settled = self._conversation_results.get(operation_id)
+            speech_job = self._conversation_speech_jobs.get(operation_id)
         if settled is not None:
-            return dict(settled)
+            entry = dict(settled)
+            # P5-N04: the speech view is refreshed from the LIVE outcome of
+            # the operation's own speech job at every retrieval - synthesis,
+            # playback and completion are reported truthfully as they settle.
+            if speech_job is not None and isinstance(entry.get("speech"), dict):
+                live = self._service.speech_outcome(speech_job)
+                if live is not None:
+                    entry["speech"] = live
+            return entry
         outcome = self._model.operation_result(operation_id)
         if outcome is None:
             raise VoiceBridgeRefused("unknown_operation")
