@@ -743,3 +743,22 @@ def test_subsequent_successor_binds_explicit_preceding_baseline_paths(successor_
     ]
     records = sorted(p.name for p in update_b["txn"].glob("recovery-record-*.json"))
     assert records, "per-run recovery record written"
+
+
+def test_changed_file_set_successor_transaction_and_fresh_successor(tmp_path):
+    """P5-N18: a genuinely changed package file set (unchanged + modified +
+    added + removed + metadata) over a complete successor transaction on the
+    existing package layout AND a differently nested synthetic site-packages
+    layout, with exact changed classification, failure-closed negatives, a
+    failed application with verified recovery and a fresh successor from the
+    restored approved baseline."""
+    results = demo.package_update_changed_set_scenario(Path(tmp_path) / "changed-set")
+    for key in ("existing-layout", "nested-layout"):
+        result = results[key]
+        assert result["changed"] == result["expected_changed"], (
+            f"{key}: exact changed classification must be preserved"
+        )
+        assert result["changed_fresh"] == result["expected_fresh"], (
+            f"{key}: exact fresh-successor classification must be preserved"
+        )
+        assert result["failed_transaction_evidence"] is True

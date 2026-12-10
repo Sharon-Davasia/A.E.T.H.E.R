@@ -1,3 +1,89 @@
+## 2026-12-10 — Phase 5 P5-N18 native package reconciliation and final shortcut shutdown correction (review of 60361b8)
+
+**One narrowly scoped corrective commit on top of `60361b8d6a3ae854cc14ea161d590244e9141365`, PR #40 (UNMERGED, frozen).**  P5-N14/N15/N16/N17 work, all 21 P5-N17 lifecycle regressions, the authenticated integration harness and every accepted test are preserved and rerun.  Totals first: backend **2439 = 2428 passed / 0 failed / 11 skipped**; desktop **417 = 412 passed / 1 failed / 4 skipped** (the single failure is the unchanged native-gated `package-update-regression`, which fails closed without `AETHER_DEV_PYTHON`); VS Code extension **15 = 15 passed / 0 failed / 0 skipped**; P5-N16/17/18 lifecycle suite **22 = 22 passed / 0 failed / 0 skipped** (repro on unfixed code: 21 passed / 1 failed); successor update regressions **4 = 4 passed**; authenticated cross-language integration **1 = 1 passed** on 2 consecutive runs; extended provisioning sequence demonstration **252 checks passed / 0 failed** (exit 0); Ruff clean; `tsc --noEmit` clean.
+
+- **Correction A - package reconciliation path namespace (root cause).**
+  `_reconcile()` compared wheel members (site-packages-relative) against
+  installed inventory paths (runtime-root-relative) in incompatible
+  namespaces, so a legitimately added wheel module was refused as
+  `REFUSED: unexpected file in the package area: py312/Lib/site-packages/aether/voice/synthetic_capture_boundary.py`
+  (the actual native application failure, exit 2), and removed-file
+  classification relied on a vacuous membership test.  The correction makes
+  every `_reconcile()` comparison single-namespace: runtime-root-relative
+  POSIX, with the site-packages prefix derived from the ACTUAL validated
+  runtime layout (`site_packages.resolve().relative_to(root.resolve())`,
+  refusing a site-packages outside the runtime root) and every member
+  normalized through the same bounded path rules the wheel verification
+  uses - no hardcoded Windows string, no basename matching.  Both call
+  sites (Apply, and `_verify_update_state` shared by Verify and Approve)
+  pass the validated `site_packages`.  Exact wheel-member verification,
+  complete package file-set verification, refusal of missing/unexpected/
+  modified/reparse-point content, unrelated-file integrity verification,
+  bounded backup and recovery semantics, immutable inventory schemas and
+  digest bindings are preserved; the classification of added, removed and
+  modified package members stays exact and root-relative.  The defect was
+  NOT fixed by allowing arbitrary additional Python files, weakening
+  integrity validation or excluding the new module from the wheel.
+- **Mandatory reproduction BEFORE the correction.**  The native failure was
+  reproduced on a controlled fixture through the ACTUAL trust core first
+  (pre-fix run: `expected exit 0, got 2` with
+  `REFUSED: unexpected file in the package area: py312/site-packages/aether/voice/capture_boundary.py`,
+  log `/tmp/p5n18-repro.log`), then the correction was applied and the same
+  scenario went green.
+- **Changed-file-set regression (genuinely changed package file set).**
+  A complete successor transaction whose wheel carries 1 unchanged, 1
+  modified, 1 legitimately added, 1 removed Python module plus package
+  metadata runs baseline preflight; Stage; Apply (exact `changed.added`,
+  `changed.removed`, `changed.updated` contents verified); Verify; Approve
+  (digest-bound + corrected-module proof); recovery and exact baseline
+  verification.  It exercises the existing package layout
+  (`py312/site-packages`) AND a differently nested synthetic layout
+  (`py312/Lib/site-packages`).  Negative regressions show unexpected
+  non-wheel modules, missing members, modified members, unrelated runtime
+  drift and path/reparse violations still fail closed.  A failed
+  application is followed by verified recovery and a fresh successor
+  transaction from the restored approved baseline (different transaction
+  id and wheel; the failed transaction's evidence is preserved and never
+  reused or overwritten).
+- **Correction B - queued PTT configuration shutdown boundary.**
+  `desktop:voice-ptt-configure` checked shutdown only at handler entry;
+  a request queued behind a deferred settings transaction registered a
+  shortcut after shutdown began (native actual result
+  `{"configured": true, "triggerCount": 1, "captureAdmissionAllowed": false}`).
+  The queued operation now revalidates the shutdown/authority admission
+  boundary at the point of execution and returns `configured: false`
+  without registering anything.  Deterministic regression #22 runs through
+  the actual production IPC handler including the deferred preceding
+  settings transaction (repro on unfixed code: `configured:true` after
+  shutdown, 21/1/0; fixed: 22/22).  All 21 P5-N17 lifecycle regressions,
+  authenticated cross-language integration, microphone consent and
+  exact-interval ownership protections are preserved; no microphone
+  redesign was performed.
+- **Documentation correction.**  The readiness document described a
+  standalone PowerShell mode `PreflightPackageUpdate` that the executable
+  wrapper does not expose; the wrapper performs the baseline preflight
+  internally as the first act of `StagePackageUpdate` (trust core
+  `preflight-package-update`).  The procedure is corrected to match the
+  executable wrapper; no new provisioning mode was introduced.  The actual
+  native application failure and the successful native recovery
+  (`recovery-record-20261210T141931394267Z.json`, restored_files 201,
+  exact restoration to baseline `5736346`) are recorded separately from
+  Arena's Linux test evidence; Linux execution never constitutes native
+  Windows acceptance.
+- **Baseline preservation.**  The authoritative installed baseline remains
+  commit `573634602fd9613c9b91ad13e33758ca76cce1e1`, transaction
+  `p5b-2026-12-10-5736346`, approved inventory SHA-256
+  `2b2239f832528ada08c882640e77161936607f0896f6d0dae047fd9de9396710`,
+  proposal SHA-256
+  `4df615a30b473afae8372861b07d16716e470b8960ff36351ec569ba08eba774`.
+  The failed `p5b-2026-12-10-60361b8` transaction is historical evidence
+  only and is NOT the next approved baseline.  No dependency reinstall,
+  model download, asset replacement, manifest mutation, approval overwrite
+  or complete provisioning repetition was performed.
+- **Delivery.**  ONE corrective commit on `60361b8`, pushed only to
+  `arena/433f20ee-a-e-t-h-e-r`; PR #40 stays OPEN and UNMERGED; frozen for
+  independent review; Phase 6 not begun.
+
 ## 2026-12-10 — Phase 5 P5-N17 focused privacy recovery and late settlement correction (review of a13b6e2)
 
 **One narrowly scoped corrective commit on top of `a13b6e2087afdd11d29fb015c12a3c12e30645b6`, PR #40 (UNMERGED).**  P5-N14/N15/N16 corrections, the authenticated integration harness and all accepted tests are preserved and rerun.

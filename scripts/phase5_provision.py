@@ -1520,6 +1520,7 @@ def _reconcile(
     approved: dict,
     prefixes: tuple[str, str],
     package_expected: list[dict],
+    site_packages: Path,
 ) -> dict:
     """Complete post-update installed inventory vs the original approved
     inventory.  Refuses any unrelated change; accounts explicitly for
@@ -1527,7 +1528,24 @@ def _reconcile(
     contents).  Package-area byte verification happens in
     ``_verify_package_area``; this pass classifies every other byte."""
     approved_map = {e["path"]: e for e in approved["entries"]}
-    package_paths = {m["path"] for m in package_expected}
+    # Every comparison in this function happens in ONE namespace: the
+    # runtime-root-relative POSIX paths used by the approved inventory and
+    # by the installed-entry listings above.  Wheel members are declared
+    # relative to site-packages, so the validated site-packages prefix is
+    # derived from the actual validated runtime layout (never hardcoded,
+    # never basename matching) and every member is normalized through the
+    # same bounded path rules the wheel verification applies before the
+    # join; each member therefore has exactly one canonical runtime-root
+    # relative representation.
+    try:
+        site_rel = (
+            site_packages.resolve().relative_to(root.resolve()).as_posix().rstrip("/") + "/"
+        )
+    except ValueError:
+        _refuse("site-packages is not inside the runtime root")
+    for member in package_expected:
+        _safe_member_path(member["path"])
+    package_paths = {site_rel + member["path"] for member in package_expected}
     changed = {"added": [], "removed": [], "updated": []}
     for path in _iter_dirs(root, skip):
         if _is_reparse_point(path):
@@ -1792,7 +1810,7 @@ def cmd_apply_package_update(args: argparse.Namespace) -> None:
     install_staging.rmdir()
     package_observed = _verify_package_area(site_packages, members, allow_cache_meta=True)
 
-    reconciliation = _reconcile(root, skip, approved, prefixes, members)
+    reconciliation = _reconcile(root, skip, approved, prefixes, members, site_packages)
     document = _revised_document(
         root=root,
         approved=approved,
@@ -1837,7 +1855,7 @@ def _verify_update_state(args: argparse.Namespace, *, require_revised: bool) -> 
     wheel = Path(args.wheel)
     members = _verify_wheel_against_record(wheel, record)
     package_observed = _verify_package_area(site_packages, members, allow_cache_meta=True)
-    reconciliation = _reconcile(root, skip, approved, prefixes, members)
+    reconciliation = _reconcile(root, skip, approved, prefixes, members, site_packages)
     if require_revised:
         revised_path = Path(args.revised_inventory)
         revised, revised_digest = _load_revised(revised_path)

@@ -778,30 +778,31 @@ $ProposalSha   = '4df615a30b473afae8372861b07d16716e470b8960ff36351ec569ba08eba7
 $Commit        = '<reviewed successor commit>'
 $NewProposalSha = '<approve step output>'
 
-# 1. Preflight - complete baseline verified, nothing mutated (run per review)
-& .\Prepare-AetherPhase5Runtimes.ps1 -Mode PreflightPackageUpdate -PythonExe $Python `
+# 1. Stage - the wrapper performs the complete baseline preflight INTERNALLY
+#    as the first act of this mode (trust core `preflight-package-update`:
+#    complete baseline verified, nothing mutated) before the wheel build and
+#    staging record.  There is NO standalone -Mode PreflightPackageUpdate;
+#    the procedure below matches the executable wrapper exactly.
+& .\Prepare-AetherPhase5Runtimes.ps1 -Mode StagePackageUpdate -PythonExe $Python `
     -RuntimeRoot $Root -Transaction $Txn `
     -ExpectedApprovedDigest $ApprovedSha -ExpectedBaselineProposalDigest $ProposalSha `
     -BaselineApprovedInventory $BaseApproved -BaselineProposalInventory $BaseProposal `
     -ExpectedSourceCommit $Commit
 
-# 2. Stage
-& .\Prepare-AetherPhase5Runtimes.ps1 -Mode StagePackageUpdate ... (same bindings + -ExpectedSourceCommit)
-
-# 3. Apply
+# 2. Apply
 & .\Prepare-AetherPhase5Runtimes.ps1 -Mode ApplyPackageUpdate ... (same bindings + -ExpectedStagedDigest <stage output>)
 
-# 4. Verify
+# 3. Verify
 & .\Prepare-AetherPhase5Runtimes.ps1 -Mode VerifyPackageUpdate ... (same bindings + -ExpectedStagedDigest)
 
-# 5. Owner proof + approval (owner only; the NEW proposal digest gets its own role)
+# 4. Owner proof + approval (owner only; the NEW proposal digest gets its own role)
 $Python -I -B -u scripts/phase5_provision.py import-proof --module aether.channel.voice_bridge `
     --expect-attr "aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value" `
     --approval "<Txn>\inventory.proposed.json" --record "<Txn>\import-proof-record.json"
 & .\Prepare-AetherPhase5Runtimes.ps1 -Mode ApprovePackageUpdate ... `
     -ProposalDigest $NewProposalSha -ExpectedStagedDigest <stage> # owner-authenticated shell
 
-# 6. Recovery (any time) returns the immediately preceding approved package
+# 5. Recovery (any time) returns the immediately preceding approved package
 & .\Prepare-AetherPhase5Runtimes.ps1 -Mode RecoverPackageUpdate ... (same baseline bindings)
 ```
 
@@ -818,6 +819,47 @@ Rules the wrapper + engine enforce (all covered by tests):
 - Backups/recovery bind the immediately preceding approved package
   (`backup-manifest.json` records the baseline pair's exact digests).
 - No runtime reinstall, no exclusion widening, no administrator privileges.
+
+
+### 7.1 P5-N18 native application failure and successful native recovery (owner, Windows)
+
+These are NATIVE Windows execution facts recorded by the owner's run.  They
+are kept separate from Arena's Linux test evidence; Linux execution never
+constitutes native Windows acceptance.
+
+- **Staging (native, PASS, exit 0).**  Transaction `p5b-2026-12-10-60361b8`
+  over the approved baseline `p5b-2026-12-10-5736346`: Python 3.12.10, 199
+  verified source files, 9,261 inventory entries; staged record SHA-256
+  `c4bb6d40edf7ccf8a0064f5a174699e35f9b17502ba22620fc27a61cf88a2e38`;
+  wheel SHA-256
+  `eedda4cabf309de2d375b4e2ac876904763e1eebc77798d0905d006206adae39`,
+  747,938 bytes.
+- **Application (native, FAIL, exit 2).**  The bounded backup and
+  installation replacement had already occurred when the complete
+  reconciliation refused the legitimately added module as an unexpected
+  file:
+  `REFUSED: unexpected file in the package area: py312/Lib/site-packages/aether/voice/synthetic_capture_boundary.py`
+  followed by `bounded backup + controlled install + complete reconciliation
+  failed (trust core exit 2)`.  The failed `p5b-2026-12-10-60361b8`
+  transaction is historical evidence only - it is NOT the next approved
+  baseline and is never reused or overwritten.
+- **Recovery (native, PASS, exit 0).**
+  `{"recovered": true, "restored_files": 201, "changed_vs_approved": {"added": [], "removed": [], "updated": []}}`.
+  Backup manifest SHA-256
+  `0ad5ef9aba0112df94e0524ac7b00f612dd1c3ed59aff99178f1a7148cf7d03a`;
+  recovery record `recovery-record-20261210T141931394267Z.json` SHA-256
+  `705b28f02714e0f5bb6fa4066cdecef29f19b995958f9f2f283ce1277a38d928`;
+  the installation was restored exactly to the approved baseline
+  `573634602fd9613c9b91ad13e33758ca76cce1e1` (transaction
+  `p5b-2026-12-10-5736346`, approved inventory SHA-256
+  `2b2239f832528ada08c882640e77161936607f0896f6d0dae047fd9de9396710`,
+  proposal SHA-256
+  `4df615a30b473afae8372861b07d16716e470b8960ff36351ec569ba08eba774`).
+  A.E.T.H.E.R was shut down after the recovery.
+- **Residual PTT shutdown defect observed natively (P5-N18 Correction B).**
+  With `desktop:voice-ptt-configure` queued behind a deferred settings
+  transaction, shutdown did not revalidate when the queued operation
+  executed: `{"configured": true, "triggerCount": 1, "captureAdmissionAllowed": false}`.
 
 ## 8. Native integrated conversation acceptance procedure (owner, Windows)
 
@@ -982,5 +1024,34 @@ Linux-only test evidence, never a native Windows acceptance claim.
   transaction that resumes after shutdown applies nothing locally,
   registers no shortcut and rolls back the authoritative change with
   explicit evidence.
+- **P5-N18 package reconciliation namespace (Linux evidence).**  The
+  native failure above was reproduced on a controlled fixture through the
+  ACTUAL trust core BEFORE the correction: a legitimately added wheel
+  module was refused as `REFUSED: unexpected file in the package area:
+  py312/site-packages/aether/voice/capture_boundary.py` (exit 2).  The
+  correction makes every `_reconcile` comparison single-namespace -
+  runtime-root-relative, with the site-packages prefix derived from the
+  validated runtime layout - at the Apply, Verify and Approve call sites,
+  without allowing arbitrary additional Python files, weakening integrity
+  validation or excluding the module from the wheel.  The changed-file-set
+  regression (one unchanged, one modified, one added, one removed module
+  plus metadata) verifies the exact `changed.added/removed/updated`
+  contents on the existing package layout AND a differently nested
+  synthetic site-packages layout; unexpected non-wheel modules, missing
+  members, modified members, unrelated runtime drift and path/reparse
+  violations still fail closed; a failed application is followed by
+  verified recovery and a fresh successor transaction from the restored
+  approved baseline (the failed transaction is never reused or
+  overwritten).
+- **P5-N18 queued PTT shutdown revalidation (Linux evidence).**  The
+  native defect above (`configured: true` after shutdown behind a deferred
+  settings transaction) is reproduced by a deterministic regression
+  through the actual production IPC handler and corrected at the queued
+  operation's own shutdown/authority admission boundary: no shortcut is
+  ever registered after shutdown begins (test 22 of 22 in the P5-N16
+  lifecycle suite).  All 21 P5-N17 lifecycle regressions, authenticated
+  cross-language integration, microphone consent and exact-interval
+  ownership protections are preserved; no microphone redesign was
+  performed.
 - This evidence is Linux integration evidence and remains separate from
   native Windows acceptance.

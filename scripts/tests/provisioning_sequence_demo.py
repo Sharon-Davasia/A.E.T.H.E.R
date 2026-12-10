@@ -1209,10 +1209,408 @@ def main() -> None:
 
         # ================= CONTROLLED BACKEND PACKAGE UPDATE =============
         package_update_scenario(Path(tmp))
+        package_update_changed_set_scenario(Path(tmp))
 
         print(f"\nSEQUENCE DEMONSTRATION COMPLETE: {len(PASSED)} checks passed")
         for item in PASSED:
             print(f"  PASS  {item}")
+
+
+# ================= CHANGED-FILE-SET SUCCESSOR SCENARIO (P5-N18) ==============
+CS_BASE_BRIDGE = (
+    "class VoiceBridge:\n"
+    "    def config_get(self, payload):\n"
+    "        return {\"status\": \"ready\"}\n"
+)
+CS_MOD_BRIDGE = (
+    "class VoiceBridge:\n"
+    "    @staticmethod\n"
+    "    def _follow_up_wire_value(value):\n"
+    "        numeric = float(value)\n"
+    "        return int(numeric) if numeric.is_integer() else numeric\n"
+    "\n"
+    "    def config_get(self, payload):\n"
+    "        return {\"status\": \"ready\"}\n"
+)
+CS_SUCCESSOR_BRIDGE = (
+    "class VoiceBridge:\n"
+    "    @staticmethod\n"
+    "    def _follow_up_wire_value(value):\n"
+    "        numeric = float(value)\n"
+    "        return int(numeric) if numeric.is_integer() else numeric\n"
+    "\n"
+    "    def config_get(self, payload):\n"
+    "        return {\"status\": \"ready\", \"generation\": 2}\n"
+)
+
+
+def cs_sets() -> dict:
+    """A genuinely changed package file set: one unchanged module, one
+    modified module, one legitimately added module, one removed module and
+    package metadata - a same-file-set update is deliberately insufficient."""
+    base = {
+        "aether/__init__.py": b"# mock aether package\n",
+        "aether/channel/__init__.py": b"",
+        "aether/channel/voice_bridge.py": CS_BASE_BRIDGE.encode(),
+        "aether/common.py": b"# shared helpers (unchanged by the update)\n",
+        "aether/voice/__init__.py": b"",
+        "aether/voice/production.py": b"# mock production module (removed by the update)\n",
+        "aether/voice/tts.py": b"# tts glue (unchanged by the update)\n",
+    }
+    update = dict(base)
+    update["aether/channel/voice_bridge.py"] = CS_MOD_BRIDGE.encode()
+    update["aether/voice/capture_boundary.py"] = (
+        b"# synthetic capture boundary (legitimately added)\n"
+    )
+    del update["aether/voice/production.py"]
+    successor = dict(update)
+    successor["aether/channel/voice_bridge.py"] = CS_SUCCESSOR_BRIDGE.encode()
+    successor["aether/voice/boundary_v2.py"] = b"# second generation boundary (added)\n"
+    dist_0 = {
+        "aether_os-0.1.dist-info/METADATA": b"Metadata-Version: 2.1\nName: aether-os\nVersion: 0.1\n",
+        "aether_os-0.1.dist-info/RECORD": b"aether/__init__.py,,\n",
+        "aether_os-0.1.dist-info/INSTALLER": b"mock-installer\n",
+    }
+    dist_1 = {
+        "aether_os-0.1.dist-info/METADATA": b"Metadata-Version: 2.1\nName: aether-os\nVersion: 0.1.1\n",
+        "aether_os-0.1.dist-info/RECORD": b"aether/channel/voice_bridge.py,sha256=changed-set,\n",
+        "aether_os-0.1.dist-info/INSTALLER": b"mock-installer-updated\n",
+    }
+    dist_2 = {
+        "aether_os-0.1.dist-info/METADATA": b"Metadata-Version: 2.1\nName: aether-os\nVersion: 0.1.2\n",
+        "aether_os-0.1.dist-info/RECORD": b"aether/voice/boundary_v2.py,sha256=fresh,\n",
+        "aether_os-0.1.dist-info/INSTALLER": b"mock-installer-fresh\n",
+    }
+    return {"base": base, "update": update, "successor": successor,
+            "dist_0": dist_0, "dist_1": dist_1, "dist_2": dist_2}
+
+
+def cs_checkout(name: str, files: dict[str, bytes], tmp: Path) -> tuple[Path, Path, str]:
+    checkout = Path(tmp) / name
+    backend_src = checkout / "backend"
+    _write_tree(backend_src, files)
+    for cmd in (["init", "-q"], ["config", "user.email", "demo@example.invalid"],
+                ["config", "user.name", "Demo"], ["add", "-A"],
+                ["commit", "-q", "-m", name]):
+        subprocess.run(["git", "-C", str(checkout), *cmd], check=True)
+    commit = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                            capture_output=True, text=True, check=True).stdout.strip()
+    return checkout, backend_src, commit
+
+
+def package_update_changed_set_scenario(tmp: Path) -> dict:
+    """P5-N18: a complete successor transaction whose wheel changes the
+    package FILE SET (unchanged + modified + added + removed + metadata),
+    exercised against the existing package layout AND a differently nested
+    synthetic site-packages layout, with exact added/removed/updated
+    classification, a failure-closed negative matrix, a failed application
+    with verified recovery, and a fresh successor transaction from the
+    restored approved baseline (the failed transaction is never reused)."""
+    results: dict[str, dict] = {}
+    for nested in (False, True):
+        label = "nested-layout" if nested else "existing-layout"
+        results[label] = cs_sequence(Path(tmp) / label, nested=nested, label=label)
+    return results
+
+
+def cs_sequence(base_tmp: Path, *, nested: bool, label: str) -> dict:
+    sets = cs_sets()
+    base_tmp.mkdir(parents=True, exist_ok=True)
+    root = Path(base_tmp) / "update-runtime"
+    site = (root / "py312" / "Lib" / "site-packages") if nested else (root / "py312" / "site-packages")
+    site_rel = site.relative_to(root).as_posix() + "/"
+    _write_tree(site, sets["base"])
+    _write_tree(site, sets["dist_0"])
+    (root / "models" / "qwen35-4b-q4_k_m").mkdir(parents=True)
+    qwen = root / "models" / "qwen35-4b-q4_k_m" / "Qwen3.5-4B-Q4_K_M.gguf"
+    qwen.write_bytes(b"mock-qwen-changed-set")
+    (root / "manifests").mkdir()
+    for mock_name, mock_body in (
+        ("whisper-runtime.json", '{"component": "stt"}'),
+        ("whisper-model.json", '{"component": "stt-model"}'),
+        ("kokoro-runtime.json", '{"component": "tts"}'),
+        ("kokoro-model.json", '{"component": "tts-model"}'),
+        ("kokoro-voice.json", '{"component": "voice"}'),
+        ("model.manifest.json", '{"model_id": "mock"}'),
+    ):
+        (root / "manifests" / mock_name).write_text(mock_body + "\n", encoding="utf-8")
+    env_proposed = root / "manifests" / "env.proposed.ps1"
+    env_proposed.write_text("# proposed env\n$env:AETHER_VOICE_MIC = 'disabled'\n", encoding="utf-8")
+    (root / "wheelhouse").mkdir()
+
+    proposed = root / "manifests" / "inventory.proposed.json"
+    manifest_args: list[str] = []
+    for mock_name in ("whisper-runtime.json", "whisper-model.json", "kokoro-runtime.json",
+                      "kokoro-model.json", "kokoro-voice.json", "model.manifest.json"):
+        manifest_args += ["--manifest", str(root / "manifests" / mock_name)]
+    run(["build-inventory", "--root", str(root), "--out", str(proposed), *manifest_args,
+         "--skip-dir", "reviewed-downloads", "--skip-dir", "wheelhouse",
+         "--python-version", "3.12.10", "--qwen-sha256",
+         hashlib.sha256(b"mock-qwen-changed-set").hexdigest(),
+         "--qwen-size", str(qwen.stat().st_size)],
+        expect=0, label=f"changed-set/{label}: baseline inventory proposed")
+    approved_inv = root / "manifests" / "inventory.json"
+    run(["verify-proposal", "--inventory", str(proposed), "--root", str(root)],
+        expect=0, label=f"changed-set/{label}: baseline proposal verified")
+    proposal_digest = sha(proposed)
+    run(["approve", "--inventory", str(proposed), "--root", str(root),
+         "--proposal-digest", proposal_digest, "--out", str(approved_inv)],
+        expect=0, label=f"changed-set/{label}: baseline approved (digest-bound)")
+    approved_file_digest = sha(approved_inv)
+    env_digest = sha(env_proposed)
+    approved_doc = json.loads(approved_inv.read_text(encoding="utf-8"))
+    pin_map = (
+        ("whisper-runtime.json", "AETHER_VOICE_STT_RUNTIME_MANIFEST_SHA256"),
+        ("whisper-model.json", "AETHER_VOICE_STT_MODEL_MANIFEST_SHA256"),
+        ("kokoro-runtime.json", "AETHER_VOICE_KOKORO_RUNTIME_MANIFEST_SHA256"),
+        ("kokoro-model.json", "AETHER_VOICE_KOKORO_MODEL_MANIFEST_SHA256"),
+        ("kokoro-voice.json", "AETHER_VOICE_KOKORO_VOICE_MANIFEST_SHA256"),
+        ("model.manifest.json", "AETHER_CODING_MODEL_MANIFEST_SHA256"),
+    )
+    env_lines = env_proposed.read_text(encoding="ascii").splitlines()
+    for pin_key, pin_name in pin_map:
+        env_lines.append(f"$env:{pin_name} = '{approved_doc['manifests'][pin_key]}'")
+    (root / "manifests" / "env.ps1").write_text("\n".join(env_lines) + "\n", encoding="ascii")
+    (root / "dev-storage").mkdir()
+    (root / "dev-storage" / "tasks.sqlite3").write_bytes(b"private-db-bytes")
+    (root / "dev-storage" / "tasks.sqlite3-wal").write_bytes(b"private-wal")
+
+    checkout, backend_src, commit = cs_checkout(f"cs-{label}", sets["update"], base_tmp)
+    wheel_files = dict(sets["update"])
+    wheel_files.update(sets["dist_1"])
+    wheel = root / "package-update" / "wheel" / "aether_os-0.1-py3-none-any.whl"
+    _make_wheel(wheel, wheel_files)
+    checkout2, backend_src2, commit2 = cs_checkout(f"cs-{label}-fresh", sets["successor"], base_tmp)
+    wheel2_files = dict(sets["successor"])
+    wheel2_files.update(sets["dist_2"])
+    wheel2 = root / "package-update" / "wheel" / "aether_os-0.2-py3-none-any.whl"
+    _make_wheel(wheel2, wheel2_files)
+
+    def common() -> list[str]:
+        return ["--root", str(root), "--site-packages", str(site),
+                "--proposed-inventory", str(proposed), "--approved-inventory", str(approved_inv),
+                "--env-proposed", str(env_proposed),
+                "--expected-proposal-digest", proposal_digest,
+                "--expected-env-digest", env_digest]
+
+    def stage_args(txn: str, wheel_path: Path, checkout_dir: Path, src_dir: Path,
+                   commit_sha: str) -> list[str]:
+        return ["stage-package-update", *common(), "--checkout", str(checkout_dir),
+                "--source", str(src_dir), "--wheel", str(wheel_path),
+                "--expected-source-commit", commit_sha,
+                "--transaction", txn, "--expected-approved-digest", approved_file_digest]
+
+    def update_args(command: str, staged: str, txn: str, wheel_path: Path) -> list[str]:
+        return [command, *common(), "--wheel", str(wheel_path),
+                "--expected-staged-digest", staged,
+                "--transaction", txn, "--expected-approved-digest", approved_file_digest]
+
+    def recover_args(txn: str) -> list[str]:
+        return ["recover-package-update", *common(),
+                "--transaction", txn, "--expected-approved-digest", approved_file_digest]
+
+    txn = f"p5n18-changed-{label}"
+    txn_failed = f"p5n18-failed-{label}"
+    txn_fresh = f"p5n18-fresh-{label}"
+    ws = root / "package-update" / "transactions"
+
+    # ---- baseline preflight (the wrapper runs this internally inside
+    #      StagePackageUpdate; exercised here as part of the full sequence) --
+    run(["preflight-package-update", *common(), "--checkout", str(checkout),
+         "--source", str(backend_src), "--expected-source-commit", commit],
+        expect=0, label=f"changed-set/{label}: baseline preflight before staging")
+
+    # ---- the full successor transaction over the CHANGED file set ---------
+    out = run(stage_args(txn, wheel, checkout, backend_src, commit), expect=0,
+              label=f"changed-set/{label}: changed-file-set wheel staged")
+    staged_digest = json.loads(out)["staged_record_sha256"]
+    revised = ws / txn / "inventory.revised.proposed.json"
+    out = run(update_args("apply-package-update", staged_digest, txn, wheel)
+              + ["--out-revised", str(revised)], expect=0,
+              label=f"changed-set/{label}: application with a genuinely changed package file set")
+    applied = json.loads(out)
+    changed = applied["changed"]
+    expected_changed = {
+        "added": [site_rel + "aether/voice/capture_boundary.py"],
+        "removed": [site_rel + "aether/voice/production.py"],
+        "updated": sorted([
+            site_rel + "aether/channel/voice_bridge.py",
+            site_rel + "aether_os-0.1.dist-info/INSTALLER",
+            site_rel + "aether_os-0.1.dist-info/METADATA",
+            site_rel + "aether_os-0.1.dist-info/RECORD",
+        ]),
+    }
+    check(changed == expected_changed,
+          f"changed-set/{label}: exact changed classification {changed!r}")
+    out = run(update_args("verify-package-update", staged_digest, txn, wheel)
+              + ["--revised-inventory", str(revised)], expect=0,
+              label=f"changed-set/{label}: verification accepts the changed file set")
+    revised_digest = json.loads(out)["revised_proposal_digest"]
+
+    # ---- negative regressions: still fail closed --------------------------
+    rogue = site / "aether" / "voice" / "rogue_extra.py"
+    rogue.write_bytes(b"# non-wheel module (must fail closed)\n")
+    out = run(update_args("verify-package-update", staged_digest, txn, wheel)
+              + ["--revised-inventory", str(revised)], expect=2,
+              label=f"changed-set/{label}: unexpected non-wheel module refused")
+    check("unexpected file in the package area" in out,
+          f"changed-set/{label}: unexpected-module refusal names the violation")
+    rogue.unlink()
+
+    common_py = site / "aether" / "common.py"
+    saved_common = common_py.read_bytes()
+    common_py.unlink()
+    out = run(update_args("verify-package-update", staged_digest, txn, wheel)
+              + ["--revised-inventory", str(revised)], expect=2,
+              label=f"changed-set/{label}: missing member refused")
+    check("package file missing" in out,
+          f"changed-set/{label}: missing-member refusal names the violation")
+    common_py.write_bytes(saved_common)
+
+    saved_bridge = (site / "aether" / "channel" / "voice_bridge.py").read_bytes()
+    (site / "aether" / "channel" / "voice_bridge.py").write_bytes(saved_bridge + b"drifted")
+    out = run(update_args("verify-package-update", staged_digest, txn, wheel)
+              + ["--revised-inventory", str(revised)], expect=2,
+              label=f"changed-set/{label}: modified member refused")
+    check("package file drift" in out,
+          f"changed-set/{label}: modified-member refusal names the violation")
+    (site / "aether" / "channel" / "voice_bridge.py").write_bytes(saved_bridge)
+
+    whisper = root / "manifests" / "whisper-runtime.json"
+    saved_whisper = whisper.read_bytes()
+    whisper.write_bytes(saved_whisper + b"drift")
+    out = run(update_args("verify-package-update", staged_digest, txn, wheel)
+              + ["--revised-inventory", str(revised)], expect=2,
+              label=f"changed-set/{label}: unrelated runtime drift refused")
+    check("drift" in out,
+          f"changed-set/{label}: unrelated-drift refusal names the violation")
+    whisper.write_bytes(saved_whisper)
+
+    link = site / "aether" / "voice" / "evil_link.py"
+    link.symlink_to("capture_boundary.py")
+    out = run(update_args("verify-package-update", staged_digest, txn, wheel)
+              + ["--revised-inventory", str(revised)], expect=2,
+              label=f"changed-set/{label}: reparse point refused")
+    check("reparse point" in out,
+          f"changed-set/{label}: reparse-point refusal names the violation")
+    link.unlink()
+
+    bad_wheel = Path(base_tmp) / "path-violation.whl"
+    bad_files = dict(wheel_files)
+    bad_files["../evil.py"] = b"# path violation\n"
+    _make_wheel(bad_wheel, bad_files)
+    run(stage_args(f"p5n18-path-{label}", bad_wheel, checkout, backend_src, commit), expect=2,
+        label=f"changed-set/{label}: unsafe wheel member path refused")
+
+    out = run(update_args("verify-package-update", staged_digest, txn, wheel)
+              + ["--revised-inventory", str(revised)], expect=0,
+              label=f"changed-set/{label}: state restored after negative matrix (verification green)")
+
+    # ---- digest-bound approval with the corrected-module proof ------------
+    proof_record = ws / txn / "import-proof-record.json"
+    run(["import-proof", "--module", "aether.channel.voice_bridge",
+         "--expect-attr", "aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value",
+         "--approval", str(revised), "--record", str(proof_record)],
+        expect=0, label=f"changed-set/{label}: corrected-module import proof (post-apply)",
+        pre=["-P", "-I", "-B", "-u"])
+    revised_approved = ws / txn / "inventory.revised.json"
+    out = run(update_args("approve-package-update", staged_digest, txn, wheel)
+              + ["--revised-inventory", str(revised), "--proposal-digest", revised_digest,
+                 "--out", str(revised_approved), "--proof-record", str(proof_record)],
+        expect=0, label=f"changed-set/{label}: digest-bound revised approval written")
+    check(json.loads(out).get("approved_revised_sha256") == sha(revised_approved),
+          f"changed-set/{label}: revised approval digest bound")
+
+    # ---- recovery and exact baseline verification -------------------------
+    out = run(recover_args(txn), expect=0,
+              label=f"changed-set/{label}: recovery after the approved update")
+    recovered = json.loads(out)
+    check(recovered["changed_vs_approved"] == {"added": [], "removed": [], "updated": []},
+          f"changed-set/{label}: recovered state matches the approved baseline exactly")
+    check((site / "aether" / "voice" / "production.py").read_bytes()
+          == sets["base"]["aether/voice/production.py"]
+          and not (site / "aether" / "voice" / "capture_boundary.py").exists()
+          and (site / "aether" / "channel" / "voice_bridge.py").read_bytes()
+          == sets["base"]["aether/channel/voice_bridge.py"],
+          f"changed-set/{label}: exact baseline package bytes restored")
+    run(["preflight-package-update", *common(), "--checkout", str(checkout),
+         "--source", str(backend_src), "--expected-source-commit", commit],
+        expect=0, label=f"changed-set/{label}: exact baseline verification after recovery")
+
+    # ---- FAILED application -> verified recovery -> FRESH successor -------
+    out = run(stage_args(txn_failed, wheel, checkout, backend_src, commit), expect=0,
+              label=f"changed-set/{label}: failed-transaction staging (own namespace)")
+    staged_failed = json.loads(out)["staged_record_sha256"]
+    failed_ws = ws / txn_failed
+    revised_failed = failed_ws / "inventory.revised.proposed.json"
+    run(update_args("apply-package-update", staged_failed, txn_failed, wheel)
+        + ["--out-revised", str(revised_failed)], expect=0,
+        label=f"changed-set/{label}: failed-transaction application completed before interruption")
+    # interruption: the updated tree is displaced mid-procedure (crash)
+    replaced = failed_ws / "recovery-replaced-interrupted"
+    replaced.mkdir(parents=True)
+    shutil.move(str(site / "aether"), str(replaced / "aether"))
+    backup_root = failed_ws / "backup"
+    staging = failed_ws / "recovery-staging"
+    shutil.copytree(backup_root / "aether", staging / "aether")
+    shutil.copytree(backup_root / "aether_os-0.1.dist-info", staging / "aether_os-0.1.dist-info")
+    out = run(update_args("verify-package-update", staged_failed, txn_failed, wheel)
+              + ["--revised-inventory", str(revised_failed)], expect=2,
+              label=f"changed-set/{label}: interrupted replacement refused by verification")
+    out = run(recover_args(txn_failed), expect=0,
+              label=f"changed-set/{label}: recovery resumes the failed application and restores exactly")
+    recovered_failed = json.loads(out)
+    check(recovered_failed["changed_vs_approved"] == {"added": [], "removed": [], "updated": []}
+          and (site / "aether" / "voice" / "production.py").exists(),
+          f"changed-set/{label}: failed application recovered to the approved baseline")
+
+    # fresh successor transaction from the restored baseline - a different
+    # transaction id and a different wheel; the failed transaction is never
+    # reused or overwritten.
+    out = run(stage_args(txn_fresh, wheel2, checkout2, backend_src2, commit2), expect=0,
+              label=f"changed-set/{label}: fresh successor transaction staged from the restored baseline")
+    staged_fresh = json.loads(out)["staged_record_sha256"]
+    revised_fresh = ws / txn_fresh / "inventory.revised.proposed.json"
+    out = run(update_args("apply-package-update", staged_fresh, txn_fresh, wheel2)
+              + ["--out-revised", str(revised_fresh)], expect=0,
+              label=f"changed-set/{label}: fresh successor application")
+    changed_fresh = json.loads(out)["changed"]
+    expected_fresh = {
+        "added": sorted([site_rel + "aether/voice/boundary_v2.py",
+                         site_rel + "aether/voice/capture_boundary.py"]),
+        "removed": [site_rel + "aether/voice/production.py"],
+        "updated": sorted([
+            site_rel + "aether/channel/voice_bridge.py",
+            site_rel + "aether_os-0.1.dist-info/INSTALLER",
+            site_rel + "aether_os-0.1.dist-info/METADATA",
+            site_rel + "aether_os-0.1.dist-info/RECORD",
+        ]),
+    }
+    check(changed_fresh == expected_fresh,
+          f"changed-set/{label}: fresh successor exact changed classification {changed_fresh!r}")
+    out = run(update_args("verify-package-update", staged_fresh, txn_fresh, wheel2)
+              + ["--revised-inventory", str(revised_fresh)], expect=0,
+              label=f"changed-set/{label}: fresh successor verification")
+    fresh_digest = json.loads(out)["revised_proposal_digest"]
+    proof_fresh = ws / txn_fresh / "import-proof-record.json"
+    run(["import-proof", "--module", "aether.channel.voice_bridge",
+         "--expect-attr", "aether.channel.voice_bridge:VoiceBridge._follow_up_wire_value",
+         "--approval", str(revised_fresh), "--record", str(proof_fresh)],
+        expect=0, label=f"changed-set/{label}: fresh successor import proof",
+        pre=["-P", "-I", "-B", "-u"])
+    run(update_args("approve-package-update", staged_fresh, txn_fresh, wheel2)
+        + ["--revised-inventory", str(revised_fresh), "--proposal-digest", fresh_digest,
+           "--out", str(ws / txn_fresh / "inventory.revised.json"),
+           "--proof-record", str(proof_fresh)],
+        expect=0, label=f"changed-set/{label}: fresh successor digest-bound approval")
+    check((failed_ws / "backup" / "backup-manifest.json").is_file()
+          and revised_failed.is_file()
+          and any(failed_ws.glob("recovery-record-*.json")),
+          f"changed-set/{label}: failed transaction evidence preserved (not reused or overwritten)")
+
+    return {"changed": changed, "expected_changed": expected_changed,
+            "changed_fresh": changed_fresh, "expected_fresh": expected_fresh,
+            "failed_transaction_evidence": True}
 
 
 if __name__ == "__main__":

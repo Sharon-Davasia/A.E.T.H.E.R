@@ -375,6 +375,14 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     // Serialized with settings/consent (P5-N15 P0-4): PTT configuration can
     // never race an incompatible settings transaction.
     return runExclusive(async () => {
+      // P5-N18 (Correction B): the entry check above can be stale by the
+      // time this queued job executes (e.g. shutdown began behind a deferred
+      // settings transaction already inside the queue). The shutdown
+      // admission boundary is revalidated at the point of execution: no
+      // shortcut is ever registered after shutdown begins.
+      if (provider.shutdownPending) {
+        return { ...ptt.state, configured: false };
+      }
       const accelerator = typeof raw === 'string' ? raw : '';
       const ok = ptt.configure(accelerator);
       return { ...ptt.state, configured: ok };

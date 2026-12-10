@@ -970,3 +970,46 @@ test('shutdown during a deferred settings readback cannot resurrect shortcuts or
     h.desktop.shutdown();
   }
 });
+
+test('shutdown behind a deferred settings transaction never registers a queued PTT shortcut (queued-job shutdown revalidation)', async () => {
+  const h = makeDesktop({ precondition: false });
+  try {
+    // A deferred settings transaction occupies the serialized queue: its
+    // POST-apply readback is held pending.
+    h.armDeferredConfigGet(1);
+    const settingsPromise = h.invoke('desktop:voice-settings', {
+      microphoneEnabled: true,
+    });
+    await sleep(10);
+
+    // The PTT-configure request enters BEFORE shutdown begins - its entry
+    // check passes - and queues behind the deferred settings transaction.
+    const configurePromise = h.invoke(
+      'desktop:voice-ptt-configure',
+      'CommandOrControl+Shift+Space',
+    );
+    await sleep(10);
+
+    // Shutdown begins while both operations are still inside the queue.
+    h.desktop.shutdown();
+    assert.equal(h.desktop.provider.shutdownPending, true);
+
+    // The deferred settings transaction settles; the queued configure job
+    // NOW executes - strictly after shutdown began.
+    h.resolveConfigGet();
+    await settingsPromise;
+    const configureResult = (await configurePromise) as Record<string, unknown>;
+
+    // The queued operation's own shutdown/authority admission boundary:
+    // no shortcut is ever registered after shutdown begins.
+    assert.equal(
+      configureResult.configured,
+      false,
+      `queued PTT configuration ran after shutdown: ${JSON.stringify(configureResult)}`,
+    );
+    assert.equal(h.triggerCount(), 0, 'a shortcut was registered after shutdown began');
+    assert.equal(h.desktop.provider.captureAdmissionAllowed, false);
+  } finally {
+    h.desktop.shutdown();
+  }
+});
