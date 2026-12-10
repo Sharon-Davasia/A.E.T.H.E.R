@@ -1241,13 +1241,21 @@ class VoiceBridge:
         }
 
     @staticmethod
-    def _interval_evidence(value: object) -> str | None:
-        """Echo the desktop's exact capture-interval identity (evidence)."""
+    def _interval_evidence(value: object) -> int | None:
+        """The ONE bounded capture-interval identity (P5-N15 P0-1).
+
+        A JSON number: a positive integer in ``[1, 2**31-1]``.  The desktop
+        PTT manager produces these identities; the protocol, this backend,
+        the events and the tests all use this one representation - strings,
+        booleans, zero, negatives and out-of-range values are refused.
+        """
         if value is None:
             return None
-        if isinstance(value, str) and 0 < len(value) <= 64:
-            return value
-        raise VoiceBridgeRefused("invalid_interval_id")
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise VoiceBridgeRefused("invalid_interval_id")
+        if not 1 <= value <= 2**31 - 1:
+            raise VoiceBridgeRefused("invalid_interval_id")
+        return value
 
     @staticmethod
     def _follow_up_wire_value(value: float | int) -> float | int:
@@ -1403,6 +1411,9 @@ class VoiceBridge:
             "status": "ready",
             "state": self._service.permissions.state.value,
             "scope": "microphone_capture",
+            # P5-N15 (P0-3): device closure is reported truthfully - a
+            # still-settling capture is never claimed as verified.
+            "settled": self._service.last_capture_settlement,
         }
 
     def session_start(self, payload: object) -> dict[str, object]:
@@ -1431,7 +1442,7 @@ class VoiceBridge:
     def ptt_press(self, payload: object) -> dict[str, object]:
         data = self._require(payload, {"intervalId"}, required=set())
         interval = self._interval_evidence(data.get("intervalId"))
-        self._service.ptt_press()
+        self._service.ptt_press(interval)
         return {
             "status": "ready",
             "state": self._service.state.value,
@@ -1448,6 +1459,18 @@ class VoiceBridge:
         data = self._require(payload, {"intervalId"}, required=set())
         interval = self._interval_evidence(data.get("intervalId"))
         service = self._service
+        # P5-N15 (P0-2): capture-interval ownership.  A stale, duplicate,
+        # mismatched or superseded release must not terminate or transcribe
+        # a newer capture - and never opens a conversation operation.
+        if interval is not None and interval != service.capture_interval_id:
+            return {
+                "status": "refused",
+                "reason": "stale_interval",
+                "processing": False,
+                "operationId": None,
+                "intervalId": interval,
+                "transcription": None,
+            }
         session = service.session
         generation = session.generation if session is not None else 0
         operation_id = self._open_operation(
@@ -1460,7 +1483,7 @@ class VoiceBridge:
             self._settle_recognition(operation_id, error)
 
         try:
-            service.ptt_release(wait=False, on_settled=on_settled)
+            service.ptt_release(interval_id=interval, wait=False, on_settled=on_settled)
         except VoiceServiceError as exc:
             with self._conversation_lock:
                 self._conversation_results[operation_id] = {
@@ -1491,16 +1514,32 @@ class VoiceBridge:
     def ptt_cancel(self, payload: object) -> dict[str, object]:
         """Stop control: cancel CAPTURE and recognition, not merely speech.
 
-        The exact capture-interval identity is accepted and echoed for
-        evidence (P5-N14 correction 1); the authoritative cancellation acts
-        on the live capture regardless of which interval requested it.
+        P5-N15 (P0-2): WITH an interval identity this is INTERVAL-SPECIFIC -
+        it cancels only the capture interval it owns, and a stale, duplicate
+        or superseded identity never terminates or transcribes a newer
+        capture.  WITHOUT an identity this is the GLOBAL Stop: the distinct
+        authority that intentionally cancels all applicable listening and
+        speech (and privacy revocation keeps the same cancel-all scope).
         """
         data = self._require(payload, {"intervalId"}, required=set())
         interval = self._interval_evidence(data.get("intervalId"))
-        ack = self._service.cancel_listening()
+        if interval is not None:
+            ack = self._service.ptt_cancel_interval(interval)
+            if ack is None:
+                # Stale/mismatched: the live capture is untouched.
+                return {
+                    "status": "ready",
+                    "intervalId": interval,
+                    "stale": True,
+                    "reason": "stale_interval",
+                    "cancellation": None,
+                }
+        else:
+            ack = self._service.cancel_listening()
         return {
             "status": "ready",
             "intervalId": interval,
+            "stale": False,
             "cancellation": self._ack_payload(ack),
         }
 

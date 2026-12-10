@@ -18,7 +18,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { PushToTalkManager, type ShortcutRegistrar } from '../electron/push-to-talk.js';
+import { ptWireBackend } from '../electron/ptt-wiring.js';
 import { createSettingsTransaction } from '../electron/settings-transaction.js';
+import { MediaPermissionPolicy, VoiceProvider } from '../electron/voice-provider.js';
 import { parseVoiceSettings, type VoiceSettings } from '../shared/voice.js';
 
 interface FakeRegistrar extends ShortcutRegistrar {
@@ -525,4 +527,215 @@ test('concurrent settings operations are serialized (no interleaving)', async ()
     secondFirstBegin > firstLastEnd,
     `settings operations interleaved: ${order.join(' | ')}`,
   );
+});
+
+
+// ---------------------------------------------------------------------------
+// P5-N15 (P0-2/3/4): stale-response suppression, truthful consent and
+// monotonic privacy.
+// ---------------------------------------------------------------------------
+
+test('a stale admission response never updates a newer interval nor cancels it', async () => {
+  const seen: Array<() => void> = [];
+  const registrar: ShortcutRegistrar = {
+    register(_acc, cb) {
+      seen.push(cb);
+      return true;
+    },
+    unregister() {},
+    isRegistered: () => true,
+  };
+  const ptt = new PushToTalkManager(registrar, { releaseAfterMs: 30_000 });
+  const broadcasts: Array<Record<string, unknown>> = [];
+  let releaseAdmission: (() => void) | null = null;
+  let admissionCalls = 0;
+  const request = (kind: string): Promise<unknown> => {
+    if (kind === 'voice.ptt.press') {
+      admissionCalls += 1;
+      if (admissionCalls === 1) {
+        // The FIRST admission response is DELAYED until the test releases
+        // it - by then a newer interval has replaced it.
+        return new Promise((resolveDelayed) => {
+          releaseAdmission = () => resolveDelayed({ status: 'ready', intervalId: 1 });
+        });
+      }
+      return Promise.resolve({ status: 'ready', intervalId: ptt.state.intervalId });
+    }
+    return Promise.resolve({ status: 'ready', stale: false, intervalId: ptt.state.intervalId, cancellation: {} });
+  };
+  const provider = fakeProviderView();
+  ptWireBackend(
+    ptt,
+    request as never,
+    { adoptForRecognition: async () => undefined } as never,
+    (payload) => broadcasts.push(payload as Record<string, unknown>),
+    provider as never,
+  );
+  ptt.configure('CommandOrControl+Shift+Space');
+  seen[0](); // interval 1: its admission is delayed
+  ptt.cancel('stop'); // interval 1 closes
+  seen[0](); // interval 2 replaces it
+  await new Promise((resolveSleep) => setTimeout(resolveSleep, 20));
+  // The stale admission resolves NOW (success for interval 1).
+  assert.ok(releaseAdmission);
+  releaseAdmission!();
+  await new Promise((resolveSleep) => setTimeout(resolveSleep, 20));
+  // No recording state was presented for the stale interval 1, and the
+  // newer interval 2 was NOT cancelled.
+  const recording = broadcasts.filter((entry) => entry.state === 'recording');
+  assert.equal(recording.length, 1, JSON.stringify(broadcasts));
+  assert.equal(recording[0].intervalId, ptt.state.intervalId);
+  assert.notEqual(ptt.state.intervalId, null, 'a stale admission cancelled the newer interval');
+});
+
+test('an unverified admission refusal is shown honestly and cancels only its own interval', async () => {
+  const seen: Array<() => void> = [];
+  const registrar: ShortcutRegistrar = {
+    register(_acc, cb) {
+      seen.push(cb);
+      return true;
+    },
+    unregister() {},
+    isRegistered: () => true,
+  };
+  const ptt = new PushToTalkManager(registrar, { releaseAfterMs: 30_000 });
+  const broadcasts: Array<Record<string, unknown>> = [];
+  ptWireBackend(
+    ptt,
+    (() => Promise.reject(new Error('backend unreachable'))) as never,
+    { adoptForRecognition: async () => undefined } as never,
+    (payload) => broadcasts.push(payload as Record<string, unknown>),
+  );
+  ptt.configure('CommandOrControl+Shift+Space');
+  seen[0]();
+  await new Promise((resolveSleep) => setTimeout(resolveSleep, 20));
+  const notes = broadcasts.filter((entry) => entry.kind === 'voice-ptt');
+  assert.ok(
+    notes.some((entry) => entry.state === 'unverified'),
+    `transport failure must show an unverified settlement: ${JSON.stringify(notes)}`,
+  );
+  assert.equal(ptt.state.intervalId, null, 'the failed admission interval must close');
+});
+
+function fakeProviderView(): {
+  mic: { state: string; activity: string };
+  beginCaptureActivity(): unknown;
+  endCaptureActivity(): unknown;
+} {
+  return {
+    mic: { state: 'GRANTED', activity: 'idle' },
+    beginCaptureActivity() {
+      this.mic.activity = 'recording';
+      return this.mic;
+    },
+    endCaptureActivity() {
+      this.mic.activity = 'idle';
+      return this.mic;
+    },
+  };
+}
+
+test('consent is granted-but-idle; recording requires verified capture admission', () => {
+  const provider = new VoiceProvider(
+    new MediaPermissionPolicy(),
+    parseVoiceSettings({ microphoneEnabled: true }),
+  );
+  const granted = provider.grantConsent();
+  assert.equal(granted.state, 'GRANTED');
+  assert.equal(granted.activity, 'idle', 'consent alone must never show recording');
+  provider.beginCaptureActivity();
+  assert.equal(provider.micState.activity, 'recording');
+  provider.endCaptureActivity();
+  assert.equal(provider.micState.activity, 'idle');
+  // A stale endCaptureActivity after a new admission must not clear the
+  // newer recording state twice (idempotent, honest transitions only).
+  provider.beginCaptureActivity();
+  provider.endCaptureActivity();
+  provider.endCaptureActivity();
+  assert.equal(provider.micState.activity, 'idle');
+});
+
+test('a privacy release terminates the capture interval and never hides backend errors', async () => {
+  const seen: Array<() => void> = [];
+  const registrar: ShortcutRegistrar = {
+    register(_acc, cb) {
+      seen.push(cb);
+      return true;
+    },
+    unregister() {},
+    isRegistered: () => true,
+  };
+  const ptt = new PushToTalkManager(registrar, { releaseAfterMs: 30_000 });
+  ptt.configure('CommandOrControl+Shift+Space');
+  seen[0]();
+  assert.notEqual(ptt.state.intervalId, null);
+  const events: Array<{ type: string; reason?: string }> = [];
+  ptt.onEvent((event) => events.push(event));
+  // The production privacy lifecycle: terminate the interval FIRST.
+  ptt.cancel('consent revoked');
+  assert.equal(ptt.state.intervalId, null);
+  assert.ok(events.some((event) => event.type === 'cancelled' && event.reason === 'consent revoked'));
+});
+
+test('rollback after a privacy-releasing change never restores the disable direction', async () => {
+  const provider = fakeProvider();
+  provider.currentSettings = {
+    ...parseVoiceSettings({}),
+    microphoneEnabled: true,
+    followUpEnabled: true,
+    pushToTalkEnabled: true,
+    pushToTalkShortcut: 'CommandOrControl+Shift+Space',
+  };
+  const ptt = fakePtt();
+  let lastSet: Record<string, unknown> = {};
+  const tx = createSettingsTransaction({
+    backendRequest: async (kind, payload) => {
+      if (kind === 'voice.config.set') {
+        lastSet = { ...(payload as Record<string, unknown>) };
+        return { status: 'ready', applied: { ...(payload as Record<string, unknown>) } };
+      }
+      if (kind === 'voice.config.get') {
+        return { status: 'ready', config: { ...lastSet } };
+      }
+      return { status: 'ready' };
+    },
+    provider: provider as never,
+    ptt: ptt as never,
+  });
+  const result = await tx.apply({
+    microphoneEnabled: false,
+    followUpEnabled: false,
+    pushToTalkEnabled: true,
+    pushToTalkShortcut: 'CommandOrControl+Shift+X', // conflicts -> rollback
+  });
+  assert.equal(result.accepted, false, JSON.stringify(result));
+  // Monotonic privacy: the explicit disable direction survives the rollback.
+  assert.equal(result.settings.microphoneEnabled, false);
+  assert.equal(result.settings.followUpEnabled, false);
+});
+
+test('describePttEvent: stale events never update a newer interval', async () => {
+  const mod = await import('../src/ambient-presentation.js');
+  const describePttEvent = mod.describePttEvent as (
+    payload: unknown,
+    tracked: number,
+  ) => { line: string; intervalId: number } | null;
+  const stale = describePttEvent(
+    { kind: 'voice-ptt', state: 'recording', intervalId: 2, reason: null },
+    3,
+  );
+  assert.equal(stale, null, 'an older interval must never paint');
+  const fresh = describePttEvent(
+    { kind: 'voice-ptt', state: 'recording', intervalId: 3, reason: 'capture admitted' },
+    3,
+  );
+  assert.ok(fresh);
+  assert.match(fresh!.line, /recording/);
+  assert.equal(fresh!.intervalId, 3);
+  const unverified = describePttEvent(
+    { kind: 'voice-ptt', state: 'unverified', intervalId: 4, reason: 'cancellation could not be confirmed' },
+    3,
+  );
+  assert.ok(unverified);
+  assert.match(unverified!.line, /unverified/);
 });

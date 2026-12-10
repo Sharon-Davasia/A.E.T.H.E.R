@@ -1,3 +1,71 @@
+## 2026-12-10 — Phase 5 P5-N15 final cross-language integration correction (review of 2cdda0f)
+
+**One narrowly scoped corrective commit on top of `2cdda0f4b940825da11bdb452bd6528538ace72f`, PR #40 (UNMERGED).**
+
+- **P0-1 (cross-language interval contract):** ONE bounded, validated identity - a JSON
+  NUMBER (positive integer, 1..2^31-1) - used consistently across the desktop manager,
+  the protocol, the backend, events and tests.  Reproduced BEFORE the fix through the
+  real production boundary: the actual `PushToTalkManager`/`ptWireBackend` wiring
+  serializes `{"intervalId":1}` and the real `VoiceBridge._interval_evidence` refused it
+  as `invalid_interval_id`.  The validator now accepts exactly the numeric contract and
+  refuses strings, booleans, zero, negatives and out-of-range values; the desktop
+  validates every response echo before reporting success.
+- **P0-2 (authoritative interval ownership):** `VoiceService` binds the capture
+  interval identity (`capture_interval_id`): interval-specific release/cancellation
+  affect only their own interval; stale, duplicate, mismatched or superseded requests
+  never terminate or transcribe a newer capture (and never open a conversation
+  operation); the GLOBAL Stop (no identity) and privacy revocation keep their
+  intentional cancel-all authority; a rejected segment now SETTLES its release
+  (previously the operation pended forever).  Desktop-side: stale admission/release/
+  cancel responses never update a newer interval, never cancel it and never present
+  stale recording state; unverified settlements are shown honestly.
+- **P0-3 (consent + truthful presentation):** `grantConsent` is granted-but-IDLE -
+  recording is presented only on VERIFIED backend capture admission for the current
+  interval (`beginCaptureActivity`/`endCaptureActivity`).  The `voice-ptt` events are
+  consumed by the actual dashboard (`renderer.tsx`) and ambient presentation
+  (`describePttEvent`: admission/recording, release, cancellation, refusal, unverified
+  settlement) with stale events never updating a newer interval.  All mic-disable/
+  revoke entry points converge on ONE fail-closed privacy lifecycle (immediate local
+  authority removal + interval termination + authoritative revocation, never verified
+  when unavailable or still settling - backend now reports `settled` from the real
+  capture-stop settlement).  Consent authorization racing disable/revoke/settings/
+  shutdown cannot re-establish capture authority (privacy epoch + one serial queue for
+  consent, revoke, PTT configuration, shutdown and settings).  Electron media denial
+  and the trusted-IPC sender/focus/metadata-only restrictions are preserved.
+- **P0-4 (partial settings failure + monotonic privacy):** applied-but-unverified
+  changes (config applied, readback failed/threw) now carry explicit rollback evidence
+  (`verified`/`unverified`) - `not-required` only when nothing was ever applied; the
+  rollback baseline is the AUTHORITATIVE configuration read before applying (local
+  settings never assumed identical to backend state); the user's privacy-disable
+  direction is monotonic - rollback never re-enables microphone or follow-up capture
+  (local floor + wire floor).
+- **Mandatory integration evidence (Linux; never a native Windows claim):** the real
+  cross-language stack - actual TypeScript PTT manager + production `ptWireBackend`
+  wiring (extracted to `electron/ptt-wiring.ts`, the ONE implementation shared with
+  Electron), the real authenticated `BackendClient`/channel transport, the actual
+  Python `VoiceBridge` + `VoiceService`, and ONLY the hardware adapters synthetic
+  (`SyntheticMicrophone`/`SyntheticSTT` via an explicitly injected
+  `SyntheticVoiceCaptureBoundary` - test-host-only injection, NO environment switch,
+  mirroring `SyntheticGitPlatformBoundary`).  `tests/voice-integration.test.ts` covers:
+  consent-idle, shortcut trigger -> backend capture admission, exact interval release,
+  recognition/conversation operation adoption, cancellation + verified settlement,
+  disable/revoke during capture, stale cancel/release for older intervals, delayed
+  admission success/refusal after replacement, backend refusal/disconnect, applied
+  settings + failed readback, registration conflict after a privacy-releasing change,
+  consent racing revocation, presentation driven by authoritative capture results, and
+  the actual serialized interval identity reaching the real Python validator and
+  capture owner.
+
+**Evidence (Linux only; native Windows = owner acceptance, separate):** backend
+**2432 = 2421 passed / 11 skipped / 0 failed**; desktop **395 = 390 passed / 1 failed
+(`package-update-regression.test.ts` fail-closed without the native provisioning
+environment) / 4 skipped** (incl. the cross-language integration harness, green);
+vscode 15/15; `ruff check backend/` clean; `tsc --noEmit` clean.  Native microphone
+acceptance is NOT executed here and no native results are invented.  Model token
+streaming and the Electron key-release limitation remain explicitly outstanding.
+
+---
+
 ## 2026-12-10 — Phase 5 P5-N14 focused pre-deployment corrections (review of d01bf10)
 
 **One bounded corrective commit on top of `d01bf10d2be3dbc217fd6123a78743aa0c833095`, PR #40 (UNMERGED).**

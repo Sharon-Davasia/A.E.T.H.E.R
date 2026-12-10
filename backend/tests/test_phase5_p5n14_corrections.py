@@ -211,32 +211,100 @@ def test_config_set_resource_policy_is_actually_applied() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Correction 1 (backend half): exact interval identity evidence.
+# Corrections 1+2 (P5-N15 P0-1/P0-2): the ONE interval identity contract and
+# authoritative backend capture-interval ownership.
 # ---------------------------------------------------------------------------
 
 def test_ptt_interval_identity_is_accepted_and_echoed() -> None:
+    # The unified representation is a bounded positive integer (JSON number).
     service, _, _ = _service()
     bridge = VoiceBridge(service, model=None)
     try:
         service.start()
         service.enable_microphone("session-1")
-        pressed = bridge.ptt_press({"intervalId": "iv-1"})
-        assert pressed["intervalId"] == "iv-1"
-        released = bridge.ptt_release({"intervalId": "iv-1"})
-        assert released["intervalId"] == "iv-1"
-        cancelled = bridge.ptt_cancel({"intervalId": "iv-1"})
-        assert cancelled["intervalId"] == "iv-1"
+        pressed = bridge.ptt_press({"intervalId": 1})
+        assert pressed["intervalId"] == 1
+        assert service.capture_interval_id == 1
+        released = bridge.ptt_release({"intervalId": 1})
+        assert released["intervalId"] == 1
+        cancelled = bridge.ptt_cancel({"intervalId": 2})
+        assert cancelled["intervalId"] == 2
     finally:
         service.shutdown()
 
 
 def test_ptt_interval_identity_is_validated() -> None:
+    # Strings, booleans, zero, negatives and out-of-range values are refused
+    # at the production validator.
     service, _, _ = _service()
     bridge = VoiceBridge(service, model=None)
     try:
         service.start()
-        with pytest.raises(VoiceBridgeRefused) as excinfo:
-            bridge.ptt_press({"intervalId": 42})
-        assert excinfo.value.reason == "invalid_interval_id"
+        for bad in ("iv-1", "1", 0, -1, True, 1.5, 2**31, None if False else [1]):
+            with pytest.raises(VoiceBridgeRefused) as excinfo:
+                bridge.ptt_press({"intervalId": bad})
+            assert excinfo.value.reason == "invalid_interval_id", bad
+    finally:
+        service.shutdown()
+
+
+def test_stale_interval_release_never_transcribes_a_newer_capture() -> None:
+    service, _, _ = _service()
+    bridge = VoiceBridge(service, model=None)
+    try:
+        service.start()
+        service.enable_microphone("session-1")
+        bridge.ptt_press({"intervalId": 1})
+        # Interval 1 is superseded: interval 2 owns the capture now.
+        service.ptt_cancel_interval(1)
+        bridge.ptt_press({"intervalId": 2})
+        assert service.capture_interval_id == 2
+        # A stale release for interval 1 is refused and MUST NOT transcribe.
+        stale = bridge.ptt_release({"intervalId": 1})
+        assert stale["status"] == "refused"
+        assert stale["reason"] == "stale_interval"
+        assert stale["operationId"] is None
+        assert service.capture_interval_id == 2, "stale release touched the newer capture"
+    finally:
+        service.shutdown()
+
+
+def test_stale_interval_cancellation_leaves_the_live_capture() -> None:
+    service, _, _ = _service()
+    bridge = VoiceBridge(service, model=None)
+    try:
+        service.start()
+        service.enable_microphone("session-1")
+        bridge.ptt_press({"intervalId": 1})
+        service.ptt_cancel_interval(1)
+        bridge.ptt_press({"intervalId": 2})
+        # A stale cancellation for interval 1 must not terminate interval 2.
+        stale = bridge.ptt_cancel({"intervalId": 1})
+        assert stale["stale"] is True
+        assert stale["reason"] == "stale_interval"
+        assert service.capture_interval_id == 2, "stale cancel terminated the newer capture"
+    finally:
+        service.shutdown()
+
+
+def test_interval_cancellation_and_global_stop_keep_distinct_authority() -> None:
+    service, _, _ = _service()
+    bridge = VoiceBridge(service, model=None)
+    try:
+        service.start()
+        service.enable_microphone("session-1")
+        bridge.ptt_press({"intervalId": 7})
+        # Interval-specific cancellation cancels exactly its own interval.
+        scoped = bridge.ptt_cancel({"intervalId": 7})
+        assert scoped["stale"] is False
+        assert scoped["cancellation"] is not None
+        assert service.capture_interval_id is None
+        # The GLOBAL Stop (no identity) keeps its intentional cancel-all
+        # authority over all applicable listening and speech.
+        bridge.ptt_press({"intervalId": 8})
+        global_stop = bridge.ptt_cancel({})
+        assert global_stop["stale"] is False
+        assert global_stop["cancellation"] is not None
+        assert service.capture_interval_id is None
     finally:
         service.shutdown()

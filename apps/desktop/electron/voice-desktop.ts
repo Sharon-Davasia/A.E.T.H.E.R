@@ -23,6 +23,7 @@ import {
   type VoiceSettings,
 } from '../shared/voice';
 import { performVoiceStop } from './voice-stop';
+import { ptWireBackend } from './ptt-wiring';
 import { createSettingsTransaction } from './settings-transaction';
 import { ConversationOperationOwner } from './conversation-operation';
 import { performSummonSubmit, shouldBroadcastSummon, summonReply } from './voice-summon';
@@ -61,70 +62,7 @@ export interface VoiceDesktop {
  * A missed release is bounded by PushToTalkManager itself and surfaces as a
  * cancellation — the backend never records indefinitely.
  */
-function ptWireBackend(
-  ptt: PushToTalkManager,
-  backendRequest: (kind: string, payload: Record<string, unknown>) => Promise<unknown>,
-  conversationOps: ConversationOperationOwner,
-  broadcast: (payload: unknown) => void,
-): void {
-  ptt.onEvent((event) => {
-    const intervalId = event.intervalId;
-    const note = (state: string, reason?: string): void => {
-      broadcast({ kind: 'voice-ptt', state, intervalId, reason: reason ?? null });
-    };
-    if (event.type === 'press') {
-      void (async () => {
-        try {
-          const response = (await backendRequest('voice.ptt.press', { intervalId })) as
-            | { status?: string }
-            | undefined;
-          if (response && response.status === 'ready') {
-            // Authoritative capture admission: only NOW is recording shown.
-            note('recording');
-            return;
-          }
-          note('refused', 'capture admission refused');
-          ptt.cancel('capture-admission-refused');
-        } catch {
-          note('refused', 'capture admission unavailable');
-          ptt.cancel('capture-admission-unavailable');
-        }
-      })();
-      return;
-    }
-    if (event.type === 'release') {
-      // Recognized text, assistant response and speech state are delivered
-      // through the OWNED bounded conversation-operation lifecycle (P5-B04):
-      // the released operation is adopted with exact identity, its result is
-      // collected to a terminal state, and a superseded collector can never
-      // present a stale completion.  No duplicate poll loop.
-      void (async () => {
-        try {
-          const response = (await backendRequest('voice.ptt.release', { intervalId })) as
-            | { operationId?: string; text?: string | null; speech?: string | null }
-            | undefined;
-          note('released');
-          const operationId = response?.operationId;
-          if (typeof operationId !== 'string' || operationId.length === 0) return;
-          await conversationOps.adoptForRecognition(operationId, {
-            text: response?.text ?? null,
-            speech: response?.speech ?? null,
-          });
-        } catch {
-          // Refusals are VISIBLE (bounded), never swallowed silently.
-          note('refused', 'release refused by the backend');
-        }
-      })();
-      return;
-    }
-    // Cancellation (Stop, disable, reconfigure, revocation, shutdown,
-    // release timeout): always propagated to the authoritative backend.
-    void backendRequest('voice.ptt.cancel', { intervalId }).then(
-      () => note('cancelled', event.reason),
-      () => note('refused', 'cancellation could not be confirmed'),
-    );
-  });
-}
+export { ptWireBackend };
 
 export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
   const mediaPolicy = new MediaPermissionPolicy();
@@ -159,7 +97,7 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
   // Push-to-talk drives the ACTUAL recording lifecycle in the backend voice
   // service (native capture): press starts capture, release closes and
   // transcribes the segment, cancellation discards it (WP4).
-  ptWireBackend(ptt, deps.backendRequest, conversationOps, deps.broadcast);
+  ptWireBackend(ptt, deps.backendRequest, conversationOps, deps.broadcast, provider);
   const notifications = new NotificationPolicyView();
   const ambient = new AmbientWindowManager(deps.createAmbientShell, deps.now);
 
@@ -195,6 +133,23 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     return parseRuntimeHealthResponse(raw);
   });
 
+  // P5-N15 (P0-4): direct consent, revoke, PTT configuration and shutdown
+  // can never race incompatible settings transactions - ONE serial queue.
+  let opChain: Promise<unknown> = Promise.resolve();
+  const runExclusive = <T>(run: () => Promise<T>): Promise<T> => {
+    const next = opChain.then(run, run);
+    opChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+  // Consent-authorization race guard (P5-N15 P0-3): a privacy release
+  // increments the epoch; an authorization whose backend round-trip raced a
+  // disable/revocation/settings change/shutdown can never re-establish
+  // capture authority.
+  let privacyEpoch = 0;
+
   const settingsTransaction = createSettingsTransaction({
     backendRequest: deps.backendRequest,
     provider,
@@ -207,60 +162,143 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     // with evidence -> field-by-field readback -> local state + actual
     // shortcut registration).  Success and rollback are never claimed
     // without evidence; concurrent changes serialize.
-    return settingsTransaction.apply(raw);
+    return runExclusive(() => settingsTransaction.apply(raw));
   });
+
+  /**
+   * P5-N15 (P0-3): ONE fail-closed privacy lifecycle shared by every
+   * microphone-disable and consent-revocation entry point.  Local capture
+   * admission authority is removed IMMEDIATELY, the applicable capture
+   * interval is terminated (its cancellation propagates to the backend),
+   * and the authoritative revocation is requested - never reported as
+   * verified when unavailable or still settling, and communication errors
+   * are surfaced, never suppressed.
+   */
+  const applyPrivacyRelease = async (
+    reason: string,
+    local: () => MicStateView,
+  ): Promise<Record<string, unknown>> => {
+    privacyEpoch += 1;
+    ptt.cancel(reason);
+    const localState = local();
+    try {
+      const remote = (await deps.backendRequest('voice.mic.revoke', {})) as
+        | { status?: string; reason?: string; settled?: boolean }
+        | undefined;
+      const verified = remote?.status === 'ready' && remote.settled !== false;
+      return {
+        ...localState,
+        verified,
+        backend: verified
+          ? remote
+          : {
+              status: remote?.status === 'ready' ? 'settling' : 'unverified',
+              reason:
+                remote?.reason ??
+                (remote?.status === 'ready'
+                  ? 'capture device settlement not yet confirmed'
+                  : 'backend revocation could not be confirmed'),
+            },
+      };
+    } catch (err) {
+      return {
+        ...localState,
+        verified: false,
+        backend: {
+          status: 'unverified',
+          reason: err instanceof Error ? err.message : 'backend unavailable',
+        },
+      };
+    }
+  };
 
   ipcMain.handle('desktop:voice-mic-enable', async (event) => {
     guard(event, 'desktop:voice-mic-enable');
-    // P5-N14 correction 2: backend capture authorization is NOT requested
-    // when the local microphone-enable prerequisite is absent; explicit
-    // consent alone never opens the capture device.
-    if (!provider.currentSettings.microphoneEnabled) {
-      return {
-        ...provider.noteDeviceUnavailable('microphone setting is disabled; enable it before consent'),
-        backend: { status: 'refused', reason: 'microphone_setting_disabled' },
-      };
-    }
-    provider.requestConsent();
-    // Capture authority lives in the backend voice session: the local view
-    // mirrors the authoritative result and never invents success.
-    const remote = (await deps.backendRequest('voice.mic.authorize', {})) as
-      | { status?: string; reason?: string }
-      | undefined;
-    if (remote && remote.status === 'ready') {
-      return { ...provider.grantConsent(), backend: remote };
-    }
-    const failure = provider.noteDeviceUnavailable(
-      String(remote?.reason ?? 'microphone authorization unavailable'),
-    );
-    return { ...failure, backend: remote ?? { status: 'unavailable' } };
+    return runExclusive(async () => {
+      // P5-N14 correction 2: backend capture authorization is NOT requested
+      // when the local microphone-enable prerequisite is absent; explicit
+      // consent alone never opens the capture device.
+      if (!provider.currentSettings.microphoneEnabled) {
+        return {
+          ...provider.noteDeviceUnavailable(
+            'microphone setting is disabled; enable it before consent',
+          ),
+          backend: { status: 'refused', reason: 'microphone_setting_disabled' },
+        };
+      }
+      const epoch = privacyEpoch;
+      provider.requestConsent();
+      // Capture authority lives in the backend voice session: the local view
+      // mirrors the authoritative result and never invents success.
+      let remote: { status?: string; reason?: string } | undefined;
+      try {
+        remote = (await deps.backendRequest('voice.mic.authorize', {})) as
+          | { status?: string; reason?: string }
+          | undefined;
+      } catch (err) {
+        const failure = provider.noteDeviceUnavailable(
+          err instanceof Error ? err.message : 'microphone authorization unavailable',
+        );
+        return { ...failure, backend: { status: 'unavailable' } };
+      }
+      if (epoch !== privacyEpoch) {
+        // A disable/revocation/settings change/shutdown raced this
+        // authorization: capture authority must NOT be re-established.
+        await deps.backendRequest('voice.mic.revoke', {}).catch(() => undefined);
+        return {
+          ...provider.revokeConsent('consent authorization superseded by a privacy release'),
+          backend: { status: 'refused', reason: 'privacy_release_during_authorization' },
+        };
+      }
+      if (remote && remote.status === 'ready') {
+        // Granted-but-IDLE: recording starts only on verified capture
+        // admission (voice-ptt wiring), never at consent.
+        return { ...provider.grantConsent(), backend: remote };
+      }
+      const failure = provider.noteDeviceUnavailable(
+        String(remote?.reason ?? 'microphone authorization unavailable'),
+      );
+      return { ...failure, backend: remote ?? { status: 'unavailable' } };
+    });
   });
 
   ipcMain.handle('desktop:voice-mic-disable', async (event) => {
     guard(event, 'desktop:voice-mic-disable');
-    const remote = await deps.backendRequest('voice.mic.revoke', {}).catch(() => undefined);
-    return { ...provider.disableMicrophone(), backend: remote };
+    return runExclusive(() =>
+      applyPrivacyRelease('microphone disabled', () =>
+        provider.disableMicrophone('microphone disabled'),
+      ),
+    );
   });
 
   ipcMain.handle('desktop:voice-mic-revoke', async (event) => {
     guard(event, 'desktop:voice-mic-revoke');
     // Revocation reaches the active capture adapter in the backend session:
     // stream stopped, pending buffers discarded, playback stopped.
-    const remote = await deps.backendRequest('voice.mic.revoke', {}).catch(() => undefined);
-    return { ...provider.revokeConsent(), backend: remote };
+    return runExclusive(() =>
+      applyPrivacyRelease('consent revoked', () =>
+        provider.revokeConsent('user revoked microphone consent'),
+      ),
+    );
   });
 
   ipcMain.handle('desktop:voice-ptt-configure', (event, raw: unknown) => {
     guard(event, 'desktop:voice-ptt-configure');
-    const accelerator = typeof raw === 'string' ? raw : '';
-    const ok = ptt.configure(accelerator);
-    return { ...ptt.state, configured: ok };
+    // Serialized with settings/consent (P5-N15 P0-4): PTT configuration can
+    // never race an incompatible settings transaction.
+    return runExclusive(async () => {
+      const accelerator = typeof raw === 'string' ? raw : '';
+      const ok = ptt.configure(accelerator);
+      return { ...ptt.state, configured: ok };
+    });
   });
 
   ipcMain.handle('desktop:voice-ptt-disable', (event) => {
     guard(event, 'desktop:voice-ptt-disable');
-    ptt.disable();
-    return ptt.state;
+    return runExclusive(async () => {
+      ptt.disable();
+      return ptt.state;
+    });
   });
 
   ipcMain.handle('desktop:voice-notification', async (event, raw: unknown) => {

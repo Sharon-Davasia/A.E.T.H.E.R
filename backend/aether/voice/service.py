@@ -248,6 +248,16 @@ class VoiceService:
         #: Bounded audible-ack scheduler (injectable for deterministic
         #: tests).  The default is a daemon ``threading.Timer``.
         self._ack_scheduler = ack_scheduler or _default_ack_scheduler
+        #: P5-N15 (P0-2): the exact identity of the ONE capture interval
+        #: this service currently owns.  Interval-specific release and
+        #: cancellation act only on their own interval; stale, duplicate or
+        #: superseded identities never touch a newer capture.  Bound to the
+        #: authenticated session: session replacement resets it.
+        self._capture_interval_id: int | None = None
+        #: P5-N15 (P0-3): whether the LAST real capture stop settled (worker
+        #: exited and the device closed).  Revocation reporting uses this -
+        #: device closure is never claimed as verified while still settling.
+        self._last_capture_settlement: bool = True
         self._pending_ack: dict[str, object] | None = None
         self._pending_ack_handle: object | None = None
         #: Admission claim for the ONE ack allowed to speak (correction 4):
@@ -400,6 +410,8 @@ class VoiceService:
             # microphone configuration before opening the fresh session (F).
             self._recognition_stage.cancel_all()
             self._synthesis_stage.cancel_all()
+            # Session replacement resets capture-interval ownership (P5-N15).
+            self._capture_interval_id = None
             self._permissions.grant_consent(
                 session_id, device_id=device_id, ttl_seconds=ttl_seconds
             )
@@ -422,6 +434,7 @@ class VoiceService:
             self._permissions.disable()
             self._session = None
             self._segmenter = None
+            self._capture_interval_id = None
             self._lifecycle.force(VoiceLifecycleState.DISABLED)
         self._follow_up.close(reason="microphone disabled")
         self._stop_capture()
@@ -443,6 +456,7 @@ class VoiceService:
             self._permissions.revoke()
             self._session = None
             self._segmenter = None
+            self._capture_interval_id = None
             self._lifecycle.force(VoiceLifecycleState.DISABLED)
         self._follow_up.close(reason="consent revoked")
         with contextlib.suppress(Exception):
@@ -507,15 +521,32 @@ class VoiceService:
     # Push-to-talk and frame intake (Work Packages B2, B3, B4)
     # ------------------------------------------------------------------
 
-    def ptt_press(self) -> None:
-        """Begin push-to-talk capture (fallback when wake word is unavailable)."""
+    @property
+    def capture_interval_id(self) -> int | None:
+        """Identity of the owned capture interval (None when idle)."""
+        return self._capture_interval_id
+
+    @property
+    def last_capture_settlement(self) -> bool:
+        """True when the last real capture stop fully settled (P5-N15)."""
+        return self._last_capture_settlement
+
+    def ptt_press(self, interval_id: int | None = None) -> None:
+        """Begin push-to-talk capture (fallback when wake word is unavailable).
+
+        The caller's bounded interval identity becomes the OWNER of this
+        capture (P5-N15, P0-2): interval-specific release and cancellation
+        are honoured only for this identity.
+        """
         session = self._require_session()
         self._open_capture(session)
+        self._capture_interval_id = interval_id
         self._record("ptt_press", "push-to-talk capture started", session.session_id)
 
     def ptt_release(
         self,
         *,
+        interval_id: int | None = None,
         captured_at: datetime | None = None,
         wait: bool = True,
         on_settled: Callable[[BaseException | None], None] | None = None,
@@ -527,12 +558,20 @@ class VoiceService:
         responsive); ``on_settled`` observes the completion outcome.
         """
         session = self._require_session()
+        if interval_id is not None and interval_id != self._capture_interval_id:
+            # P5-N15 (P0-2): a stale, duplicate, mismatched or superseded
+            # release must never terminate or transcribe a newer capture.
+            raise self._fail(
+                VoiceFailureCode.INVALID_STATE_TRANSITION,
+                "stale capture interval release",
+            )
         segmenter = self._segmenter
         if segmenter is None:
             raise self._fail(
                 VoiceFailureCode.INVALID_STATE_TRANSITION,
                 "push-to-talk release without an active capture",
             )
+        self._capture_interval_id = None
         # Release ends capture exactly at the button: feed a final silent
         # frame so endpointing closes the utterance deterministically.
         from aether.voice.audio.frames import make_frame, synth_silence
@@ -556,12 +595,28 @@ class VoiceService:
                 VoiceFailureCode.UTTERANCE_TOO_LONG,
             }:
                 self._record("segment_rejected", exc.failure.message, session.session_id)
+                # P5-N15 (P0-2): a rejected segment SETTLES the release -
+                # a released capture never leaves its operation pending
+                # forever; the bounded operation result is an honest
+                # unavailable outcome carrying the failure code.
+                if on_settled is not None:
+                    on_settled(VoiceServiceError(exc.failure))
                 return None
             raise VoiceServiceError(exc.failure) from exc
         self._segmenter = None
         self._stop_capture()
         if meta is None:
             self._to_idle()
+            if on_settled is not None:
+                on_settled(
+                    VoiceServiceError(
+                        VoiceFailure(
+                            code=VoiceFailureCode.UTTERANCE_TOO_SHORT,
+                            message="push-to-talk release captured no utterance",
+                            component="voice.capture",
+                        )
+                    )
+                )
             return None
         return self._transcribe_and_route(
             session,
@@ -632,7 +687,12 @@ class VoiceService:
             self._microphone.close()
         except Exception:
             closed = False
-        return stopped and closed
+        settled = stopped and closed
+        if capture is not None:
+            # Only a stop that actually had a capture records settlement -
+            # a later no-op stop must never mask a still-settling worker.
+            self._last_capture_settlement = settled
+        return settled
 
     def _open_capture(self, session: ListeningSession) -> None:
         self._authorize(session)
@@ -1975,6 +2035,20 @@ class VoiceService:
             self._lifecycle.force(VoiceLifecycleState.IDLE)
         return ack
 
+    def ptt_cancel_interval(self, interval_id: int) -> CancellationAck | None:
+        """Cancel ONLY the capture interval owned by ``interval_id``.
+
+        A stale, duplicate or superseded identity returns ``None`` and the
+        live capture is untouched (P5-N15, P0-2).  The global Stop and
+        privacy revocation keep their intentional cancel-all authority
+        through :meth:`cancel_listening` and :meth:`revoke_consent`.
+        """
+        with self._dispatch_lock:
+            if interval_id != self._capture_interval_id:
+                return None
+            self._capture_interval_id = None
+        return self.cancel_listening()
+
     def cancel_listening(self) -> CancellationAck:
         """Stop control: cancel CAPTURE and recognition, not merely speech.
 
@@ -1991,6 +2065,7 @@ class VoiceService:
         with self._dispatch_lock:
             self._recognition_epoch += 1
             self._segmenter = None
+            self._capture_interval_id = None
         # 2. Signal cooperative cancellation to owned workers, then wait
         #    bounded for capture settlement and release the device.
         self._recognition_stage.cancel_all()

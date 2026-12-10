@@ -57,6 +57,57 @@ export function isStalePresentation(
  * conversation progress events; null for anything else (provider events,
  * summon submissions) which keep the existing refresh-only behaviour.
  */
+/**
+ * P5-N15 (P0-3): consume one ``voice-ptt`` broadcast through the actual
+ * presentation paths (dashboard and ambient).  Honest capture admission,
+ * recording, release, cancellation, refusal and unverified settlement are
+ * distinct states, and a STALE event (an older interval than the one the
+ * surface already tracks) never updates a newer interval's presentation.
+ */
+export interface PttPresentation {
+  line: string;
+  intervalId: number;
+}
+
+export function describePttEvent(
+  payload: unknown,
+  trackedIntervalId: number,
+): PttPresentation | null {
+  if (!isRecord(payload) || payload.kind !== 'voice-ptt') return null;
+  const state = typeof payload.state === 'string' ? payload.state : null;
+  const intervalId = typeof payload.intervalId === 'number' ? payload.intervalId : null;
+  if (state === null || intervalId === null) return null;
+  // Stale events must not update a newer interval.
+  if (intervalId < trackedIntervalId) return null;
+  const reason = typeof payload.reason === 'string' && payload.reason.length > 0 ? payload.reason : null;
+  switch (state) {
+    case 'recording':
+      return {
+        line: `recording - capture admitted (interval ${intervalId})`,
+        intervalId,
+      };
+    case 'released':
+      return { line: `capture released (interval ${intervalId}) - processing`, intervalId };
+    case 'cancelled':
+      return {
+        line: `capture cancelled (interval ${intervalId}${reason ? `: ${reason}` : ''})`,
+        intervalId,
+      };
+    case 'refused':
+      return {
+        line: `capture refused${reason ? ` (${reason})` : ''} (interval ${intervalId})`,
+        intervalId,
+      };
+    case 'unverified':
+      return {
+        line: `capture settlement unverified${reason ? ` (${reason})` : ''} (interval ${intervalId})`,
+        intervalId,
+      };
+    default:
+      return null;
+  }
+}
+
 export function describeVoiceEvent(payload: unknown): ConversationPresentation | null {
   if (!isRecord(payload) || payload.kind !== 'voice-recognition') return null;
   const state = typeof payload.state === 'string' ? payload.state : null;

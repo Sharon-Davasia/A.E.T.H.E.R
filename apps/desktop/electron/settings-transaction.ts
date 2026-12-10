@@ -112,18 +112,44 @@ export function createSettingsTransaction(
     return response.config;
   }
 
+  /**
+   * P5-N15 (P0-4): the rollback target is the ACTUAL authoritative baseline
+   * (obtained by readback BEFORE applying) where obtainable - local settings
+   * are never assumed identical to backend state.  The user's explicit
+   * privacy-disable direction is monotonic: a rollback never re-enables
+   * follow-up capture that this operation disabled.
+   */
   async function rollbackTo(
+    baseline: Record<string, unknown> | null,
     previous: VoiceSettings,
+    privacy: { followUp: boolean },
   ): Promise<'verified' | 'unverified'> {
+    const source: Record<string, unknown> = {
+      ...(baseline ?? backendPayload(previous)),
+    };
+    // The authoritative readback carries reporting-only fields; the
+    // rollback target is exactly the applied configuration surface.
+    const target: Record<string, unknown> = {};
+    for (const field of BACKEND_FIELDS) {
+      if (field in source) target[field] = source[field];
+    }
+    if (privacy.followUp) target.followUpEnabled = false;
     try {
-      await applyConfigSet(backendPayload(previous));
+      await applyConfigSet(target);
       const observed = await readback();
-      return fieldsAgree(backendPayload(previous), observed).length === 0
-        ? 'verified'
-        : 'unverified';
+      return fieldsAgree(target, observed).length === 0 ? 'verified' : 'unverified';
     } catch {
       return 'unverified';
     }
+  }
+
+  /** Monotonic privacy on the local restore: never against the disable direction. */
+  function privacyRestored(previous: VoiceSettings, privacy: { capture: boolean; followUp: boolean }): VoiceSettings {
+    return {
+      ...previous,
+      microphoneEnabled: privacy.capture ? false : previous.microphoneEnabled,
+      followUpEnabled: privacy.followUp ? false : previous.followUpEnabled,
+    };
   }
 
   async function perform(update: unknown): Promise<SettingsTransactionResult> {
@@ -166,25 +192,55 @@ export function createSettingsTransaction(
         };
       }
     }
+    if (disablingFollowUp) {
+      // P5-N15 (P0-4) monotonic privacy: the follow-up disable direction
+      // applies locally IMMEDIATELY and is never undone by a later
+      // rollback - capture authority is never re-established against the
+      // user's explicit privacy-disable direction.
+      deps.provider.applySettings({ followUpEnabled: false });
+    }
 
     // 3.-4. Actual backend application with evidence, then field-by-field
     //       authoritative readback verification.
-    let observed: Record<string, unknown>;
+    //
+    // P5-N15 (P0-4): the AUTHORITATIVE configuration is the rollback
+    // baseline (read BEFORE applying - local settings are never assumed
+    // identical to backend state), and every potentially applied-but-
+    // unverified outcome carries explicit rollback evidence: 'not-required'
+    // is reported ONLY when nothing was ever applied.
+    const privacy = {
+      capture: disablingCapture,
+      followUp: disablingFollowUp,
+    };
+    let baseline: Record<string, unknown> | null = null;
+    try {
+      baseline = await readback();
+    } catch {
+      baseline = null;
+    }
+    let observed: Record<string, unknown> | null = null;
+    let applyError: string | null = null;
     try {
       await applyConfigSet(backendPayload(candidate));
       observed = await readback();
     } catch (err) {
+      applyError = err instanceof Error ? err.message : 'backend unavailable';
+    }
+    if (applyError !== null || observed === null) {
+      // The authoritative state MAY already have changed (applied but
+      // unverified): reconcile with explicit rollback evidence.
+      const rollback = await rollbackTo(baseline, before, privacy);
       return {
         accepted: false,
-        settings: disablingCapture ? deps.provider.currentSettings : before,
+        settings: deps.provider.currentSettings,
         ptt: deps.ptt.state,
-        rollback: 'not-required',
-        reason: err instanceof Error ? err.message : 'backend unavailable',
+        rollback,
+        reason: applyError ?? 'authoritative readback unavailable',
       };
     }
     const mismatched = fieldsAgree(backendPayload(candidate), observed);
     if (mismatched.length > 0) {
-      const rollback = await rollbackTo(before);
+      const rollback = await rollbackTo(baseline, before, privacy);
       return {
         accepted: false,
         settings: deps.provider.currentSettings,
@@ -205,9 +261,11 @@ export function createSettingsTransaction(
       pttState = deps.ptt.state;
       if (!bound) {
         // Registration conflict/invalid: previous binding stays; the
-        // backend settings transaction is rolled back with evidence.
-        deps.provider.applySettings(before);
-        const rollback = await rollbackTo(before);
+        // backend settings transaction is rolled back with evidence.  The
+        // user's privacy-disable direction is monotonic (P5-N15 P0-4):
+        // rollback never re-enables what this operation disabled.
+        deps.provider.applySettings(privacyRestored(before, privacy));
+        const rollback = await rollbackTo(baseline, before, privacy);
         return {
           accepted: false,
           settings: deps.provider.currentSettings,

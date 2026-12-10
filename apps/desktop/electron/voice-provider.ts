@@ -139,9 +139,34 @@ export class VoiceProvider {
       this.emit({ type: 'mic-state', state: this.mic });
       return this.mic;
     }
-    this.mic = { state: 'GRANTED', scope: 'microphone_capture', activity: 'recording' };
+    // P5-N15 (P0-3): consent is granted-but-IDLE.  Consent alone never opens
+    // the capture adapter - actual recording is presented only after VERIFIED
+    // backend capture admission for the current interval (beginCaptureActivity).
+    this.mic = { state: 'GRANTED', scope: 'microphone_capture', activity: 'idle' };
     this.policy.setConsentActive(true);
     this.emit({ type: 'mic-state', state: this.mic });
+    return this.mic;
+  }
+
+  /**
+   * P5-N15 (P0-3): recording is shown ONLY on verified backend capture
+   * admission for the CURRENT interval.  A grant without admission stays
+   * idle; a stale admission never reaches here.
+   */
+  beginCaptureActivity(): MicStateView {
+    if (this.mic.state === 'GRANTED' && this.mic.activity !== 'recording') {
+      this.mic = { ...this.mic, activity: 'recording' };
+      this.emit({ type: 'mic-state', state: this.mic });
+    }
+    return this.mic;
+  }
+
+  /** Capture settled (release, cancellation, refusal): recording ends. */
+  endCaptureActivity(): MicStateView {
+    if (this.mic.activity === 'recording') {
+      this.mic = { ...this.mic, activity: 'idle' };
+      this.emit({ type: 'mic-state', state: this.mic });
+    }
     return this.mic;
   }
 

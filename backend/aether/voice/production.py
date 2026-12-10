@@ -119,8 +119,18 @@ def build_production_voice_service(
     env: dict[str, str] | None = None,
     *,
     clock: Callable[[], datetime] | None = None,
+    capture_boundary: object | None = None,
 ) -> ProductionVoiceRuntime:
-    """Compose the operational voice pipeline from provisioned local runtimes."""
+    """Compose the operational voice pipeline from provisioned local runtimes.
+
+    ``capture_boundary`` is an EXPLICITLY INJECTED synthetic voice-capture
+    TEST boundary (P5-N15): ordinary production startup passes nothing, the
+    integration test host is its only injection point, and no environment
+    switch exists.  When present, ONLY the hardware adapters (microphone,
+    wake word, recognition, synthesis, output) are the controlled synthetic
+    ones - the service, authority protocol, capture ownership and every
+    other subsystem are the real production ones.
+    """
     values: dict[str, str] = dict(os.environ if env is None else env)
     now = clock or (lambda: datetime.now(UTC))
 
@@ -286,6 +296,25 @@ def build_production_voice_service(
         if storage_dir is not None
         else Vocabulary()
     )
+
+    if capture_boundary is not None:
+        # P5-N15: explicitly injected synthetic hardware for Linux
+        # integration testing - the protocol and service stay real.
+        from aether.voice.audio.microphone import SyntheticMicrophone
+        from aether.voice.audio.playback import RecordingOutput
+        from aether.voice.audio.stt import SyntheticSTT
+        from aether.voice.audio.tts import SyntheticTTS
+
+        microphone = SyntheticMicrophone(
+            permissions,
+            capture_boundary.frames,
+            sample_rate_hz=capture_boundary.sample_rate_hz,
+            device_available=capture_boundary.device_available,
+        )
+        wake_word = DisabledWakeWord()
+        stt = SyntheticSTT(default_transcript=capture_boundary.transcript)
+        tts = SyntheticTTS()
+        playback = PlaybackEngine(output=RecordingOutput(), clock=now)
 
     service = VoiceService(
         config,

@@ -4,6 +4,7 @@ import './style.css';
 import { ApprovalReviewSurface } from './ApprovalReviewSurface';
 import { VoiceSettingsSurface } from './VoiceSettingsSurface';
 import type { MicStateView, VoiceApplyResult, VoiceRuntimeHealthView, VoiceSettings } from '../shared/voice';
+import { describePttEvent } from './ambient-presentation';
 import { isRuntimeHealthResponse } from '../shared/voice';
 import type { VoiceHealthStatus } from './VoiceSettingsSurface';
 import { LiveWorkflowSurface, stepMessage, type WorkflowView } from './LiveWorkflowSurface';
@@ -129,6 +130,11 @@ function App(): React.JSX.Element {
   const [phase3ContextInFlight, setPhase3ContextInFlight] = React.useState(false);
   const [voiceSettings, setVoiceSettings] = React.useState<VoiceSettings | null>(null);
   const [voiceMic, setVoiceMic] = React.useState<MicStateView | null>(null);
+  // P5-N15 (P0-3): the ACTUAL dashboard consumes capture-interval events -
+  // honest admission/recording/release/cancellation/refusal/unverified
+  // settlement, with stale events never updating a newer interval.
+  const [voiceCaptureLine, setVoiceCaptureLine] = React.useState<string>('');
+  const voicePttTracked = React.useRef(0);
   const [voiceHealth, setVoiceHealth] = React.useState<VoiceRuntimeHealthView[]>([]);
   const [voiceHealthStatus, setVoiceHealthStatus] = React.useState<VoiceHealthStatus>('loading');
   const [voiceBusy, setVoiceBusy] = React.useState(false);
@@ -212,6 +218,21 @@ function App(): React.JSX.Element {
       setVoiceBusy(false);
     }
   }
+  React.useEffect(() => {
+    return window.aetherDesktop.voiceOnEvent((payload) => {
+      const record = payload as { kind?: string; event?: { type?: string; state?: MicStateView } } | null;
+      if (record && record.kind === 'voice' && record.event?.type === 'mic-state' && record.event.state) {
+        // Presentation state driven by the AUTHORITATIVE provider result.
+        setVoiceMic(record.event.state);
+        return;
+      }
+      const ptt = describePttEvent(payload, voicePttTracked.current);
+      if (ptt !== null) {
+        voicePttTracked.current = ptt.intervalId;
+        setVoiceCaptureLine(ptt.line);
+      }
+    });
+  }, []);
   async function voiceMicAction(action: 'enable' | 'disable' | 'revoke'): Promise<void> {
     setVoiceBusy(true);
     try {
@@ -807,6 +828,7 @@ function App(): React.JSX.Element {
       onDisableMicrophone={() => void voiceMicAction('disable')}
       onRevokeConsent={() => void voiceMicAction('revoke')}
     />
+    {voiceCaptureLine ? <p className="notice">{voiceCaptureLine}</p> : null}
     <p className="notice">Review outcomes above are non-authorizing audit evidence. A live action additionally requires the trusted approval window (complete exact preview with explicit review acknowledgement) and production grant issuance. Issuance is enabled only for the controlled acceptance fixture — validated fixture storage and its designated project directory. In ordinary application launches, issuance and execution remain disabled: an approved gesture is refused and nothing executes.</p>
   </main>;
 }

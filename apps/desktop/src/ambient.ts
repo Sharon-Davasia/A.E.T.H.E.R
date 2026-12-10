@@ -10,7 +10,12 @@
  */
 
 import './ambient.css';
-import { describeCancellation, describeVoiceEvent, isStalePresentation } from './ambient-presentation';
+import {
+  describeCancellation,
+  describePttEvent,
+  describeVoiceEvent,
+  isStalePresentation,
+} from './ambient-presentation';
 
 interface AmbientApi {
   getVoiceState: () => Promise<unknown>;
@@ -40,6 +45,7 @@ let replyText = '';
 let settlementText = '';
 let replyHasAnswer = false;
 let currentOperationId: string | null = null;
+let currentPttInterval = 0;
 
 type Theme = 'light' | 'dark';
 
@@ -302,6 +308,14 @@ function render(): void {
       const presentation = describeVoiceEvent(payload);
       if (presentation !== null) {
         applyPresentation(presentation);
+      }
+      // P5-N15 (P0-3): capture-interval presentation (admission, recording,
+      // release, cancellation, refusal, unverified settlement) - stale
+      // events for older intervals never update this surface.
+      const pttPresentation = describePttEvent(payload, currentPttInterval);
+      if (pttPresentation !== null) {
+        currentPttInterval = pttPresentation.intervalId;
+        paintSettlement(pttPresentation.line);
       }
       void refresh();
     });
