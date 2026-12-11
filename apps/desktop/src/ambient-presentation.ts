@@ -236,3 +236,29 @@ export function describeCancellation(
   }
   return 'cancellation requested (settlement not observed)';
 }
+
+/**
+ * P5-N21 (P1): the capture line's "processing" claim is bound to the
+ * recognition lifecycle.  When recognition for the CURRENT operation
+ * reaches a terminal state (completion, failure or cancellation), the line
+ * transitions OUT of "processing" to "settled" - operation-bound: a stale
+ * presentation for an older operation never transitions a newer interval's
+ * line, and a non-terminal presentation never ends the claim.
+ */
+export function captureLineAfterTerminalRecognition(
+  captureLine: string,
+  presentation: ConversationPresentation,
+  trackedOperationId: string | null,
+): string {
+  if (!presentation.terminal) return captureLine;
+  if (
+    presentation.operationId !== null &&
+    trackedOperationId !== null &&
+    presentation.operationId !== trackedOperationId
+  ) {
+    return captureLine;
+  }
+  return captureLine.includes(' - processing')
+    ? `${captureLine.replace(' - processing', '')} - settled`
+    : captureLine;
+}

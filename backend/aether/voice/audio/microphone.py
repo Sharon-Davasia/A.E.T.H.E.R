@@ -15,8 +15,9 @@ gated on live, session-bound consent from
 
 from __future__ import annotations
 
+import contextlib
 import importlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from types import ModuleType
 from typing import Protocol, runtime_checkable
@@ -198,10 +199,12 @@ class SoundDeviceMicrophone:
         *,
         sample_rate_hz: int = 16_000,
         frame_ms: int = 30,
+        clock: Callable[[], datetime] = datetime.now,
     ) -> None:
         self._permissions = permissions
         self._sample_rate_hz = sample_rate_hz
         self._frame_ms = frame_ms
+        self._clock = clock
         self._session_id: str | None = None
         self._generation = 0
         self._stream: object | None = None
@@ -228,8 +231,17 @@ class SoundDeviceMicrophone:
                 )
             )
         self._permissions.authorize_capture(session_id)
+        # Construction and startup are INDEPENDENT failure domains (P5-N21,
+        # P0-1): the physical input stream is only reported as open - and
+        # capture admission is only ever published - AFTER the real stream
+        # has been started (sounddevice's start() calls Pa_StartStream).  A
+        # partially constructed stream is closed on every failure path and
+        # nothing is leaked: self._stream stays unset until startup
+        # succeeds, so a failed startup can never produce reads, a false
+        # open state or false closure evidence.
+        stream: object | None = None
         try:
-            self._stream = module.RawInputStream(
+            stream = module.RawInputStream(
                 samplerate=self._sample_rate_hz,
                 channels=1,
                 dtype="int16",
@@ -246,6 +258,27 @@ class SoundDeviceMicrophone:
                     retriable=True,
                 )
             ) from exc
+        try:
+            start = getattr(stream, "start", None)
+            if not callable(start):
+                raise RuntimeError("capture stream does not support start()")
+            start()
+        except Exception as exc:  # startup failure: independent and safe
+            close = getattr(stream, "close", None)
+            if callable(close):
+                # cleanup must never mask the startup failure
+                with contextlib.suppress(Exception):
+                    close()
+            self._permissions.note_device_unavailable(detail=str(exc)[:512])
+            raise MicrophoneError(
+                VoiceFailure(
+                    code=VoiceFailureCode.DEVICE_UNAVAILABLE,
+                    message="the configured capture device could not be started",
+                    component="voice.microphone.sounddevice",
+                    retriable=True,
+                )
+            ) from exc
+        self._stream = stream
         self._session_id = session_id
         self._generation = generation
 
@@ -261,7 +294,7 @@ class SoundDeviceMicrophone:
         self._permissions.authorize_capture(self._session_id)
         frames_per_block = int(self._sample_rate_hz * self._frame_ms / 1000)
         try:
-            data, _overflowed = self._stream.read(frames_per_block)  # type: ignore[attr-defined]
+            result = self._stream.read(frames_per_block)  # type: ignore[attr-defined]
         except Exception as exc:
             self._permissions.note_device_unavailable(detail=str(exc)[:512])
             raise MicrophoneError(
@@ -272,6 +305,12 @@ class SoundDeviceMicrophone:
                     retriable=True,
                 )
             ) from exc
+        if result is None:
+            # Adapter contract: None when no frame is available within the
+            # poll (real sounddevice always returns a full block; this maps
+            # a stream-level no-data result onto the documented contract).
+            return None
+        data, _overflowed = result
         pcm = bytes(data)
         return make_frame(
             self._session_id,
@@ -279,6 +318,7 @@ class SoundDeviceMicrophone:
             0,
             self._sample_rate_hz,
             pcm,
+            captured_at=self._clock(),
         )
 
     def close(self) -> None:

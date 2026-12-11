@@ -161,6 +161,9 @@ const AMBIENT_READONLY_CHANNELS: ReadonlySet<string> = new Set([
   'desktop:voice-health',
   'desktop:voice-task-pulse',
   'desktop:voice-notification-state',
+  // P5-N21 (P1): bounded recovery of the current authorized operation view
+  // when Summon is explicitly opened (read-only).
+  'desktop:voice-recognition-snapshot',
 ]);
 
 const AMBIENT_COMMAND_CHANNELS: ReadonlySet<string> = new Set([

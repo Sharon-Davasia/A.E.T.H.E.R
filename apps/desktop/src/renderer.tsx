@@ -4,7 +4,11 @@ import './style.css';
 import { ApprovalReviewSurface } from './ApprovalReviewSurface';
 import { VoiceSettingsSurface } from './VoiceSettingsSurface';
 import type { MicStateView, VoiceApplyResult, VoiceRuntimeHealthView, VoiceSettings } from '../shared/voice';
-import { describePttEvent } from './ambient-presentation';
+import {
+  captureLineAfterTerminalRecognition,
+  describePttEvent,
+  describeVoiceEvent,
+} from './ambient-presentation';
 import { isRuntimeHealthResponse } from '../shared/voice';
 import type { VoiceHealthStatus } from './VoiceSettingsSurface';
 import { LiveWorkflowSurface, stepMessage, type WorkflowView } from './LiveWorkflowSurface';
@@ -135,6 +139,9 @@ function App(): React.JSX.Element {
   // settlement, with stale events never updating a newer interval.
   const [voiceCaptureLine, setVoiceCaptureLine] = React.useState<string>('');
   const voicePttTracked = React.useRef(0);
+  // P5-N21 (P1): terminal recognition for the current operation transitions
+  // the capture line out of "processing" (operation bound).
+  const voiceRecognitionTracked = React.useRef<string | null>(null);
   const [voiceHealth, setVoiceHealth] = React.useState<VoiceRuntimeHealthView[]>([]);
   const [voiceHealthStatus, setVoiceHealthStatus] = React.useState<VoiceHealthStatus>('loading');
   const [voiceBusy, setVoiceBusy] = React.useState(false);
@@ -230,6 +237,14 @@ function App(): React.JSX.Element {
       if (ptt !== null) {
         voicePttTracked.current = ptt.intervalId;
         setVoiceCaptureLine(ptt.line);
+        return;
+      }
+      const recognition = describeVoiceEvent(payload);
+      if (recognition !== null && recognition.terminal) {
+        const tracked = voiceRecognitionTracked.current;
+        setVoiceCaptureLine((line) =>
+          line.length > 0 ? captureLineAfterTerminalRecognition(line, recognition, tracked) : line,
+        );
       }
     });
   }, []);

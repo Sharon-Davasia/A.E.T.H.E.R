@@ -45,6 +45,7 @@ from aether.voice.contracts import (
     CancellationOutcome,
     CancellationScope,
     RuntimeHealth,
+    VoiceFailureCode,
     VoiceIntentKind,
     VoiceResourcePolicy,
 )
@@ -1112,6 +1113,10 @@ class VoiceBridge:
         self._conversation_meta: dict[str, tuple[str, int, float, str]] = {}
         # P5-N04: operation -> speech-job identity (truthful speech outcome).
         self._conversation_speech_jobs: dict[str, str] = {}
+        # P5-N21 (P0-2): model operation -> recognition operation adopting
+        # it.  Model inference and subsequent speech settle into the SAME
+        # recognition lifecycle opened at the PTT release.
+        self._conversation_adoptions: dict[str, str] = {}
         self._conversation_lock = threading.Lock()
         # Unified conversational boundary (item 4): typed input AND captured
         # informational requests reach the shared production model through
@@ -1462,7 +1467,11 @@ class VoiceBridge:
         # P5-N15 (P0-2): capture-interval ownership.  A stale, duplicate,
         # mismatched or superseded release must not terminate or transcribe
         # a newer capture - and never opens a conversation operation.
-        if interval is not None and interval != service.capture_interval_id:
+        if (
+            interval is not None
+            and interval != service.capture_interval_id
+            and not service.finalization_pending_for(interval)
+        ):
             return {
                 "status": "refused",
                 "reason": "stale_interval",
@@ -1486,12 +1495,19 @@ class VoiceBridge:
             service.ptt_release(interval_id=interval, wait=False, on_settled=on_settled)
         except VoiceServiceError as exc:
             with self._conversation_lock:
+                # P5-N21 (P0-3): the structured failure code is part of the
+                # bounded vocabulary - never a raw exception string.
                 self._conversation_results[operation_id] = {
                     "status": "unavailable",
                     "state": "unavailable",
                     "text": None,
                     "response": None,
                     "speech": service.state.value,
+                    "failureCode": (
+                        exc.failure.code.value
+                        if hasattr(exc.failure.code, "value")
+                        else str(exc.failure.code)
+                    ),
                     "detail": exc.failure.message[:256],
                 }
             return {
@@ -1570,6 +1586,7 @@ class VoiceBridge:
             self._conversation_meta.pop(op_id, None)
             self._conversation_results.pop(op_id, None)
             self._conversation_speech_jobs.pop(op_id, None)
+            self._conversation_adoptions.pop(op_id, None)
 
     def _open_operation(self, session_id: str, generation: int, scope: str) -> str:
         operation_id = str(uuid4())
@@ -1634,20 +1651,72 @@ class VoiceBridge:
             entry: dict[str, object] = {
                 "status": "unavailable" if error is not None else "ready",
                 "state": "unavailable" if error is not None else "completed",
-                "text": transcript.text if transcript else None,
-                "response": service.last_presented_text,
+                # P5-N21 (P0-2): a FAILED recognition adopts NOTHING from
+                # the global service fields - a previous operation's
+                # transcript or presented answer must never appear as this
+                # operation's outcome (stale transcript/response adoption).
+                "text": (transcript.text if transcript else None) if error is None else None,
+                "response": service.last_presented_text if error is None else None,
                 "route": VoiceBridge._route_payload(route)["route"],
                 "speech": service.state.value,
             }
             if error is not None:
-                entry["failureCode"] = classify_runtime_failure(
-                    str(getattr(error, "code", "") or "")
-                )
-                entry["detail"] = (str(getattr(error, "code", "") or "") or None)
+                # P5-N21 (P0-3): the STRUCTURED failure is authoritative.
+                # VoiceServiceError/MicrophoneError carry ``.failure`` with a
+                # bounded VoiceFailureCode; the model-runtime classifier is
+                # NOT applied to voice failures (it collapsed every one of
+                # them to ``runtime_unavailable``).  Cancellation and
+                # internal failures stay distinguishable, and only bounded
+                # codes/our own messages are ever recorded - never raw
+                # exception strings.
+                failure = getattr(error, "failure", None)
+                code = getattr(failure, "code", None)
+                if code is not None:
+                    entry["failureCode"] = (
+                        code.value if hasattr(code, "value") else str(code)
+                    )
+                    entry["detail"] = (
+                        str(getattr(failure, "message", "") or "")[:64] or None
+                    )
+                elif type(error).__name__ == "CancelledError":
+                    entry["failureCode"] = VoiceFailureCode.CANCELLED.value
+                    entry["detail"] = None
+                else:
+                    entry["failureCode"] = VoiceFailureCode.INTERNAL_ERROR.value
+                    entry["detail"] = None
             # No speech was scheduled on this path: report that honestly
             # instead of a lifecycle label that could imply speech state.
             entry["speech"] = None
             self._conversation_results[operation_id] = entry
+            if error is None:
+                # P5-N21 (P0-2): model inference and subsequent speech stay
+                # linked to THIS recognition lifecycle.  When the routing
+                # opened a conversation operation, its terminal outcome is
+                # adopted into this recognition operation (the identity the
+                # desktop polls); if it already settled, adopt immediately.
+                conversation_op = service.last_recognition_conversation_op
+                if conversation_op:
+                    settled = self._conversation_results.get(conversation_op)
+                    if (
+                        settled is not None
+                        and settled.get("state") not in (None, "pending")
+                    ):
+                        adopted = dict(settled)
+                        adopted["responsePending"] = False
+                        self._conversation_results[operation_id] = adopted
+                        speech_job = self._conversation_speech_jobs.get(conversation_op)
+                        if speech_job is not None:
+                            self._conversation_speech_jobs[operation_id] = speech_job
+                    else:
+                        # The recognition settled but its conversation is
+                        # still in flight: the entry stays PENDING (never
+                        # 'completed' with an empty response) until the
+                        # adopted operation settles.
+                        entry["state"] = "pending"
+                        entry["response"] = None
+                        entry["responsePending"] = True
+                        entry["adoptedOperationId"] = conversation_op
+                        self._conversation_adoptions[conversation_op] = operation_id
 
     def _on_conversation_settled(self, operation_id: str, outcome: object) -> None:
         """Completion of one conversational inference operation.
@@ -1684,6 +1753,7 @@ class VoiceBridge:
                 self._conversation_meta.setdefault(
                     operation_id, (session_id, generation, time.monotonic(), "conversation")
                 )
+                self._publish_to_adopters(operation_id)
             return
         # Revalidate against the LIVE session before presenting or speaking.
         live = self._service.session
@@ -1702,6 +1772,7 @@ class VoiceBridge:
                 self._conversation_meta.setdefault(
                     operation_id, (session_id, generation, time.monotonic(), "conversation")
                 )
+                self._publish_to_adopters(operation_id)
             return
         presented = self._service.present_conversational(str(answer))
         # Genuine conversational responses reach speech synthesis
@@ -1764,6 +1835,25 @@ class VoiceBridge:
             self._conversation_meta.setdefault(
                 operation_id, (session_id, generation, time.monotonic(), "conversation")
             )
+            self._publish_to_adopters(operation_id)
+
+    def _publish_to_adopters(self, operation_id: str) -> None:
+        """P5-N21 (P0-2): settle a conversation outcome into the RECOGNITION
+        operation that adopted it (the lifecycle the desktop polls).  The
+        speech-job identity is shared so the live speech view refreshes
+        under the recognition operation as well."""
+        adopter = self._conversation_adoptions.pop(operation_id, None)
+        if adopter is None:
+            return
+        entry = self._conversation_results.get(operation_id)
+        if entry is None:
+            return
+        adopted = dict(entry)
+        adopted["responsePending"] = False
+        self._conversation_results[adopter] = adopted
+        speech_job = self._conversation_speech_jobs.get(operation_id)
+        if speech_job is not None:
+            self._conversation_speech_jobs[adopter] = speech_job
 
     def conversation_status(self, payload: object) -> dict[str, object]:
         data = self._require(payload, {"operationId"}, required={"operationId"})
@@ -1828,7 +1918,15 @@ class VoiceBridge:
                     "status": "unavailable",
                     "state": "cancelled",
                 }
-        cancelled = self._model.cancel_operation(operation_id)
+        # P5-N21 (P0-2): cancelling the recognition operation cancels the
+        # model operation it adopted - one recognition lifecycle.
+        model_op = operation_id
+        with self._conversation_lock:
+            for candidate, adopter in self._conversation_adoptions.items():
+                if adopter == operation_id:
+                    model_op = candidate
+                    break
+        cancelled = self._model.cancel_operation(model_op)
         if not known and not cancelled:
             raise VoiceBridgeRefused("unknown_operation")
         return {

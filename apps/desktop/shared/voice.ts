@@ -575,3 +575,43 @@ export function speechProgressLine(
       return null;
   }
 }
+
+/**
+ * P5-N21 (P0-3): the bounded, validated VOICE failure vocabulary shared
+ * across the backend and desktop boundaries.  Mirrors
+ * ``backend/aether/voice/contracts.py`` ``VoiceFailureCode`` EXACTLY (every
+ * value, one to one).  Failure presentation carries only these codes (plus
+ * the model-runtime codes); raw stderr, audio, secrets, bootstrap
+ * information and arbitrary exception strings never cross the boundary.
+ */
+export const VOICE_FAILURE_CODES: ReadonlySet<string> = new Set([
+  'MICROPHONE_DISABLED',
+  'MICROPHONE_PERMISSION_DENIED',
+  'DEVICE_UNAVAILABLE',
+  'DEVICE_LOST',
+  'SESSION_EXPIRED',
+  'SESSION_REPLACED',
+  'STALE_EVENT',
+  'DUPLICATE_SUBMISSION',
+  'QUEUE_FULL',
+  'MALFORMED_AUDIO',
+  'NO_UTTERANCE',
+  'UTTERANCE_TOO_SHORT',
+  'UTTERANCE_TOO_LONG',
+  'RECOGNITION_TIMEOUT',
+  'RECOGNITION_UNAVAILABLE',
+  'TRANSCRIPT_REFUSED',
+  'SYNTHESIS_UNAVAILABLE',
+  'SYNTHESIS_TIMEOUT',
+  'PLAYBACK_DEVICE_FAILURE',
+  'PLAYBACK_REVOKED',
+  'RUNTIME_UNAVAILABLE',
+  'ASSET_INTEGRITY_FAILED',
+  'BOUND_EXCEEDED',
+  'INVALID_STATE_TRANSITION',
+  'PRIVACY_REVOKED',
+  'CANCELLED',
+  'INTERNAL_ERROR',
+  'UNAUTHORIZED_ACTION',
+  'AMBIGUOUS_REQUEST',
+]);

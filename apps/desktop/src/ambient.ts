@@ -11,6 +11,7 @@
 
 import './ambient.css';
 import {
+  captureLineAfterTerminalRecognition,
   describeCancellation,
   describePttEvent,
   describeVoiceEvent,
@@ -19,6 +20,7 @@ import {
 
 interface AmbientApi {
   getVoiceState: () => Promise<unknown>;
+  getRecognitionSnapshot: () => Promise<unknown>;
   getVoiceHealth: () => Promise<unknown>;
   getTaskPulse: () => Promise<unknown>;
   getNotificationState: () => Promise<unknown>;
@@ -46,6 +48,7 @@ let settlementText = '';
 let replyHasAnswer = false;
 let currentOperationId: string | null = null;
 let currentPttInterval = 0;
+let currentPttLine = '';
 
 type Theme = 'light' | 'dark';
 
@@ -207,6 +210,19 @@ function render(): void {
       // Nothing to preserve: stale progress text is cleared honestly.
       paintReply('(no answer)', false);
     }
+    if (presentation.terminal) {
+      // P5-N21 (P1): a terminal recognition outcome for the current
+      // operation ends the capture line's processing claim (operation
+      // bound; stale presentations never transition a newer line).
+      currentPttLine = captureLineAfterTerminalRecognition(
+        currentPttLine,
+        presentation,
+        currentOperationId,
+      );
+      if (presentation.settlement === null && currentPttLine !== '') {
+        paintSettlement(currentPttLine);
+      }
+    }
     if (presentation.settlement !== null) paintSettlement(presentation.settlement);
   };
 
@@ -315,10 +331,32 @@ function render(): void {
       const pttPresentation = describePttEvent(payload, currentPttInterval);
       if (pttPresentation !== null) {
         currentPttInterval = pttPresentation.intervalId;
-        paintSettlement(pttPresentation.line);
+        currentPttLine = pttPresentation.line;
+        paintSettlement(currentPttLine);
       }
       void refresh();
     });
+    // P5-N21 (P1): bounded recovery of the CURRENT authorized operation
+    // view when Summon is explicitly opened (the surface loads exactly
+    // then).  A result broadcast before the window existed is recovered
+    // through the trusted IPC boundary; stale or privacy-invalidated
+    // results are never replayed (operation binding rejects them).
+    void (async () => {
+      try {
+        const snapshot = await api.getRecognitionSnapshot();
+        const record = snapshot as { view?: unknown } | null;
+        const view = record?.view;
+        if (typeof view === 'object' && view !== null) {
+          const presentation = describeVoiceEvent({
+            ...(view as Record<string, unknown>),
+            kind: 'voice-recognition',
+          });
+          if (presentation !== null) applyPresentation(presentation);
+        }
+      } catch {
+        // bounded recovery is best-effort; live events stay authoritative
+      }
+    })();
   }
   void refresh();
 }

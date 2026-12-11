@@ -529,6 +529,18 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     });
   });
 
+  handle('desktop:voice-recognition-snapshot', (event) => {
+    guard(event, 'desktop:voice-recognition-snapshot');
+    // P5-N21 (P1): bounded recovery of the CURRENT authorized operation
+    // view (one entry, bounded strings) for a Summon surface opened after
+    // the result was broadcast.  A shutdown-invalidated world never
+    // replays results.
+    if (provider.shutdownPending) {
+      return { status: 'ready', view: null };
+    }
+    return { status: 'ready', view: conversationOps.snapshot() };
+  });
+
   handle('desktop:voice-ptt-disable', (event) => {
     guard(event, 'desktop:voice-ptt-disable');
     return runExclusive(async () => {

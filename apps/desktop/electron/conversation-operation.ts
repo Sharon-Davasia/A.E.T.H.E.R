@@ -39,6 +39,7 @@ import {
   isPendingSpeechStage,
   parseSpeechProgressView,
   unobservedSpeechView,
+  VOICE_FAILURE_CODES,
   type SpeechProgressView,
 } from '../shared/voice';
 
@@ -60,10 +61,19 @@ export const RUNTIME_FAILURE_CODES: ReadonlySet<string> = new Set([
 
 const CODE_SHAPED = /^[a-z][a-z0-9_]{0,63}$/;
 
-/** Failure strings for presentation: approved vocabulary, code-shaped
- *  internal reasons, or the fallback - never arbitrary untrusted text. */
+/** Failure strings for presentation: approved vocabulary (model-runtime
+ *  AND voice codes), code-shaped internal reasons, or the fallback - never
+ *  arbitrary untrusted text.  P5-N21 (P0-3): voice failures keep their
+ *  actionable distinctions (device unavailable/lost, no utterance, malformed
+ *  audio, recognition timeout/unavailable, cancellation, internal failure)
+ *  instead of collapsing to the fallback. */
 function boundedFailure(value: unknown, fallback: string): string {
-  if (typeof value === 'string' && RUNTIME_FAILURE_CODES.has(value)) {
+  if (
+    typeof value === 'string' &&
+    (RUNTIME_FAILURE_CODES.has(value) ||
+      VOICE_FAILURE_CODES.has(value) ||
+      (CODE_SHAPED.test(value) && value.length <= 64))
+  ) {
     return value;
   }
   return fallback;
@@ -151,6 +161,7 @@ export class ConversationOperationOwner {
   private readonly safetyCapMs: number;
   private readonly speechGraceMs: number;
   private lastTerminal: ConversationView | null = null;
+  private lastView: ConversationView | null = null;
   private settlementWaiters: Array<(view: ConversationView | null) => void> = [];
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => number;
@@ -165,6 +176,15 @@ export class ConversationOperationOwner {
 
   current(): ActiveOperation | null {
     return this.active;
+  }
+
+  /**
+   * P5-N21 (P1): the current authorized operation view (bounded strings,
+   * one entry) for recovery when a Summon surface opens after a result was
+   * broadcast.  Null when no operation has been observed.
+   */
+  snapshot(): ConversationView | null {
+    return this.lastView;
   }
 
   /** Duplicate-submission prevention: exactly one owned operation at a time. */
@@ -386,6 +406,7 @@ export class ConversationOperationOwner {
   }
 
   private emit(view: ConversationView): void {
+    this.lastView = view;
     try {
       this.options.onState(view);
     } catch {
