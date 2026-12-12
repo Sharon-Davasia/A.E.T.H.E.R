@@ -14,7 +14,8 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { BackendClient, type BackendLaunchSpec, type ObservedBackendSession } from './backend-client';
 import { metadataOnlyRequested, resolveBackendLaunchSpec as resolveLaunchSpec } from './launch-spec';
-import { isFocusedTrustedSender, isTrustedSender, requiresFocusedSender } from './security';
+import { resolveIsolatedProfile } from './desktop-profile';
+import { isFocusedTrustedSender, isTrustedSender, requiresFocusedSender, verifyRoleSpecificSender } from './security';
 import { createChannelReviewProvider } from './channel-review-provider';
 import { createLiveApprovalProvider } from './live-approval-provider';
 import { createPhase3Provider, type Phase3InteractionSummary } from './phase3-provider';
@@ -166,18 +167,15 @@ function createTray(): void {
   const instance = new Tray(icon);
   instance.setToolTip('AETHER');
   const rebuild = (): void => {
-    const micState = voiceDesktop?.provider.micState.state ?? 'DISABLED';
-    const micOn = micState === 'GRANTED';
     instance.setContextMenu(
       Menu.buildFromTemplate([
         {
           label: 'Summon',
           click: () => {
+            // P5-N01: Summon presents the Summon panel ONLY.  Raising the
+            // dashboard here covered the panel (the observed bug: "Minimizing
+            // the dashboard exposed the Summon window").
             voiceDesktop?.ambient.summon();
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              // Summon is the explicit interaction path from Ghost.
-              mainWindow.show();
-            }
           },
         },
         {
@@ -188,26 +186,9 @@ function createTray(): void {
           },
         },
         {
-          label: `Microphone: ${micOn ? 'on (click to disable)' : 'off (click to enable)'}`,
-          click: () => {
-            void (async () => {
-              if (!voiceDesktop) return;
-              if (micOn) {
-                await backend.voiceRequest('voice.mic.revoke', {}).catch(() => undefined);
-                voiceDesktop.provider.revokeConsent('microphone disabled from tray');
-              } else {
-                voiceDesktop.provider.requestConsent();
-                const remote = (await backend.voiceRequest('voice.mic.authorize', {}).catch(
-                  () => undefined,
-                )) as { status?: string } | undefined;
-                if (remote && remote.status === 'ready') voiceDesktop.provider.grantConsent();
-                else voiceDesktop.provider.noteDeviceUnavailable('microphone unavailable');
-              }
-              rebuild();
-            })();
-          },
+          label: 'Microphone controls: open dashboard',
+          enabled: false,
         },
-        { label: `Voice status: ${micState}`, enabled: false },
         { type: 'separator' },
         {
           label: 'Quit AETHER',
@@ -278,14 +259,18 @@ function validateInvoke(event: IpcMainInvokeEvent): void {
 
 // Every IPC handler routes through here, so the tested channel
 // classification in security.ts is the runtime authority.
-function validateInvokeFor(event: IpcMainInvokeEvent, channel: string): void {
-  if (requiresFocusedSender(channel)) validateInvoke(event);
-  else validateReadOnlyInvoke(event);
+function validateMetadataGates(channel: string): void {
   if (metadataOnly && shuttingDown) throw new Error('metadata_only_launch_refused');
   if (metadataOnly && !['desktop:backend-status', 'desktop:demo-ping', 'desktop:workflow-select-project',
     'desktop:vscode-pairing', 'desktop:vscode-context-authorize'].includes(channel)) {
     throw new Error('metadata_only_launch_refused');
   }
+}
+
+function validateInvokeFor(event: IpcMainInvokeEvent, channel: string): void {
+  if (requiresFocusedSender(channel)) validateInvoke(event);
+  else validateReadOnlyInvoke(event);
+  validateMetadataGates(channel);
 }
 
 async function registerSyntheticWorkspace() {
@@ -1044,23 +1029,26 @@ function registerIpc(): void {
   });
 
   // Phase 5: voice + ambient surface.  Sender identity is validated per
-  // window role: ambient channels require the ambient window's exact
-  // WebContents/frame/URL identity, everything else the trusted dashboard
-  // window (focus-bound for effectful commands, per security.ts).  The
-  // ambient surface holds NO approval authority.
+  // window ROLE against the exact file each window actually loads: the
+  // ambient surface (ambient.html) on its own identity, restricted to the
+  // ambient allowlist with no approval authority; the dashboard
+  // (index.html) on its own identity with the channel's focus class from
+  // security.ts.  Cross-role, wrong-URL, wrong-frame and unauthorized
+  // senders all fail closed.
   voiceDesktop = createVoiceDesktop({
     validateInvoke: (event, channel) => {
-      if (ambientMayUse(channel)) {
-        const ambientWindow = ambientBrowserWindow;
-        if (!ambientWindow
-          || !isTrustedSender(ambientWindow, event.sender, event.senderFrame ?? undefined, RENDERER_FILE)) {
-          throw new Error('Untrusted ambient IPC sender');
-        }
-        return;
-      }
-      validateInvokeFor(event, channel);
+      const role = verifyRoleSpecificSender({
+        ambientWindow: ambientBrowserWindow,
+        dashboardWindow: mainWindow,
+        ambientFile: AMBIENT_FILE,
+        dashboardFile: RENDERER_FILE,
+        ambientMayUse,
+      }, event.sender, event.senderFrame ?? undefined, channel);
+      if (role === 'dashboard') validateMetadataGates(channel);
     },
     metadataOnly,
+    // P5-N20: explicit device selection for controlled PTT acceptance.
+    pttOnlyDeviceSelector: process.env.AETHER_PTT_DEVICE_SELECTOR ?? null,
     backendRequest: (kind, payload) => backend.voiceRequest(kind, payload),
     broadcast: (payload) => {
       for (const target of [ambientBrowserWindow, mainWindow]) {
@@ -1099,6 +1087,15 @@ function registerIpc(): void {
       window.on('closed', () => { ambientBrowserWindow = undefined; });
       const shell: AmbientShell = {
         show: () => window.show(),
+        present: () => {
+          // P5-N01: transient raise + focus on explicit summon - visible and
+          // usable above the dashboard, without permanent always-on-top.
+          window.setAlwaysOnTop(true);
+          window.show();
+          window.moveTop();
+          window.focus();
+          window.setAlwaysOnTop(false);
+        },
         hide: () => window.hide(),
         destroy: () => window.destroy(),
         setIgnoreMouseEvents: (ignore) => window.setIgnoreMouseEvents(ignore),
@@ -1188,6 +1185,15 @@ try {
     app.setPath('sessionData', native04.desktopProfile);
     app.disableHardwareAcceleration();
     app.commandLine.appendSwitch('disable-background-networking');
+  } else {
+    // Ordinary launch: an explicit --user-data-dir isolates this first-run
+    // development profile from the owner's existing Electron user data,
+    // before Chromium creates any renderer storage.
+    const isolatedProfile = resolveIsolatedProfile(app.commandLine.getSwitchValue('user-data-dir'));
+    if (isolatedProfile) {
+      app.setPath('userData', isolatedProfile);
+      app.setPath('sessionData', isolatedProfile);
+    }
   }
 } catch { app.exit(1); }
 

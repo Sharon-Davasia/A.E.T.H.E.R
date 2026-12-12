@@ -7,20 +7,29 @@
  * preferences (DND/quiet), resource policy and truthful runtime health.
  */
 import React from 'react';
+
+import { FocusSafeSettingsCommit } from './settingsCommit';
 import type {
   MicStateView,
   ResourcePolicy,
   VoiceRuntimeHealthView,
   VoiceSettings,
 } from '../shared/voice';
-import { defaultVoiceSettings } from '../shared/voice';
+import { defaultVoiceSettings, healthRowPresentation } from '../shared/voice';
+
+export type VoiceHealthStatus = 'loading' | 'ready' | 'unavailable' | 'malformed';
 
 interface VoiceSettingsSurfaceProps {
   settings: VoiceSettings | null;
   mic: MicStateView | null;
   health: VoiceRuntimeHealthView[];
+  healthStatus: VoiceHealthStatus;
+  onRefreshHealth: () => void;
   busy: boolean;
   onApply: (update: Partial<VoiceSettings>) => void;
+  // P5-N14 (WP6): an unaccepted settings change is never displayed as
+  // successful - the bounded reason is shown instead.
+  applyError?: string | null;
   onEnableMicrophone: () => void;
   onDisableMicrophone: () => void;
   onRevokeConsent: () => void;
@@ -28,9 +37,31 @@ interface VoiceSettingsSurfaceProps {
 
 export function VoiceSettingsSurface(props: VoiceSettingsSurfaceProps): React.JSX.Element {
   const settings = props.settings ?? defaultVoiceSettings();
+  const applyError = props.applyError ?? null;
   const [shortcut, setShortcut] = React.useState(settings.pushToTalkShortcut);
   const [wakePhrase, setWakePhrase] = React.useState(settings.wakePhrase);
   const [followUp, setFollowUp] = React.useState(String(settings.followUpWindowSeconds));
+  // P5-B09: settings writes stay focus-bound privileged calls on THIS
+  // trusted surface; the commit is timed to moments the document is
+  // focused (Enter, in-window blur, window refocus).  A blur caused by the
+  // window losing focus defers the edit instead of firing a write that is
+  // correctly refused as an untrusted sender.
+  const commitRef = React.useRef<FocusSafeSettingsCommit | null>(null);
+  if (commitRef.current === null) {
+    commitRef.current = new FocusSafeSettingsCommit((patch) => {
+      props.onApply(patch as Partial<VoiceSettings>);
+    });
+  }
+  const commit = commitRef.current;
+  React.useEffect(() => {
+    const onWindowFocus = (): void => {
+      commitRef.current?.windowFocus();
+    };
+    window.addEventListener('focus', onWindowFocus);
+    return () => {
+      window.removeEventListener('focus', onWindowFocus);
+    };
+  }, []);
 
   return (
     <section className="status" aria-label="Voice and ambient settings">
@@ -67,6 +98,12 @@ export function VoiceSettingsSurface(props: VoiceSettingsSurfaceProps): React.JS
         </label>
       </div>
 
+      {applyError !== null ? (
+        <p className="settings-apply-error" role="alert">
+          settings not applied: {applyError.slice(0, 200)}
+        </p>
+      ) : null}
+
       <div className="settings-grid">
         <label>
           Wake phrase (never authenticates)
@@ -74,8 +111,17 @@ export function VoiceSettingsSurface(props: VoiceSettingsSurfaceProps): React.JS
             type="text"
             value={wakePhrase}
             maxLength={64}
-            onChange={(event) => setWakePhrase(event.target.value)}
-            onBlur={() => props.onApply({ wakePhrase })}
+            onChange={(event) => {
+              setWakePhrase(event.target.value);
+              commit.edit({ wakePhrase: event.target.value });
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') commit.enter();
+            }}
+            onBlur={() => {
+              commit.edit({ wakePhrase });
+              commit.fieldBlur(document.hasFocus());
+            }}
           />
         </label>
         <label className="checkbox-row">
@@ -93,8 +139,17 @@ export function VoiceSettingsSurface(props: VoiceSettingsSurfaceProps): React.JS
             value={shortcut}
             maxLength={64}
             placeholder="e.g. Ctrl+Shift+Space"
-            onChange={(event) => setShortcut(event.target.value)}
-            onBlur={() => props.onApply({ pushToTalkShortcut: shortcut })}
+            onChange={(event) => {
+              setShortcut(event.target.value);
+              commit.edit({ pushToTalkShortcut: event.target.value });
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') commit.enter();
+            }}
+            onBlur={() => {
+              commit.edit({ pushToTalkShortcut: shortcut });
+              commit.fieldBlur(document.hasFocus());
+            }}
           />
         </label>
         <label className="checkbox-row">
@@ -122,9 +177,17 @@ export function VoiceSettingsSurface(props: VoiceSettingsSurfaceProps): React.JS
             step={0.5}
             value={followUp}
             onChange={(event) => setFollowUp(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                const parsed = Number(followUp);
+                if (Number.isFinite(parsed)) commit.edit({ followUpWindowSeconds: parsed });
+                commit.enter();
+              }
+            }}
             onBlur={() => {
               const parsed = Number(followUp);
-              if (Number.isFinite(parsed)) props.onApply({ followUpWindowSeconds: parsed });
+              if (Number.isFinite(parsed)) commit.edit({ followUpWindowSeconds: parsed });
+              commit.fieldBlur(document.hasFocus());
             }}
           />
         </label>
@@ -160,18 +223,45 @@ export function VoiceSettingsSurface(props: VoiceSettingsSurfaceProps): React.JS
       <div className="runtime-health-block">
         <div className="label">VOICE RUNTIME HEALTH</div>
         <ul aria-live="polite">
-          {props.health.length === 0 ? <li>No runtime health reported yet.</li> : null}
-          {props.health.map((entry) => (
-            <li key={entry.component}>
-              <span className={`health-${entry.state.toLowerCase()}`}>{entry.state}</span>{' '}
-              {entry.component}
-              {entry.detail ? ` — ${entry.detail}` : ''}
+          {props.healthStatus === 'loading' ? (
+            <li>Checking runtime health…</li>
+          ) : null}
+          {props.healthStatus === 'unavailable' ? (
+            <li className="health-fail">
+              Runtime health unavailable (backend not reachable){' '}
+              <button type="button" onClick={props.onRefreshHealth}>
+                Retry
+              </button>
             </li>
-          ))}
+          ) : null}
+          {props.healthStatus === 'malformed' ? (
+            <li className="health-fail">
+              Runtime health response refused (malformed){' '}
+              <button type="button" onClick={props.onRefreshHealth}>
+                Retry
+              </button>
+            </li>
+          ) : null}
+          {props.healthStatus === 'ready' && props.health.length === 0 ? (
+            <li>No runtime components reported.</li>
+          ) : null}
+          {props.healthStatus === 'ready'
+            ? props.health.map((entry) => {
+                const row = healthRowPresentation(entry, props.mic);
+                return (
+                  <li key={entry.component}>
+                    <span className={`health-${row.tone}`}>{row.headline}</span> {row.label}
+                    {row.note ? ` — ${row.note}` : ''}
+                  </li>
+                );
+              })
+            : null}
         </ul>
         <p className="ambient-note">
-          Unavailable runtimes are reported honestly; nothing is downloaded automatically and typed
-          interaction keeps working without speech.
+          Availability reports dependency and asset verification only — synthesis and playback
+          outcomes are reported with each response, never inferred from assets. Unavailable runtimes
+          are reported honestly; nothing is downloaded automatically and typed interaction keeps
+          working without speech.
         </p>
       </div>
     </section>

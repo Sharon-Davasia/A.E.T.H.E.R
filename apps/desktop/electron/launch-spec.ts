@@ -196,6 +196,36 @@ export const VOICE_ASSET_PREFIXES = [
 
 const SHA256 = /^[a-f0-9]{64}$/i;
 
+/**
+ * Approved model runtime numerics (Phase 5 Part B executable provisioning).
+ *
+ * Integer settings forwarded for ordinary launches only.  The ranges match
+ * the backend's validated ``RuntimeSettings`` contract exactly
+ * (``AETHER_GPU_LAYERS`` 0-256, ``AETHER_CONTEXT_TOKENS`` 512-4096,
+ * ``AETHER_MAX_OUTPUT_TOKENS`` 1-512); an out-of-range or malformed value
+ * refuses the launch instead of forwarding an unvalidated claim.
+ */
+export const MODEL_NUMERIC_LIMITS: Record<string, readonly [number, number]> = {
+  AETHER_GPU_LAYERS: [0, 256],
+  AETHER_CONTEXT_TOKENS: [512, 4096],
+  AETHER_MAX_OUTPUT_TOKENS: [1, 512],
+};
+
+export function modelNumericEnvironment(
+  env: Record<string, string | undefined>,
+  target: NodeJS.ProcessEnv,
+): void {
+  for (const [name, limits] of Object.entries(MODEL_NUMERIC_LIMITS)) {
+    const value = env[name];
+    if (value === undefined) continue;
+    const [low, high] = limits;
+    if (!/^\d+$/.test(value)) throw new Error(`Invalid model numeric setting: ${name}`);
+    const number = Number.parseInt(value, 10);
+    if (number < low || number > high) throw new Error(`Invalid model numeric setting: ${name}`);
+    target[name] = String(number);
+  }
+}
+
 export function voiceRuntimeEnvironment(
   env: Record<string, string | undefined>,
   target: NodeJS.ProcessEnv,
@@ -204,6 +234,13 @@ export function voiceRuntimeEnvironment(
   if (root !== undefined) {
     if (!isAbsolute(root)) throw new Error('Invalid voice runtime root');
     target.AETHER_VOICE_RUNTIME_ROOT = resolve(root);
+  }
+  // Dedicated reviewed private ephemeral-WAV directory (native privacy):
+  // absolute only, never a relative path.
+  const sttTmpdir = env.AETHER_VOICE_STT_TMPDIR;
+  if (sttTmpdir !== undefined) {
+    if (!isAbsolute(sttTmpdir)) throw new Error('Invalid voice STT temporary directory');
+    target.AETHER_VOICE_STT_TMPDIR = resolve(sttTmpdir);
   }
   for (const [name, allowed] of Object.entries(VOICE_ENGINE_SELECTIONS)) {
     const value = env[name];
@@ -338,6 +375,7 @@ export function resolveBackendLaunchSpec(context: LaunchSpecContext): BackendLau
     // configuration and the backend refuses voice operations there anyway.
     if (!acceptanceFixture) {
       voiceRuntimeEnvironment(env, spec.env);
+      modelNumericEnvironment(env, spec.env);
     }
   }
 

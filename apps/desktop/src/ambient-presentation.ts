@@ -1,0 +1,264 @@
+/**
+ * Ambient renderer presentation seam (P5-N04).
+ *
+ * Pure presentation logic used by the ambient renderer (ambient.ts) and
+ * covered by regression tests: conversation progress payloads are CONSUMED
+ * (not merely used to trigger a refresh), a successful text response stays
+ * visible when speech fails, speech failure information is the bounded
+ * vocabulary only, and the Stop display reflects the AUTHORITATIVE
+ * cancellation settlement - never an immediate unverified 'cancelled'.
+ */
+
+import { speechProgressLine } from '../shared/voice';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+export interface ConversationPresentation {
+  /** Reply content; ``null`` leaves the canonical reply UNCHANGED (P5-N04:
+   *  a cancellation never erases an already completed answer). */
+  text: string | null;
+  /**
+   * Cancellation / speech-settlement line, displayed SEPARATELY from the
+   * reply so a completed canonical response always stays visible.
+   */
+  settlement: string | null;
+  /** True when the reply text carries the canonical answer. */
+  hasAnswer: boolean;
+  operationId: string | null;
+  terminal: boolean;
+  /** WP4 (P5-N10): bounded visual acknowledgment for a pending operation
+   *  (<=200 chars) - never a substantive answer, never a completed claim. */
+  ackText?: string | null;
+  /** WP2 (P5-N12): true at ADMITSSION of a new operation - stale settlement
+   *  state from earlier operations is cleared exactly here. */
+  admission?: boolean;
+}
+
+/**
+ * WP2 (P5-N12): a presentation for a DIFFERENT operation than the currently
+ * displayed one is a stale update from an older operation and must never
+ * paint - the next request must never inherit the previous settlement.
+ */
+export function isStalePresentation(
+  presentation: ConversationPresentation,
+  currentOperationId: string | null,
+): boolean {
+  return (
+    presentation.operationId !== null &&
+    currentOperationId !== null &&
+    presentation.operationId !== currentOperationId
+  );
+}
+
+/**
+ * Consume one broadcast voice-event payload.  Returns the presentation for
+ * conversation progress events; null for anything else (provider events,
+ * summon submissions) which keep the existing refresh-only behaviour.
+ */
+/**
+ * P5-N15 (P0-3): consume one ``voice-ptt`` broadcast through the actual
+ * presentation paths (dashboard and ambient).  Honest capture admission,
+ * recording, release, cancellation, refusal and unverified settlement are
+ * distinct states, and a STALE event (an older interval than the one the
+ * surface already tracks) never updates a newer interval's presentation.
+ */
+export interface PttPresentation {
+  line: string;
+  intervalId: number;
+}
+
+export function describePttEvent(
+  payload: unknown,
+  trackedIntervalId: number,
+): PttPresentation | null {
+  if (!isRecord(payload) || payload.kind !== 'voice-ptt') return null;
+  const state = typeof payload.state === 'string' ? payload.state : null;
+  const intervalId = typeof payload.intervalId === 'number' ? payload.intervalId : null;
+  if (state === null || intervalId === null) return null;
+  // Stale events must not update a newer interval.
+  if (intervalId < trackedIntervalId) return null;
+  const reason = typeof payload.reason === 'string' && payload.reason.length > 0 ? payload.reason : null;
+  switch (state) {
+    case 'recording':
+      return {
+        line: `recording - capture admitted (interval ${intervalId})`,
+        intervalId,
+      };
+    case 'released':
+      return { line: `capture released (interval ${intervalId}) - processing`, intervalId };
+    case 'cancelled':
+      return {
+        line: `capture cancelled (interval ${intervalId}${reason ? `: ${reason}` : ''})`,
+        intervalId,
+      };
+    case 'cancelling':
+      // P5-N16 (P0-3): CANCELLATION_REQUESTED is presented as IN FLIGHT,
+      // never as completed cancellation.
+      return {
+        line: `capture cancellation requested (interval ${intervalId}) - settling`,
+        intervalId,
+      };
+    case 'refused':
+      return {
+        line: `capture refused${reason ? ` (${reason})` : ''} (interval ${intervalId})`,
+        intervalId,
+      };
+    case 'unverified':
+      return {
+        line: `capture settlement unverified${reason ? ` (${reason})` : ''} (interval ${intervalId})`,
+        intervalId,
+      };
+    default:
+      return null;
+  }
+}
+
+export function describeVoiceEvent(payload: unknown): ConversationPresentation | null {
+  if (!isRecord(payload) || payload.kind !== 'voice-recognition') return null;
+  const state = typeof payload.state === 'string' ? payload.state : null;
+  const operationId = typeof payload.operationId === 'string' ? payload.operationId : null;
+  const response = typeof payload.response === 'string' ? payload.response : null;
+  const failure = typeof payload.failure === 'string' ? payload.failure : null;
+  const speech = {
+    stage: typeof payload.speech === 'string' ? payload.speech : null,
+    failure: typeof payload.speechFailure === 'string' ? payload.speechFailure : null,
+    detail: typeof payload.speechDetail === 'string' ? payload.speechDetail : null,
+  };
+  switch (state) {
+    case 'loading':
+      return {
+        text: 'loading…',
+        settlement: null,
+        hasAnswer: false,
+        operationId,
+        terminal: false,
+        admission: true,
+      };
+    case 'generating': {
+      // WP4 (P5-N10): the immediate visual acknowledgment replaces the
+      // bare "generating..." placeholder while the answer is pending.
+      const rawAck = payload.ackText;
+      const ack = typeof rawAck === 'string' && rawAck.length > 0 ? rawAck.slice(0, 200) : null;
+      return {
+        text: ack ?? 'generating…',
+        settlement: null,
+        hasAnswer: false,
+        operationId,
+        terminal: false,
+        ackText: ack,
+      };
+    }
+    case 'completed': {
+      // The text response stays visible; the speech line reports the honest
+      // operation-bound speech state (a drained receipt never claims
+      // audibility; a failed speech never retracts the answer).
+      const base = response !== null && response.length > 0 ? response : '(no answer)';
+      const hasAnswer = response !== null && response.length > 0;
+      if (speech.stage === 'discarded') {
+        // A cancellation-driven speech settlement is displayed SEPARATELY;
+        // the canonical response stays visible (P5-N04 focused review).
+        return {
+          text: base,
+          settlement: speechProgressLine(speech),
+          hasAnswer,
+          operationId,
+          terminal: true,
+        };
+      }
+      const speechLine = speechProgressLine(speech);
+      return {
+        text: speechLine === null ? base : `${base}\n${speechLine}`,
+        settlement: null,
+        hasAnswer,
+        operationId,
+        terminal: speech.stage !== 'scheduled' && speech.stage !== 'synthesizing' && speech.stage !== 'playing',
+      };
+    }
+    case 'cancelled':
+      // The canonical reply is left UNCHANGED: cancellation is displayed on
+      // its own settlement line and never erases a completed answer.
+      return { text: null, settlement: 'cancelled', hasAnswer: false, operationId, terminal: true };
+    case 'failed':
+      return {
+        text: `request failed${failure ? ` (${failure})` : ''}`,
+        settlement: null,
+        hasAnswer: false,
+        operationId,
+        terminal: true,
+      };
+    default:
+      return null;
+  }
+}
+
+/**
+ * The Stop display reflects the AUTHORITATIVE settlement only (P5-N04).
+ * `settlement` is the bounded result returned by the desktop voice-cancel
+ * boundary: a settled view, 'not_observed' (bound expired) or 'not_pending'
+ * (nothing was in flight).
+ */
+export function describeCancellation(
+  result: unknown,
+  expectedOperationId?: string | null,
+): string {
+  if (!isRecord(result)) return 'cancellation requested (settlement not observed)';
+  const settlement = result.settlement;
+  if (settlement === 'not_pending') return 'no request in flight';
+  if (settlement === 'not_observed') return 'cancellation requested (settlement not observed)';
+  if (isRecord(settlement) && typeof settlement.state === 'string') {
+    // Bind the settlement to the EXACT operation this display is waiting
+    // for: a settlement for a different operation is never applied to the
+    // current conversation, and cancellation is never inferred merely from
+    // the local Stop request.
+    const settledId = typeof settlement.operationId === 'string' ? settlement.operationId : null;
+    if (
+      settledId !== null &&
+      expectedOperationId !== undefined &&
+      expectedOperationId !== null &&
+      settledId !== expectedOperationId
+    ) {
+      return 'cancellation settlement is for a different operation (not applied)';
+    }
+    switch (settlement.state) {
+      case 'cancelled':
+        return 'cancelled';
+      case 'completed':
+        return 'stopped (the response had already completed)';
+      case 'failed': {
+        const failure = typeof settlement.failure === 'string' ? settlement.failure : null;
+        return `stopped (${failure ?? 'operation settled as failed'})`;
+      }
+      default:
+        return `cancellation settled (${settlement.state})`;
+    }
+  }
+  return 'cancellation requested (settlement not observed)';
+}
+
+/**
+ * P5-N21 (P1): the capture line's "processing" claim is bound to the
+ * recognition lifecycle.  When recognition for the CURRENT operation
+ * reaches a terminal state (completion, failure or cancellation), the line
+ * transitions OUT of "processing" to "settled" - operation-bound: a stale
+ * presentation for an older operation never transitions a newer interval's
+ * line, and a non-terminal presentation never ends the claim.
+ */
+export function captureLineAfterTerminalRecognition(
+  captureLine: string,
+  presentation: ConversationPresentation,
+  trackedOperationId: string | null,
+): string {
+  if (!presentation.terminal) return captureLine;
+  if (
+    presentation.operationId !== null &&
+    trackedOperationId !== null &&
+    presentation.operationId !== trackedOperationId
+  ) {
+    return captureLine;
+  }
+  return captureLine.includes(' - processing')
+    ? `${captureLine.replace(' - processing', '')} - settled`
+    : captureLine;
+}

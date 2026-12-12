@@ -238,8 +238,25 @@ def test_trusted_desktop_request_reaches_authenticated_voice_composition(
     assert any("navigation_capability" in n for n in names)
     assert any("coding_review" in n for n in names)
     assert any("task_interruption" in n for n in names)
+    # P5-N02: ONE validated health contract across backend, IPC and the
+    # renderer - the wire component field is `state` (never `status`), every
+    # entry carries an explicit kind classification, and the audio-output
+    # health is its own component (asset verification never implies
+    # synthesis or playback success).
     for component in body["components"]:
-        assert component["status"] in {"AVAILABLE", "UNAVAILABLE", "DEGRADED"}
+        assert "status" not in component
+        assert component["state"] in {"AVAILABLE", "UNAVAILABLE", "DEGRADED", "STOPPED", "FAULTED"}
+        assert component["kind"] in {"microphone", "runtime", "audio_output", "capability"}
+        assert isinstance(component["detail"], str)
+        assert "reason" in component
+    kinds = {str(c["kind"]) for c in body["components"]}
+    assert "microphone" in kinds
+    assert "audio_output" in kinds
+    assert "runtime" in kinds
+    assert "capability" in kinds
+    audio = [c for c in body["components"] if c["kind"] == "audio_output"]
+    assert len(audio) == 1
+    assert audio[0]["component"] == "audio_output"
     assert body["microphone"] == "DISABLED"
 
 

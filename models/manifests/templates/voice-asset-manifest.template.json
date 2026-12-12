@@ -1,0 +1,17 @@
+{
+  "schema_version": "1.0",
+  "component": "tts.kokoro.model",
+  "version": "model-files-v1.1",
+  "sha256": "beb0d1848dee9a49da392cc3df26958d46cfa35d321edf434f52949153f0df3a",
+  "provenance": "thewh1teagle/kokoro-onnx release tag model-files-v1.1, file kokoro-v1.0.onnx (325505369 bytes), digest independently reviewed 2026-12",
+  "supported_platform": "windows-x64",
+  "identity": "kokoro-v1.0.onnx",
+  "license": {
+    "spdx_id": "Apache-2.0",
+    "component": "model",
+    "redistributable": false,
+    "commercial_use": true,
+    "notes": "Kokoro-82M weights published as Apache-2.0 by the Kokoro project via thewh1teagle/kokoro-onnx model-files-v1.1; redistribution rights are not assumed for this installation (owner-local use)."
+  },
+  "compatibility": "kokoro-onnx 0.6.1 Kokoro(model_path, voices_path); used with voices-v1.0.bin from the same tag"
+}

@@ -189,3 +189,71 @@ test('production path validation is not weakened: non-absolute roots still refus
     /Invalid voice runtime root/,
   );
 });
+
+test('model runtime numerics reach an ordinary launch and are canonicalized', () => {
+  const spec = ordinary({
+    AETHER_GPU_LAYERS: '32',
+    AETHER_CONTEXT_TOKENS: '4096',
+    AETHER_MAX_OUTPUT_TOKENS: '0256',
+    AETHER_VOICE_STT_TMPDIR: pathApi.join(RUNTIME_ROOT, 'stt-temp'),
+  });
+  assert.equal(spec.env.AETHER_GPU_LAYERS, '32');
+  assert.equal(spec.env.AETHER_CONTEXT_TOKENS, '4096');
+  assert.equal(spec.env.AETHER_MAX_OUTPUT_TOKENS, '256');
+  assert.equal(spec.env.AETHER_VOICE_STT_TMPDIR, pathApi.join(RUNTIME_ROOT, 'stt-temp'));
+});
+
+test('out-of-range, malformed or relative model settings refuse the launch', () => {
+  assert.throws(() => ordinary({ AETHER_GPU_LAYERS: '257' }), /Invalid model numeric setting/);
+  assert.throws(() => ordinary({ AETHER_CONTEXT_TOKENS: '511' }), /Invalid model numeric setting/);
+  assert.throws(() => ordinary({ AETHER_MAX_OUTPUT_TOKENS: '0' }), /Invalid model numeric setting/);
+  assert.throws(() => ordinary({ AETHER_GPU_LAYERS: '-1' }), /Invalid model numeric setting/);
+  assert.throws(() => ordinary({ AETHER_GPU_LAYERS: 'all' }), /Invalid model numeric setting/);
+  assert.throws(
+    () => ordinary({ AETHER_VOICE_STT_TMPDIR: 'relative/stt-temp' }),
+    /Invalid voice STT temporary directory/,
+  );
+});
+
+test('restricted launches carry no model numerics or STT temporary directory', () => {
+  const restricted = {
+    AETHER_GPU_LAYERS: '32',
+    AETHER_CONTEXT_TOKENS: '4096',
+    AETHER_MAX_OUTPUT_TOKENS: '256',
+    AETHER_VOICE_STT_TMPDIR: pathApi.join(RUNTIME_ROOT, 'stt-temp'),
+    AETHER_VOICE_TTS: 'kokoro',
+  } as Record<string, string | undefined>;
+  const metadataOnly = resolveBackendLaunchSpec({
+    packaged: false,
+    platform: NATIVE_PLATFORM,
+    appRoot: APP_ROOT,
+    resourcesPath: RESOURCES,
+    userDataPath: USER_DATA,
+    env: { ...ENV_BASE, AETHER_METADATA_ONLY_LAUNCH: '1', AETHER_APP_DB: METADATA_DB, ...restricted },
+  });
+  for (const name of Object.keys(restricted)) {
+    assert.equal(metadataOnly.env[name], undefined);
+  }
+  const fixture = resolveBackendLaunchSpec({
+    packaged: false,
+    platform: NATIVE_PLATFORM,
+    appRoot: APP_ROOT,
+    resourcesPath: RESOURCES,
+    userDataPath: USER_DATA,
+    env: { ...ENV_BASE, AETHER_ACCEPTANCE_MODE: 'fixture', AETHER_FIXTURE_DB: FIXTURE_DB, ...restricted },
+  });
+  for (const name of Object.keys(restricted)) {
+    assert.equal(fixture.env[name], undefined);
+  }
+  const controlled = resolveBackendLaunchSpec({
+    packaged: false,
+    platform: NATIVE_PLATFORM,
+    appRoot: APP_ROOT,
+    resourcesPath: RESOURCES,
+    userDataPath: USER_DATA,
+    env: { ...ENV_BASE, AETHER_PHASE3_AUTHORIZATION: AUTH_GRANT, ...restricted },
+  });
+  for (const name of Object.keys(restricted)) {
+    assert.equal(controlled.env[name], undefined);
+  }
+});

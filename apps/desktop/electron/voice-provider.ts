@@ -90,6 +90,22 @@ export class VoiceProvider {
     activity: 'idle',
   };
   private readonly listeners: Array<(event: VoiceProviderEvent) => void> = [];
+  /** P5-N16 (P0-2): the exact interval whose admission owns the recording
+   * activity.  A terminal interval can never end a newer interval's
+   * presentation, and a closed interval can never return to recording. */
+  private activityIntervalId: number | null = null;
+  /** P5-N16 (P0-1): a validated privacy release/disable is pending backend
+   * reconciliation.  Capture admission is refused while it is set. */
+  private privacyPendingFlag = false;
+  /** P5-N16 (P0-1): shutdown invalidates capture authority permanently. */
+  private shutdownPendingFlag = false;
+  /** P5-N17: the privacy AUTHORITY GENERATION - bumped by every privacy
+   * invalidation (revoke, disable, pending release, shutdown).
+   * Microphone-derived processing binds to the generation in force when it
+   * began and is void once any invalidation intervenes. */
+  private authorityGenerationCounter = 0;
+  /** P5-N17: the owned pending privacy operation (settlement token). */
+  private privacyPendingToken = 0;
 
   constructor(
     private readonly policy: MediaPermissionPolicy,
@@ -139,14 +155,116 @@ export class VoiceProvider {
       this.emit({ type: 'mic-state', state: this.mic });
       return this.mic;
     }
-    this.mic = { state: 'GRANTED', scope: 'microphone_capture', activity: 'recording' };
+    // P5-N15 (P0-3): consent is granted-but-IDLE.  Consent alone never opens
+    // the capture adapter - actual recording is presented only after VERIFIED
+    // backend capture admission for the current interval (beginCaptureActivity).
+    this.mic = { state: 'GRANTED', scope: 'microphone_capture', activity: 'idle' };
     this.policy.setConsentActive(true);
     this.emit({ type: 'mic-state', state: this.mic });
     return this.mic;
   }
 
+  /**
+   * P5-N15 (P0-3): recording is shown ONLY on verified backend capture
+   * admission for the CURRENT interval.  A grant without admission stays
+   * idle; a stale admission never reaches here.
+   */
+  beginCaptureActivity(intervalId?: number): MicStateView {
+    // Ownership transfer (P5-N16, P0-2): a new admission takes ownership of
+    // the activity EVEN while it is still visibly recording (the previous
+    // interval's settlement may be in flight) - so a terminal interval's
+    // late response can never end a newer interval's presentation.
+    if (typeof intervalId === 'number') this.activityIntervalId = intervalId;
+    if (this.mic.state === 'GRANTED' && this.mic.activity !== 'recording') {
+      this.mic = { ...this.mic, activity: 'recording' };
+      this.emit({ type: 'mic-state', state: this.mic });
+    }
+    return this.mic;
+  }
+
+  /**
+   * Capture settled (release, cancellation, refusal): recording ends.
+   * P5-N16 (P0-2): with an explicit ``intervalId`` the activity ends ONLY
+   * when that exact interval owns it - a terminal interval's late response
+   * can never touch a newer interval's recording state.
+   */
+  endCaptureActivity(intervalId?: number): MicStateView {
+    if (
+      typeof intervalId === 'number' &&
+      this.activityIntervalId !== null &&
+      this.activityIntervalId !== intervalId
+    ) {
+      return this.mic;
+    }
+    if (this.mic.activity === 'recording') {
+      this.mic = { ...this.mic, activity: 'idle' };
+      this.emit({ type: 'mic-state', state: this.mic });
+    }
+    this.activityIntervalId = null;
+    return this.mic;
+  }
+
+  /**
+   * P5-N16 (P0-1): capture admission requires local microphone enablement
+   * AND valid consent, and is always refused while a validated privacy
+   * release or shutdown is pending.  The backend remains the FINAL capture
+   * authority; this gate only prevents transmitting an admission request
+   * that local authority already forbids.
+   */
+  get captureAdmissionAllowed(): boolean {
+    return (
+      this.settings.microphoneEnabled &&
+      this.mic.state === 'GRANTED' &&
+      !this.privacyPendingFlag &&
+      !this.shutdownPendingFlag
+    );
+  }
+
+  /**
+   * Mark a validated privacy release/disable as pending reconciliation.
+   * P5-N17: returns the OWNED settlement token - a verified reconciliation
+   * settles exactly its own operation, and an older reconciliation can
+   * never clear a newer pending privacy release.
+   */
+  markPrivacyPending(): number {
+    this.privacyPendingFlag = true;
+    this.privacyPendingToken += 1;
+    this.authorityGenerationCounter += 1;
+    return this.privacyPendingToken;
+  }
+
+  /**
+   * P5-N17: a VERIFIED reconciliation settles its own pending privacy
+   * operation.  An older token (a newer pending release exists) settles
+   * nothing; an unverified reconciliation never calls this at all, so an
+   * unverified release can never silently become verified.
+   */
+  settlePrivacyPending(token: number): void {
+    if (token === this.privacyPendingToken) this.privacyPendingFlag = false;
+  }
+
+  /** P5-N16 (P0-1): shutdown invalidates capture authority synchronously. */
+  markShutdownPending(): void {
+    this.shutdownPendingFlag = true;
+    this.authorityGenerationCounter += 1;
+  }
+
+  /** P5-N17: the current privacy authority generation. */
+  get authorityGeneration(): number {
+    return this.authorityGenerationCounter;
+  }
+
+  get privacyPending(): boolean {
+    return this.privacyPendingFlag;
+  }
+
+  get shutdownPending(): boolean {
+    return this.shutdownPendingFlag;
+  }
+
   /** Immediate privacy disable (R-012, E-22). */
   disableMicrophone(reason = 'user disabled microphone'): MicStateView {
+    this.authorityGenerationCounter += 1;
     this.mic = {
       state: 'DISABLED',
       scope: 'microphone_capture',
@@ -160,6 +278,7 @@ export class VoiceProvider {
   }
 
   revokeConsent(reason = 'user revoked microphone consent'): MicStateView {
+    this.authorityGenerationCounter += 1;
     this.mic = {
       state: 'REVOKED',
       scope: 'microphone_capture',
@@ -185,6 +304,11 @@ export class VoiceProvider {
   }
 
   shutdown(): void {
+    // P5-N16 (P0-1): shutdown invalidates capture authority immediately -
+    // no pending authorization can ever restore consent after it.
+    this.shutdownPendingFlag = true;
+    this.privacyPendingFlag = true;
+    this.activityIntervalId = null;
     this.disableMicrophone('shutdown');
     this.policy.setConsentActive(false);
     this.listeners.length = 0;

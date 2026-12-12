@@ -10,9 +10,17 @@
  */
 
 import './ambient.css';
+import {
+  captureLineAfterTerminalRecognition,
+  describeCancellation,
+  describePttEvent,
+  describeVoiceEvent,
+  isStalePresentation,
+} from './ambient-presentation';
 
 interface AmbientApi {
   getVoiceState: () => Promise<unknown>;
+  getRecognitionSnapshot: () => Promise<unknown>;
   getVoiceHealth: () => Promise<unknown>;
   getTaskPulse: () => Promise<unknown>;
   getNotificationState: () => Promise<unknown>;
@@ -30,6 +38,21 @@ declare global {
 
 const root = document.getElementById('root');
 const api = window.aetherAmbient;
+
+// P5-N04 (focused review): the canonical response is NEVER erased by a
+// cancellation.  Conversation content lives in the reply; cancellation and
+// speech settlement live on their own line.  The state survives render()
+// rebuilds (theme / reduced-motion toggles).
+let replyText = '';
+let settlementText = '';
+let replyHasAnswer = false;
+let currentOperationId: string | null = null;
+let currentPttInterval = 0;
+let currentPttLine = '';
+// P5-N22 (P1): the capture line's ACTUAL recognition operation binding
+// (from the authenticated release response notes).  A terminal event never
+// settles the line while unbound or under a different operation.
+let currentLineOperationId: string | null = null;
 
 type Theme = 'light' | 'dark';
 
@@ -55,7 +78,34 @@ function readSettings(): { theme: Theme; reduced: boolean } {
 function text(value: unknown): string {
   if (typeof value === 'string') return value;
   if (value === null || value === undefined) return '';
-  return JSON.stringify(value);
+  // P5-B04: presentation shows the canonical answer and honest lifecycle
+  // states - never raw protocol JSON (the previous fallback serialized the
+  // wire envelope verbatim, including `responsePending` acks).
+  const view = value as {
+    state?: string;
+    response?: string | null;
+    failure?: string | null;
+  };
+  if (typeof view?.state === 'string') {
+    switch (view.state) {
+      case 'completed':
+        return typeof view.response === 'string' && view.response.length > 0
+          ? view.response
+          : '(no answer)';
+      case 'loading':
+        return 'loading…';
+      case 'generating':
+        return 'generating…';
+      case 'cancelled':
+        return 'cancelled';
+      case 'failed':
+        return `request failed${view.failure ? ` (${view.failure})` : ''}`;
+      default:
+        return String(view.state);
+    }
+  }
+  if (typeof view?.response === 'string') return view.response;
+  return 'unavailable';
 }
 
 function render(): void {
@@ -98,7 +148,14 @@ function render(): void {
   const reply = document.createElement('div');
   reply.className = 'ambient-reply';
   reply.setAttribute('aria-live', 'polite');
+  reply.textContent = replyText;
   panel.appendChild(reply);
+
+  const settlement = document.createElement('div');
+  settlement.className = 'ambient-settlement';
+  settlement.setAttribute('aria-live', 'polite');
+  settlement.textContent = settlementText;
+  panel.appendChild(settlement);
 
   const controls = document.createElement('div');
   controls.className = 'ambient-controls';
@@ -129,6 +186,55 @@ function render(): void {
 
   applyTheme(settings.theme);
   applyReducedMotion(settings.reduced);
+
+  const paintReply = (text: string, hasAnswer: boolean): void => {
+    replyText = text;
+    replyHasAnswer = hasAnswer;
+    reply.textContent = replyText;
+  };
+  const paintSettlement = (text: string): void => {
+    settlementText = text;
+    settlement.textContent = settlementText;
+  };
+  const applyPresentation = (
+    presentation: { text: string | null; settlement: string | null; hasAnswer: boolean; operationId: string | null; terminal: boolean; admission?: boolean },
+  ): void => {
+    // P5-N12: admission of a NEW operation clears stale settlement state;
+    // stale updates from older operations are rejected and never paint.
+    if (presentation.admission === true) {
+      currentOperationId = null;
+      paintSettlement('');
+    } else if (isStalePresentation(presentation, currentOperationId)) {
+      return;
+    }
+    if (presentation.operationId !== null) currentOperationId = presentation.operationId;
+    if (presentation.text !== null) {
+      paintReply(presentation.text, presentation.hasAnswer);
+    } else if (presentation.terminal && !replyHasAnswer) {
+      // Nothing to preserve: stale progress text is cleared honestly.
+      paintReply('(no answer)', false);
+    }
+    if (presentation.terminal) {
+      // P5-N21 (P1): a terminal recognition outcome for the current
+      // operation ends the capture line's processing claim (operation
+      // bound; stale presentations never transition a newer line).
+      // P5-N22 (P1): the line settles ONLY under its OWN bound recognition
+      // operation.  An unrelated typed conversation or a previous
+      // recognition's terminal event must never mark a newer capture as
+      // settled while its operation is not yet bound.
+      if (currentLineOperationId !== null) {
+        currentPttLine = captureLineAfterTerminalRecognition(
+          currentPttLine,
+          presentation,
+          currentLineOperationId,
+        );
+        if (presentation.settlement === null && currentPttLine !== '') {
+          paintSettlement(currentPttLine);
+        }
+      }
+    }
+    if (presentation.settlement !== null) paintSettlement(presentation.settlement);
+  };
 
   const refresh = async (): Promise<void> => {
     if (!api) {
@@ -173,27 +279,99 @@ function render(): void {
     event.preventDefault();
     const value = input.value.trim();
     if (!value || !api) return;
-    reply.textContent = '…';
+    // P5-N12: a new request admits a new operation - stale settlement
+    // state ("stopped (the response had already completed)") never carries
+    // over to the next request.
+    currentOperationId = null;
+    paintSettlement('');
+    paintReply('…', false);
     void (async () => {
       try {
         const response = await api.submitSummon(value);
-        reply.textContent = text(response);
+        const presentation = describeVoiceEvent({
+          ...(typeof response === 'object' && response !== null ? response : {}),
+          kind: 'voice-recognition',
+        });
+        if (presentation !== null) {
+          applyPresentation(presentation);
+        } else {
+          paintReply(typeof response === 'string' && response.length > 0 ? response : text(response), typeof response === 'string' && response.length > 0);
+        }
         input.value = '';
         await refresh();
       } catch {
-        reply.textContent = 'request failed';
+        paintReply('request failed', false);
       }
     })();
   });
   cancel.addEventListener('click', () => {
-    void api?.cancelVoice();
-    reply.textContent = 'cancelled';
+    // P5-N04: 'cancelled' is displayed only after the AUTHORITATIVE
+    // cancellation settlement - never before it, never unverified.  The
+    // canonical response stays visible: cancellation and speech settlement
+    // are displayed SEPARATELY, bound to the exact operation in flight at
+    // this moment - never inferred merely from this local request.
+    const boundOperation = currentOperationId;
+    paintSettlement('cancelling…');
+    void (async () => {
+      try {
+        const result = await api?.cancelVoice();
+        if (currentOperationId !== boundOperation) return;
+        paintSettlement(describeCancellation(result, boundOperation));
+      } catch {
+        if (currentOperationId !== boundOperation) return;
+        paintSettlement('cancellation requested (settlement not observed)');
+      }
+    })();
   });
 
   if (api) {
-    api.onVoiceEvent(() => {
+    api.onVoiceEvent((payload) => {
+      // P5-N04: conversation progress payloads are CONSUMED - the reply
+      // area presents the operation-bound generation/synthesis/playback/
+      // completion/failure states as they settle, while cancellation and
+      // speech settlement render SEPARATELY (a completed answer is never
+      // erased).
+      const presentation = describeVoiceEvent(payload);
+      if (presentation !== null) {
+        applyPresentation(presentation);
+      }
+      // P5-N15 (P0-3): capture-interval presentation (admission, recording,
+      // release, cancellation, refusal, unverified settlement) - stale
+      // events for older intervals never update this surface.
+      const pttPresentation = describePttEvent(payload, currentPttInterval);
+      if (pttPresentation !== null) {
+        currentPttInterval = pttPresentation.intervalId;
+        currentPttLine = pttPresentation.line;
+        // P5-N22 (P1): bind (or re-bind) the line's recognition operation
+        // from the authenticated lifecycle notes; a new capture starts
+        // unbound and is settled only by its own recognition.
+        const bound = (payload as { operationId?: unknown } | null)?.operationId;
+        currentLineOperationId = typeof bound === 'string' && bound.length > 0 ? bound : null;
+        paintSettlement(currentPttLine);
+      }
       void refresh();
     });
+    // P5-N21 (P1): bounded recovery of the CURRENT authorized operation
+    // view when Summon is explicitly opened (the surface loads exactly
+    // then).  A result broadcast before the window existed is recovered
+    // through the trusted IPC boundary; stale or privacy-invalidated
+    // results are never replayed (operation binding rejects them).
+    void (async () => {
+      try {
+        const snapshot = await api.getRecognitionSnapshot();
+        const record = snapshot as { view?: unknown } | null;
+        const view = record?.view;
+        if (typeof view === 'object' && view !== null) {
+          const presentation = describeVoiceEvent({
+            ...(view as Record<string, unknown>),
+            kind: 'voice-recognition',
+          });
+          if (presentation !== null) applyPresentation(presentation);
+        }
+      } catch {
+        // bounded recovery is best-effort; live events stay authoritative
+      }
+    })();
   }
   void refresh();
 }

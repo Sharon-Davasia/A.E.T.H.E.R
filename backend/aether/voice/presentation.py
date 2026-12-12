@@ -29,7 +29,8 @@ person's voice.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
@@ -60,16 +61,107 @@ _KIND_OPENERS = {
 }
 
 
+#: Deterministic acknowledgment phrase families (WP4, P5-N10), keyed by
+#: request shape.  Selection is pure phrase bookkeeping - NEVER model
+#: inference - and no phrase claims research, file access, execution,
+#: approval or completed work.  ``{address}`` is filled from the owner's
+#: preferred address; some phrases carry no address for natural variety.
+_ACK_FAMILIES: dict[str, tuple[str, ...]] = {
+    "explain": (
+        "Of course, {address}. Let me explain that for you.",
+        "Certainly, {address}. Let me break that down.",
+        "Of course, {address}. Let me walk you through it.",
+    ),
+    "compare": (
+        "Right, {address}. Let me compare the two.",
+        "Certainly, {address}. Let me compare those.",
+        "Of course, {address}. Let me lay the differences out.",
+    ),
+    "causes": (
+        "Understood, {address}. Let me work through the possible causes.",
+        "Of course, {address}. Let me think through what could cause that.",
+    ),
+    "fact": (
+        "Of course, {address}. Let me see what information is available.",
+        "Certainly, {address}. Let me look at what I have.",
+    ),
+    "think": (
+        "Interesting question, {address}. Give me a moment to think that through.",
+        "Ah, I see what you're getting at. Let me elaborate.",
+        "Good question, {address}. Let me think that through.",
+    ),
+}
+
+_ACK_DELAY_SECONDS = 0.7
+
+
+def _ack_family(utterance: str) -> str:
+    """Deterministic request-shape classification (bounded lexical only)."""
+    core = utterance.strip().lower()
+    for prefix in ("aether", "hey aether", "please", "can you", "could you", "would you"):
+        if core.startswith(prefix + " ") or core.startswith(prefix + ","):
+            core = core[len(prefix) :].lstrip(" ,")
+    if core.startswith(("compare", "contrast", "what's the difference", "what is the difference")):
+        return "compare"
+    if core.startswith(("why", "what causes", "how come", "what causes")):
+        return "causes"
+    if core.startswith(
+        ("explain", "describe", "tell me", "walk me through", "talk me through", "how")
+    ):
+        return "explain"
+    if core.startswith(("what", "where", "when", "who", "which", "whose")):
+        return "fact"
+    return "think"
+
+
+@dataclass
+class AcknowledgementPolicy:
+    """Varied, deterministic acknowledgment selection (WP4, P5-N10).
+
+    Pure bounded phrase bookkeeping: no model inference, no cloud access,
+    no caching.  Phrases rotate per family so the address never becomes
+    repetitive, and nothing here ever claims completed work.
+    """
+
+    preferred_address: str = DEFAULT_PREFERRED_ADDRESS
+
+    def __post_init__(self) -> None:
+        self._rotations: dict[str, deque[str]] = {
+            family: deque(phrases) for family, phrases in _ACK_FAMILIES.items()
+        }
+
+    def select(self, utterance: str) -> str:
+        family = _ack_family(utterance)
+        rotation = self._rotations[family]
+        phrase = rotation[0]
+        rotation.rotate(-1)
+        return phrase.replace("{address}", self.preferred_address)
+
+
 @dataclass(frozen=True, slots=True)
 class PersonalityConfig:
     """Owner-managed personality settings (persisted, bounded)."""
 
     preferred_address: str = DEFAULT_PREFERRED_ADDRESS
     address_enabled: bool = True
+    #: Bounded owner pronunciation vocabulary (P5-N09): word-to-spoken-form
+    #: substitutions applied to the SPEECH rendering only.  Displayed text,
+    #: code, documents and structured receipts are never touched and the
+    #: meaning of the answer never changes.
+    pronunciation: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.preferred_address or len(self.preferred_address) > 32:
             raise ValueError("preferred address must be 1-32 characters")
+        if len(self.pronunciation) > 32:
+            raise ValueError("pronunciation vocabulary exceeds 32 entries")
+        for word, spoken in self.pronunciation.items():
+            if not isinstance(word, str) or not 1 <= len(word.strip()) <= 32:
+                raise ValueError("pronunciation words must be 1-32 characters")
+            if not isinstance(spoken, str) or not 1 <= len(spoken) <= 64:
+                raise ValueError("pronunciation forms must be 1-64 characters")
+            if any(ord(ch) < 32 for ch in spoken):
+                raise ValueError("pronunciation forms must be printable")
 
 
 class PresentationLayer:
@@ -107,6 +199,10 @@ class PresentationLayer:
     def spoken(self, text: str, *, kind: ResponseKind = ResponseKind.CONVERSATION) -> str:
         """Spoken form is the SAME conversational form (WP14 consistency)."""
         return self.conversational(text, kind=kind)
+
+    def pronunciation(self) -> dict[str, str]:
+        """The bounded owner pronunciation vocabulary (speech-only, P5-N09)."""
+        return dict(self._config.pronunciation)
 
     @staticmethod
     def dictation(text: str) -> str:

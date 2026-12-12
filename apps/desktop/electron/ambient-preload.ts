@@ -13,6 +13,8 @@ const ambientApi = Object.freeze({
   getVoiceHealth: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-health'),
   getTaskPulse: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-task-pulse'),
   getNotificationState: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-notification-state'),
+  getRecognitionSnapshot: (): Promise<unknown> =>
+    ipcRenderer.invoke('desktop:voice-recognition-snapshot'),
   submitSummon: (text: string): Promise<unknown> => ipcRenderer.invoke('desktop:voice-summon-submit', text),
   cancelVoice: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-cancel'),
   hideSummon: (): Promise<unknown> => ipcRenderer.invoke('desktop:voice-summon-hide'),

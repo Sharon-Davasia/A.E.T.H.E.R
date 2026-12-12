@@ -19,6 +19,7 @@ import contextlib
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import tempfile
 import threading
@@ -26,7 +27,7 @@ import time
 import wave
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Protocol, runtime_checkable
+from typing import NamedTuple, Protocol, runtime_checkable
 from uuid import uuid4
 
 from aether.voice.audio.frames import AudioSegment, pcm_rms
@@ -55,20 +56,159 @@ class _SttTimeout(Exception):
     pass
 
 
+#: True when this interpreter runs on Windows (patchable test seam).
+_WINDOWS = os.name == "nt"
+
+#: Well-known SIDs permitted alongside the current user: LOCAL SYSTEM and
+#: BUILTIN\Administrators.  Comparisons are exact SID strings - never
+#: account-name suffixes - so localized Windows names cannot confuse them.
+_ALLOWED_SYSTEM_SIDS = ("s-1-5-18", "s-1-5-32-544")
+
+_SID_PREFIX = "s-1-"
+
+
+class _DirectoryAcl(NamedTuple):
+    """A directory's security identity: ACE trustees, owner, protection."""
+
+    principals: tuple[str, ...]  # SID strings, lowercased
+    owner: str  # SID string, lowercased
+    protected: bool  # True = inheritance disabled (explicit ACEs only)
+
+
+def _current_user_sid() -> str:
+    """The executing user's exact SID (Windows only; empty elsewhere)."""
+    try:
+        import win32api  # type: ignore
+        import win32security  # type: ignore
+    except ImportError:
+        return ""
+    try:
+        token = win32security.OpenProcessToken(
+            win32api.GetCurrentProcess(), win32security.TOKEN_QUERY
+        )
+        user, _ = win32security.GetTokenInformation(token, win32security.TokenUser)
+        return str(win32security.ConvertSidToStringSid(user)).lower()
+    except Exception:
+        return ""
+
+
+def _windows_directory_acl(path: str) -> _DirectoryAcl | None:
+    """Read the DACL/owner/protection of ``path`` via the Windows security API.
+
+    Exact SIDs only - no localized ``icacls`` text parsing.  Returns ``None``
+    when the ACL cannot be established, and the caller then FAILS CLOSED
+    rather than writing audio into an unverified directory.
+    """
+    try:
+        import win32security
+    except ImportError:
+        return None
+    try:
+        security = win32security.GetNamedSecurityInfo(
+            path,
+            win32security.SE_FILE_OBJECT,
+            win32security.OWNER_SECURITY_INFORMATION
+            | win32security.DACL_SECURITY_INFORMATION,
+        )
+        owner = security.GetSecurityDescriptorOwner()
+        dacl = security.GetSecurityDescriptorDacl()
+        principals: list[str] = []
+        if dacl is not None:
+            for index in range(dacl.GetAceCount()):
+                ace = dacl.GetAce(index)
+                trustee = ace[-1]
+                sid = win32security.ConvertSidToStringSid(trustee)
+                principals.append(str(sid).lower())
+        control, _revision = security.GetSecurityDescriptorControl()
+        protected = bool(control & 0x1000)  # SE_DACL_PROTECTED
+        return _DirectoryAcl(
+            principals=tuple(principals),
+            owner=str(win32security.ConvertSidToStringSid(owner)).lower(),
+            protected=protected,
+        )
+    except Exception:
+        return None
+
+
+def verify_private_directory(
+    path: str,
+    *,
+    windows: bool,
+    user_sid: str = "",
+    acl_provider: Callable[[str], _DirectoryAcl | None] | None = None,
+    reparse_checker: Callable[[str], bool] | None = None,
+) -> str | None:
+    """Verify ``path`` is a directory private to the current user only.
+
+    Returns ``None`` when verified, otherwise a bounded refusal reason.
+    Windows (``chmod`` is not ACL enforcement there): the directory must not
+    be a reparse point; inheritance must be disabled (explicit ACEs only);
+    the OWNER must be the current user, SYSTEM or Administrators; and every
+    ACE trustee must be one of those exact SIDs.  POSIX: no symlink and no
+    group/other permission bits.
+    """
+    if not path:
+        return "private temporary directory is not configured"
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return "private temporary directory is missing"
+    if not stat.S_ISDIR(info.st_mode):
+        return "private temporary directory is not a directory"
+    checker = reparse_checker or _is_reparse_point_path
+    if checker(path):
+        return "private temporary directory is a reparse point"
+    if windows:
+        provider = acl_provider or _windows_directory_acl
+        acl = provider(path)
+        if acl is None:
+            return "private temporary directory ACL could not be established"
+        user = user_sid.strip().lower() or _current_user_sid()
+        if not user.startswith(_SID_PREFIX):
+            return "current user SID could not be established"
+        allowed = {user, *_ALLOWED_SYSTEM_SIDS}
+        if acl.owner not in allowed:
+            return f"private temporary directory owner is not the current user: {acl.owner}"
+        if not acl.protected:
+            return "private temporary directory inherits access rules"
+        for principal in acl.principals:
+            if principal not in allowed:
+                return f"private temporary directory ACL grants access to {principal}"
+        return None
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        return "private temporary directory is accessible to other users"
+    return None
+
+
+def _is_reparse_point_path(path: str) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attributes = getattr(info, "st_file_attributes", 0)
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
 class _SttCancelled(Exception):
     pass
 
 
-def _write_ephemeral_wav(pcm: bytes, sample_rate_hz: int) -> str:
+def _write_ephemeral_wav(pcm: bytes, sample_rate_hz: int, wav_dir: str = "") -> str:
     """Write one explicitly ephemeral 16-bit mono WAV for the CLI.
 
     Privacy contract (documented in PHASE5_VOICE_AMBIENT_ACCEPTANCE.md):
-    the file lives in the OS temporary directory with user-only
-    permissions, is never placed in the workspace, model root or any
-    persistent store, and the caller deletes it on every path.  It is a
-    transport format for the subprocess, not a recording.
+    the file lives in the REVIEWED private temporary directory (ACL/
+    ownership verified before use; ``wav_dir``) — or, only where POSIX
+    permissions are real, the OS temporary directory with user-only
+    permissions — is never placed in the workspace, model root or any
+    persistent store, and the caller deletes THIS exact file on every path.
+    It is a transport format for the subprocess, not a recording.
     """
-    fd, path = tempfile.mkstemp(prefix="aether-stt-", suffix=".wav")
+    fd, path = tempfile.mkstemp(
+        prefix="aether-stt-", suffix=".wav", dir=wav_dir or None
+    )
     try:
         with os.fdopen(fd, "wb") as handle:
             os.chmod(path, 0o600)
@@ -156,6 +296,9 @@ class WhisperCppSTT:
         deadline_seconds: float = 30.0,
         sample_rate_hz: int = 16_000,
         runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
+        wav_dir: str = "",
+        acl_provider: Callable[[str], _DirectoryAcl | None] | None = None,
+        reparse_checker: Callable[[str], bool] | None = None,
     ) -> None:
         self._executable = executable
         self._model = model
@@ -168,6 +311,40 @@ class WhisperCppSTT:
         self._runner = runner
         self._active: subprocess.Popen[bytes] | None = None
         self._cancel_requested = False
+        # Private ephemeral-WAV directory (Phase 5 Part B native privacy).
+        # The directory is verified to be current-user-only BEFORE any audio
+        # is written (exact SID comparison on Windows: owner, complete ACE
+        # set, disabled inheritance, no reparse points); refusal here is
+        # fail-closed.  Every WAV created is tracked as an owned resource and
+        # deleted by EXACT path (never a wildcard).
+        self._owned_wavs: list[str] = []
+        self._wav_dir = self._verified_wav_dir(wav_dir, acl_provider, reparse_checker)
+
+    def owned_temporary_resources(self) -> tuple[str, ...]:
+        """Exact owned ephemeral WAVs currently on disk (all deleted on settle)."""
+        return tuple(self._owned_wavs)
+
+    def _verified_wav_dir(
+        self,
+        wav_dir: str,
+        acl_provider: Callable[[str], _DirectoryAcl | None] | None = None,
+        reparse_checker: Callable[[str], bool] | None = None,
+    ) -> str:
+        if not wav_dir:
+            if _WINDOWS:
+                raise ValueError(
+                    "a verified private temporary directory is required on Windows"
+                )
+            return ""
+        reason = verify_private_directory(
+            wav_dir,
+            windows=_WINDOWS,
+            acl_provider=acl_provider,
+            reparse_checker=reparse_checker,
+        )
+        if reason is not None:
+            raise ValueError(reason)
+        return wav_dir
 
     def _argv(
         self,
@@ -262,7 +439,10 @@ class WhisperCppSTT:
         # the workspace or model root) and is deleted in the ``finally``
         # below on every path including cancellation and timeout.  Raw-audio
         # persistence remains disabled; this file is not a recording.
-        audio_path = _write_ephemeral_wav(segment.pcm, self._sample_rate_hz)
+        audio_path = _write_ephemeral_wav(
+            segment.pcm, self._sample_rate_hz, self._wav_dir
+        )
+        self._owned_wavs.append(audio_path)
         try:
             try:
                 returncode, stdout, stderr_tail = self._invoke(
@@ -296,6 +476,8 @@ class WhisperCppSTT:
         finally:
             with contextlib.suppress(OSError):
                 os.unlink(audio_path)
+            with contextlib.suppress(ValueError):
+                self._owned_wavs.remove(audio_path)
         if returncode != 0:
             raise SttError(
                 VoiceFailure(

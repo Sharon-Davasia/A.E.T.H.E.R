@@ -3,7 +3,14 @@ import { createRoot } from 'react-dom/client';
 import './style.css';
 import { ApprovalReviewSurface } from './ApprovalReviewSurface';
 import { VoiceSettingsSurface } from './VoiceSettingsSurface';
-import type { MicStateView, VoiceRuntimeHealthView, VoiceSettings } from '../shared/voice';
+import type { MicStateView, VoiceApplyResult, VoiceRuntimeHealthView, VoiceSettings } from '../shared/voice';
+import {
+  captureLineAfterTerminalRecognition,
+  describePttEvent,
+  describeVoiceEvent,
+} from './ambient-presentation';
+import { isRuntimeHealthResponse } from '../shared/voice';
+import type { VoiceHealthStatus } from './VoiceSettingsSurface';
 import { LiveWorkflowSurface, stepMessage, type WorkflowView } from './LiveWorkflowSurface';
 import { Phase3Surface } from './Phase3Surface';
 import type { Phase3AppSearch, Phase3Lifecycle, Phase3Outcome, Phase3Prepared, Phase3ProjectContext, Phase3ProjectContextArm, Phase3ProjectContextView, Phase3ProjectRegistration, Phase3Snapshot, Phase3State, Phase3Window } from '../shared/phase3';
@@ -69,8 +76,8 @@ declare global {
       phase3ResumeTask: (taskId: string) => Promise<Phase3Outcome>;
       phase3RegisterProject: () => Promise<Phase3ProjectRegistration>;
       voiceGetState: () => Promise<{ settings: VoiceSettings; mic: MicStateView }>;
-      voiceGetHealth: () => Promise<{ components: VoiceRuntimeHealthView[] }>;
-      voiceApplySettings: (update: Partial<VoiceSettings>) => Promise<VoiceSettings>;
+      voiceGetHealth: () => Promise<unknown>;
+      voiceApplySettings: (update: Partial<VoiceSettings>) => Promise<VoiceApplyResult>;
       voiceEnableMicrophone: () => Promise<MicStateView>;
       voiceDisableMicrophone: () => Promise<MicStateView>;
       voiceRevokeConsent: () => Promise<MicStateView>;
@@ -127,41 +134,131 @@ function App(): React.JSX.Element {
   const [phase3ContextInFlight, setPhase3ContextInFlight] = React.useState(false);
   const [voiceSettings, setVoiceSettings] = React.useState<VoiceSettings | null>(null);
   const [voiceMic, setVoiceMic] = React.useState<MicStateView | null>(null);
+  // P5-N15 (P0-3): the ACTUAL dashboard consumes capture-interval events -
+  // honest admission/recording/release/cancellation/refusal/unverified
+  // settlement, with stale events never updating a newer interval.
+  const [voiceCaptureLine, setVoiceCaptureLine] = React.useState<string>('');
+  const voicePttTracked = React.useRef(0);
+  // P5-N21 (P1): terminal recognition for the current operation transitions
+  // the capture line out of "processing" (operation bound).
+  const voiceRecognitionTracked = React.useRef<string | null>(null);
   const [voiceHealth, setVoiceHealth] = React.useState<VoiceRuntimeHealthView[]>([]);
+  const [voiceHealthStatus, setVoiceHealthStatus] = React.useState<VoiceHealthStatus>('loading');
   const [voiceBusy, setVoiceBusy] = React.useState(false);
+  // P5-N14 (WP6): an unaccepted settings change is never displayed as
+  // successful - the bounded reason is surfaced instead.
+  const [voiceApplyError, setVoiceApplyError] = React.useState<string | null>(null);
+  const healthRetryTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // P5-N02: runtime health is a REFRESHABLE validated retrieval with a
+  // bounded retry (backend readiness), an honest unavailable state and an
+  // honest malformed-response state - failures are never swallowed.
+  const loadVoiceHealth = React.useCallback((attempt: number) => {
+    void (async () => {
+      try {
+        const raw = (await window.aetherDesktop.voiceGetHealth()) as unknown;
+        const parsed = isRuntimeHealthResponse(raw)
+          ? raw
+          : ({ ok: false, reason: 'malformed_health_response' } as const);
+        if (!parsed.ok) {
+          setVoiceHealth([]);
+          setVoiceHealthStatus(parsed.reason === 'unavailable' ? 'unavailable' : 'malformed');
+          if (attempt < 3) {
+            healthRetryTimer.current = setTimeout(() => loadVoiceHealth(attempt + 1), 1000 * 2 ** attempt);
+          }
+          return;
+        }
+        setVoiceHealth(parsed.components);
+        setVoiceHealthStatus('ready');
+      } catch {
+        setVoiceHealth([]);
+        setVoiceHealthStatus('unavailable');
+        if (attempt < 3) {
+          healthRetryTimer.current = setTimeout(() => loadVoiceHealth(attempt + 1), 1000 * 2 ** attempt);
+        }
+      }
+    })();
+  }, []);
+
+  const refreshVoiceHealth = React.useCallback(() => {
+    if (healthRetryTimer.current !== null) clearTimeout(healthRetryTimer.current);
+    setVoiceHealthStatus('loading');
+    loadVoiceHealth(0);
+  }, [loadVoiceHealth]);
 
   React.useEffect(() => {
     let active = true;
     void (async () => {
       try {
-        const [state, health] = await Promise.all([
-          window.aetherDesktop.voiceGetState() as Promise<{ settings: VoiceSettings; mic: MicStateView }>,
-          window.aetherDesktop.voiceGetHealth() as Promise<{ components: VoiceRuntimeHealthView[] }>,
-        ]);
+        const state = (await window.aetherDesktop.voiceGetState()) as {
+          settings: VoiceSettings;
+          mic: MicStateView;
+        };
         if (!active) return;
         setVoiceSettings(state.settings);
         setVoiceMic(state.mic);
-        setVoiceHealth(health.components ?? []);
       } catch {
         // Voice state unavailable (e.g. metadata-only launch); typed UI stands.
       }
     })();
-    return () => { active = false; };
-  }, []);
+    loadVoiceHealth(0);
+    return () => {
+      active = false;
+      if (healthRetryTimer.current !== null) clearTimeout(healthRetryTimer.current);
+    };
+  }, [loadVoiceHealth]);
 
   async function voiceApply(update: Partial<VoiceSettings>): Promise<void> {
     setVoiceBusy(true);
     try {
-      const settings = await window.aetherDesktop.voiceApplySettings(update);
-      setVoiceSettings(settings);
+      const result = await window.aetherDesktop.voiceApplySettings(update);
+      // P5-N14 (WP6): success is displayed ONLY when the runtime accepted
+      // the change - a refusal reverts the view and surfaces the reason.
+      setVoiceSettings(result.settings);
+      setVoiceApplyError(result.accepted ? null : (result.reason ?? 'settings were not accepted'));
       const state = await window.aetherDesktop.voiceGetState() as { settings: VoiceSettings; mic: MicStateView };
       setVoiceMic(state.mic);
     } catch {
       // Settings refused or unavailable; typed interface remains usable.
+      setVoiceApplyError('settings were not accepted (runtime unavailable)');
     } finally {
       setVoiceBusy(false);
     }
   }
+  React.useEffect(() => {
+    return window.aetherDesktop.voiceOnEvent((payload) => {
+      const record = payload as { kind?: string; event?: { type?: string; state?: MicStateView } } | null;
+      if (record && record.kind === 'voice' && record.event?.type === 'mic-state' && record.event.state) {
+        // Presentation state driven by the AUTHORITATIVE provider result.
+        setVoiceMic(record.event.state);
+        return;
+      }
+      const ptt = describePttEvent(payload, voicePttTracked.current);
+      if (ptt !== null) {
+        voicePttTracked.current = ptt.intervalId;
+        // P5-N22 (P1): bind the capture line to its ACTUAL recognition
+        // operation (authenticated release-response binding).  A new
+        // capture starts unbound until its own release binds one.
+        const bound = (payload as { operationId?: unknown } | null)?.operationId;
+        voiceRecognitionTracked.current =
+          typeof bound === 'string' && bound.length > 0 ? bound : null;
+        setVoiceCaptureLine(ptt.line);
+        return;
+      }
+      const recognition = describeVoiceEvent(payload);
+      if (recognition !== null && recognition.terminal) {
+        const tracked = voiceRecognitionTracked.current;
+        // P5-N22 (P1): only the line's OWN recognition operation settles
+        // it.  An unrelated typed conversation or a previous recognition's
+        // terminal event must never mark a newer capture as settled while
+        // its operation is not yet bound.
+        if (tracked === null) return;
+        setVoiceCaptureLine((line) =>
+          line.length > 0 ? captureLineAfterTerminalRecognition(line, recognition, tracked) : line,
+        );
+      }
+    });
+  }, []);
   async function voiceMicAction(action: 'enable' | 'disable' | 'revoke'): Promise<void> {
     setVoiceBusy(true);
     try {
@@ -748,12 +845,16 @@ function App(): React.JSX.Element {
       settings={voiceSettings}
       mic={voiceMic}
       health={voiceHealth}
+      healthStatus={voiceHealthStatus}
+      onRefreshHealth={refreshVoiceHealth}
       busy={voiceBusy}
       onApply={(update) => void voiceApply(update)}
+      applyError={voiceApplyError}
       onEnableMicrophone={() => void voiceMicAction('enable')}
       onDisableMicrophone={() => void voiceMicAction('disable')}
       onRevokeConsent={() => void voiceMicAction('revoke')}
     />
+    {voiceCaptureLine ? <p className="notice">{voiceCaptureLine}</p> : null}
     <p className="notice">Review outcomes above are non-authorizing audit evidence. A live action additionally requires the trusted approval window (complete exact preview with explicit review acknowledgement) and production grant issuance. Issuance is enabled only for the controlled acceptance fixture — validated fixture storage and its designated project directory. In ordinary application launches, issuance and execution remain disabled: an approved gesture is refused and nothing executes.</p>
   </main>;
 }

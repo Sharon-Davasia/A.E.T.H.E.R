@@ -49,6 +49,7 @@ class VoiceFailureCode(StrEnum):
     DUPLICATE_SUBMISSION = "DUPLICATE_SUBMISSION"
     QUEUE_FULL = "QUEUE_FULL"
     MALFORMED_AUDIO = "MALFORMED_AUDIO"
+    NO_UTTERANCE = "NO_UTTERANCE"
     UTTERANCE_TOO_SHORT = "UTTERANCE_TOO_SHORT"
     UTTERANCE_TOO_LONG = "UTTERANCE_TOO_LONG"
     RECOGNITION_TIMEOUT = "RECOGNITION_TIMEOUT"
@@ -175,7 +176,7 @@ class VoiceConfig(StrictContract):
 
     # Follow-up window (Work Package E): 6 second default per the Master
     # Specification, separately configurable and disableable.
-    follow_up_enabled: bool = True
+    follow_up_enabled: bool = False
     follow_up_window_seconds: float = Field(default=6.0, ge=0.5, le=60.0)
     follow_up_max_extensions: int = Field(default=3, ge=0, le=10)
     follow_up_max_total_seconds: float = Field(default=60.0, ge=1.0, le=600.0)
@@ -418,6 +419,9 @@ class VoiceIntentKind(StrEnum):
     DND_DISABLE = "DND_DISABLE"
     HELP = "HELP"
     STATUS = "STATUS"
+    # Non-effectful ordinary conversation: presented from the verified local
+    # model only; it can never carry or acquire execution authority.
+    CONVERSATIONAL_QUERY = "CONVERSATIONAL_QUERY"
     DICTATION_TEXT = "DICTATION_TEXT"
     CLARIFICATION_ANSWER = "CLARIFICATION_ANSWER"
     UNKNOWN = "UNKNOWN"

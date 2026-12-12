@@ -39,12 +39,15 @@ from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
 from uuid import UUID, uuid4
 
+from aether.model_gateway.base import classify_runtime_failure
 from aether.voice.contracts import (
     CancellationAck,
     CancellationOutcome,
     CancellationScope,
     RuntimeHealth,
+    VoiceFailureCode,
     VoiceIntentKind,
+    VoiceResourcePolicy,
 )
 from aether.voice.routing import RouteResult, RouteStatus
 from aether.voice.service import TextSubmission, VoiceService, VoiceServiceError
@@ -877,15 +880,32 @@ class VerifiedModelPort:
             # Exact identity binding: the materialized task is recorded here,
             # on its first step, so settlement can await the REAL coroutine.
             submission.task = asyncio.current_task()
-            gateway = self._gateway
-            if gateway is None and self._runtime is not None:
-                gateway = await self._runtime.gateway()  # type: ignore[attr-defined]
-            if gateway is None:
-                raise RuntimeError("verified model runtime is not bound")
-            generate = getattr(gateway, "generate_text", None)
-            if not callable(generate):
-                raise RuntimeError("gateway does not provide generate_text")
-            return str(await generate(messages, max_tokens=self._max_tokens) or "")
+            try:
+                # Pre-start cancellation (Phase 5 Part B): a submission whose
+                # future already settled while this coroutine waited for its
+                # first loop turn performs NO inference work and settles
+                # immediately on this path.
+                if submission.future is not None and submission.future.done():
+                    raise RuntimeError("operation cancelled")
+                gateway = self._gateway
+                if gateway is None and self._runtime is not None:
+                    gateway = await self._runtime.gateway()  # type: ignore[attr-defined]
+                if gateway is None:
+                    raise RuntimeError("verified model runtime is not bound")
+                generate = getattr(gateway, "generate_text", None)
+                if not callable(generate):
+                    raise RuntimeError("gateway does not provide generate_text")
+                return str(await generate(messages, max_tokens=self._max_tokens) or "")
+            finally:
+                # The coroutine stops on every exit path (result, exception or
+                # late post-cancellation completion): its registry entry is
+                # settled and removed HERE, so ``_submissions`` is bounded by
+                # LIVE owned work only and retains nothing after completion
+                # (Phase 5 Part B WP3 - submission-registry retention).
+                submission.settled = True
+                with self._lock:
+                    if self._submissions.get(operation_id) is submission:
+                        self._submissions.pop(operation_id, None)
 
         # Atomic admission against shutdown: the submission is registered -
         # coroutine included - inside the SAME lock hold that checks the
@@ -898,8 +918,13 @@ class VerifiedModelPort:
             if loop is None or not loop.is_running():
                 return None
             expired = self._prune_ops()
+            # Admission bounds UNSETTLED LIVE WORK (Phase 5 Part B): the
+            # registry holds exactly the submissions whose coroutines have
+            # not demonstrably stopped - including cancelled operations that
+            # have not actually terminated - so a storm of cancel-and-resubmit
+            # cannot exceed the bounded concurrency.
             if (
-                sum(1 for op in self._ops.values() if op.state == "pending")
+                sum(1 for entry in self._submissions.values() if not entry.settled)
                 >= CONVERSATION_MAX_PENDING
             ):
                 pass  # refused below after the lock: no operation admitted
@@ -972,10 +997,17 @@ class VerifiedModelPort:
                     source_text=text[:_MAX_TEXT],
                 )
             elif done.exception() is not None:
+                # P5-B05: the SPECIFIC bounded failure code (e.g.
+                # runtime_version_mismatch) is preserved alongside its
+                # canonical class; raw exception text never travels.
+                failure = done.exception()
+                specific = str(getattr(failure, "code", "") or "") or "runtime_unavailable"
                 settled = ConversationOperation(
                     operation_id=operation_id,
                     state="unavailable",
-                    detail="verified model inference failed",
+                    detail=classify_runtime_failure(specific)
+                    if specific == "runtime_unavailable"
+                    else specific[:64],
                     session_id=session_id,
                     generation=generation,
                     source_text=text[:_MAX_TEXT],
@@ -1079,6 +1111,12 @@ class VoiceBridge:
         self._model.set_response_listener(self._on_conversation_settled)
         self._conversation_results: dict[str, dict[str, object]] = {}
         self._conversation_meta: dict[str, tuple[str, int, float, str]] = {}
+        # P5-N04: operation -> speech-job identity (truthful speech outcome).
+        self._conversation_speech_jobs: dict[str, str] = {}
+        # P5-N21 (P0-2): model operation -> recognition operation adopting
+        # it.  Model inference and subsequent speech settle into the SAME
+        # recognition lifecycle opened at the PTT release.
+        self._conversation_adoptions: dict[str, str] = {}
         self._conversation_lock = threading.Lock()
         # Unified conversational boundary (item 4): typed input AND captured
         # informational requests reach the shared production model through
@@ -1116,6 +1154,23 @@ class VoiceBridge:
 
     # -- request surface ----------------------------------------------
 
+    @staticmethod
+    def _component_kind(name: str) -> str:
+        """Health-contract component classification (P5-N02)."""
+        if "microphone" in name:
+            return "microphone"
+        if "output" in name or "playback" in name:
+            return "audio_output"
+        if name in {
+            "intent_routing",
+            "navigation_capability",
+            "coding_review",
+            "task_interruption",
+            "local_model",
+        }:
+            return "capability"
+        return "runtime"
+
     def health(self, payload: object) -> dict[str, object]:
         self._require(payload, set())
         components: list[dict[str, object]] = []
@@ -1124,48 +1179,64 @@ class VoiceBridge:
                 components.append(
                     {
                         "component": entry.component,
-                        "status": entry.state.value,
+                        # ONE validated health contract (P5-N02): the wire
+                        # component field is `state` (matching the desktop
+                        # VoiceRuntimeHealthView), plus an explicit kind
+                        # classification and the bounded machine reason.
+                        "state": entry.state.value,
+                        "kind": self._component_kind(entry.component),
+                        "reason": entry.reason.value if entry.reason is not None else None,
                         "detail": (entry.detail or "")[:256],
                     }
                 )
         components.append(
             {
                 "component": "intent_routing",
-                "status": "AVAILABLE",
+                "state": "AVAILABLE",
+                "kind": "capability",
+                "reason": None,
                 "detail": "typed and voice share one validated boundary",
             }
         )
         components.append(
             {
                 "component": "navigation_capability",
-                "status": "AVAILABLE" if self._navigation else "UNAVAILABLE",
+                "state": "AVAILABLE" if self._navigation else "UNAVAILABLE",
+                "kind": "capability",
+                "reason": None,
                 "detail": "registered-root navigation via trusted verifier",
             }
         )
         components.append(
             {
                 "component": "coding_review",
-                "status": "AVAILABLE" if self._coding else "UNAVAILABLE",
+                "state": "AVAILABLE" if self._coding else "UNAVAILABLE",
+                "kind": "capability",
+                "reason": None,
                 "detail": "scoped VS Code review workflow",
             }
         )
         components.append(
             {
                 "component": "task_interruption",
-                "status": "AVAILABLE" if self._tasks else "UNAVAILABLE",
+                "state": "AVAILABLE" if self._tasks else "UNAVAILABLE",
+                "kind": "capability",
+                "reason": None,
                 "detail": "authoritative persistent task lifecycle",
             }
         )
         components.append(
             {
                 "component": "local_model",
-                "status": "AVAILABLE" if self._model.available else "UNAVAILABLE",
+                "state": "AVAILABLE" if self._model.available else "UNAVAILABLE",
+                "kind": "capability",
+                "reason": None,
                 "detail": "verified model gateway bound"
                 if self._model.available
                 else "no verified model runtime configured",
             }
         )
-        states = {str(c["status"]) for c in components}
+        states = {str(c["state"]) for c in components}
         overall = "AVAILABLE" if "AVAILABLE" in states else "UNAVAILABLE"
         return {
             "status": overall.lower(),
@@ -1174,6 +1245,38 @@ class VoiceBridge:
             "microphone": self._service.permissions.state.value,
         }
 
+    @staticmethod
+    def _interval_evidence(value: object) -> int | None:
+        """The ONE bounded capture-interval identity (P5-N15 P0-1).
+
+        A JSON number: a positive integer in ``[1, 2**31-1]``.  The desktop
+        PTT manager produces these identities; the protocol, this backend,
+        the events and the tests all use this one representation - strings,
+        booleans, zero, negatives and out-of-range values are refused.
+        """
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise VoiceBridgeRefused("invalid_interval_id")
+        if not 1 <= value <= 2**31 - 1:
+            raise VoiceBridgeRefused("invalid_interval_id")
+        return value
+
+    @staticmethod
+    def _follow_up_wire_value(value: float | int) -> float | int:
+        """Response-boundary serialisation of the follow-up duration.
+
+        The canonical JSON wire form of a whole-number duration is the JSON
+        integer (6.0 -> 6) so the production TypeScript parser, whose numbers
+        round-trip whole values as integers, verifies the frame byte-for-byte
+        in the established canonical-byte/MAC checks.  Supported fractional
+        durations are preserved (0.5 -> 0.5).  Internal duration semantics
+        stay floating-point; only the wire representation of the response is
+        normalised.
+        """
+        numeric = float(value)
+        return int(numeric) if numeric.is_integer() else numeric
+
     def config_get(self, payload: object) -> dict[str, object]:
         self._require(payload, set())
         config = self._service.config
@@ -1181,13 +1284,16 @@ class VoiceBridge:
             "status": "ready",
             "config": {
                 "wakePhrase": config.wake_phrase,
-                "followUpWindowSeconds": config.follow_up_window_seconds,
-                "followUpEnabled": config.follow_up_enabled,
+                "followUpWindowSeconds": self._follow_up_wire_value(
+                    self._service.follow_up.window_seconds
+                ),
+                "followUpEnabled": self._service.follow_up.enabled,
                 "resourcePolicy": config.resource_policy.value,
                 "microphonePermission": self._service.permissions.state.value,
                 "language": getattr(config, "stt_language", "en"),
                 "doNotDisturb": self._service.do_not_disturb,
                 "quietMode": self._service.quiet_mode,
+                "pronunciation": dict(self._service.presentation.pronunciation()),
             },
         }
 
@@ -1199,6 +1305,7 @@ class VoiceBridge:
             "resourcePolicy",
             "quietMode",
             "doNotDisturb",
+            "pronunciation",
         }
         data = self._require(payload, allowed, required=set())
         applied: dict[str, object] = {}
@@ -1217,23 +1324,35 @@ class VoiceBridge:
         if follow is not None and not isinstance(follow, bool):
             raise VoiceBridgeRefused("invalid_follow_up_enabled")
         if window is not None or follow is not None:
-            # The window manager owns live windows; reconfiguration closes
-            # the current window and the new bounds apply from the next one.
-            self._service.follow_up.close(reason="follow-up window reconfigured")
+            # P5-N14 correction 3: the LIVE FollowUpWindowManager and the
+            # authoritative configuration update as ONE step - the window
+            # manager owns live windows; reconfiguration closes the current
+            # window and the new bounds apply from the next one.  Readback
+            # therefore represents actual operating state.
+            next_window = (
+                float(window)
+                if window is not None
+                else self._service.config.follow_up_window_seconds
+            )
+            next_enabled = (
+                bool(follow) if follow is not None else self._service.follow_up.enabled
+            )
+            self._service.set_follow_up_runtime(
+                enabled=next_enabled, window_seconds=next_window
+            )
             if window is not None:
-                self._service.config = self._service.config.model_copy(
-                    update={"follow_up_window_seconds": float(window)}
-                )
-                applied["followUpWindowSeconds"] = float(window)
+                applied["followUpWindowSeconds"] = self._follow_up_wire_value(window)
             if follow is not None:
-                self._service.config = self._service.config.model_copy(
-                    update={"follow_up_enabled": bool(follow)}
-                )
                 applied["followUpEnabled"] = bool(follow)
         policy = data.get("resourcePolicy")
         if policy is not None:
             if not isinstance(policy, str) or policy not in _VALID_POLICIES:
                 raise VoiceBridgeRefused("invalid_resource_policy")
+            # P5-N14 correction 2: the policy change is ACTUALLY APPLIED to
+            # the runtime configuration - never reported without effect.
+            self._service.config = self._service.config.model_copy(
+                update={"resource_policy": VoiceResourcePolicy(policy)}
+            )
             applied["resourcePolicy"] = policy
         if data.get("quietMode") is not None:
             self._service.set_quiet_mode(bool(data["quietMode"]))
@@ -1241,6 +1360,24 @@ class VoiceBridge:
         if data.get("doNotDisturb") is not None:
             self._service.set_do_not_disturb(bool(data["doNotDisturb"]))
             applied["doNotDisturb"] = bool(data["doNotDisturb"])
+        if data.get("pronunciation") is not None:
+            # P5-N09: bounded owner pronunciation vocabulary (speech-only).
+            value = data["pronunciation"]
+            if not isinstance(value, dict) or len(value) > 32:
+                raise VoiceBridgeRefused("invalid_pronunciation")
+            for word, spoken in value.items():
+                if (
+                    not isinstance(word, str)
+                    or not 1 <= len(word.strip()) <= 32
+                    or not isinstance(spoken, str)
+                    or not 1 <= len(spoken) <= 64
+                    or any(ord(ch) < 32 for ch in spoken)
+                ):
+                    raise VoiceBridgeRefused("invalid_pronunciation")
+            self._service.set_pronunciation(
+                {str(k).strip().lower(): str(v) for k, v in value.items()}
+            )
+            applied["pronunciation"] = dict(self._service.presentation.pronunciation())
         return {"status": "ready", "applied": applied}
 
     def mic_authorize(self, payload: object) -> dict[str, object]:
@@ -1279,6 +1416,9 @@ class VoiceBridge:
             "status": "ready",
             "state": self._service.permissions.state.value,
             "scope": "microphone_capture",
+            # P5-N15 (P0-3): device closure is reported truthfully - a
+            # still-settling capture is never claimed as verified.
+            "settled": self._service.last_capture_settlement,
         }
 
     def session_start(self, payload: object) -> dict[str, object]:
@@ -1305,9 +1445,14 @@ class VoiceBridge:
         return {"status": "ready", "state": self._service.state.value}
 
     def ptt_press(self, payload: object) -> dict[str, object]:
-        self._require(payload, set())
-        self._service.ptt_press()
-        return {"status": "ready", "state": self._service.state.value}
+        data = self._require(payload, {"intervalId"}, required=set())
+        interval = self._interval_evidence(data.get("intervalId"))
+        self._service.ptt_press(interval)
+        return {
+            "status": "ready",
+            "state": self._service.state.value,
+            "intervalId": interval,
+        }
 
     def ptt_release(self, payload: object) -> dict[str, object]:
         """Release PTT: recognition runs on the owned worker (item 1/3).
@@ -1316,8 +1461,25 @@ class VoiceBridge:
         assistant response and speech state are delivered through the
         bounded operation registry (``voice.conversation.result``).
         """
-        self._require(payload, set())
+        data = self._require(payload, {"intervalId"}, required=set())
+        interval = self._interval_evidence(data.get("intervalId"))
         service = self._service
+        # P5-N15 (P0-2): capture-interval ownership.  A stale, duplicate,
+        # mismatched or superseded release must not terminate or transcribe
+        # a newer capture - and never opens a conversation operation.
+        if (
+            interval is not None
+            and interval != service.capture_interval_id
+            and not service.finalization_pending_for(interval)
+        ):
+            return {
+                "status": "refused",
+                "reason": "stale_interval",
+                "processing": False,
+                "operationId": None,
+                "intervalId": interval,
+                "transcription": None,
+            }
         session = service.session
         generation = session.generation if session is not None else 0
         operation_id = self._open_operation(
@@ -1326,25 +1488,36 @@ class VoiceBridge:
             "recognition",
         )
 
-        def on_settled(error: BaseException | None) -> None:
-            self._settle_recognition(operation_id, error)
+        def on_settled(
+            error: BaseException | None,
+            details: dict[str, object] | None = None,
+        ) -> None:
+            self._settle_recognition(operation_id, error, details)
 
         try:
-            service.ptt_release(wait=False, on_settled=on_settled)
+            service.ptt_release(interval_id=interval, wait=False, on_settled=on_settled)
         except VoiceServiceError as exc:
             with self._conversation_lock:
+                # P5-N21 (P0-3): the structured failure code is part of the
+                # bounded vocabulary - never a raw exception string.
                 self._conversation_results[operation_id] = {
                     "status": "unavailable",
                     "state": "unavailable",
                     "text": None,
                     "response": None,
                     "speech": service.state.value,
+                    "failureCode": (
+                        exc.failure.code.value
+                        if hasattr(exc.failure.code, "value")
+                        else str(exc.failure.code)
+                    ),
                     "detail": exc.failure.message[:256],
                 }
             return {
                 "status": "ready",
                 "processing": False,
                 "operationId": operation_id,
+                "intervalId": interval,
                 "transcription": None,
                 "route": self._route_payload(service.last_route),
             }
@@ -1352,15 +1525,42 @@ class VoiceBridge:
             "status": "ready",
             "processing": True,
             "operationId": operation_id,
+            "intervalId": interval,
             "transcription": None,
             "route": self._route_payload(service.last_route),
         }
 
     def ptt_cancel(self, payload: object) -> dict[str, object]:
-        """Stop control: cancel CAPTURE and recognition, not merely speech."""
-        self._require(payload, set())
-        ack = self._service.cancel_listening()
-        return {"status": "ready", "cancellation": self._ack_payload(ack)}
+        """Stop control: cancel CAPTURE and recognition, not merely speech.
+
+        P5-N15 (P0-2): WITH an interval identity this is INTERVAL-SPECIFIC -
+        it cancels only the capture interval it owns, and a stale, duplicate
+        or superseded identity never terminates or transcribes a newer
+        capture.  WITHOUT an identity this is the GLOBAL Stop: the distinct
+        authority that intentionally cancels all applicable listening and
+        speech (and privacy revocation keeps the same cancel-all scope).
+        """
+        data = self._require(payload, {"intervalId"}, required=set())
+        interval = self._interval_evidence(data.get("intervalId"))
+        if interval is not None:
+            ack = self._service.ptt_cancel_interval(interval)
+            if ack is None:
+                # Stale/mismatched: the live capture is untouched.
+                return {
+                    "status": "ready",
+                    "intervalId": interval,
+                    "stale": True,
+                    "reason": "stale_interval",
+                    "cancellation": None,
+                }
+        else:
+            ack = self._service.cancel_listening()
+        return {
+            "status": "ready",
+            "intervalId": interval,
+            "stale": False,
+            "cancellation": self._ack_payload(ack),
+        }
 
     def _submit_conversation(self, text: str, session_id: str, generation: int) -> str | None:
         """The ONE conversational boundary shared by typed and captured input."""
@@ -1388,6 +1588,8 @@ class VoiceBridge:
                 continue
             self._conversation_meta.pop(op_id, None)
             self._conversation_results.pop(op_id, None)
+            self._conversation_speech_jobs.pop(op_id, None)
+            self._conversation_adoptions.pop(op_id, None)
 
     def _open_operation(self, session_id: str, generation: int, scope: str) -> str:
         operation_id = str(uuid4())
@@ -1412,6 +1614,7 @@ class VoiceBridge:
         self,
         operation_id: str,
         error: BaseException | None,
+        details: dict[str, object] | None = None,
     ) -> None:
         """Deliver recognized text, assistant response and speech state.
 
@@ -1421,8 +1624,12 @@ class VoiceBridge:
         never updated (stale-completion races are rejected).
         """
         service = self._service
-        transcript = service.last_transcript
-        route = service.last_route
+        # P5-N22 (P0-4): THIS dispatch's details are authoritative - the
+        # mutable global recognition/response fields can carry ANOTHER
+        # operation's values and must not contaminate this settlement.
+        details = details or {}
+        transcript = details.get("transcript")
+        route = details.get("route")
         with self._conversation_lock:
             meta = self._conversation_meta.get(operation_id)
             current = self._conversation_results.get(operation_id)
@@ -1449,14 +1656,75 @@ class VoiceBridge:
                 }
             return
         with self._conversation_lock:
-            self._conversation_results[operation_id] = {
+            entry: dict[str, object] = {
                 "status": "unavailable" if error is not None else "ready",
                 "state": "unavailable" if error is not None else "completed",
-                "text": transcript.text if transcript else None,
-                "response": service.last_presented_text,
+                # P5-N21 (P0-2): a FAILED recognition adopts NOTHING from
+                # the global service fields - a previous operation's
+                # transcript or presented answer must never appear as this
+                # operation's outcome (stale transcript/response adoption).
+                "text": (transcript.text if transcript else None) if error is None else None,
+                "response": (details.get("presented") if error is None else None),
                 "route": VoiceBridge._route_payload(route)["route"],
                 "speech": service.state.value,
             }
+            if error is not None:
+                # P5-N21 (P0-3): the STRUCTURED failure is authoritative.
+                # VoiceServiceError/MicrophoneError carry ``.failure`` with a
+                # bounded VoiceFailureCode; the model-runtime classifier is
+                # NOT applied to voice failures (it collapsed every one of
+                # them to ``runtime_unavailable``).  Cancellation and
+                # internal failures stay distinguishable, and only bounded
+                # codes/our own messages are ever recorded - never raw
+                # exception strings.
+                failure = getattr(error, "failure", None)
+                code = getattr(failure, "code", None)
+                if code is not None:
+                    entry["failureCode"] = (
+                        code.value if hasattr(code, "value") else str(code)
+                    )
+                    entry["detail"] = (
+                        str(getattr(failure, "message", "") or "")[:64] or None
+                    )
+                elif type(error).__name__ == "CancelledError":
+                    entry["failureCode"] = VoiceFailureCode.CANCELLED.value
+                    entry["detail"] = None
+                else:
+                    entry["failureCode"] = VoiceFailureCode.INTERNAL_ERROR.value
+                    entry["detail"] = None
+            # No speech was scheduled on this path: report that honestly
+            # instead of a lifecycle label that could imply speech state.
+            entry["speech"] = None
+            self._conversation_results[operation_id] = entry
+            if error is None:
+                # P5-N21 (P0-2): model inference and subsequent speech stay
+                # linked to THIS recognition lifecycle.  When the routing
+                # opened a conversation operation, its terminal outcome is
+                # adopted into this recognition operation (the identity the
+                # desktop polls); if it already settled, adopt immediately.
+                conversation_op = service.last_recognition_conversation_op
+                if conversation_op:
+                    settled = self._conversation_results.get(conversation_op)
+                    if (
+                        settled is not None
+                        and settled.get("state") not in (None, "pending")
+                    ):
+                        adopted = dict(settled)
+                        adopted["responsePending"] = False
+                        self._conversation_results[operation_id] = adopted
+                        speech_job = self._conversation_speech_jobs.get(conversation_op)
+                        if speech_job is not None:
+                            self._conversation_speech_jobs[operation_id] = speech_job
+                    else:
+                        # The recognition settled but its conversation is
+                        # still in flight: the entry stays PENDING (never
+                        # 'completed' with an empty response) until the
+                        # adopted operation settles.
+                        entry["state"] = "pending"
+                        entry["response"] = None
+                        entry["responsePending"] = True
+                        entry["adoptedOperationId"] = conversation_op
+                        self._conversation_adoptions[conversation_op] = operation_id
 
     def _on_conversation_settled(self, operation_id: str, outcome: object) -> None:
         """Completion of one conversational inference operation.
@@ -1472,6 +1740,8 @@ class VoiceBridge:
         generation = int(getattr(outcome, "generation", 0) or 0)
         source_text = str(getattr(outcome, "source_text", "") or "")
         if state != "completed" or not answer:
+            detail = str(getattr(outcome, "detail", "") or "")
+            failure_code = classify_runtime_failure(detail)
             with self._conversation_lock:
                 self._prune_conversation_registry()
                 self._conversation_results[operation_id] = {
@@ -1481,11 +1751,17 @@ class VoiceBridge:
                     "response": self._service.present_conversational(
                         "the local model did not produce a conversational answer"
                     ),
-                    "speech": self._service.state.value,
+                    # Model failure: no speech was attempted (P5-N04).
+                    "speech": None,
+                    # Bounded, sanitized observability (P5-B05): never raw
+                    # stderr, prompts, keys or bootstrap data - only codes.
+                    "failureCode": failure_code,
+                    "detail": detail[:64] or None,
                 }
                 self._conversation_meta.setdefault(
                     operation_id, (session_id, generation, time.monotonic(), "conversation")
                 )
+                self._publish_to_adopters(operation_id)
             return
         # Revalidate against the LIVE session before presenting or speaking.
         live = self._service.session
@@ -1499,11 +1775,12 @@ class VoiceBridge:
                     "state": "cancelled",
                     "text": source_text[:256] or None,
                     "response": None,
-                    "speech": self._service.state.value,
+                    "speech": None,
                 }
                 self._conversation_meta.setdefault(
                     operation_id, (session_id, generation, time.monotonic(), "conversation")
                 )
+                self._publish_to_adopters(operation_id)
             return
         presented = self._service.present_conversational(str(answer))
         # Genuine conversational responses reach speech synthesis
@@ -1525,18 +1802,86 @@ class VoiceBridge:
                 or live_now.generation != generation
             ):
                 return
-            with contextlib.suppress(Exception):
-                self._service.speak_presented(presented)
+            # P5-N04: text completion is INDEPENDENT from speech completion.
+            # The response is presented and recorded completed; speech is
+            # scheduled without exception suppression, and its truthful
+            # operation-bound outcome is reported alongside - never inferred,
+            # never a lifecycle label, never a physical-audibility claim.
+            try:
+                speech_job = self._service.speak_presented(presented)
+            except Exception as exc:  # speak_presented is total; belt only
+                speech_job = None
+                speech_view: dict[str, object] = {
+                    "stage": "failed",
+                    "outcome": "failed",
+                    "failure": "scheduling_failed",
+                    "detail": type(exc).__name__[:64],
+                }
+            else:
+                if speech_job is not None:
+                    self._conversation_speech_jobs[operation_id] = speech_job
+                    speech_view = dict(self._service.speech_outcome(speech_job) or {
+                        "stage": "scheduled",
+                        "outcome": "pending",
+                        "failure": None,
+                        "detail": None,
+                    })
+                else:
+                    speech_view = {
+                        "stage": "not_scheduled",
+                        "outcome": "none",
+                        "failure": None,
+                        "detail": "speech was not scheduled",
+                    }
             self._conversation_results[operation_id] = {
                 "status": "ready",
                 "state": "completed",
                 "text": source_text[:256] or None,
                 "response": presented,
-                "speech": self._service.state.value,
+                "speech": speech_view,
             }
             self._conversation_meta.setdefault(
                 operation_id, (session_id, generation, time.monotonic(), "conversation")
             )
+            self._publish_to_adopters(operation_id)
+
+    def _publish_to_adopters(self, operation_id: str) -> None:
+        """P5-N21 (P0-2): settle a conversation outcome into the RECOGNITION
+        operation that adopted it (the lifecycle the desktop polls).  The
+        speech-job identity is shared so the live speech view refreshes
+        under the recognition operation as well."""
+        # NOTE: callers invoke this while ALREADY holding
+        # ``self._conversation_lock`` (the original contract) - the lock is
+        # not reentrant, so it is never re-acquired here.
+        adopter = self._conversation_adoptions.pop(operation_id, None)
+        if adopter is None:
+            return
+        entry = self._conversation_results.get(operation_id)
+        if entry is None:
+            return
+        target = self._conversation_results.get(adopter)
+        # P5-N22 (P0-4): the publication boundary REVALIDATES the adopter's
+        # pending state and authority before copying the source outcome.
+        # A cancelled, expired, replaced or privacy-invalidated operation
+        # must NEVER be resurrected by a late source settlement.
+        if target is None or target.get("state") != "pending":
+            return
+        meta = self._conversation_meta.get(adopter)
+        live = self._service.session
+        if meta is not None:
+            if live is None:
+                # No live session authority: the adopter's operation
+                # authority (mic/session) is invalid or gone.
+                return
+            if meta[0] != live.session_id or meta[1] != live.generation:
+                # Superseded session/generation: stale authority.
+                return
+        adopted = dict(entry)
+        adopted["responsePending"] = False
+        self._conversation_results[adopter] = adopted
+        speech_job = self._conversation_speech_jobs.get(operation_id)
+        if speech_job is not None:
+            self._conversation_speech_jobs[adopter] = speech_job
 
     def conversation_status(self, payload: object) -> dict[str, object]:
         data = self._require(payload, {"operationId"}, required={"operationId"})
@@ -1565,8 +1910,17 @@ class VoiceBridge:
         with self._conversation_lock:
             self._prune_conversation_registry()
             settled = self._conversation_results.get(operation_id)
+            speech_job = self._conversation_speech_jobs.get(operation_id)
         if settled is not None:
-            return dict(settled)
+            entry = dict(settled)
+            # P5-N04: the speech view is refreshed from the LIVE outcome of
+            # the operation's own speech job at every retrieval - synthesis,
+            # playback and completion are reported truthfully as they settle.
+            if speech_job is not None and isinstance(entry.get("speech"), dict):
+                live = self._service.speech_outcome(speech_job)
+                if live is not None:
+                    entry["speech"] = live
+            return entry
         outcome = self._model.operation_result(operation_id)
         if outcome is None:
             raise VoiceBridgeRefused("unknown_operation")
@@ -1592,7 +1946,15 @@ class VoiceBridge:
                     "status": "unavailable",
                     "state": "cancelled",
                 }
-        cancelled = self._model.cancel_operation(operation_id)
+        # P5-N21 (P0-2): cancelling the recognition operation cancels the
+        # model operation it adopted - one recognition lifecycle.
+        model_op = operation_id
+        with self._conversation_lock:
+            for candidate, adopter in self._conversation_adoptions.items():
+                if adopter == operation_id:
+                    model_op = candidate
+                    break
+        cancelled = self._model.cancel_operation(model_op)
         if not known and not cancelled:
             raise VoiceBridgeRefused("unknown_operation")
         return {
@@ -1617,7 +1979,6 @@ class VoiceBridge:
             raise VoiceBridgeRefused("invalid_source")
         submission = self._submit_text(text, source=str(source))
         payload_out = self._submission_payload(submission)
-        route = submission.route
         # UNIFIED conversational path (item 4): the model operation is opened
         # by VoiceService._apply_routing through ONE hook — identically for
         # typed input and for informational requests from captured frames.
@@ -1628,11 +1989,19 @@ class VoiceBridge:
         if operation_id is not None:
             payload_out["responsePending"] = True
             payload_out["operationId"] = operation_id
-        elif route is not None and route.status is RouteStatus.INFORMATIONAL:
-            # Deterministic fallback preserves the address too (WP-F).
-            payload_out["response"] = self._service.present_conversational(
-                "local model runtime is not configured; this request was handled deterministically"
-            )
+            # WP4 (P5-N10): immediate visual acknowledgment, selected from
+            # bounded phrase families (never model inference) and bound to
+            # THIS exact operation.
+            ack = self._service.pending_ack_text
+            if ack:
+                payload_out["ack"] = str(ack)[:200]
+        elif submission.response:
+            # P5-N06: deterministic outcomes (conversation fallback, status,
+            # help, clarifications, refusals and capability refusals) carry
+            # the ONE canonical response - the exact substantive content the
+            # speech job speaks.  Displayed text and spoken content can never
+            # disagree, and the desktop never sees an empty response.
+            payload_out["response"] = submission.response
         return {"status": "ready", **payload_out}
 
     def transcript_submit(self, payload: object) -> dict[str, object]:
