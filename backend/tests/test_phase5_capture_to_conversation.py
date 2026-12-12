@@ -326,14 +326,38 @@ def test_silence_before_speech_still_recognizes(monkeypatch):
 
 
 def test_natural_endpointing_before_explicit_release_adopts_once(monkeypatch):
-    harness = Harness(monkeypatch, script=speech_blocks(6) + silence_blocks(4))
+    """NON-PTT (wake) captures keep natural endpointing (P5-N25): the
+    natural endpoint dispatches recognition once WITHOUT any shortcut, and
+    a late explicit release ADOPTS that dispatch - the answer arrives under
+    the RELEASE operation id (lost-adoption fix), never twice.  Controlled
+    manual PTT captures no longer dispatch at a natural endpoint - see
+    test_phase5_p5n25_manual_ptt_endpointing."""
+    from aether.voice.audio.frames import make_frame, synth_silence
+
+    harness = Harness(monkeypatch, min_utterance_ms=30)
     try:
-        assert harness.press(3)["status"] == "ready"
-        # The segmenter endpoints naturally; recognition is dispatched once
-        # by the service (no bridge release yet).
+        session = harness.service.session
+        assert session is not None
+        sid, gen = session.session_id, session.generation
+        t0 = datetime.now(UTC)
+        index = 0
+
+        def feed(pcm: bytes) -> None:
+            nonlocal index
+            harness.service.push_frame(
+                make_frame(sid, gen, index, 16_000, pcm, captured_at=t0 + timedelta(milliseconds=30 * index))
+            )
+            index += 1
+
+        # Wake energy, speech, then an ordinary pause: the natural endpoint
+        # dispatches recognition once by the service (no bridge release yet).
+        for _ in range(3):
+            feed(b"\x10\x40" * 480)
+        for _ in range(4):
+            feed(synth_silence(30))
         assert eventually(lambda: harness.model.submitted or None, timeout=6.0)
         assert len(harness.model.submitted) == 1, "no double dispatch"
-        released = harness.release(3)
+        released = harness.release(None)
         recognition_op = str(released["operationId"])
         harness.model.settle(model_ops(harness.model)[0], "Answer.")
         # The release adopts the already-dispatched recognition: the answer

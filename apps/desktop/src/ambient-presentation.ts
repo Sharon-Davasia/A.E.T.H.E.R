@@ -34,6 +34,12 @@ export interface ConversationPresentation {
   /** WP2 (P5-N12): true at ADMITSSION of a new operation - stale settlement
    *  state from earlier operations is cleared exactly here. */
   admission?: boolean;
+  /** P5-N25 (P0/P1): authoritative presentation identity - the operation's
+   *  provenance, its admission privacy generation (microphone-derived only)
+   *  and the monotonic sequence of its ADMITSSION emission. */
+  provenance?: 'typed' | 'voice-microphone' | null;
+  privacyGeneration?: number | null;
+  admissionSequence?: number | null;
 }
 
 /**
@@ -126,6 +132,20 @@ export function describeVoiceEvent(payload: unknown): ConversationPresentation |
     failure: typeof payload.speechFailure === 'string' ? payload.speechFailure : null,
     detail: typeof payload.speechDetail === 'string' ? payload.speechDetail : null,
   };
+  // P5-N25 (P0/P1): authoritative presentation identity carried by the
+  // emission - never inferred from a bare operation id.
+  const identity: Pick<
+    ConversationPresentation,
+    'provenance' | 'privacyGeneration' | 'admission' | 'admissionSequence'
+  > = {
+    provenance:
+      payload.provenance === 'voice-microphone' || payload.provenance === 'typed'
+        ? payload.provenance
+        : null,
+    privacyGeneration: typeof payload.privacyGeneration === 'number' ? payload.privacyGeneration : null,
+    admission: payload.admission === true || state === 'loading',
+    admissionSequence: typeof payload.admissionSequence === 'number' ? payload.admissionSequence : null,
+  };
   switch (state) {
     case 'loading':
       return {
@@ -134,7 +154,7 @@ export function describeVoiceEvent(payload: unknown): ConversationPresentation |
         hasAnswer: false,
         operationId,
         terminal: false,
-        admission: true,
+        ...identity,
       };
     case 'generating': {
       // WP4 (P5-N10): the immediate visual acknowledgment replaces the
@@ -148,6 +168,7 @@ export function describeVoiceEvent(payload: unknown): ConversationPresentation |
         operationId,
         terminal: false,
         ackText: ack,
+        ...identity,
       };
     }
     case 'completed': {
@@ -165,6 +186,7 @@ export function describeVoiceEvent(payload: unknown): ConversationPresentation |
           hasAnswer,
           operationId,
           terminal: true,
+          ...identity,
         };
       }
       const speechLine = speechProgressLine(speech);
@@ -173,13 +195,14 @@ export function describeVoiceEvent(payload: unknown): ConversationPresentation |
         settlement: null,
         hasAnswer,
         operationId,
+        ...identity,
         terminal: speech.stage !== 'scheduled' && speech.stage !== 'synthesizing' && speech.stage !== 'playing',
       };
     }
     case 'cancelled':
       // The canonical reply is left UNCHANGED: cancellation is displayed on
       // its own settlement line and never erases a completed answer.
-      return { text: null, settlement: 'cancelled', hasAnswer: false, operationId, terminal: true };
+      return { text: null, settlement: 'cancelled', hasAnswer: false, operationId, terminal: true, ...identity };
     case 'failed':
       return {
         text: `request failed${failure ? ` (${failure})` : ''}`,
@@ -187,6 +210,7 @@ export function describeVoiceEvent(payload: unknown): ConversationPresentation |
         hasAnswer: false,
         operationId,
         terminal: true,
+        ...identity,
       };
     default:
       return null;

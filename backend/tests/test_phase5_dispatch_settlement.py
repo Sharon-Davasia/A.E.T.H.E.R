@@ -779,6 +779,8 @@ def test_microphone_disable_propagates_cancellation_to_active_workers() -> None:
     service.ptt_press()
     for frame in _speech_frames(session.session_id, session.generation):
         service.push_frame(frame)
+    # P5-N25 (P1): the release closes and authorizes the bounded utterance.
+    service.ptt_release(wait=False)
     assert stt.started.wait(timeout=5.0), "recognition did not start"
     started = time.monotonic()
     service.disable_microphone()

@@ -118,9 +118,23 @@ export type ConversationSubmitOutcome =
     }
   | { submitted: false; reply: { status: 'unavailable'; reason: string } };
 
+/**
+ * P5-N25 (P0/P1): authoritative presentation identity carried by every
+ * state emission: the operation's provenance, its admission privacy
+ * generation (microphone-derived only) and - for the ADMISSION emission of
+ * a newly owned operation - a monotonic admission sequence.  Presentation
+ * binds to these, never to a bare operation id.
+ */
+export interface ConversationEmissionMeta {
+  provenance: 'typed' | 'voice-microphone';
+  privacyGeneration: number | null;
+  admission: boolean;
+  admissionSequence: number | null;
+}
+
 export interface ConversationOperationOptions {
   backendRequest: (kind: string, payload: Record<string, unknown>) => Promise<unknown>;
-  onState: (view: ConversationView) => void;
+  onState: (view: ConversationView, meta: ConversationEmissionMeta) => void;
   /** Poll cadence per attempt. Default 250 ms. */
   pollIntervalMs?: number;
   /** P5-N04: bounded observation window for the speech outcome after the
@@ -367,6 +381,7 @@ export class ConversationOperationOwner {
     this.emit(
       { state: 'loading', operationId: null, text, response: null, speech: null, failure: null },
       authority,
+      generation,
     );
 
     let envelope: Record<string, unknown> | null;
@@ -503,6 +518,7 @@ export class ConversationOperationOwner {
         response: null, speech: meta.speech ?? null, failure: null,
       },
       authority,
+      generation,
     );
     return this.collect(operationId, generation, meta.text ?? null, meta.speech ?? null, authority);
   }
@@ -588,15 +604,28 @@ export class ConversationOperationOwner {
     });
   }
 
-  private emit(view: ConversationView, authority: OperationAuthority): void {
+  private emit(
+    view: ConversationView,
+    authority: OperationAuthority,
+    admissionSequence?: number | null,
+  ): void {
     // P5-N23 (P0-1): a microphone-derived view whose admission authority
     // is no longer valid is DROPPED entirely - no broadcast, no snapshot
     // record.  Typed views always pass.
     if (!this.isAuthorityValid(authority)) return;
     this.lastView = view;
     this.lastViewAuthority = { ...authority, operationId: view.operationId };
+    // P5-N25 (P0/P1): the emission carries the authoritative presentation
+    // identity - provenance, admission privacy generation and (for a new
+    // operation's admission) its monotonic admission sequence.
+    const meta: ConversationEmissionMeta = {
+      provenance: authority.microphoneDerived ? 'voice-microphone' : 'typed',
+      privacyGeneration: authority.microphoneDerived ? authority.admittedGeneration : null,
+      admission: admissionSequence !== null && admissionSequence !== undefined,
+      admissionSequence: admissionSequence ?? null,
+    };
     try {
-      this.options.onState(view);
+      this.options.onState(view, meta);
     } catch {
       /* presentation must never break ownership */
     }

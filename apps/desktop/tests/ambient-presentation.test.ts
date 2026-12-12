@@ -36,6 +36,10 @@ test('P5-N04 presentation: generation progress payloads are consumed', () => {
     terminal: false,
     // P5-N12: loading IS the admission point of the operation.
     admission: true,
+    // P5-N25 (P0/P1): authoritative presentation identity fields.
+    provenance: null,
+    privacyGeneration: null,
+    admissionSequence: null,
   });
   const generating = describeVoiceEvent({
     kind: 'voice-recognition',
@@ -122,6 +126,11 @@ test('P5-N04 presentation: cancellation and failure states are honest', () => {
     hasAnswer: false,
     operationId: 'op-1',
     terminal: true,
+    // P5-N25 (P0/P1): authoritative presentation identity fields.
+    provenance: null,
+    privacyGeneration: null,
+    admission: false,
+    admissionSequence: null,
   });
   const failed = describeVoiceEvent({
     kind: 'voice-recognition',

@@ -54,6 +54,17 @@ let currentPttLine = '';
 // (from the authenticated release response notes).  A terminal event never
 // settles the line while unbound or under a different operation.
 let currentLineOperationId: string | null = null;
+// P5-N25 (P0): presentation invalidation floor - microphone-derived
+// presentation admitted under an invalidated privacy generation can never
+// paint, and already-rendered microphone content is cleared on revocation.
+let micPrivacyFloor = 0;
+// P5-N25 (P1): authoritative admission sequence - presentation ownership
+// transfers ONLY for a valid newly admitted operation (strictly newer
+// admission), never for every different operation id.
+let currentAdmissionSequence = 0;
+// P5-N25 (P0): provenance of the currently displayed reply - invalidation
+// clears exactly the microphone-derived content; typed content survives.
+let currentReplyProvenance: 'typed' | 'voice-microphone' | null = null;
 
 type Theme = 'light' | 'dark';
 
@@ -197,12 +208,52 @@ function render(): void {
     settlementText = text;
     settlement.textContent = settlementText;
   };
+  // P5-N25 (P0): revoking or disabling the microphone authority invalidates
+  // ALREADY-RENDERED microphone-derived presentation - the cached response,
+  // answer, settlement and capture-line state are cleared, so no render()
+  // rebuild, theme change or delayed event can resurrect them.
+  const clearInvalidatedPresentation = (): void => {
+    currentOperationId = null;
+    currentLineOperationId = null;
+    currentPttLine = '';
+    // Only the MICROPHONE-derived content is invalidated; typed responses
+    // and typed interaction remain functional across mic invalidation.
+    if (currentReplyProvenance !== 'typed') {
+      currentReplyProvenance = null;
+      paintReply('', false);
+    }
+    paintSettlement('');
+  };
   const applyPresentation = (
-    presentation: { text: string | null; settlement: string | null; hasAnswer: boolean; operationId: string | null; terminal: boolean; admission?: boolean },
+    presentation: {
+      text: string | null; settlement: string | null; hasAnswer: boolean;
+      operationId: string | null; terminal: boolean; admission?: boolean;
+      provenance?: 'typed' | 'voice-microphone' | null;
+      privacyGeneration?: number | null;
+      admissionSequence?: number | null;
+    },
   ): void => {
+    // P5-N25 (P0): a microphone-derived presentation admitted under an
+    // invalidated privacy generation can never paint - delayed live events,
+    // async responses or snapshot retrievals must never restore it.
+    if (
+      presentation.provenance === 'voice-microphone' &&
+      typeof presentation.privacyGeneration === 'number' &&
+      presentation.privacyGeneration < micPrivacyFloor
+    ) {
+      return;
+    }
     // P5-N12: admission of a NEW operation clears stale settlement state;
     // stale updates from older operations are rejected and never paint.
+    // P5-N25 (P1): the admission must be AUTHORITATIVE - ownership
+    // transfers only for a valid NEWLY admitted operation (strictly newer
+    // admission sequence); a delayed admission from an older operation
+    // never takes ownership and never overwrites the current answer.
     if (presentation.admission === true) {
+      if (typeof presentation.admissionSequence === 'number') {
+        if (presentation.admissionSequence <= currentAdmissionSequence) return;
+        currentAdmissionSequence = presentation.admissionSequence;
+      }
       currentOperationId = null;
       paintSettlement('');
     } else if (isStalePresentation(presentation, currentOperationId)) {
@@ -211,6 +262,7 @@ function render(): void {
     if (presentation.operationId !== null) currentOperationId = presentation.operationId;
     if (presentation.text !== null) {
       paintReply(presentation.text, presentation.hasAnswer);
+      currentReplyProvenance = presentation.provenance ?? null;
     } else if (presentation.terminal && !replyHasAnswer) {
       // Nothing to preserve: stale progress text is cleared honestly.
       paintReply('(no answer)', false);
@@ -327,6 +379,26 @@ function render(): void {
     let liveEventEpoch = 0;
     api.onVoiceEvent((payload) => {
       liveEventEpoch += 1;
+      // P5-N25 (P0): microphone authority invalidation - already-rendered
+      // microphone-derived content is CLEARED immediately and never
+      // restored by delayed events or retrievals.
+      const privacyPayload = payload as {
+        kind?: unknown; event?: unknown; privacyGeneration?: unknown;
+      } | null;
+      if (privacyPayload !== null && privacyPayload.kind === 'voice-privacy') {
+        const generation =
+          typeof privacyPayload.privacyGeneration === 'number'
+            ? privacyPayload.privacyGeneration
+            : null;
+        if (generation !== null && generation > micPrivacyFloor) {
+          micPrivacyFloor = generation;
+        }
+        if (privacyPayload.event === 'invalidated') {
+          clearInvalidatedPresentation();
+        }
+        void refresh();
+        return;
+      }
       // P5-N04: conversation progress payloads are CONSUMED - the reply
       // area presents the operation-bound generation/synthesis/playback/
       // completion/failure states as they settle, while cancellation and

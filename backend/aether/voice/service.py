@@ -312,6 +312,7 @@ class VoiceService:
         #: superseded identities never touch a newer capture.  Bound to the
         #: authenticated session: session replacement resets it.
         self._capture_interval_id: int | None = None
+        self._controlled_capture = False
         #: P5-N15 (P0-3): whether the LAST real capture stop settled (worker
         #: exited and the device closed).  Revocation reporting uses this -
         #: device closure is never claimed as verified while still settling.
@@ -619,7 +620,7 @@ class VoiceService:
         # fast device can finalize a segment before the claim lands.
         self._capture_interval_id = interval_id
         try:
-            self._open_capture(session)
+            self._open_capture(session, controlled=True)
         except Exception:
             self._capture_interval_id = None
             raise
@@ -698,6 +699,12 @@ class VoiceService:
         with self._finalization_lock:
             try:
                 meta = segmenter.offer(frame)
+                if meta is None and self._controlled_capture:
+                    # P5-N25 (P1): a controlled manual capture never
+                    # endpoints naturally - the second intentional shortcut
+                    # CLOSES the bounded utterance at the button and
+                    # authorizes recognition of exactly that utterance.
+                    meta = segmenter.finish(frame.captured_at)
             except VadError as exc:
                 self._segmenter = None
                 self._stop_capture(cancel_recognition=False)
@@ -891,8 +898,11 @@ class VoiceService:
                 self._last_capture_settlement = False
         return settled
 
-    def _open_capture(self, session: ListeningSession) -> None:
+    def _open_capture(self, session: ListeningSession, *, controlled: bool = False) -> None:
         self._capture_stopping = False
+        # P5-N25 (P1): a controlled manual capture (push-to-talk) never
+        # endpoints naturally; wake captures keep natural endpointing.
+        self._controlled_capture = controlled
         self._authorize(session)
         try:
             # P5-N22 (P0-2): a new capture is admitted only after the
@@ -912,6 +922,7 @@ class VoiceService:
         self._capture_failed = False
         self._segmenter = make_segmenter(
             self.config.vad_engine,
+            controlled=controlled,
             session_id=session.session_id,
             generation=session.generation,
             sample_rate_hz=self.config.sample_rate_hz,

@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import types
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from test_phase5_capture_to_conversation import (
@@ -382,25 +383,42 @@ def test_subsequent_successful_capture_after_read_failure(monkeypatch):
 
 
 def test_endpointing_then_release_settles_exactly_once(monkeypatch):
-    """Natural endpointing and explicit release share the ATOMIC interval
-    finalization: exactly ONE recognition dispatch and exactly ONE
-    settlement delivery for the owned interval."""
-    harness = Harness(
-        monkeypatch,
-        script=[b"\x10\x40" * BLOCK for _ in range(6)] + [b"\x00\x00" * BLOCK for _ in range(2)],
-    )
-    assert harness.press(1)["status"] == "ready"
-    harness.drain(8)
-    # Natural endpointing fires during capture; the explicit release adopts.
+    """Non-PTT (wake) natural endpointing and the late explicit release
+    share the ATOMIC interval finalization (P5-N25 rework): exactly ONE
+    recognition dispatch and exactly ONE settlement delivery for the owned
+    interval.  Controlled manual PTT captures dispatch only at their
+    release - see test_phase5_p5n25_manual_ptt_endpointing."""
+    from aether.voice.audio.frames import make_frame, synth_silence
+
+    harness = Harness(monkeypatch, min_utterance_ms=30)
+    session = harness.service.session
+    assert session is not None
+    sid, gen = session.session_id, session.generation
+    t0 = datetime.now(UTC)
+    index = 0
+
+    def feed(pcm: bytes) -> None:
+        nonlocal index
+        harness.service.push_frame(
+            make_frame(sid, gen, index, 16_000, pcm, captured_at=t0 + timedelta(milliseconds=30 * index))
+        )
+        index += 1
+
+    for _ in range(6):
+        feed(b"\x10\x40" * 480)
+    for _ in range(2):
+        feed(synth_silence(30))
+    # Natural endpointing fires during the wake capture; the explicit
+    # release adopts.
     assert eventually(
-        lambda: harness.service.finalization_pending_for(1) or None, timeout=6.0
+        lambda: harness.service.finalization_pending_for(None) or None, timeout=6.0
     )
     deliveries: list[object] = []
 
     def on_settled(error, details=None):
         deliveries.append((error, details))
 
-    result = harness.service.ptt_release(interval_id=1, wait=False, on_settled=on_settled)
+    result = harness.service.ptt_release(interval_id=None, wait=False, on_settled=on_settled)
     assert result is None  # adoption path: the dispatch is already owned
     assert eventually(lambda: len(deliveries) == 1, timeout=8.0)
     assert len(deliveries) == 1
@@ -464,13 +482,12 @@ def test_late_worker_settlement_never_contaminates_another_operation(monkeypatch
             )
             assert harness.press(interval)["status"] == "ready"
             harness.drain(8)
-            assert eventually(
-                lambda: harness.service.finalization_pending_for(interval) or None, timeout=6.0
-            )
 
             def on_settled(error, details=None):
                 deliveries.append((error, details))
 
+            # P5-N25 (P1): the release closes the bounded utterance and
+            # dispatches its recognition (never a natural pause).
             harness.service.ptt_release(interval_id=interval, wait=False, on_settled=on_settled)
             assert eventually(lambda: len(deliveries) >= interval or None, timeout=8.0)
             return deliveries[-1][1]

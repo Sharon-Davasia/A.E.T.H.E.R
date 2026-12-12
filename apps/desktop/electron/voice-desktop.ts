@@ -101,7 +101,7 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
   // protocol JSON.
   const conversationOps = new ConversationOperationOwner({
     backendRequest: deps.backendRequest,
-    onState: (view) => {
+    onState: (view, emission) => {
       deps.broadcast({
         kind: 'voice-recognition',
         operationId: view.operationId,
@@ -113,6 +113,12 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
         speechDetail: view.speechDetail ?? null,
         ackText: view.ackText ?? null,
         failure: view.failure,
+        // P5-N25 (P0/P1): authoritative presentation identity - provenance,
+        // admission privacy generation and admission sequence.
+        provenance: emission.provenance,
+        privacyGeneration: emission.privacyGeneration,
+        admission: emission.admission,
+        admissionSequence: emission.admissionSequence,
       });
     },
   });

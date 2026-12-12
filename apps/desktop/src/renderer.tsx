@@ -233,6 +233,15 @@ function App(): React.JSX.Element {
         setVoiceMic(record.event.state);
         return;
       }
+      // P5-N25 (P0): microphone authority invalidation clears the cached
+      // microphone-derived renderer state (not merely the visible text) -
+      // no render() rebuild or delayed event can resurrect it.
+      const privacyRecord = payload as { kind?: string; event?: unknown } | null;
+      if (privacyRecord && privacyRecord.kind === 'voice-privacy' && privacyRecord.event === 'invalidated') {
+        voiceRecognitionTracked.current = null;
+        setVoiceCaptureLine('');
+        return;
+      }
       const ptt = describePttEvent(payload, voicePttTracked.current);
       if (ptt !== null) {
         voicePttTracked.current = ptt.intervalId;
