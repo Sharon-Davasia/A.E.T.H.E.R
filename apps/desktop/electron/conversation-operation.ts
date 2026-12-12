@@ -168,6 +168,19 @@ export interface ConversationSnapshotAuthority {
   microphoneDerived: boolean;
 }
 
+/**
+ * P5-N23 (P0-1): immutable per-operation microphone authority binding,
+ * created at admission BEFORE any asynchronous boundary and threaded
+ * explicitly through every emission of that operation.  A microphone-
+ * derived operation admitted while the privacy authority is dead binds
+ * ``admittedGeneration = -1`` and can NEVER become recoverable.
+ */
+export interface OperationAuthority {
+  readonly operationId: string | null;
+  readonly microphoneDerived: boolean;
+  readonly admittedGeneration: number;
+}
+
 export class ConversationOperationOwner {
   private active: ActiveOperation | null = null;
   private generationCounter = 0;
@@ -176,12 +189,16 @@ export class ConversationOperationOwner {
   private readonly speechGraceMs: number;
   private lastTerminal: ConversationView | null = null;
   private lastView: ConversationView | null = null;
-  private emittingMicrophoneView = false;
-  // P5-N22 (P0-3): privacy authority generation + provenance binding of
-  // the recoverable snapshot.
+  // P5-N22 (P0-3) + P5-N23 (P0-1): privacy authority generation,
+  // microphone authority liveness, and the PER-OPERATION authority of the
+  // recoverable snapshot (never a collector-wide flag).
   private privacyAuthorityGeneration = 0;
-  private lastViewOperationId: string | null = null;
-  private lastViewMicrophoneDerived = false;
+  private microphoneAuthorityLive = true;
+  private lastViewAuthority: OperationAuthority = {
+    operationId: null,
+    microphoneDerived: false,
+    admittedGeneration: 0,
+  };
 
   /** Current privacy authority generation (bumped at every invalidation). */
   get privacyGeneration(): number {
@@ -196,10 +213,18 @@ export class ConversationOperationOwner {
    */
   markPrivacyInvalidated(): void {
     this.privacyAuthorityGeneration += 1;
-    if (this.lastViewMicrophoneDerived) {
+    // P5-N23 (P0-1): microphone authority dies at invalidation - every
+    // in-flight microphone-derived collector becomes invalid at its NEXT
+    // boundary (see isAuthorityValid/collectLoop) and its views are
+    // dropped by emit(); recoverable microphone views are cleared NOW.
+    this.microphoneAuthorityLive = false;
+    if (this.lastViewAuthority.microphoneDerived) {
       this.lastView = null;
-      this.lastViewOperationId = null;
-      this.lastViewMicrophoneDerived = false;
+      this.lastViewAuthority = {
+        operationId: null,
+        microphoneDerived: false,
+        admittedGeneration: this.privacyAuthorityGeneration,
+      };
     }
   }
 
@@ -209,6 +234,7 @@ export class ConversationOperationOwner {
    */
   markPrivacyReauthorized(): void {
     this.privacyAuthorityGeneration += 1;
+    this.microphoneAuthorityLive = true;
   }
 
   /**
@@ -216,12 +242,44 @@ export class ConversationOperationOwner {
    * plain ``snapshot()`` view accessor is unchanged for ordinary callers.
    */
   snapshotWithAuthority(): ConversationSnapshotAuthority {
+    // P5-N23 (P0-1): the reported generation is the one under which the
+    // STORED operation was admitted - never the current counter.
     return {
       view: this.lastView,
-      operationId: this.lastViewOperationId,
-      privacyGeneration: this.privacyAuthorityGeneration,
-      microphoneDerived: this.lastViewMicrophoneDerived,
+      operationId: this.lastViewAuthority.operationId,
+      privacyGeneration:
+        this.lastView !== null
+          ? this.lastViewAuthority.admittedGeneration
+          : this.privacyAuthorityGeneration,
+      microphoneDerived: this.lastView !== null && this.lastViewAuthority.microphoneDerived,
     };
+  }
+
+  /** P5-N23 (P0-1): immutable admission-time authority for one operation. */
+  private admitAuthority(
+    operationId: string | null,
+    microphoneDerived: boolean,
+  ): OperationAuthority {
+    return {
+      operationId,
+      microphoneDerived,
+      admittedGeneration: microphoneDerived
+        ? this.microphoneAuthorityLive
+          ? this.privacyAuthorityGeneration
+          : -1
+        : this.privacyAuthorityGeneration,
+    };
+  }
+
+  /** P5-N23 (P0-1): per-operation validity across every async boundary. */
+  private isAuthorityValid(authority: OperationAuthority | null | undefined): boolean {
+    if (authority === null || authority === undefined) return false;
+    if (!authority.microphoneDerived) return true;
+    return (
+      authority.admittedGeneration >= 0 &&
+      this.microphoneAuthorityLive &&
+      authority.admittedGeneration === this.privacyAuthorityGeneration
+    );
   }
   private settlementWaiters: Array<(view: ConversationView | null) => void> = [];
   private readonly sleep: (ms: number) => Promise<void>;
@@ -267,8 +325,15 @@ export class ConversationOperationOwner {
       return { submitted: false, reply: { status: 'unavailable', reason: 'duplicate_submission' } };
     }
     const generation = (this.generationCounter += 1);
+    // P5-N23 (P0-1): immutable authority bound to THIS typed operation at
+    // admission, before any await.  Typed operations are never microphone-
+    // derived and stay functional across microphone invalidation.
+    const authority = this.admitAuthority(null, false);
     this.active = { operationId: null, generation, cancelling: false };
-    this.emit({ state: 'loading', operationId: null, text, response: null, speech: null, failure: null });
+    this.emit(
+      { state: 'loading', operationId: null, text, response: null, speech: null, failure: null },
+      authority,
+    );
 
     let envelope: Record<string, unknown> | null;
     try {
@@ -281,7 +346,7 @@ export class ConversationOperationOwner {
         state: 'failed', operationId: null, text, response: null, speech: null,
         failure: 'submit_failed',
       };
-      if (!this.finish(generation, view)) {
+      if (!this.finish(generation, view, authority)) {
         return { submitted: true, text, view: this.supersededView(null, text, null), superseded: true };
       }
       return { submitted: true, text, view, superseded: false };
@@ -312,7 +377,7 @@ export class ConversationOperationOwner {
         const view: ConversationView = {
           state: 'cancelled', operationId: null, text, response: null, speech: null, failure: null,
         };
-        this.finish(generation, view);
+        this.finish(generation, view, authority);
         return { submitted: true, text, view, superseded: false };
       }
       // Deterministic response: its canonical text is the answer; a
@@ -324,7 +389,7 @@ export class ConversationOperationOwner {
         const view: ConversationView = {
           state: 'completed', operationId: null, text, response: canonical, speech: null, failure: null,
         };
-        this.finish(generation, view);
+        this.finish(generation, view, authority);
         return { submitted: true, text, view, superseded: false };
       }
       const failure = boundedFailure(
@@ -337,7 +402,7 @@ export class ConversationOperationOwner {
       const view: ConversationView = {
         state: 'failed', operationId: null, text, response: null, speech: null, failure,
       };
-      this.finish(generation, view);
+      this.finish(generation, view, authority);
       return { submitted: true, text, view, superseded: false };
     }
 
@@ -355,12 +420,15 @@ export class ConversationOperationOwner {
         return { submitted: true, text, view: this.supersededView(operationId, text, null), superseded: true };
       }
     } else {
-      this.emit({
-        state: 'generating', operationId, text, response: null, speech: null,
-        failure: null, ackText,
-      });
+      this.emit(
+        {
+          state: 'generating', operationId, text, response: null, speech: null,
+          failure: null, ackText,
+        },
+        authority,
+      );
     }
-    const view = await this.collect(operationId, generation, text, null, false);
+    const view = await this.collect(operationId, generation, text, null, authority);
     return { submitted: true, text, view, superseded: view.failure === 'superseded' };
   }
 
@@ -373,6 +441,10 @@ export class ConversationOperationOwner {
     operationId: string,
     meta: { text?: string | null; speech?: string | null } = {},
   ): Promise<ConversationView> {
+    // P5-N23 (P0-1): immutable microphone authority bound to THIS
+    // operation at admission, before ANY async boundary - including the
+    // initial generating emission below.
+    const authority = this.admitAuthority(operationId, true);
     const previous = this.active;
     const generation = (this.generationCounter += 1);
     if (previous !== null && previous.operationId !== null) {
@@ -391,13 +463,14 @@ export class ConversationOperationOwner {
       return this.supersededView(operationId, meta.text ?? null, meta.speech ?? null);
     }
     this.active = { operationId, generation, cancelling: false };
-    this.emit({
-      state: 'generating', operationId, text: meta.text ?? null,
-      response: null, speech: meta.speech ?? null, failure: null,
-    });
-    // P5-N22 (P0-3): recognition collection is MICROPHONE-DERIVED - its
-    // recovered snapshot is bound to the current privacy generation.
-    return this.collect(operationId, generation, meta.text ?? null, meta.speech ?? null, true);
+    this.emit(
+      {
+        state: 'generating', operationId, text: meta.text ?? null,
+        response: null, speech: meta.speech ?? null, failure: null,
+      },
+      authority,
+    );
+    return this.collect(operationId, generation, meta.text ?? null, meta.speech ?? null, authority);
   }
 
   /**
@@ -434,7 +507,7 @@ export class ConversationOperationOwner {
    * operation this collector owns (P0-3): a superseded collector's stale
    * terminal view is never emitted.  Returns whether ownership was held.
    */
-  private finish(generation: number, view: ConversationView): boolean {
+  private finish(generation: number, view: ConversationView, authority: OperationAuthority): boolean {
     if (!this.owned(generation)) {
       return false;
     }
@@ -442,7 +515,7 @@ export class ConversationOperationOwner {
     this.lastTerminal = view;
     const waiters = this.settlementWaiters;
     this.settlementWaiters = [];
-    this.emit(view);
+    this.emit(view, authority);
     for (const waiter of waiters) waiter(view);
     return true;
   }
@@ -468,12 +541,13 @@ export class ConversationOperationOwner {
     });
   }
 
-  private emit(view: ConversationView): void {
+  private emit(view: ConversationView, authority: OperationAuthority): void {
+    // P5-N23 (P0-1): a microphone-derived view whose admission authority
+    // is no longer valid is DROPPED entirely - no broadcast, no snapshot
+    // record.  Typed views always pass.
+    if (!this.isAuthorityValid(authority)) return;
     this.lastView = view;
-    // P5-N22 (P0-3): every recovered view carries its operation provenance
-    // and the privacy authority generation in force when it was emitted.
-    this.lastViewOperationId = view.operationId;
-    this.lastViewMicrophoneDerived = this.emittingMicrophoneView;
+    this.lastViewAuthority = { ...authority, operationId: view.operationId };
     try {
       this.options.onState(view);
     } catch {
@@ -514,16 +588,11 @@ export class ConversationOperationOwner {
     generation: number,
     text: string | null,
     speech: string | null,
-    microphoneDerived = false,
+    authority: OperationAuthority,
   ): Promise<ConversationView> {
-    // P5-N22 (P0-3): provenance for every view emitted during this
-    // collection (recognition views are microphone-derived).
-    this.emittingMicrophoneView = microphoneDerived;
-    try {
-      return await this.collectLoop(operationId, generation, text, speech);
-    } finally {
-      this.emittingMicrophoneView = false;
-    }
+    // P5-N23 (P0-1): the immutable admission authority travels with the
+    // collector; there is no collector-wide mutable provenance flag.
+    return this.collectLoop(operationId, generation, text, speech, authority);
   }
 
   private async collectLoop(
@@ -531,6 +600,7 @@ export class ConversationOperationOwner {
     generation: number,
     text: string | null,
     speech: string | null,
+    authority: OperationAuthority,
   ): Promise<ConversationView> {
     const started = this.now();
     let deadline = false;
@@ -550,6 +620,12 @@ export class ConversationOperationOwner {
       view === null ? 'none' : `${view.stage}|${view.outcome}|${view.failure ?? ''}|${view.detail ?? ''}`;
     let emittedSpeechKey = 'none';
     for (;;) {
+      if (!this.isAuthorityValid(authority)) {
+        // P5-N23 (P0-1): the microphone admission authority died across an
+        // async boundary (revoke/disable/shutdown): this collector stops at
+        // its next boundary and never presents or emits another view.
+        return this.supersededView(operationId, text, speech);
+      }
       if (!this.owned(generation)) {
         // Superseded across an async boundary: a stale result is never
         // presented and a stale view is never emitted.
@@ -568,7 +644,7 @@ export class ConversationOperationOwner {
             unobservedSpeechView(),
             null,
           );
-          this.finish(generation, view);
+          this.finish(generation, view, authority);
           return view;
         }
       } else if (deadline) {
@@ -589,7 +665,7 @@ export class ConversationOperationOwner {
           const view: ConversationView = {
             state: 'failed', operationId, text, response: null, speech, failure: 'operation_timeout',
           };
-          this.finish(generation, view);
+          this.finish(generation, view, authority);
           return view;
         }
         // Cancellation could not be verified: retain ownership and let the
@@ -629,16 +705,19 @@ export class ConversationOperationOwner {
           // Intermediate speech progress before text completion is EMITTED
           // (never swallowed): the honest in-flight view carries the
           // operation-bound speech stage.
-          this.emit({
-            state: 'generating',
-            operationId,
-            text,
-            response: null,
-            speech: speechView.stage,
-            speechFailure: speechView.failure,
-            speechDetail: speechView.detail,
-            failure: null,
-          });
+          this.emit(
+            {
+              state: 'generating',
+              operationId,
+              text,
+              response: null,
+              speech: speechView.stage,
+              speechFailure: speechView.failure,
+              speechDetail: speechView.detail,
+              failure: null,
+            },
+            authority,
+          );
           emittedSpeechKey = speechKey(speechView);
         }
         continue;
@@ -652,7 +731,7 @@ export class ConversationOperationOwner {
           const view: ConversationView = {
             state: 'cancelled', operationId, text, response: null, speech, failure: null,
           };
-          this.finish(generation, view);
+          this.finish(generation, view, authority);
           return view;
         }
         if (isPendingSpeechStage(speechView?.stage ?? null)) {
@@ -671,22 +750,25 @@ export class ConversationOperationOwner {
                 detail: 'cancelled by stop',
               };
               const view = this.completedView(operationId, text, canonical, speechView, null);
-              this.finish(generation, view);
+              this.finish(generation, view, authority);
               return view;
             }
-            this.emit(this.completedView(operationId, text, canonical, speechView, null));
+            this.emit(this.completedView(operationId, text, canonical, speechView, null), authority);
             emittedSpeechKey = speechKey(speechView);
           } else if (speechChanged) {
             // P5-N04 (focused review): every CHANGED intermediate speech
             // state (synthesizing -> playing -> ...) is emitted while the
             // completed canonical text stays visible.
-            this.emit(this.completedView(operationId, text, completedResponse, speechView, null));
+            this.emit(
+              this.completedView(operationId, text, completedResponse, speechView, null),
+              authority,
+            );
             emittedSpeechKey = speechKey(speechView);
           }
           continue;
         }
         const view = this.completedView(operationId, text, canonical, speechView, null);
-        this.finish(generation, view);
+        this.finish(generation, view, authority);
         return view;
       }
       if (cancellingNow) {
@@ -695,14 +777,14 @@ export class ConversationOperationOwner {
         const view: ConversationView = {
           state: 'cancelled', operationId, text, response: null, speech, failure: null,
         };
-        this.finish(generation, view);
+        this.finish(generation, view, authority);
         return view;
       }
       if (state === 'cancelled') {
         const view: ConversationView = {
           state: 'cancelled', operationId, text, response: null, speech, failure: null,
         };
-        this.finish(generation, view);
+        this.finish(generation, view, authority);
         return view;
       }
       // Terminal failure: preserve the approved bounded failure-code
@@ -714,7 +796,7 @@ export class ConversationOperationOwner {
           state === 'failed' ? 'operation_failed' : 'operation_unavailable',
         ),
       };
-      this.finish(generation, view);
+      this.finish(generation, view, authority);
       return view;
     }
   }

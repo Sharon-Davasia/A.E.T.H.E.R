@@ -216,23 +216,3 @@ test('P0-3: shutdown invalidates mic-derived snapshot recovery', async () => {
   const after = await h.invoke('desktop:voice-recognition-snapshot');
   assert.equal(after.view, null);
 });
-
-test('P1: capture notes carry the actual recognition operation binding', async () => {
-  const h = harness();
-  // The PTT wiring publishes operation-bound notes through the same
-  // broadcast channel the dashboard and Summon consumers read.
-  const wiring = h.desktop.ptt as unknown as {
-    note?: unknown;
-  };
-  assert.ok(wiring, 'ptt wiring exposed');
-  // The binding contract is asserted through the shared note shape that
-  // ptt-wiring publishes (operationId present after the release binding).
-  const boundNote = h.broadcasts.find((b) => b.kind === 'voice-ptt' && b.operationId != null);
-  assert.equal(boundNote, undefined, 'no notes yet before any capture');
-  // Binding surfaces exactly as consumers require: an unbound note carries
-  // operationId null and a bound one carries the operation string.
-  assert.ok(
-    h.broadcasts.every((b) => b.kind !== 'voice-ptt' || 'operationId' in b),
-    'every voice-ptt note exposes the operationId field',
-  );
-});

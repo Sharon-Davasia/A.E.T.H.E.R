@@ -11,6 +11,7 @@
 
 import './ambient.css';
 import {
+  acceptRecoveredSnapshotResponse,
   captureLineAfterTerminalRecognition,
   describeCancellation,
   describePttEvent,
@@ -216,21 +217,16 @@ function render(): void {
     }
     if (presentation.terminal) {
       // P5-N21 (P1): a terminal recognition outcome for the current
-      // operation ends the capture line's processing claim (operation
-      // bound; stale presentations never transition a newer line).
-      // P5-N22 (P1): the line settles ONLY under its OWN bound recognition
-      // operation.  An unrelated typed conversation or a previous
-      // recognition's terminal event must never mark a newer capture as
-      // settled while its operation is not yet bound.
-      if (currentLineOperationId !== null) {
-        currentPttLine = captureLineAfterTerminalRecognition(
-          currentPttLine,
-          presentation,
-          currentLineOperationId,
-        );
-        if (presentation.settlement === null && currentPttLine !== '') {
-          paintSettlement(currentPttLine);
-        }
+      // operation ends the capture line's processing claim.  P5-N23 (P1):
+      // the shared consumer helper owns the binding rule - an unbound line
+      // is never settled by any terminal event.
+      currentPttLine = captureLineAfterTerminalRecognition(
+        currentPttLine,
+        presentation,
+        currentLineOperationId,
+      );
+      if (presentation.settlement === null && currentPttLine !== '') {
+        paintSettlement(currentPttLine);
       }
     }
     if (presentation.settlement !== null) paintSettlement(presentation.settlement);
@@ -359,11 +355,19 @@ function render(): void {
     void (async () => {
       try {
         const snapshot = await api.getRecognitionSnapshot();
-        const record = snapshot as { view?: unknown } | null;
-        const view = record?.view;
-        if (typeof view === 'object' && view !== null) {
+        // P5-N23 (P1): revalidate the DELAYED snapshot against a FRESH
+        // retrieval before presenting it to the recovered surface; stale or
+        // privacy-invalidated results are rejected by the shared helper.
+        let fresh: unknown = null;
+        try {
+          fresh = await api.getRecognitionSnapshot();
+        } catch {
+          fresh = null;
+        }
+        const view = acceptRecoveredSnapshotResponse(snapshot, fresh);
+        if (view !== null) {
           const presentation = describeVoiceEvent({
-            ...(view as Record<string, unknown>),
+            ...view,
             kind: 'voice-recognition',
           });
           if (presentation !== null) applyPresentation(presentation);

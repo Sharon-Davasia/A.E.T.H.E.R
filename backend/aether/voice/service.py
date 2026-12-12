@@ -336,6 +336,7 @@ class VoiceService:
         # P5-N22 (P0-4): True while the capture teardown is in progress;
         # a teardown-race read error never settles the interval.
         self._capture_stopping = False
+        self._capture_failed = False
         # P5-N22 (P0-4): the finalization protocol lock is reentrant -
         # the interval handoff is ATOMIC across endpointing and explicit
         # release (no scheduling-dependent polling).
@@ -666,6 +667,11 @@ class VoiceService:
             # never an operation left pending forever.
             if self._adopt_finalized_capture(interval_id, on_settled):
                 self._capture_interval_id = None
+                # P5-N23 (P0-2): the explicit release adopts the failure
+                # record WITHOUT bypassing the outstanding device teardown.
+                if self._capture_failed:
+                    self._capture_stopping = True
+                    self._close_capture_stream()
                 return None
             raise self._fail(
                 VoiceFailureCode.INVALID_STATE_TRANSITION,
@@ -702,6 +708,11 @@ class VoiceService:
                     # Adopt that recognition exactly as the already-
                     # finalized path.
                     if self._adopt_finalized_capture(interval_id, on_settled):
+                        # P5-N23 (P0-2): a failed capture's teardown is
+                        # retried here too - adoption never bypasses it.
+                        if self._capture_failed:
+                            self._capture_stopping = True
+                            self._close_capture_stream()
                         return None
                     raise VoiceServiceError(exc.failure) from exc
                 if exc.failure.code in {
@@ -795,6 +806,14 @@ class VoiceService:
                     retriable=True,
                 )
             )
+            # P5-N23 (P0-2): the physical stream is CLOSED under this
+            # service's ownership immediately after the read failure - never
+            # deferred to harness shutdown or a later capture.  A failed
+            # closure is recorded honestly (never claimed as verified) and
+            # the capture stays failed until the closure settles.
+            self._capture_failed = True
+            self._capture_stopping = True
+            self._close_capture_stream()
 
         self._capture = CaptureWorker(self._microphone, on_frame=self.push_frame, on_error=on_error)
         self._capture.start()
@@ -888,6 +907,9 @@ class VoiceService:
             )
         except MicrophoneError as exc:
             raise VoiceServiceError(exc.failure) from exc
+        # P5-N23 (P0-2): the previous capture reached verified closure (the
+        # adapter refuses admission otherwise) - the capture is healthy again.
+        self._capture_failed = False
         self._segmenter = make_segmenter(
             self.config.vad_engine,
             session_id=session.session_id,
@@ -937,6 +959,25 @@ class VoiceService:
             record = _CaptureFinalization(interval_id)
             self._finalization = record
             return record
+
+    def _close_capture_stream(self) -> None:
+        """P5-N23 (P0-2): owned physical-stream teardown for a failed
+        capture.  The close is attempted immediately; a failed closure is
+        recorded (``capture_close_failed``) and NEVER claimed as verified -
+        a later explicit release retries it without bypassing the
+        outstanding teardown.  The capture worker is not stopped here (its
+        read loop already ended with the failure; no self-join)."""
+        microphone = self._microphone
+        if microphone is None:
+            return
+        try:
+            microphone.close()
+        except Exception as exc:  # recorded honestly, never raised
+            self._record(
+                "capture_close_failed",
+                str(exc)[:200],
+                self._session.session_id if self._session else "",
+            )
 
     def _settle_capture_failure(self, failure: VoiceFailure) -> None:
         """Settle the ACTIVE capture interval with a structured device

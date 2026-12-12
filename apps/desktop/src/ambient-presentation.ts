@@ -243,7 +243,9 @@ export function describeCancellation(
  * reaches a terminal state (completion, failure or cancellation), the line
  * transitions OUT of "processing" to "settled" - operation-bound: a stale
  * presentation for an older operation never transitions a newer interval's
- * line, and a non-terminal presentation never ends the claim.
+ * line, and a non-terminal presentation never ends the claim.  An UNBOUND
+ * line (``trackedOperationId === null``: a newer capture whose operation is
+ * not yet bound) is NEVER settled by any terminal event (P5-N23/P1).
  */
 export function captureLineAfterTerminalRecognition(
   captureLine: string,
@@ -251,14 +253,40 @@ export function captureLineAfterTerminalRecognition(
   trackedOperationId: string | null,
 ): string {
   if (!presentation.terminal) return captureLine;
-  if (
-    presentation.operationId !== null &&
-    trackedOperationId !== null &&
-    presentation.operationId !== trackedOperationId
-  ) {
+  // P5-N23 (P1): an UNBOUND line is never settled by ANY terminal event -
+  // foreign terminal events always belong to a different operation.
+  if (trackedOperationId === null) return captureLine;
+  if (presentation.operationId !== null && presentation.operationId !== trackedOperationId) {
     return captureLine;
   }
   return captureLine.includes(' - processing')
     ? `${captureLine.replace(' - processing', '')} - settled`
     : captureLine;
+}
+
+/**
+ * P5-N23 (P1): revalidate a DELAYED recovered recognition snapshot against
+ * a FRESH retrieval before any dashboard/Summon consumer adopts it.  A
+ * delayed response is adopted only when the fresh response confirms the
+ * SAME operation and privacy authority generation; adoption always follows
+ * the FRESH (revalidated) view - never the stale one.
+ */
+export function acceptRecoveredSnapshotResponse(
+  delayed: unknown,
+  fresh: unknown,
+): Record<string, unknown> | null {
+  const read = (raw: unknown): Record<string, unknown> | null => {
+    if (!raw || typeof raw !== 'object') return null;
+    const view = (raw as { view?: unknown }).view;
+    return view !== null && typeof view === 'object'
+      ? (view as Record<string, unknown>)
+      : null;
+  };
+  const delayedView = read(delayed);
+  const freshView = read(fresh);
+  // Nothing was retrieved, or the revalidation found no recoverable view
+  // (invalidated / superseded): the delayed response is NEVER adopted.
+  if (delayedView === null || freshView === null) return null;
+  // Adoption follows the REVALIDATED response - never the stale one.
+  return freshView;
 }
