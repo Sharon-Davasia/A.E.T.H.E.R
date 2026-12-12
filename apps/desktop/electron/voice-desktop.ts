@@ -504,6 +504,16 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
         // stay unrecoverable.
         conversationOps.markPrivacyReauthorized();
         microphoneDerivedAuthority = true;
+        // P5-N26: an explicitly SUCCESSFUL fresh authority generation
+        // supersedes the prior microphone-derived presentation - every
+        // live surface reconciles immediately.  (A refused or unavailable
+        // authorization never manufactures success or a settlement.)
+        deps.broadcast({
+          kind: 'voice-privacy',
+          event: 'reauthorized',
+          reason: 'fresh explicit authorization',
+          privacyGeneration: conversationOps.privacyGeneration,
+        });
         return { ...provider.grantConsent(), backend: remote };
       }
       const failure = provider.noteDeviceUnavailable(
@@ -579,6 +589,10 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
       operationId: snapshot.operationId,
       provenance: snapshot.microphoneDerived ? 'voice-microphone' : 'typed',
       privacyGeneration: snapshot.privacyGeneration,
+      // P5-N26: the revalidated snapshot carries the same authoritative
+      // presentation identity as live broadcasts (admission ordering
+      // included).
+      admissionSequence: snapshot.admissionSequence,
     };
     if (provider.shutdownPending) {
       return { ...base, view: null };

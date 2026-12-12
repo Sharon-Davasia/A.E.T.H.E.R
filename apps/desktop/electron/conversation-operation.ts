@@ -107,6 +107,16 @@ export interface ConversationView {
   failure: string | null;
 }
 
+/** Internal submit body before the wrapper attaches the identity meta. */
+type ConversationSubmitBody =
+  | {
+      submitted: true;
+      text: string;
+      view: ConversationView;
+      superseded: boolean;
+    }
+  | { submitted: false; reply: { status: 'unavailable'; reason: string } };
+
 export type ConversationSubmitOutcome =
   | {
       submitted: true;
@@ -115,6 +125,9 @@ export type ConversationSubmitOutcome =
       /** True when this collector was superseded: its view is an internal
        *  marker and MUST NOT be published by the surrounding IPC handler. */
       superseded: boolean;
+      /** P5-N26: the SAME authoritative presentation identity every live
+       *  emission carries - the submission IPC response never omits it. */
+      meta: ConversationEmissionMeta;
     }
   | { submitted: false; reply: { status: 'unavailable'; reason: string } };
 
@@ -182,6 +195,8 @@ export interface ConversationSnapshotAuthority {
   operationId: string | null;
   privacyGeneration: number;
   microphoneDerived: boolean;
+  /** P5-N26: admission ordering metadata of the stored operation. */
+  admissionSequence: number | null;
 }
 
 /**
@@ -205,6 +220,8 @@ export class ConversationOperationOwner {
   private readonly speechGraceMs: number;
   private lastTerminal: ConversationView | null = null;
   private lastView: ConversationView | null = null;
+  private lastEmissionSequence: number | null = null;
+  private lastSubmitSequence: number | null = null;
   // P5-N22 (P0-3) + P5-N23 (P0-1): privacy authority generation,
   // microphone authority liveness, and the PER-OPERATION authority of the
   // recoverable snapshot (never a collector-wide flag).
@@ -280,6 +297,7 @@ export class ConversationOperationOwner {
           ? this.lastViewAuthority.admittedGeneration
           : this.privacyAuthorityGeneration,
       microphoneDerived: this.lastView !== null && this.lastViewAuthority.microphoneDerived,
+      admissionSequence: this.lastEmissionSequence,
     };
   }
 
@@ -365,6 +383,27 @@ export class ConversationOperationOwner {
    * state - completion, failure or cancellation - never at a silent ack.
    */
   async submit(raw: unknown): Promise<ConversationSubmitOutcome> {
+    // P5-N26: the submission IPC response carries the SAME authoritative
+    // presentation identity as every live emission - a secondary response
+    // never omits the metadata the surfaces bind to.
+    const outcome = await this.runSubmit(raw);
+    if (outcome.submitted) {
+      return {
+        ...outcome,
+        meta: {
+          provenance: 'typed',
+          privacyGeneration: null,
+          admission: false,
+          // P5-N26: THIS submission's admission sequence - never a newer
+          // operation's ordering metadata that emitted while it ran.
+          admissionSequence: this.lastSubmitSequence,
+        },
+      };
+    }
+    return outcome;
+  }
+
+  private async runSubmit(raw: unknown): Promise<ConversationSubmitBody> {
     const text = typeof raw === 'string' ? raw.slice(0, 2000) : '';
     if (!text.trim()) {
       return { submitted: false, reply: { status: 'unavailable', reason: 'empty_request' } };
@@ -373,6 +412,7 @@ export class ConversationOperationOwner {
       return { submitted: false, reply: { status: 'unavailable', reason: 'duplicate_submission' } };
     }
     const generation = (this.generationCounter += 1);
+    this.lastSubmitSequence = generation;
     // P5-N23 (P0-1): immutable authority bound to THIS typed operation at
     // admission, before any await.  Typed operations are never microphone-
     // derived and stay functional across microphone invalidation.
@@ -382,6 +422,7 @@ export class ConversationOperationOwner {
       { state: 'loading', operationId: null, text, response: null, speech: null, failure: null },
       authority,
       generation,
+      true,
     );
 
     let envelope: Record<string, unknown> | null;
@@ -475,6 +516,7 @@ export class ConversationOperationOwner {
           failure: null, ackText,
         },
         authority,
+        generation,
       );
     }
     const view = await this.collect(operationId, generation, text, null, authority);
@@ -519,6 +561,7 @@ export class ConversationOperationOwner {
       },
       authority,
       generation,
+      true,
     );
     return this.collect(operationId, generation, meta.text ?? null, meta.speech ?? null, authority);
   }
@@ -566,7 +609,7 @@ export class ConversationOperationOwner {
     this.lastTerminalGeneration = generation;
     const waiters = this.settlementWaiters;
     this.settlementWaiters = [];
-    this.emit(view, authority);
+    this.emit(view, authority, generation);
     for (const waiter of waiters) waiter(view);
     return true;
   }
@@ -607,7 +650,8 @@ export class ConversationOperationOwner {
   private emit(
     view: ConversationView,
     authority: OperationAuthority,
-    admissionSequence?: number | null,
+    sequence: number | null = null,
+    admission = false,
   ): void {
     // P5-N23 (P0-1): a microphone-derived view whose admission authority
     // is no longer valid is DROPPED entirely - no broadcast, no snapshot
@@ -616,13 +660,17 @@ export class ConversationOperationOwner {
     this.lastView = view;
     this.lastViewAuthority = { ...authority, operationId: view.operationId };
     // P5-N25 (P0/P1): the emission carries the authoritative presentation
-    // identity - provenance, admission privacy generation and (for a new
-    // operation's admission) its monotonic admission sequence.
+    // identity - provenance, admission privacy generation and its monotonic
+    // admission ordering sequence.  P5-N26: EVERY emission of an operation
+    // carries that operation's sequence (not only its admission), so stale
+    // asynchronous responses and superseded content are rejectable by
+    // ordering, not merely by operation id.
+    if (sequence !== null) this.lastEmissionSequence = sequence;
     const meta: ConversationEmissionMeta = {
       provenance: authority.microphoneDerived ? 'voice-microphone' : 'typed',
       privacyGeneration: authority.microphoneDerived ? authority.admittedGeneration : null,
-      admission: admissionSequence !== null && admissionSequence !== undefined,
-      admissionSequence: admissionSequence ?? null,
+      admission: admission && sequence !== null,
+      admissionSequence: sequence,
     };
     try {
       this.options.onState(view, meta);
@@ -804,6 +852,7 @@ export class ConversationOperationOwner {
               failure: null,
             },
             authority,
+            generation,
           );
           emittedSpeechKey = speechKey(speechView);
         }
@@ -840,7 +889,7 @@ export class ConversationOperationOwner {
               this.finish(generation, view, authority);
               return view;
             }
-            this.emit(this.completedView(operationId, text, canonical, speechView, null), authority);
+            this.emit(this.completedView(operationId, text, canonical, speechView, null), authority, generation);
             emittedSpeechKey = speechKey(speechView);
           } else if (speechChanged) {
             // P5-N04 (focused review): every CHANGED intermediate speech
@@ -849,6 +898,7 @@ export class ConversationOperationOwner {
             this.emit(
               this.completedView(operationId, text, completedResponse, speechView, null),
               authority,
+              generation,
             );
             emittedSpeechKey = speechKey(speechView);
           }

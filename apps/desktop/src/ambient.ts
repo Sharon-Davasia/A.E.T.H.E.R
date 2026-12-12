@@ -256,13 +256,34 @@ function render(): void {
       }
       currentOperationId = null;
       paintSettlement('');
-    } else if (isStalePresentation(presentation, currentOperationId)) {
-      return;
+    } else {
+      // P5-N26: a non-admission response whose operation was admitted
+      // BEFORE the currently owned one is a stale asynchronous response or
+      // superseded content (typed responses included): it never paints.
+      if (
+        typeof presentation.admissionSequence === 'number' &&
+        presentation.admissionSequence < currentAdmissionSequence
+      ) {
+        return;
+      }
+      if (isStalePresentation(presentation, currentOperationId)) {
+        return;
+      }
+    }
+    // P5-N26: the surface tracks the admission ordering of the content it
+    // displays (recovered operations included).
+    if (
+      typeof presentation.admissionSequence === 'number' &&
+      presentation.admissionSequence > currentAdmissionSequence
+    ) {
+      currentAdmissionSequence = presentation.admissionSequence;
     }
     if (presentation.operationId !== null) currentOperationId = presentation.operationId;
     if (presentation.text !== null) {
       paintReply(presentation.text, presentation.hasAnswer);
-      currentReplyProvenance = presentation.provenance ?? null;
+      // P5-N26: known authoritative provenance is never erased or
+      // overwritten merely because a secondary response omits metadata.
+      currentReplyProvenance = presentation.provenance ?? currentReplyProvenance;
     } else if (presentation.terminal && !replyHasAnswer) {
       // Nothing to preserve: stale progress text is cleared honestly.
       paintReply('(no answer)', false);
@@ -343,7 +364,17 @@ function render(): void {
         if (presentation !== null) {
           applyPresentation(presentation);
         } else {
-          paintReply(typeof response === 'string' && response.length > 0 ? response : text(response), typeof response === 'string' && response.length > 0);
+          // P5-N26: a non-presentable response (refusal, superseded marker,
+          // raw text) still carries its admission ordering: a stale
+          // asynchronous response never overwrites content owned by a newer
+          // admitted operation.
+          const responseSequence = (response as { admissionSequence?: unknown } | null)
+            ?.admissionSequence;
+          const stale =
+            typeof responseSequence === 'number' && responseSequence < currentAdmissionSequence;
+          if (!stale) {
+            paintReply(typeof response === 'string' && response.length > 0 ? response : text(response), typeof response === 'string' && response.length > 0);
+          }
         }
         input.value = '';
         await refresh();
@@ -393,7 +424,10 @@ function render(): void {
         if (generation !== null && generation > micPrivacyFloor) {
           micPrivacyFloor = generation;
         }
-        if (privacyPayload.event === 'invalidated') {
+        if (privacyPayload.event === 'invalidated' || privacyPayload.event === 'reauthorized') {
+          // P5-N26: an explicitly successful fresh authority generation
+          // supersedes the prior MICROPHONE-derived presentation exactly as
+          // an invalidation does - typed content is preserved.
           clearInvalidatedPresentation();
         }
         void refresh();

@@ -299,15 +299,28 @@ export function acceptRecoveredSnapshotResponse(
   delayed: unknown,
   fresh: unknown,
 ): Record<string, unknown> | null {
-  const read = (raw: unknown): { view: Record<string, unknown>; operationId: unknown; privacyGeneration: unknown } | null => {
+  const read = (
+    raw: unknown,
+  ): {
+    view: Record<string, unknown>;
+    operationId: unknown;
+    privacyGeneration: unknown;
+    provenance: unknown;
+    admissionSequence: unknown;
+  } | null => {
     if (!raw || typeof raw !== 'object') return null;
-    const record = raw as { view?: unknown; operationId?: unknown; privacyGeneration?: unknown };
+    const record = raw as {
+      view?: unknown; operationId?: unknown; privacyGeneration?: unknown;
+      provenance?: unknown; admissionSequence?: unknown;
+    };
     const view = record.view;
     if (view === null || typeof view !== 'object') return null;
     return {
       view: view as Record<string, unknown>,
       operationId: record.operationId,
       privacyGeneration: record.privacyGeneration,
+      provenance: record.provenance,
+      admissionSequence: record.admissionSequence,
     };
   };
   const delayedRead = read(delayed);
@@ -326,5 +339,13 @@ export function acceptRecoveredSnapshotResponse(
     return null;
   }
   // Adoption follows the REVALIDATED response - never the stale one.
-  return freshRead.view;
+  // P5-N26: the adopted presentation carries the AUTHORITATIVE identity
+  // from the revalidated envelope (operation identity, provenance, admission
+  // privacy generation, admission ordering) - never the nested view alone.
+  return {
+    ...freshRead.view,
+    provenance: freshRead.provenance,
+    privacyGeneration: freshRead.privacyGeneration,
+    admissionSequence: freshRead.admissionSequence,
+  };
 }

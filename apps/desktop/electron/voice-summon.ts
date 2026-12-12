@@ -35,8 +35,16 @@ export async function performSummonSubmit(
  */
 export function summonReply(outcome: SummonSubmitOutcome): unknown {
   if (!outcome.submitted) return outcome.reply;
-  if (outcome.superseded) return { status: 'unavailable', reason: 'superseded' };
-  return outcome.view;
+  // P5-N26: even a superseded marker carries the submission's identity so
+  // the consumer can reject it as stale - it is never published as content.
+  if (outcome.superseded) {
+    return { status: 'unavailable', reason: 'superseded', ...outcome.meta };
+  }
+  // P5-N26: the submission IPC response carries the SAME authoritative
+  // presentation identity as every live broadcast - the consumer never
+  // loses provenance, admission generation or ordering metadata to a
+  // secondary response.
+  return { ...outcome.view, ...outcome.meta };
 }
 
 export function shouldBroadcastSummon(outcome: SummonSubmitOutcome): boolean {
