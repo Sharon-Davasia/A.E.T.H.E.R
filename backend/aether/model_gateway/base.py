@@ -8,8 +8,64 @@ from typing import Protocol
 MAX_LOCAL_OUTPUT_TOKENS = 512
 
 
+#: Bounded, sanitized runtime failure codes surfaced through the entire
+#: conversational chain (supervisor -> runtime -> model port -> conversation
+#: result -> desktop presentation).  Exactly one vocabulary; no raw stderr,
+#: bootstrap data, prompts, keys or secrets ever travel with it.
+RUNTIME_FAILURE_CODES = frozenset(
+    {
+        "runtime_integrity_failed",  # asset/executable/manifest integrity
+        "runtime_version_mismatch",  # runtime version/build/commit identity
+        "runtime_port_conflict",  # model server port already in use
+        "runtime_containment_failed",  # Windows Job Object / containment
+        "runtime_startup_timeout",  # readiness deadline exceeded
+        "runtime_premature_exit",  # child process exited unexpectedly
+        "runtime_inference_timeout",  # generation request timed out
+        "runtime_malformed_response",  # model produced an unusable response
+        "runtime_unavailable",  # honest fallback: not configured/started
+    }
+)
+
+_INTERNAL_FAILURE_MAP = {
+    "model_or_runtime_integrity_failed": "runtime_integrity_failed",
+    "coding_model_manifest_unverified": "runtime_integrity_failed",
+    "runtime_version_probe_failed": "runtime_version_mismatch",
+    "runtime_build_mismatch": "runtime_version_mismatch",
+    "runtime_commit_mismatch": "runtime_version_mismatch",
+    "runtime_identity_malformed": "runtime_version_mismatch",
+    "runtime_identity_contradictory": "runtime_version_mismatch",
+    "runtime_identity_unsupported": "runtime_version_mismatch",
+    "runtime_port_in_use": "runtime_port_conflict",
+    "windows_job_assignment_failed": "runtime_containment_failed",
+    "runtime_readiness_timeout": "runtime_startup_timeout",
+    "runtime_health_timeout": "runtime_inference_timeout",
+    "runtime_exited_during_startup": "runtime_premature_exit",
+    "runtime_exited_after_startup": "runtime_premature_exit",
+    "model_timeout": "runtime_inference_timeout",
+    "model_malformed_response": "runtime_malformed_response",
+}
+
+
+def classify_runtime_failure(detail: str | None) -> str:
+    """Map any internal failure detail to the bounded canonical code set.
+
+    Unknown or empty details collapse to ``runtime_unavailable``; the
+    mapping is total and never echoes arbitrary text.
+    """
+    if not detail:
+        return "runtime_unavailable"
+    if detail in RUNTIME_FAILURE_CODES:
+        return detail
+    return _INTERNAL_FAILURE_MAP.get(detail, "runtime_unavailable")
+
+
 class ModelGatewayError(RuntimeError):
     code = "model_error"
+
+    def __init__(self, message: str = "", *, code: str | None = None) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
 
 
 class ModelUnavailable(ModelGatewayError):
@@ -71,7 +127,7 @@ class UnavailableGateway:
 
     async def generate_text(self, messages: list[dict[str, str]], *, max_tokens: int) -> str:
         del messages, max_tokens
-        raise ModelUnavailable("verified local model is not ready")
+        raise ModelUnavailable("verified local model is not ready", code=self.detail_code)
 
     async def generate_structured(
         self,
@@ -81,7 +137,7 @@ class UnavailableGateway:
         max_tokens: int,
     ) -> str:
         del messages, schema, max_tokens
-        raise ModelUnavailable("verified local model is not ready")
+        raise ModelUnavailable("verified local model is not ready", code=self.detail_code)
 
     async def count_tokens(self, text: str) -> int | None:
         del text

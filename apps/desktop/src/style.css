@@ -693,8 +693,24 @@ pre,
 }
 
 .health-degraded,
-.health-stopped {
+.health-stopped,
+.health-warn {
   color: var(--color-warning);
+  font-weight: 600;
+}
+
+.health-ok {
+  color: var(--color-success);
+  font-weight: 600;
+}
+
+.health-fail {
+  color: var(--color-danger);
+  font-weight: 600;
+}
+
+.health-muted {
+  color: var(--color-text-secondary);
   font-weight: 600;
 }
 
@@ -779,4 +795,11 @@ button.primary {
   --color-danger: #DC2626;
   --color-text-primary: #0F172A;
   --color-text-muted: #64748B;
+}
+
+/* P5-N14 (WP6): unaccepted settings changes are never silent. */
+.settings-apply-error {
+  color: var(--danger, #b3261e);
+  font-size: 0.85rem;
+  margin: 0.25rem 0 0.5rem;
 }

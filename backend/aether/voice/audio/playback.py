@@ -35,6 +35,8 @@ from aether.voice.contracts import (
     CancellationOutcome,
     CancellationScope,
     PlaybackStatus,
+    RuntimeComponentState,
+    RuntimeHealth,
     SpeechChunkState,
     SpeechPlaybackState,
     VoiceFailure,
@@ -50,11 +52,17 @@ class PlaybackError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class ChunkPlaybackRecord:
-    """Auditable playback state per synthesized chunk (WP1.3 distinctions)."""
+    """Auditable playback state per synthesized chunk (WP1.3 distinctions).
+
+    ``frames_written`` is the sink's ACTUAL frame accounting for the receipt
+    (P5-N04): a terminal record must carry complete frame accounting before
+    any speech outcome may report the chunk as successfully drained.
+    """
 
     chunk_id: str
     phase: PlaybackPhase
     detail: str = ""
+    frames_written: int = 0
 
 
 class SoundDevicePlaybackSink:
@@ -71,6 +79,12 @@ class SoundDevicePlaybackSink:
     def __init__(self, *, enabled: bool = True, sample_rate_hz: int = 16_000) -> None:
         self._enabled = enabled
         self._sample_rate_hz = sample_rate_hz
+        # Last real playback failure (bounded); cleared by a successful
+        # write.  Health reports it honestly as an active failure (P5-N02).
+        self._last_error: str | None = None
+        #: P5-N08/N12: True while an intentional stop/interrupt aborts the
+        #: active stream (never a device failure).
+        self._interrupting = False
         # One persistent managed output stream (WP9/G): the device is opened
         # once per audio format and reused across phrases instead of being
         # reopened for every short chunk.  ``interrupt`` closes it; the next
@@ -87,8 +101,42 @@ class SoundDevicePlaybackSink:
         except ImportError:
             return None
 
+    def health(self) -> RuntimeHealth:
+        """Actual audio-output health (P5-N02).
+
+        Reports the REAL output path state only: dependency provisioned,
+        explicitly disabled by configuration, or an active playback failure.
+        Availability here is an output-path fact and NEVER a claim that any
+        synthesis succeeded or was audible.
+        """
+        from aether.voice.contracts import RuntimeComponentState, RuntimeHealth
+
+        if not self._enabled:
+            state = RuntimeComponentState.UNAVAILABLE
+            detail = "speech output disabled by configuration (intentional)"
+        elif self._last_error is not None:
+            state = RuntimeComponentState.FAULTED
+            detail = self._last_error[:256]
+        elif self._module() is None:
+            state = RuntimeComponentState.UNAVAILABLE
+            detail = "sounddevice runtime dependency is not provisioned"
+        else:
+            state = RuntimeComponentState.AVAILABLE
+            detail = "audio output path provisioned (no synthesis or audibility claimed)"
+        return RuntimeHealth(
+            component="audio_output",
+            state=state,
+            detail=detail,
+            checked_at=datetime.now(UTC),
+        )
+
     def interrupt(self) -> bool:
-        """Abort the active device stream; True when a stream was stopped."""
+        """Abort the active device stream; True when a stream was stopped.
+
+        P5-N08/N12: an intentional abort is flagged so a write that fails
+        BECAUSE of this abort is never recorded as a device failure.
+        """
+        self._interrupting = True
         stream = self._active_stream
         self._active_stream = None
         self._stream_key = None
@@ -106,14 +154,19 @@ class SoundDevicePlaybackSink:
         self.interrupt()
 
     def play(self, chunk: SynthesizedChunk) -> PlaybackReceipt:
+        # A fresh write: any earlier intentional abort has been observed.
+        self._interrupting = False
         if not self._enabled:
+            self._last_error = "speech output is disabled by configuration"
             raise RuntimeError("speech output is disabled by configuration")
         payload = chunk.audio
         if not payload.pcm:
             # Empty audio can never pass as played (WP1.3).
+            self._last_error = "audio payload is empty; nothing to play"
             raise RuntimeError("audio payload is empty; nothing to play")
         module = self._module()
         if module is None:
+            self._last_error = "sounddevice runtime dependency is not provisioned"
             raise RuntimeError("sounddevice runtime dependency is not provisioned")
         key = (payload.sample_rate_hz, payload.channels)
         stream: Any = self._active_stream
@@ -139,6 +192,7 @@ class SoundDevicePlaybackSink:
             stream.write(payload.pcm)
             # The write returns once the device has accepted every frame and
             # the sink-level drain has completed for this chunk.
+            self._last_error = None
             return PlaybackReceipt(
                 phase=PlaybackPhase.DRAINED,
                 frames_written=payload.frame_count,
@@ -147,6 +201,10 @@ class SoundDevicePlaybackSink:
         except Exception:
             # Device failure mid-stream: close the managed stream so a later
             # chunk can reopen it; playback never claims played here.
+            # P5-N08/N12: a write aborted by an INTENTIONAL stop is not a
+            # device failure - the fault latch stays clear.
+            if not self._interrupting:
+                self._last_error = "audio device write failed"
             self.interrupt()
             raise
 
@@ -188,12 +246,34 @@ class PlaybackEngine:
         self._state = SpeechPlaybackState.IDLE
         self._active: SynthesizedChunk | None = None
         self._generation = 0
+        #: P5-N08/N12: True while a deliberate Stop/interrupt aborts the
+        #: active device write.  The aborted write's exception is retired as
+        #: intentional cancellation ("aborted by intentional stop") - never
+        #: a generic device failure.
+        self._interrupting = False
         self._session_id: str | None = None
         self._revoked = False
         self._played: list[SynthesizedChunk] = []
         self._records: list[ChunkPlaybackRecord] = []
 
     # -- session binding ------------------------------------------------------
+
+    def health(self) -> RuntimeHealth:
+        """Actual audio-output health (P5-N02): delegate to the bound sink.
+
+        A sink without its own health contract is reported honestly as
+        unreported - never as a successful or failed device.  Playback
+        receipts are software-level facts and never claim audibility.
+        """
+        sink_health = getattr(self._sink, "health", None)
+        if callable(sink_health):
+            return sink_health()
+        return RuntimeHealth(
+            component="audio_output",
+            state=RuntimeComponentState.UNAVAILABLE,
+            detail="output sink exposes no health contract",
+            checked_at=datetime.now(UTC),
+        )
 
     def bind_session(self, session_id: str, generation: int) -> None:
         """Session replacement invalidates every buffered chunk."""
@@ -214,7 +294,13 @@ class PlaybackEngine:
         self._state = SpeechPlaybackState.REVOKED
 
     def interrupt(self) -> bool:
-        """Abort the ACTIVE output stream (barge-in); True when one was active."""
+        """Abort the ACTIVE output stream (barge-in); True when one was active.
+
+        P5-N08/N12: a deliberate interruption flags the in-flight write so
+        its abort retires as intentional cancellation, never a device
+        failure.
+        """
+        self._interrupting = True
         stop = getattr(self._sink if self._sink is not None else self._output, "interrupt", None)
         active = self._active is not None
         confirmed = bool(stop()) or not active if callable(stop) else not active
@@ -226,6 +312,8 @@ class PlaybackEngine:
     # -- queue control ---------------------------------------------------------
 
     def enqueue(self, chunk: SynthesizedChunk) -> None:
+        # New speech: any earlier intentional abort has been observed.
+        self._interrupting = False
         if self._revoked:
             raise PlaybackError(
                 VoiceFailure(
@@ -294,8 +382,28 @@ class PlaybackEngine:
         try:
             receipt = self._output(chunk)
         except Exception as exc:
+            if self._interrupting:
+                # P5-N08/N12: the write was aborted by a deliberate Stop /
+                # interrupt - retire the exact chunk as intentional
+                # cancellation WITHOUT a device failure.
+                self._interrupting = False
+                self._retire(
+                    chunk,
+                    SpeechChunkState.STOPPED,
+                    PlaybackPhase.INTERRUPTED,
+                    "aborted by intentional stop",
+                    frames_written=0,
+                )
+                self._active = None
+                return chunk
             self._state = SpeechPlaybackState.DEVICE_FAILED
-            self._retire(chunk, SpeechChunkState.FAILED, PlaybackPhase.FAILED, type(exc).__name__)
+            self._retire(
+                chunk,
+                SpeechChunkState.FAILED,
+                PlaybackPhase.FAILED,
+                type(exc).__name__,
+                frames_written=0,
+            )
             self._active = None
             raise PlaybackError(
                 VoiceFailure(
@@ -314,10 +422,16 @@ class PlaybackEngine:
                 if phase is PlaybackPhase.INTERRUPTED
                 else SpeechChunkState.FAILED
             )
-            self._retire(chunk, state, phase, receipt.detail)
+            self._retire(chunk, state, phase, receipt.detail, frames_written=receipt.frames_written)
             self._active = None
             return chunk
-        self._retire(chunk, SpeechChunkState.PLAYED, PlaybackPhase.DRAINED, receipt.detail)
+        self._retire(
+            chunk,
+            SpeechChunkState.PLAYED,
+            PlaybackPhase.DRAINED,
+            receipt.detail,
+            frames_written=receipt.frames_written,
+        )
         self._played.append(chunk)
         self._active = None
         return chunk
@@ -389,9 +503,13 @@ class PlaybackEngine:
         state: SpeechChunkState,
         phase: PlaybackPhase,
         detail: str = "",
+        *,
+        frames_written: int = 0,
     ) -> None:
         chunk.event.state = state
-        self._records.append(ChunkPlaybackRecord(chunk.event.chunk_id, phase, detail))
+        self._records.append(
+            ChunkPlaybackRecord(chunk.event.chunk_id, phase, detail, frames_written)
+        )
 
 
 class RecordingOutput:

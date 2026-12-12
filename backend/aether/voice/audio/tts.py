@@ -201,6 +201,27 @@ class SyntheticTTS:
 #: Real Kokoro runtime bridge: (text, voice_id, speed) -> (s16le pcm, rate).
 KokoroInference = Callable[[str, str, float], tuple[bytes, int]]
 
+#: The INTENDED default Kokoro voice (the adapter's concrete default).  The
+#: configuration placeholder "default" is an unresolved sentinel, never a
+#: Kokoro voice name: it resolves to this engine default at the configuration
+#: boundary and an unresolved placeholder is never sent to Kokoro (P5-N03).
+KOKORO_DEFAULT_VOICE_ID = "af_sarah"
+
+
+def resolve_kokoro_voice_id(configured: str) -> str:
+    """Engine-specific default voice resolution (P5-N03).
+
+    The voice configuration default is the generic placeholder ``"default"``;
+    the Kokoro engine's concrete default is :data:`KOKORO_DEFAULT_VOICE_ID`.
+    Any explicitly configured non-placeholder identity is preserved exactly -
+    explicit selection is never silently substituted.  This is the INITIAL
+    tested acceptance default, not a permanent owner voice preference.
+    """
+    value = (configured or "").strip()
+    if value in {"", "default"}:
+        return KOKORO_DEFAULT_VOICE_ID
+    return value
+
 
 def _kokoro_onnx_bridge(model_path: str, voices_path: str, runtime_path: str) -> KokoroInference:
     """Build the real inference bridge through the ``kokoro-onnx`` runtime.
@@ -251,11 +272,34 @@ def _kokoro_onnx_bridge(model_path: str, voices_path: str, runtime_path: str) ->
                     VoiceFailureCode.ASSET_INTEGRITY_FAILED,
                 ) from exc
             holder["runtime"] = kokoro
+        # Honest explicit-voice rejection (P5-N03): the requested identity is
+        # checked against the provisioned voice package when enumerable, and
+        # the runtime's own lookup failure is mapped to the same bounded
+        # failure - never a silent substitution and never a raw diagnostic.
+        available = getattr(kokoro, "voices", None)
+        if isinstance(available, dict) and voice_id not in available:
+            raise TtsError(
+                VoiceFailure(
+                    code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
+                    message="requested voice is not available in the provisioned voice package",
+                    component="tts.kokoro",
+                    detail=f"voice:{voice_id}"[:64],
+                )
+            )
         try:
             samples, sample_rate = kokoro.create(text, voice=voice_id, speed=speed)
         except TtsError:
             raise
-        except Exception as exc:  # runtime/model/voice failure — fail closed
+        except ValueError as exc:  # unknown voice / malformed request — honest
+            raise TtsError(
+                VoiceFailure(
+                    code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
+                    message="requested voice is not available in the provisioned voice package",
+                    component="tts.kokoro",
+                    detail=f"voice:{voice_id}"[:64],
+                )
+            ) from exc
+        except Exception as exc:  # runtime/model failure — fail closed
             raise _fail(
                 "kokoro inference failed against the provisioned assets",
             ) from exc
@@ -308,7 +352,10 @@ class KokoroTTS:
         self._model_path = model_path
         self._voices_path = voices_path
         self._bridge: KokoroInference | None = None
-        self._voice_id = voice_id
+        # Never hold the unresolved placeholder: the adapter's configured
+        # voice is always a concrete Kokoro voice identity (P5-N03).  An
+        # explicit configured identity is preserved exactly.
+        self._voice_id = resolve_kokoro_voice_id(voice_id)
         self._speed = min(2.0, max(0.5, speed))
         self._deadline_seconds = deadline_seconds
         self._inference = inference
@@ -333,6 +380,9 @@ class KokoroTTS:
                     component="tts.kokoro",
                 )
             )
+        # Request placeholder "default" resolves to the configured engine
+        # default; an explicit request voice is passed through exactly and
+        # rejected honestly below when the voice package does not carry it.
         voice_id = request.voice_id if request.voice_id != "default" else self._voice_id
         if self._inference is not None:
             infer = self._inference
@@ -350,6 +400,18 @@ class KokoroTTS:
                 pcm, rate = infer(piece, voice_id, self._speed)
             except TtsError:
                 raise
+            except ValueError as exc:
+                # Honest explicit-voice rejection (P5-N03): the runtime's
+                # voice-lookup failure is a bounded voice-selection failure -
+                # never a silent substitution, never a raw diagnostic.
+                raise TtsError(
+                    VoiceFailure(
+                        code=VoiceFailureCode.SYNTHESIS_UNAVAILABLE,
+                        message="requested voice is not available in the provisioned voice package",
+                        component="tts.kokoro",
+                        detail=f"voice:{voice_id}"[:64],
+                    )
+                ) from exc
             except Exception as exc:
                 raise TtsError(
                     VoiceFailure(

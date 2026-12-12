@@ -66,7 +66,10 @@ def test_config_defaults_match_master_spec() -> None:
     config = VoiceConfig()
     assert config.wake_phrase == "Hey Aether"
     assert config.follow_up_window_seconds == 6.0
-    assert config.follow_up_enabled is True
+    # P5-N14 (WP6): follow-up CAPTURE is disabled by default - the initial
+    # acceptance is push-to-talk only and no capture opens merely because a
+    # response finished speaking.
+    assert config.follow_up_enabled is False
 
 
 def test_config_is_strict_and_bounded() -> None:

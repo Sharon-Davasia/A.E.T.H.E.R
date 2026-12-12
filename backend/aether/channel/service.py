@@ -1794,7 +1794,21 @@ def _build_model_port(
     )
 
 
-def main(env_override: dict[str, str] | None = None) -> int:
+def main(
+    env_override: dict[str, str] | None = None,
+    *,
+    voice_capture_boundary: object | None = None,
+) -> int:
+    """Channel service entry.
+
+    ``voice_capture_boundary`` is an EXPLICITLY INJECTED synthetic
+    voice-capture TEST boundary (P5-N15): the integration test host is its
+    only injection point, ordinary production startup (``python -m
+    aether.channel.service``) passes nothing, and no environment switch
+    exists.  It replaces only the hardware capture adapters - the
+    authenticated protocol, the voice bridge and the voice service are the
+    real production ones.
+    """
     fixture_gateway: ModelGateway | None = None
     # Bootstrap (private stdin pipe, written once by Electron main):
     # MAGIC | 16B session id | 32B channel HMAC key | 32B challenge |
@@ -2058,7 +2072,9 @@ def main(env_override: dict[str, str] | None = None) -> int:
     if voice_operations_allowed:
         from aether.voice.production import build_production_voice_service
 
-        voice_runtime = build_production_voice_service(env)
+        voice_runtime = build_production_voice_service(
+            env, capture_boundary=voice_capture_boundary
+        )
         registry = composition.registry if composition is not None else None
         coding_port = (
             ScopedCodingReviewPort(coding_host, registry)

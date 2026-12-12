@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 import secrets
 import socket
 import subprocess
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
@@ -21,6 +23,139 @@ from aether.model_runtime.integrity import (
     verify_runtime_executable,
 )
 from aether.model_runtime.windows_job import WindowsJob
+
+#: Maximum bytes of ``--version`` output considered for identity parsing.
+_IDENTITY_OUTPUT_LIMIT = 4096
+
+#: Supported llama.cpp identity lines (strict, anchored grammars only):
+#:   A) ``version: 1.1.1-dev (build 13071, commit 309dc3403)`` (commit optional)
+#:   B) ``main: build = 13071 (b13071)`` (legacy; tag must equal b<number>)
+#:   C) ``version: 13071 (b13071)`` (legacy tag style)
+_SEMVER = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?"
+_RE_FMT_A = re.compile(
+    rf"^version:\s+({_SEMVER})\s+\(build\s+(\d{{1,10}})(?:,\s*commit\s+([0-9a-fA-F]{{6,64}}))?\)$"
+)
+_RE_FMT_B = re.compile(
+    r"^main:\s+build\s+=\s+(\d{1,10})\s+\(([Bb]\d{1,10})\)$"
+)
+_RE_FMT_C = re.compile(
+    r"^version:\s+(\d{1,10})\s+\(([Bb]\d{1,10})\)$"
+)
+#: Bounded sanitized identity parse failure reasons.
+IDENTITY_FAILURE_REASONS = frozenset(
+    {"runtime_identity_malformed", "runtime_identity_contradictory", "runtime_identity_unsupported"}
+)
+
+
+class IdentityError(ValueError):
+    """Identity output is malformed, contradictory or unsupported."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True, slots=True)
+class LlamaIdentity:
+    """One strictly parsed llama.cpp runtime identity."""
+
+    semantic_version: str | None
+    build_number: str
+    commit: str | None
+    release_tag: str | None
+
+    def matches(self, expected: str) -> bool:
+        """Exact identity matching only - never substring matching.
+
+        Recognizes the release-tag/build-number equivalence (``b13071`` ==
+        numeric build ``13071``) with exact strings on both sides, so a
+        longer build number (``130710``) or a partial token can never match.
+        """
+        if expected == self.build_number:
+            return True
+        if expected == f"b{self.build_number}":
+            return True
+        if self.semantic_version is not None and expected == self.semantic_version:
+            return True
+        return bool(self.release_tag is not None and expected == self.release_tag)
+
+
+def parse_llama_identity(output: str) -> LlamaIdentity:
+    """Parse the supported llama.cpp ``--version`` output strictly.
+
+    Rejects ambiguous, malformed, contradictory and unsupported identity
+    output instead of guessing: exactly one consistent identity must be
+    derivable from well-formed lines.  The identity output is never silently
+    truncated - output beyond the bounded limit is rejected outright - and
+    every identity-bearing line (``version:``/``main:``) must parse: a
+    malformed identity line or a contradictory identity anywhere in the
+    output refuses the whole parse.
+    """
+    if len(output) > _IDENTITY_OUTPUT_LIMIT:
+        raise IdentityError("runtime_identity_malformed")
+    text = output
+    identities: list[tuple[str, LlamaIdentity]] = []
+    saw_identity_marker = False
+    for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        # ``version:`` lines are always identity-bearing (formats A/C);
+        # ``main:`` lines are identity-bearing only in the ``main: build``
+        # form (format B) - other ``main:`` lines (e.g. ``main: built with
+        # cc``) are ordinary runtime noise.
+        is_version_line = line.startswith("version:")
+        is_build_line = line.startswith("main: build")
+        if is_version_line or line.startswith("main:"):
+            saw_identity_marker = True
+        match = _RE_FMT_A.match(line)
+        if match:
+            semver, build, commit = match.group(1), match.group(2), match.group(3)
+            identities.append(
+                (
+                    "A",
+                    LlamaIdentity(
+                        semantic_version=semver,
+                        build_number=build,
+                        commit=commit.lower() if commit else None,
+                        release_tag=None,
+                    ),
+                )
+            )
+            continue
+        match = _RE_FMT_B.match(line) or _RE_FMT_C.match(line)
+        if match:
+            build, tag = match.group(1), match.group(2)
+            if tag.lower() != f"b{build}":
+                raise IdentityError("runtime_identity_contradictory")
+            identities.append(
+                (
+                    "B",
+                    LlamaIdentity(
+                        semantic_version=None,
+                        build_number=build,
+                        commit=None,
+                        release_tag=f"b{build}",
+                    ),
+                )
+            )
+            continue
+        if is_version_line or is_build_line:
+            # An identity-bearing line that matches no supported grammar is
+            # malformed identity output - never ignorable noise.
+            raise IdentityError("runtime_identity_malformed")
+    if not identities:
+        reason = "runtime_identity_malformed" if saw_identity_marker else "runtime_identity_unsupported"
+        raise IdentityError(reason)
+    first = identities[0][1]
+    for _fmt, other in identities[1:]:
+        if (
+            other.build_number != first.build_number
+            or other.semantic_version != first.semantic_version
+            or (other.commit is not None and first.commit is not None and other.commit != first.commit)
+        ):
+            raise IdentityError("runtime_identity_contradictory")
+    return first
 
 
 class SupervisorState(StrEnum):
@@ -200,16 +335,35 @@ class LlamaCppSupervisor:
                 raise SupervisorError(self.failure_code) from exc
 
     def _verify_runtime(self) -> None:
+        """Strict runtime identity validation (release-tag/build-number aware).
+
+        Preserves: executable SHA-256 verification, the successful
+        version-probe exit-code requirement, and INDEPENDENT version/build
+        identity validation.  The identity output is strictly parsed; exact
+        matching recognizes the ``b13071``/``13071`` release-tag equivalence
+        and never accepts numeric substrings.  When the manifest contract
+        specifies a commit identifier it must match exactly.
+        """
         verify_runtime_executable(self.executable, self.manifest.runtime.executable_sha256)
         try:
             return_code, output = self._version_probe(self.executable)
         except (OSError, TimeoutError, subprocess.TimeoutExpired) as exc:
             raise SupervisorError("runtime_version_probe_failed") from exc
-        expected = self.manifest.runtime.version
-        if return_code != 0 or expected not in output:
+        if return_code != 0:
             raise SupervisorError("runtime_version_mismatch")
-        if self.manifest.runtime.build_id not in output:
+        try:
+            identity = parse_llama_identity(output)
+        except IdentityError as exc:
+            raise SupervisorError(exc.reason) from exc
+        if not identity.matches(self.manifest.runtime.version):
+            raise SupervisorError("runtime_version_mismatch")
+        if not identity.matches(self.manifest.runtime.build_id):
             raise SupervisorError("runtime_build_mismatch")
+        pinned_commit = self.manifest.runtime.commit
+        if pinned_commit is not None and (
+            identity.commit is None or identity.commit != pinned_commit.lower()
+        ):
+            raise SupervisorError("runtime_commit_mismatch")
 
     @staticmethod
     def _child_environment(api_key: str) -> dict[str, str]:

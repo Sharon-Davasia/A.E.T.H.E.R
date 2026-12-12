@@ -171,6 +171,9 @@ def test_stop_is_responsive_during_recognition_and_stale_command_is_discarded() 
     service.ptt_press()
     for frame in _speech_frames("s-1", service.session.generation):  # type: ignore[union-attr]
         service.push_frame(frame)
+    # P5-N25 (P1): a controlled manual capture never dispatches during the
+    # held interval - the release closes and authorizes the bounded utterance.
+    service.ptt_release(wait=False)
     assert stt.started.wait(timeout=5.0), "recognition did not start"
 
     started = time.monotonic()
@@ -206,6 +209,9 @@ def test_recognition_cancelled_by_consent_revocation_never_routes() -> None:
     service.ptt_press()
     for frame in _speech_frames("s-1", service.session.generation):  # type: ignore[union-attr]
         service.push_frame(frame)
+    # P5-N25 (P1): a controlled manual capture never dispatches during the
+    # held interval - the release closes and authorizes the bounded utterance.
+    service.ptt_release(wait=False)
     assert stt.started.wait(timeout=5.0)
 
     service.revoke_consent()
@@ -227,7 +233,8 @@ def test_stop_is_responsive_during_synthesis_and_cancelled_speech_is_discarded()
     service, output = _service(tts=tts)
     service.start()
     service.enable_microphone("s-1")
-    assert service.speak_presented("Certainly, Sir.") is True
+    speech_job = service.speak_presented("Certainly, Sir.")
+    assert speech_job is not None, "a scheduled speech job returns its job identity (P5-N04 contract)"
     assert tts.started.wait(timeout=5.0), "synthesis did not start"
 
     started = time.monotonic()
@@ -413,6 +420,9 @@ def test_shutdown_does_not_falsely_report_resource_release() -> None:
     service.ptt_press()
     for frame in _speech_frames("s-1", service.session.generation):  # type: ignore[union-attr]
         service.push_frame(frame)
+    # P5-N25 (P1): a controlled manual capture never dispatches during the
+    # held interval - the release closes and authorizes the bounded utterance.
+    service.ptt_release(wait=False)
     assert stt.started.wait(timeout=5.0)
 
     released = service.shutdown()

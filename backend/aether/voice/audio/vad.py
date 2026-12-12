@@ -17,7 +17,7 @@ from __future__ import annotations
 import importlib.util
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Protocol, runtime_checkable
 
@@ -334,6 +334,7 @@ class SpeechSegmenter:
         max_recording_ms: int,
         profile: EndpointProfile | None = None,
         clock: Callable[[], datetime] | None = None,
+        controlled: bool = False,
     ) -> None:
         self._detector = detector
         self._session_id = session_id
@@ -349,6 +350,12 @@ class SpeechSegmenter:
             max_utterance_ms=max_utterance_ms,
         )
         self._clock = clock or (lambda: datetime.now(UTC))
+        # P5-N25 (P1): a CONTROLLED manual capture (push-to-talk) never
+        # endpoints naturally - ordinary pauses must not close the bounded
+        # utterance and must never dispatch recognition; the explicit
+        # release closes it.  Wake (non-PTT) captures keep natural
+        # endpointing unchanged.
+        self._controlled = controlled
         self._state = SegmentationState.IDLE
         self._segment: AudioSegment | None = None
         self._last_segment: AudioSegment | None = None
@@ -448,14 +455,54 @@ class SpeechSegmenter:
             self._speech_ms += frame.duration_ms
             self._silence_ms = 0
             if self._speech_ms > self._max_utterance_ms:
+                if self._controlled:
+                    # P5-N25 (P1): a duration limit during a held manual
+                    # capture terminates capture honestly - it must NEVER
+                    # silently authorize a partial command by dispatching.
+                    self._state = SegmentationState.COMPLETE
+                    self._segment = None
+                    raise VadError(
+                        VoiceFailure(
+                            code=VoiceFailureCode.UTTERANCE_TOO_LONG,
+                            message="utterance limit reached before the manual release",
+                            component="vad.segmenter",
+                        )
+                    )
                 return self._finish(now)
             return None
 
         self._state = SegmentationState.TRAILING_SILENCE
         self._silence_ms += frame.duration_ms
-        if self._silence_ms >= self._silence_endpoint_ms:
+        # P5-N25 (P1): during a controlled manual capture an ordinary pause -
+        # even longer than the natural endpoint interval - must NOT close
+        # the utterance; resumed speech joins the released segment.
+        if not self._controlled and self._silence_ms >= self._silence_endpoint_ms:
             return self._finish(now)
         return None
+
+    def finish(self, ended_at: datetime) -> AudioSegmentMeta | None:
+        """Explicit utterance close for a controlled manual capture (P5-N25).
+
+        Called by the release that closes the bounded capture: speech held
+        across pauses joins the released utterance; an empty capture returns
+        None (honest no-utterance); an already-finished segmenter raises
+        STALE_EVENT like ``offer``.
+        """
+        if self._state in {SegmentationState.COMPLETE, SegmentationState.CANCELLED}:
+            raise VadError(
+                VoiceFailure(
+                    code=VoiceFailureCode.STALE_EVENT,
+                    message="segmenter already finished; frame is stale",
+                    component="vad.segmenter",
+                )
+            )
+        if self._segment is None:
+            return None
+        # The release closes at the button instant; a skewed injected clock
+        # must never make the close precede the segment's own audio span.
+        started = self._started_at if self._started_at is not None else ended_at
+        floor = started + timedelta(milliseconds=max(1, self._segment.duration_ms))
+        return self._finish(max(ended_at, floor))
 
     def _is_active_speech(self, frame: AudioFrame) -> bool:
         """Onset/offset hysteresis over real speech probabilities (WP3).
@@ -517,6 +564,7 @@ def make_segmenter(
     detector_factory: Callable[[], VoiceActivityDetector] | None = None,
     model_asset_verified: bool = False,
     clock: Callable[[], datetime] | None = None,
+    controlled: bool = False,
 ) -> SpeechSegmenter:
     """Build a per-session segmenter over a typed detector boundary (WP1/A).
 
@@ -534,6 +582,7 @@ def make_segmenter(
         detector = EnergyVAD()
     return SpeechSegmenter(
         detector,
+        controlled=controlled,
         session_id=session_id,
         generation=generation,
         sample_rate_hz=sample_rate_hz,

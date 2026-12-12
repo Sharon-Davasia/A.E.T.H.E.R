@@ -35,6 +35,9 @@ class RuntimeCompatibility(BaseModel):
     build_id: str = Field(min_length=1, max_length=256)
     executable_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
     cuda_required: bool = False
+    # Optional manifest-level commit pin: validated against the parsed
+    # identity output only when the manifest contract specifies it.
+    commit: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{6,64}$")
 
 
 class ModelManifest(BaseModel):

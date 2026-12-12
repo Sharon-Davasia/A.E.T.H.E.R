@@ -16,7 +16,7 @@ gated on live, session-bound consent from
 from __future__ import annotations
 
 import importlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from types import ModuleType
 from typing import Protocol, runtime_checkable
@@ -184,6 +184,15 @@ class SyntheticMicrophone:
         )
 
 
+def _utc_now() -> datetime:
+    """Production default capture clock: UTC-aware timestamps (P5-N22,
+    P0-1).  Frame timestamps must be subtractable from the UTC-aware
+    service/segmentation/release timestamps; a naive default produced
+    ``TypeError: can't subtract offset-naive and offset-aware datetimes``
+    in the real capture-to-release path."""
+    return datetime.now(UTC)
+
+
 class SoundDeviceMicrophone:
     """Real capture through the optional ``sounddevice`` dependency.
 
@@ -198,10 +207,12 @@ class SoundDeviceMicrophone:
         *,
         sample_rate_hz: int = 16_000,
         frame_ms: int = 30,
+        clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         self._permissions = permissions
         self._sample_rate_hz = sample_rate_hz
         self._frame_ms = frame_ms
+        self._clock = clock
         self._session_id: str | None = None
         self._generation = 0
         self._stream: object | None = None
@@ -214,6 +225,20 @@ class SoundDeviceMicrophone:
             return None
 
     def open(self, session_id: str, generation: int, *, device_id: str | None = None) -> None:
+        if self._stream is not None:
+            # P5-N22 (P0-2): a retained stream means EITHER the adapter is
+            # already open OR an earlier closure (possibly of a partially
+            # started stream) is still unresolved.  New capture is refused
+            # until closure is verified - ownership is never silently
+            # discarded.
+            raise MicrophoneError(
+                VoiceFailure(
+                    code=VoiceFailureCode.INVALID_STATE_TRANSITION,
+                    message="a previous capture stream is still open or its closure is unresolved",
+                    component="voice.microphone.sounddevice",
+                    retriable=True,
+                )
+            )
         module = self._module()
         if module is None:
             self._permissions.note_device_unavailable(
@@ -228,8 +253,17 @@ class SoundDeviceMicrophone:
                 )
             )
         self._permissions.authorize_capture(session_id)
+        # Construction and startup are INDEPENDENT failure domains (P5-N21,
+        # P0-1): the physical input stream is only reported as open - and
+        # capture admission is only ever published - AFTER the real stream
+        # has been started (sounddevice's start() calls Pa_StartStream).  A
+        # partially constructed stream is closed on every failure path and
+        # nothing is leaked: self._stream stays unset until startup
+        # succeeds, so a failed startup can never produce reads, a false
+        # open state or false closure evidence.
+        stream: object | None = None
         try:
-            self._stream = module.RawInputStream(
+            stream = module.RawInputStream(
                 samplerate=self._sample_rate_hz,
                 channels=1,
                 dtype="int16",
@@ -246,6 +280,46 @@ class SoundDeviceMicrophone:
                     retriable=True,
                 )
             ) from exc
+        try:
+            start = getattr(stream, "start", None)
+            if not callable(start):
+                raise RuntimeError("capture stream does not support start()")
+            start()
+        except Exception as exc:  # startup failure: independent and safe
+            self._permissions.note_device_unavailable(detail=str(exc)[:512])
+            close = getattr(stream, "close", None)
+            close_failure: Exception | None = None
+            if callable(close):
+                try:
+                    close()
+                except Exception as close_exc:  # combined startup+closure failure
+                    close_failure = close_exc
+                    self._permissions.note_device_unavailable(detail=str(close_exc)[:512])
+                    # P5-N22 (P0-2): ownership of the partially started
+                    # stream is RETAINED until closure is verified; close()
+                    # can retry it and open() refuses new capture meanwhile.
+                    self._stream = stream
+            if close_failure is not None:
+                raise MicrophoneError(
+                    VoiceFailure(
+                        code=VoiceFailureCode.DEVICE_UNAVAILABLE,
+                        message=(
+                            "capture stream startup failed and cleanup could "
+                            "not close the partially started stream"
+                        ),
+                        component="voice.microphone.sounddevice",
+                        retriable=True,
+                    )
+                ) from exc
+            raise MicrophoneError(
+                VoiceFailure(
+                    code=VoiceFailureCode.DEVICE_UNAVAILABLE,
+                    message="the configured capture device could not be started",
+                    component="voice.microphone.sounddevice",
+                    retriable=True,
+                )
+            ) from exc
+        self._stream = stream
         self._session_id = session_id
         self._generation = generation
 
@@ -261,7 +335,7 @@ class SoundDeviceMicrophone:
         self._permissions.authorize_capture(self._session_id)
         frames_per_block = int(self._sample_rate_hz * self._frame_ms / 1000)
         try:
-            data, _overflowed = self._stream.read(frames_per_block)  # type: ignore[attr-defined]
+            result = self._stream.read(frames_per_block)  # type: ignore[attr-defined]
         except Exception as exc:
             self._permissions.note_device_unavailable(detail=str(exc)[:512])
             raise MicrophoneError(
@@ -272,6 +346,12 @@ class SoundDeviceMicrophone:
                     retriable=True,
                 )
             ) from exc
+        if result is None:
+            # Adapter contract: None when no frame is available within the
+            # poll (real sounddevice always returns a full block; this maps
+            # a stream-level no-data result onto the documented contract).
+            return None
+        data, _overflowed = result
         pcm = bytes(data)
         return make_frame(
             self._session_id,
@@ -279,16 +359,43 @@ class SoundDeviceMicrophone:
             0,
             self._sample_rate_hz,
             pcm,
+            captured_at=self._clock(),
         )
 
     def close(self) -> None:
-        stream = self._stream
-        self._stream = None
+        """Close the capture stream with VERIFIED settlement (P5-N22, P0-2).
+
+        Ownership is retained until the underlying stream confirms close:
+        a close failure keeps the reference so closure can be retried and
+        verified, and new capture stays refused meanwhile.  Verified
+        closure is never reported merely because a reference was discarded.
+        """
         self._session_id = None
-        if stream is not None:
-            close = getattr(stream, "close", None)
-            if callable(close):
-                close()
+        self._generation = 0
+        stream = self._stream
+        if stream is None:
+            return
+        close = getattr(stream, "close", None)
+        if not callable(close):
+            # Nothing can be done to verify closure of an opaque stream;
+            # there is no close step left to perform or retry.
+            self._stream = None
+            return
+        try:
+            close()
+        except Exception as exc:
+            # Ownership RETAINED: a second close() retries and only a
+            # successful underlying close releases the reference.
+            self._permissions.note_device_unavailable(detail=str(exc)[:512])
+            raise MicrophoneError(
+                VoiceFailure(
+                    code=VoiceFailureCode.DEVICE_LOST,
+                    message="the capture stream could not be closed; closure remains unresolved",
+                    component="voice.microphone.sounddevice",
+                    retriable=True,
+                )
+            ) from exc
+        self._stream = None
 
     def health(self) -> RuntimeHealth:
         module = self._module()

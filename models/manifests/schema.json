@@ -19,15 +19,15 @@
           "title": "Role",
           "type": "string"
         },
-        "size_bytes": {
-          "exclusiveMinimum": 0,
-          "title": "Size Bytes",
-          "type": "integer"
-        },
         "sha256": {
           "pattern": "^[0-9a-fA-F]{64}$",
           "title": "Sha256",
           "type": "string"
+        },
+        "size_bytes": {
+          "exclusiveMinimum": 0,
+          "title": "Size Bytes",
+          "type": "integer"
         }
       },
       "required": [
@@ -41,6 +41,35 @@
     "RuntimeCompatibility": {
       "additionalProperties": false,
       "properties": {
+        "build_id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Build Id",
+          "type": "string"
+        },
+        "commit": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-fA-F]{6,64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Commit"
+        },
+        "cuda_required": {
+          "default": false,
+          "title": "Cuda Required",
+          "type": "boolean"
+        },
+        "executable_sha256": {
+          "pattern": "^[0-9a-fA-F]{64}$",
+          "title": "Executable Sha256",
+          "type": "string"
+        },
         "project": {
           "default": "llama.cpp",
           "title": "Project",
@@ -51,22 +80,6 @@
           "minLength": 1,
           "title": "Version",
           "type": "string"
-        },
-        "build_id": {
-          "maxLength": 256,
-          "minLength": 1,
-          "title": "Build Id",
-          "type": "string"
-        },
-        "executable_sha256": {
-          "pattern": "^[0-9a-fA-F]{64}$",
-          "title": "Executable Sha256",
-          "type": "string"
-        },
-        "cuda_required": {
-          "default": false,
-          "title": "Cuda Required",
-          "type": "boolean"
         }
       },
       "required": [
@@ -81,33 +94,23 @@
   "additionalProperties": false,
   "description": "Manifest for verified local assets; paths are relative to configured root.",
   "properties": {
-    "schema_version": {
-      "default": "1.0",
-      "title": "Schema Version",
-      "type": "string"
-    },
-    "model_id": {
+    "architecture": {
       "maxLength": 128,
       "minLength": 1,
-      "title": "Model Id",
+      "title": "Architecture",
       "type": "string"
     },
-    "publisher": {
+    "chat_template": {
       "maxLength": 256,
       "minLength": 1,
-      "title": "Publisher",
+      "title": "Chat Template",
       "type": "string"
     },
-    "source_repository": {
-      "maxLength": 512,
-      "minLength": 1,
-      "title": "Source Repository",
-      "type": "string"
-    },
-    "source_revision": {
-      "pattern": "^[0-9a-fA-F]{40}$",
-      "title": "Source Revision",
-      "type": "string"
+    "context_length": {
+      "maximum": 262144,
+      "minimum": 512,
+      "title": "Context Length",
+      "type": "integer"
     },
     "conversion_repository": {
       "maxLength": 512,
@@ -118,18 +121,6 @@
     "conversion_revision": {
       "pattern": "^[0-9a-fA-F]{40}$",
       "title": "Conversion Revision",
-      "type": "string"
-    },
-    "architecture": {
-      "maxLength": 128,
-      "minLength": 1,
-      "title": "Architecture",
-      "type": "string"
-    },
-    "quantisation": {
-      "maxLength": 64,
-      "minLength": 1,
-      "title": "Quantisation",
       "type": "string"
     },
     "files": {
@@ -154,24 +145,11 @@
       "title": "Local Install Path",
       "type": "string"
     },
-    "context_length": {
-      "maximum": 262144,
-      "minimum": 512,
-      "title": "Context Length",
-      "type": "integer"
-    },
-    "chat_template": {
-      "maxLength": 256,
+    "model_id": {
+      "maxLength": 128,
       "minLength": 1,
-      "title": "Chat Template",
+      "title": "Model Id",
       "type": "string"
-    },
-    "runtime": {
-      "$ref": "#/$defs/RuntimeCompatibility"
-    },
-    "text_generation": {
-      "title": "Text Generation",
-      "type": "boolean"
     },
     "multimodal": {
       "default": false,
@@ -181,6 +159,41 @@
     "projector_required": {
       "default": false,
       "title": "Projector Required",
+      "type": "boolean"
+    },
+    "publisher": {
+      "maxLength": 256,
+      "minLength": 1,
+      "title": "Publisher",
+      "type": "string"
+    },
+    "quantisation": {
+      "maxLength": 64,
+      "minLength": 1,
+      "title": "Quantisation",
+      "type": "string"
+    },
+    "runtime": {
+      "$ref": "#/$defs/RuntimeCompatibility"
+    },
+    "schema_version": {
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "source_repository": {
+      "maxLength": 512,
+      "minLength": 1,
+      "title": "Source Repository",
+      "type": "string"
+    },
+    "source_revision": {
+      "pattern": "^[0-9a-fA-F]{40}$",
+      "title": "Source Revision",
+      "type": "string"
+    },
+    "text_generation": {
+      "title": "Text Generation",
       "type": "boolean"
     },
     "unsupported_features": {

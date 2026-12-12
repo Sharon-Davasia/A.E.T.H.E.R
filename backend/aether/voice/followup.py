@@ -69,6 +69,23 @@ class FollowUpWindowManager:
         return self._enabled
 
     @property
+    def window_seconds(self) -> float:
+        return self._window_seconds
+
+    def reconfigure(self, *, enabled: bool, window_seconds: float) -> None:
+        """Apply new bounds to the LIVE manager (P5-N14 correction 3).
+
+        The authoritative configuration and the actual operating state can
+        never disagree: a reconfiguration closes any current window and the
+        new bounds apply from the next one.
+        """
+        if window_seconds <= 0:
+            raise ValueError("window_seconds must be positive")
+        self._enabled = enabled
+        self._window_seconds = window_seconds
+        self.close(reason="follow-up window reconfigured")
+
+    @property
     def current(self) -> FollowUpSession | None:
         return self._current
 

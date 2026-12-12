@@ -2,7 +2,10 @@
  * Phase 5 ambient window lifecycle and channel authority (Work Package F).
  */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import {
   AmbientWindowManager,
@@ -17,6 +20,8 @@ class FakeShell implements AmbientShell {
   visible = false;
   destroyed = false;
   ignoringMouse = true;
+  /** Ordered presentation calls (P5-N01 window-ordering evidence). */
+  calls: string[] = [];
   options: AmbientWindowOptions;
 
   constructor(options: AmbientWindowOptions) {
@@ -24,16 +29,24 @@ class FakeShell implements AmbientShell {
   }
 
   show(): void {
+    this.calls.push('show');
+    this.visible = true;
+  }
+  present(): void {
+    this.calls.push('present');
     this.visible = true;
   }
   hide(): void {
+    this.calls.push('hide');
     this.visible = false;
   }
   destroy(): void {
+    this.calls.push('destroy');
     this.destroyed = true;
     this.visible = false;
   }
   setIgnoreMouseEvents(ignore: boolean): void {
+    this.calls.push(`setIgnoreMouseEvents(${String(ignore)})`);
     this.ignoringMouse = ignore;
   }
   isDestroyed(): boolean {
@@ -126,4 +139,67 @@ test('ambient surfaces cannot reach approval or execution channels', () => {
   ]) {
     assert.equal(ambientMayUse(channel), false, `${channel} must be refused for ambient surfaces`);
   }
+});
+
+
+// ---------------------------------------------------------------------------
+// P5-N01: explicit Summon reliably presents the panel - window ordering and
+// lifecycle.  No permanent always-on-top, no unsolicited focus stealing.
+// ---------------------------------------------------------------------------
+
+test('P5-N01: summon presents the panel interactably in the correct order', () => {
+  const shells: FakeShell[] = [];
+  const manager = new AmbientWindowManager((options) => {
+    const shell = new FakeShell(options);
+    shells.push(shell);
+    return shell;
+  });
+  manager.summon();
+  const shell = shells[0]!;
+  assert.equal(shell.visible, true, 'the Summon panel is visibly presented');
+  assert.equal(shell.ignoringMouse, false, 'the panel is usable');
+  // Ordering: interactivity is restored BEFORE presentation raises it.
+  assert.deepEqual(shell.calls, ['setIgnoreMouseEvents(false)', 'present']);
+  // Summon never raises anything else - the dashboard is managed elsewhere
+  // and is NEVER shown by the summon path (the observed coverage bug).
+  assert.equal(shell.calls.includes('show'), false);
+  // The window options still forbid permanent always-on-top.
+  assert.equal(shell.options.alwaysOnTop, false);
+});
+
+test('P5-N01 lifecycle: re-summon presents in place; hide and ghost stay honest', () => {
+  const shells: FakeShell[] = [];
+  const manager = new AmbientWindowManager((options) => {
+    const shell = new FakeShell(options);
+    shells.push(shell);
+    return shell;
+  });
+  manager.summon();
+  manager.summon(); // re-present on the SAME window (no duplicate shells)
+  assert.equal(shells.length, 1);
+  assert.equal(shells[0]!.visible, true);
+  assert.equal(shells[0]!.calls.filter((c) => c === 'present').length, 2);
+  manager.hide();
+  assert.equal(shells[0]!.visible, false, 'hidden, not destroyed');
+  assert.equal(manager.current, 'hidden');
+  manager.summon(); // summon after hide presents again on the same shell
+  assert.equal(shells.length, 1);
+  assert.equal(shells[0]!.visible, true);
+  manager.ghost();
+  assert.equal(shells[0]!.destroyed, true);
+  assert.equal(manager.current, 'ghost');
+  manager.summon(); // ghost -> summon creates a FRESH shell
+  assert.equal(shells.length, 2);
+  assert.equal(shells[1]!.visible, true);
+});
+
+test('P5-N01: the tray Summon handler never raises the dashboard (structural)', () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const source = readFileSync(join(here, '..', 'electron', 'main.ts'), 'utf8');
+  const summonHandler = source.split("label: 'Summon'")[1]?.split("label: 'Open dashboard'")[0] ?? '';
+  assert.ok(summonHandler.includes('ambient.summon()'), 'Summon presents the ambient panel');
+  assert.ok(
+    !summonHandler.includes('mainWindow.show()'),
+    'the Summon interaction must never raise the dashboard over the panel',
+  );
 });

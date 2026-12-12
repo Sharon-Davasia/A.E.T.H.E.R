@@ -11,6 +11,12 @@ import pytest
 from aether.core.contracts.model import ModelManifest
 from aether.model_runtime.supervisor import LlamaCppSupervisor, SupervisorError, SupervisorState
 
+#: Supported llama.cpp identity output (the exact owner-side native probe).
+NATIVE_VERSION_OUTPUT = (
+    "version: 1.1.1-dev (build 13071, commit 309dc3403)\n"
+    "built with Clang 22.1.8 for Windows x86_64\n"
+)
+
 
 class FakeProcess:
     def __init__(self, returncode=None) -> None:
@@ -61,8 +67,8 @@ def _setup(tmp_path):
         context_length=4096,
         chat_template="fixture",
         runtime={
-            "version": "v-test",
-            "build_id": "b-test",
+            "version": "b13071",
+            "build_id": "b13071",
             "executable_sha256": hashlib.sha256(b"synthetic executable marker").hexdigest(),
         },
         text_generation=True,
@@ -96,7 +102,7 @@ async def test_start_sets_loopback_auth_and_disables_agent_tools(tmp_path, monke
         manifest=manifest,
         model_root=root,
         process_launcher=launch,
-        version_probe=lambda _: (0, "v-test b-test"),
+        version_probe=lambda _: (0, NATIVE_VERSION_OUTPUT),
         health_probe=healthy,
     )
     await supervisor.start()
@@ -136,7 +142,7 @@ async def test_startup_timeout_stops_child_without_restart(tmp_path):
         manifest=manifest,
         model_root=root,
         process_launcher=launch,
-        version_probe=lambda _: (0, "v-test b-test"),
+        version_probe=lambda _: (0, NATIVE_VERSION_OUTPUT),
         health_probe=lambda _url, _key: _never_ready(),
         startup_timeout_seconds=0.02,
     )
@@ -168,7 +174,7 @@ async def test_unexpected_child_exit_is_reported_and_not_restarted(tmp_path):
         manifest=manifest,
         model_root=root,
         process_launcher=launch,
-        version_probe=lambda _: (0, "v-test b-test"),
+        version_probe=lambda _: (0, NATIVE_VERSION_OUTPUT),
         health_probe=_never_ready,
     )
     with pytest.raises(SupervisorError, match="runtime_exited_during_startup"):
@@ -218,7 +224,7 @@ async def test_runtime_checksum_mismatch_prevents_launch(tmp_path):
         manifest=manifest,
         model_root=root,
         process_launcher=launch,
-        version_probe=lambda _: (0, "v-test b-test"),
+        version_probe=lambda _: (0, NATIVE_VERSION_OUTPUT),
     )
     with pytest.raises(SupervisorError, match="model_or_runtime_integrity_failed"):
         await supervisor.start()
@@ -245,7 +251,7 @@ async def test_port_conflict_is_reported_before_launch(tmp_path):
             model_root=root,
             port=port,
             process_launcher=launch,
-            version_probe=lambda _: (0, "v-test b-test"),
+            version_probe=lambda _: (0, NATIVE_VERSION_OUTPUT),
         )
         with pytest.raises(SupervisorError, match="runtime_port_in_use"):
             await supervisor.start()
@@ -270,7 +276,7 @@ async def test_cancellation_during_readiness_terminates_child(tmp_path):
         manifest=manifest,
         model_root=root,
         process_launcher=launch,
-        version_probe=lambda _: (0, "v-test b-test"),
+        version_probe=lambda _: (0, NATIVE_VERSION_OUTPUT),
         health_probe=blocked_probe,
     )
     starting = asyncio.create_task(supervisor.start())
@@ -300,7 +306,7 @@ async def test_unexpected_readiness_exception_stops_child(tmp_path):
         manifest=manifest,
         model_root=root,
         process_launcher=launch,
-        version_probe=lambda _: (0, "v-test b-test"),
+        version_probe=lambda _: (0, NATIVE_VERSION_OUTPUT),
         health_probe=broken_probe,
     )
     with pytest.raises(SupervisorError, match="runtime_start_failed"):
@@ -325,7 +331,7 @@ async def test_process_exit_after_ready_updates_supervisor_health(tmp_path):
         manifest=manifest,
         model_root=root,
         process_launcher=launch,
-        version_probe=lambda _: (0, "v-test b-test"),
+        version_probe=lambda _: (0, NATIVE_VERSION_OUTPUT),
         health_probe=ready,
     )
     await supervisor.start()

@@ -120,12 +120,25 @@ def test_ambiguous_references_request_clarification() -> None:
         }
 
 
-def test_unknown_requests_ask_for_clarification_not_guesses() -> None:
+def test_unknown_effectful_requests_ask_for_clarification_not_guesses() -> None:
+    router = VoiceIntentRouter()
+    for utterance in ("delete the quarterly report", "clean this up", "run it"):
+        routed = router.route_transcript(_transcript(utterance))
+        # An action-shaped request with no bounded intent is never guessed.
+        assert routed.disposition is IntentDisposition.CLARIFICATION_REQUIRED
+        assert routed.clarification is not None
+        assert routed.clarification.is_ambiguous is True
+
+
+def test_unknown_non_effectful_requests_route_to_conversation() -> None:
+    # Genuine non-effectful conversation reaches the model route; the model
+    # answer is presented only and never acquires execution authority.
     router = VoiceIntentRouter()
     routed = router.route_transcript(_transcript("frobnicate the widget"))
-    assert routed.disposition is IntentDisposition.CLARIFICATION_REQUIRED
-    assert routed.clarification is not None
-    assert routed.clarification.is_ambiguous is True
+    assert routed.disposition is IntentDisposition.CONVERSATIONAL
+    assert routed.intent is not None
+    assert routed.intent.kind is VoiceIntentKind.CONVERSATIONAL_QUERY
+    assert routed.intent.parameters == {}
 
 
 def test_refused_transcripts_route_nowhere() -> None:

@@ -12,11 +12,15 @@ import asyncio
 import contextlib
 import re
 
-from aether.model_gateway.base import ModelGateway, UnavailableGateway
+from aether.model_gateway.base import (
+    ModelGateway,
+    UnavailableGateway,
+    classify_runtime_failure,
+)
 from aether.model_gateway.llama_cpp import LlamaCppGateway
 from aether.model_runtime.config import RuntimeSettings
 from aether.model_runtime.manifest import ManifestError, load_manifest
-from aether.model_runtime.supervisor import LlamaCppSupervisor
+from aether.model_runtime.supervisor import LlamaCppSupervisor, SupervisorError
 
 
 class CodingModelRuntime:
@@ -105,9 +109,14 @@ class CodingModelRuntime:
                 self._retry_at = 0.0
                 raise
             except ManifestError:
-                return self._failed("failed", "coding_model_manifest_unverified")
+                return self._failed("failed", "runtime_integrity_failed")
+            except SupervisorError as exc:
+                # P5-B05: the supervisor's specific bounded reason (e.g.
+                # runtime_version_mismatch) survives to the conversational
+                # surface instead of collapsing into a generic failure.
+                return self._failed("failed", classify_runtime_failure(str(exc)))
             except Exception:
-                return self._failed("failed", "coding_model_runtime_start_failed")
+                return self._failed("failed", "runtime_unavailable")
             finally:
                 if gateway is not None:
                     close = getattr(gateway, "close", None)

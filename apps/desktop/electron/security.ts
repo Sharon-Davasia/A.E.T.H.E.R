@@ -67,3 +67,60 @@ const READ_ONLY_IPC_CHANNELS: ReadonlySet<string> = new Set([
 export function requiresFocusedSender(channel: string): boolean {
   return !READ_ONLY_IPC_CHANNELS.has(channel);
 }
+
+/**
+ * Role-specific sender policy for surfaces that share IPC channels (the
+ * dashboard and the ambient window).  Each role is admitted ONLY on its own
+ * exact identity: its window's WebContents, the main frame, and the exact
+ * file URL of the document that window actually loads (ambient.html for the
+ * ambient surface, index.html for the dashboard).  Cross-role and inexact
+ * senders fail closed with the refusal naming the role that was violated.
+ */
+export interface RoleSenderPolicy {
+  ambientWindow: BrowserWindow | undefined;
+  dashboardWindow: BrowserWindow | undefined;
+  ambientFile: string;
+  dashboardFile: string;
+  /** Channels the ambient surface may use (never approval authority). */
+  ambientMayUse: (channel: string) => boolean;
+}
+
+export type VerifiedSenderRole = 'ambient' | 'dashboard';
+
+export function verifyRoleSpecificSender(
+  policy: RoleSenderPolicy,
+  sender: WebContents,
+  frame: WebFrameMain | undefined,
+  channel: string,
+): VerifiedSenderRole {
+  // Ambient surface: its own exact file identity, restricted to the
+  // ambient allowlist.  Identity alone (no focus requirement): the ambient
+  // overlay is designed to operate unfocused, and it holds no approval,
+  // grant or execution authority.
+  if (isTrustedSender(policy.ambientWindow, sender, frame, policy.ambientFile)) {
+    if (!policy.ambientMayUse(channel)) {
+      throw new Error('Untrusted ambient IPC sender');
+    }
+    return 'ambient';
+  }
+  if (
+    policy.ambientWindow
+    && !policy.ambientWindow.isDestroyed()
+    && sender === policy.ambientWindow.webContents
+  ) {
+    // The ambient WebContents with a wrong URL or wrong frame is refused as
+    // an ambient violation - it never falls through to the dashboard class.
+    throw new Error('Untrusted ambient IPC sender');
+  }
+  // Dashboard: its own exact file identity plus the channel's focus class
+  // (read-only queries on identity alone; effectful/privileged channels
+  // focus-bound).  Deny-by-default for everything else.
+  if (requiresFocusedSender(channel)) {
+    if (!isFocusedTrustedSender(policy.dashboardWindow, sender, frame, policy.dashboardFile)) {
+      throw new Error('Untrusted desktop IPC sender');
+    }
+  } else if (!isTrustedSender(policy.dashboardWindow, sender, frame, policy.dashboardFile)) {
+    throw new Error('Untrusted desktop IPC sender');
+  }
+  return 'dashboard';
+}

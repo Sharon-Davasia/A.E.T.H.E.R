@@ -45,7 +45,13 @@ from aether.voice.audio.microphone import (
 )
 from aether.voice.audio.playback import PlaybackEngine, SoundDevicePlaybackSink
 from aether.voice.audio.stt import SpeechToText, WhisperCppSTT
-from aether.voice.audio.tts import KokoroTTS, PiperTTS, SpeechSynthesizer, synthesizer_for
+from aether.voice.audio.tts import (
+    KokoroTTS,
+    PiperTTS,
+    SpeechSynthesizer,
+    resolve_kokoro_voice_id,
+    synthesizer_for,
+)
 from aether.voice.audio.vad import SileroVAD
 from aether.voice.audio.wake_word import DisabledWakeWord, EnergyWakeWord, OpenWakeWordDetector
 from aether.voice.contracts import TtsEngine, VadEngine, VoiceConfig, WakeWordEngine
@@ -113,8 +119,18 @@ def build_production_voice_service(
     env: dict[str, str] | None = None,
     *,
     clock: Callable[[], datetime] | None = None,
+    capture_boundary: object | None = None,
 ) -> ProductionVoiceRuntime:
-    """Compose the operational voice pipeline from provisioned local runtimes."""
+    """Compose the operational voice pipeline from provisioned local runtimes.
+
+    ``capture_boundary`` is an EXPLICITLY INJECTED synthetic voice-capture
+    TEST boundary (P5-N15): ordinary production startup passes nothing, the
+    integration test host is its only injection point, and no environment
+    switch exists.  When present, ONLY the hardware adapters (microphone,
+    wake word, recognition, synthesis, output) are the controlled synthetic
+    ones - the service, authority protocol, capture ownership and every
+    other subsystem are the real production ones.
+    """
     values: dict[str, str] = dict(os.environ if env is None else env)
     now = clock or (lambda: datetime.now(UTC))
 
@@ -141,7 +157,14 @@ def build_production_voice_service(
         microphone = DisabledMicrophone(reason="capture disabled by configuration")
     else:
         microphone = SoundDeviceMicrophone(
-            permissions, sample_rate_hz=config.sample_rate_hz, frame_ms=config.frame_ms
+            permissions,
+            sample_rate_hz=config.sample_rate_hz,
+            frame_ms=config.frame_ms,
+            # P5-N22 (P0-1): the production composition binds the SAME
+            # UTC-aware clock the service and permission controller use -
+            # frame timestamps, segmentation and release timestamps must be
+            # on one timeline.
+            clock=now,
         )
 
     if wake_engine == "openwakeword":
@@ -204,6 +227,7 @@ def build_production_voice_service(
             executable_path=stt_runtime_path,
             model_path=stt_model_path,
             sample_rate_hz=config.sample_rate_hz,
+            wav_dir=values.get("AETHER_VOICE_STT_TMPDIR", "").strip(),
         )
 
     kokoro_model, kokoro_path = _manifest_asset(
@@ -233,7 +257,12 @@ def build_production_voice_service(
             runtime_path=kokoro_path,
             model_path=kokoro_weights_path,
             voices_path=kokoro_voice_path,
-            voice_id=config.tts_voice_id,
+            # P5-N03: engine-specific default voice resolution at the
+            # production configuration boundary.  The unresolved placeholder
+            # "default" resolves to the intended Kokoro default here - the
+            # synthesizer never receives the placeholder, and an explicit
+            # voice selection is preserved exactly.
+            voice_id=resolve_kokoro_voice_id(config.tts_voice_id),
         ),
         piper=PiperTTS(
             executable=piper_runtime,
@@ -274,6 +303,25 @@ def build_production_voice_service(
         if storage_dir is not None
         else Vocabulary()
     )
+
+    if capture_boundary is not None:
+        # P5-N15: explicitly injected synthetic hardware for Linux
+        # integration testing - the protocol and service stay real.
+        from aether.voice.audio.microphone import SyntheticMicrophone
+        from aether.voice.audio.playback import RecordingOutput
+        from aether.voice.audio.stt import SyntheticSTT
+        from aether.voice.audio.tts import SyntheticTTS
+
+        microphone = SyntheticMicrophone(
+            permissions,
+            capture_boundary.frames,
+            sample_rate_hz=capture_boundary.sample_rate_hz,
+            device_available=capture_boundary.device_available,
+        )
+        wake_word = DisabledWakeWord()
+        stt = SyntheticSTT(default_transcript=capture_boundary.transcript)
+        tts = SyntheticTTS()
+        playback = PlaybackEngine(output=RecordingOutput(), clock=now)
 
     service = VoiceService(
         config,

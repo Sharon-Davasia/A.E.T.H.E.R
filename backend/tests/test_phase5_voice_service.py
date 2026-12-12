@@ -337,7 +337,10 @@ def test_barge_in_stops_pending_speech_and_keeps_wake_suppressed_while_speaking(
 
 
 def test_follow_up_window_opens_after_response_and_expires() -> None:
-    service, clock, _ = _service()
+    # P5-N14 (WP6): follow-up capture is DISABLED by default (PTT-only
+    # acceptance).  The window machinery is preserved when the owner opts in
+    # (voice.config.set followUpEnabled=true).
+    service, clock, _ = _service(config=_config(follow_up_enabled=True))
     service.start()
     service.enable_microphone("session-1")
     generation = service.session.generation  # type: ignore[union-attr]

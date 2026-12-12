@@ -31,6 +31,15 @@ DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 MAX_PENDING_JOBS = 16
 
 
+class StageJobCancelled(RuntimeError):
+    """A queued stage job was cancelled BEFORE its worker body ran.
+
+    Distinct from any unexpected worker failure: the owning layer reports
+    this honestly as a cancelled/discarded job, never as a crash and never
+    as silent disappearance (P5-N04).
+    """
+
+
 class CancelledToken:
     """Cooperative cancellation token shared with running stage work."""
 
@@ -106,7 +115,7 @@ class StageExecutor:
 
             def guarded() -> Any:
                 if job.token.cancelled:
-                    raise RuntimeError("stage job cancelled before execution")
+                    raise StageJobCancelled("stage job cancelled before execution")
                 return fn(job.token)
 
             future = self._pool.submit(guarded)
@@ -224,15 +233,18 @@ class CaptureWorker:
         self._thread.start()
 
     def stop(self, *, timeout_seconds: float = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS) -> bool:
-        """Stop the capture loop; True when the worker thread exited in time."""
+        """Stop the capture loop; True only when the worker thread has
+        VERIFIEDLY exited (joined) within the bound."""
         self._stop.set()
         thread = self._thread
         if thread is None:
             return True
         if thread is threading.current_thread():
-            # Called from inside the loop (e.g. an error path): request-only —
+            # Called from inside the loop (e.g. an error path): request-only -
             # a thread cannot join itself.  The loop exits at the next check.
-            return True
+            # P5-N22 (P0-2): a self-stop NEVER falsely establishes thread
+            # termination - the thread is still running until it returns.
+            return False
         thread.join(timeout=timeout_seconds)
         return not thread.is_alive()
 
@@ -264,4 +276,5 @@ __all__ = [
     "CaptureWorker",
     "StageExecutor",
     "StageJob",
+    "StageJobCancelled",
 ]
