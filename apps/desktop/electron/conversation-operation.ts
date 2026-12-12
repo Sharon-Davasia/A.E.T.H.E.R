@@ -114,6 +114,9 @@ type ConversationSubmitBody =
       text: string;
       view: ConversationView;
       superseded: boolean;
+      /** P5-N27: THIS submission's immutable local admission sequence,
+       *  carried through its own outcome and every async boundary. */
+      admissionSequence: number;
     }
   | { submitted: false; reply: { status: 'unavailable'; reason: string } };
 
@@ -221,7 +224,6 @@ export class ConversationOperationOwner {
   private lastTerminal: ConversationView | null = null;
   private lastView: ConversationView | null = null;
   private lastEmissionSequence: number | null = null;
-  private lastSubmitSequence: number | null = null;
   // P5-N22 (P0-3) + P5-N23 (P0-1): privacy authority generation,
   // microphone authority liveness, and the PER-OPERATION authority of the
   // recoverable snapshot (never a collector-wide flag).
@@ -394,9 +396,10 @@ export class ConversationOperationOwner {
           provenance: 'typed',
           privacyGeneration: null,
           admission: false,
-          // P5-N26: THIS submission's admission sequence - never a newer
-          // operation's ordering metadata that emitted while it ran.
-          admissionSequence: this.lastSubmitSequence,
+          // P5-N27: the identity comes from THIS submission's immutable
+          // outcome - never a shared mutable field a newer submission
+          // overwrote while this one's response was in flight.
+          admissionSequence: outcome.admissionSequence,
         },
       };
     }
@@ -412,7 +415,6 @@ export class ConversationOperationOwner {
       return { submitted: false, reply: { status: 'unavailable', reason: 'duplicate_submission' } };
     }
     const generation = (this.generationCounter += 1);
-    this.lastSubmitSequence = generation;
     // P5-N23 (P0-1): immutable authority bound to THIS typed operation at
     // admission, before any await.  Typed operations are never microphone-
     // derived and stay functional across microphone invalidation.
@@ -437,15 +439,15 @@ export class ConversationOperationOwner {
         failure: 'submit_failed',
       };
       if (!this.finish(generation, view, authority)) {
-        return { submitted: true, text, view: this.supersededView(null, text, null), superseded: true };
+        return { submitted: true, admissionSequence: generation, text, view: this.supersededView(null, text, null), superseded: true };
       }
-      return { submitted: true, text, view, superseded: false };
+      return { submitted: true, admissionSequence: generation, text, view, superseded: false };
     }
 
     // Revalidate exact ownership after the asynchronous boundary (P0-3):
     // a superseded submit must never continue processing its acknowledgement.
     if (this.active === null || this.active.generation !== generation) {
-      return { submitted: true, text, view: this.supersededView(null, text, null), superseded: true };
+      return { submitted: true, admissionSequence: generation, text, view: this.supersededView(null, text, null), superseded: true };
     }
     // Cancellation is preserved across the acknowledgement (P0-2): a Stop
     // requested while the submission acknowledgement was in flight keeps
@@ -468,7 +470,7 @@ export class ConversationOperationOwner {
           state: 'cancelled', operationId: null, text, response: null, speech: null, failure: null,
         };
         this.finish(generation, view, authority);
-        return { submitted: true, text, view, superseded: false };
+        return { submitted: true, admissionSequence: generation, text, view, superseded: false };
       }
       // Deterministic response: its canonical text is the answer; a
       // text-free error envelope is a terminal failure with a bounded
@@ -480,7 +482,7 @@ export class ConversationOperationOwner {
           state: 'completed', operationId: null, text, response: canonical, speech: null, failure: null,
         };
         this.finish(generation, view, authority);
-        return { submitted: true, text, view, superseded: false };
+        return { submitted: true, admissionSequence: generation, text, view, superseded: false };
       }
       const failure = boundedFailure(
         envelope?.failureCode,
@@ -493,7 +495,7 @@ export class ConversationOperationOwner {
         state: 'failed', operationId: null, text, response: null, speech: null, failure,
       };
       this.finish(generation, view, authority);
-      return { submitted: true, text, view, superseded: false };
+      return { submitted: true, admissionSequence: generation, text, view, superseded: false };
     }
 
     this.active = { operationId, generation, cancelling, authority };
@@ -507,7 +509,7 @@ export class ConversationOperationOwner {
         /* the rejection below still prevents any late presentation */
       }
       if (this.active === null || this.active.generation !== generation) {
-        return { submitted: true, text, view: this.supersededView(operationId, text, null), superseded: true };
+        return { submitted: true, admissionSequence: generation, text, view: this.supersededView(operationId, text, null), superseded: true };
       }
     } else {
       this.emit(
@@ -520,7 +522,7 @@ export class ConversationOperationOwner {
       );
     }
     const view = await this.collect(operationId, generation, text, null, authority);
-    return { submitted: true, text, view, superseded: view.failure === 'superseded' };
+    return { submitted: true, admissionSequence: generation, text, view, superseded: view.failure === 'superseded' };
   }
 
   /**
