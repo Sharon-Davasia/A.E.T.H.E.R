@@ -152,6 +152,8 @@ interface ActiveOperation {
   operationId: string | null;
   generation: number;
   cancelling: boolean;
+  /** P5-N24 (P0): the immutable admission authority of THIS operation. */
+  authority: OperationAuthority;
 }
 
 /**
@@ -199,6 +201,10 @@ export class ConversationOperationOwner {
     microphoneDerived: false,
     admittedGeneration: 0,
   };
+  // P5-N24 (P0): settlement bookkeeping - which generation settled last and
+  // which generation was released WITHOUT settlement (privacy invalidation).
+  private lastTerminalGeneration: number | null = null;
+  private abandonedGeneration: number | null = null;
 
   /** Current privacy authority generation (bumped at every invalidation). */
   get privacyGeneration(): number {
@@ -226,6 +232,10 @@ export class ConversationOperationOwner {
         admittedGeneration: this.privacyAuthorityGeneration,
       };
     }
+    // P5-N24 (P0): reconcile and release the EXACT invalidated operation
+    // ownership SYNCHRONOUSLY - no abandoned active-operation slot, typed
+    // interaction recovers immediately.  No settlement is manufactured.
+    this.releaseInvalidatedSlot();
   }
 
   /**
@@ -235,6 +245,10 @@ export class ConversationOperationOwner {
   markPrivacyReauthorized(): void {
     this.privacyAuthorityGeneration += 1;
     this.microphoneAuthorityLive = true;
+    // P5-N24 (P0): a NEW authority generation also invalidates any
+    // microphone operation admitted under an earlier generation - its
+    // ownership is reconciled and released here, never abandoned.
+    this.releaseInvalidatedSlot();
   }
 
   /**
@@ -253,6 +267,26 @@ export class ConversationOperationOwner {
           : this.privacyAuthorityGeneration,
       microphoneDerived: this.lastView !== null && this.lastViewAuthority.microphoneDerived,
     };
+  }
+
+  /**
+   * P5-N24 (P0): release an invalidated microphone operation's ownership.
+   *
+   * Only the EXACT affected slot is released: with ``exactGeneration`` the
+   * slot is released only while it still belongs to that collector (a newer
+   * operation's ownership is never overwritten); typed operations are never
+   * microphone-invalidated and keep their ownership.  The released
+   * operation is recorded as abandoned-without-settlement so cancellation
+   * accounting stays honest - NO terminal view, broadcast or cancellation
+   * acknowledgement is ever manufactured for it.
+   */
+  private releaseInvalidatedSlot(exactGeneration: number | null = null): void {
+    const active = this.active;
+    if (active === null) return;
+    if (exactGeneration !== null && active.generation !== exactGeneration) return;
+    if (!active.authority.microphoneDerived) return;
+    this.abandonedGeneration = active.generation;
+    this.active = null;
   }
 
   /** P5-N23 (P0-1): immutable admission-time authority for one operation. */
@@ -329,7 +363,7 @@ export class ConversationOperationOwner {
     // admission, before any await.  Typed operations are never microphone-
     // derived and stay functional across microphone invalidation.
     const authority = this.admitAuthority(null, false);
-    this.active = { operationId: null, generation, cancelling: false };
+    this.active = { operationId: null, generation, cancelling: false, authority };
     this.emit(
       { state: 'loading', operationId: null, text, response: null, speech: null, failure: null },
       authority,
@@ -406,7 +440,7 @@ export class ConversationOperationOwner {
       return { submitted: true, text, view, superseded: false };
     }
 
-    this.active = { operationId, generation, cancelling };
+    this.active = { operationId, generation, cancelling, authority };
     if (cancelling) {
       // P0-2: once the exact operation identity is available, cancel THAT
       // operation through the authenticated backend.  Its late result must
@@ -462,7 +496,7 @@ export class ConversationOperationOwner {
       // this adoption is superseded and must not present anything.
       return this.supersededView(operationId, meta.text ?? null, meta.speech ?? null);
     }
-    this.active = { operationId, generation, cancelling: false };
+    this.active = { operationId, generation, cancelling: false, authority };
     this.emit(
       {
         state: 'generating', operationId, text: meta.text ?? null,
@@ -513,6 +547,7 @@ export class ConversationOperationOwner {
     }
     this.active = null;
     this.lastTerminal = view;
+    this.lastTerminalGeneration = generation;
     const waiters = this.settlementWaiters;
     this.settlementWaiters = [];
     this.emit(view, authority);
@@ -527,7 +562,19 @@ export class ConversationOperationOwner {
    * bound expires without a settlement - never a fabricated 'cancelled'.
    */
   async awaitSettlement(boundMs: number): Promise<ConversationView | null> {
-    if (this.active === null) return this.lastTerminal;
+    if (this.active === null) {
+      // P5-N24 (P0): the most recent outcome is an abandoned (invalidated,
+      // never settled) operation - honestly report NO settlement instead of
+      // another operation's terminal view.
+      if (
+        this.abandonedGeneration !== null &&
+        this.lastTerminalGeneration !== null &&
+        this.abandonedGeneration > this.lastTerminalGeneration
+      ) {
+        return null;
+      }
+      return this.lastTerminal;
+    }
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.settlementWaiters = this.settlementWaiters.filter((w) => w !== waiter);
@@ -592,7 +639,15 @@ export class ConversationOperationOwner {
   ): Promise<ConversationView> {
     // P5-N23 (P0-1): the immutable admission authority travels with the
     // collector; there is no collector-wide mutable provenance flag.
-    return this.collectLoop(operationId, generation, text, speech, authority);
+    const view = await this.collectLoop(operationId, generation, text, speech, authority);
+    if (!this.isAuthorityValid(authority)) {
+      // P5-N24 (P0): an invalidated collector NEVER resolves with a
+      // presentable result (no resurrection) and releases its exact
+      // ownership if the slot is still its own.
+      this.releaseInvalidatedSlot(generation);
+      return this.supersededView(operationId, text, speech);
+    }
+    return view;
   }
 
   private async collectLoop(
@@ -621,9 +676,12 @@ export class ConversationOperationOwner {
     let emittedSpeechKey = 'none';
     for (;;) {
       if (!this.isAuthorityValid(authority)) {
-        // P5-N23 (P0-1): the microphone admission authority died across an
-        // async boundary (revoke/disable/shutdown): this collector stops at
-        // its next boundary and never presents or emits another view.
+        // P5-N24 (P0): the microphone admission authority died across an
+        // async boundary (revoke/disable/shutdown/regrant): reconcile and
+        // release THIS collector's exact ownership before returning - a
+        // newer operation's slot is never overwritten - and never present
+        // or emit another view.
+        this.releaseInvalidatedSlot(generation);
         return this.supersededView(operationId, text, speech);
       }
       if (!this.owned(generation)) {

@@ -388,15 +388,27 @@ test('P1: delayed snapshot responses are revalidated before consumer adoption', 
     null,
     'a delayed response is never adopted after invalidation',
   );
-  const freshValid = {
+  // P5-N24: the enforced recovery contract - a delayed response is never
+  // adopted across OPERATIONS or GENERATIONS (it is stale by definition);
+  // adoption follows the FRESH view only when the fresh retrieval
+  // revalidates the SAME operation and privacy generation.
+  const freshOtherOperation = {
     status: 'ready',
     view: { state: 'completed', operationId: 'new-op', text: null, response: 'new answer' },
     operationId: 'new-op',
     provenance: 'voice-microphone',
     privacyGeneration: 3,
   };
-  const adopted = accept!(delayed, freshValid) as { operationId?: string } | null;
-  assert.equal(adopted?.operationId, 'new-op', 'adoption follows the REVALIDATED response');
+  assert.equal(accept!(delayed, freshOtherOperation), null, 'a cross-operation response is never adopted');
+  const freshSameOperation = {
+    status: 'ready',
+    view: { state: 'completed', operationId: 'old-op', text: null, response: 'revalidated answer' },
+    operationId: 'old-op',
+    provenance: 'voice-microphone',
+    privacyGeneration: 1,
+  };
+  const adopted = accept!(delayed, freshSameOperation) as { response?: string } | null;
+  assert.equal(adopted?.response, 'revalidated answer', 'adoption follows the REVALIDATED response');
 });
 
 test('P1: real PTT callback drives admission and authenticated release with operation binding', async () => {

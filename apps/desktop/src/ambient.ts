@@ -321,7 +321,12 @@ function render(): void {
   });
 
   if (api) {
+    // P5-N24 (P1): every live event owns this surface from its arrival -
+    // the recovery below adopts its snapshot only when the live channel was
+    // silent for the whole recovery (two retrievals alone are NOT sufficient).
+    let liveEventEpoch = 0;
     api.onVoiceEvent((payload) => {
+      liveEventEpoch += 1;
       // P5-N04: conversation progress payloads are CONSUMED - the reply
       // area presents the operation-bound generation/synthesis/playback/
       // completion/failure states as they settle, while cancellation and
@@ -354,6 +359,7 @@ function render(): void {
     // results are never replayed (operation binding rejects them).
     void (async () => {
       try {
+        const recoveryEpoch = liveEventEpoch;
         const snapshot = await api.getRecognitionSnapshot();
         // P5-N23 (P1): revalidate the DELAYED snapshot against a FRESH
         // retrieval before presenting it to the recovered surface; stale or
@@ -364,6 +370,10 @@ function render(): void {
         } catch {
           fresh = null;
         }
+        // P5-N24 (P1): any live event - a newer presentation or a privacy
+        // invalidation - delivered while the recovery was in flight owns
+        // this surface; the delayed snapshot is dropped entirely.
+        if (liveEventEpoch !== recoveryEpoch) return;
         const view = acceptRecoveredSnapshotResponse(snapshot, fresh);
         if (view !== null) {
           const presentation = describeVoiceEvent({

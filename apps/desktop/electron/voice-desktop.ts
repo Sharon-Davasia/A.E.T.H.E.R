@@ -268,6 +268,15 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     // reauthorization can never recover this authority generation's result.
     microphoneDerivedAuthority = false;
     conversationOps.markPrivacyInvalidated();
+    // P5-N24 (P1): the invalidation is broadcast to every live surface so
+    // an in-flight snapshot recovery can never adopt a response that raced
+    // this privacy change (the live channel owns the surface from here).
+    deps.broadcast({
+      kind: 'voice-privacy',
+      event: 'invalidated',
+      reason,
+      privacyGeneration: conversationOps.privacyGeneration,
+    });
     // P5-N17: the pending privacy operation is OWNED by a settlement token.
     const token = provider.markPrivacyPending();
     ptt.cancel(reason);

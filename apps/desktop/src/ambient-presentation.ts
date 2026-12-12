@@ -275,18 +275,32 @@ export function acceptRecoveredSnapshotResponse(
   delayed: unknown,
   fresh: unknown,
 ): Record<string, unknown> | null {
-  const read = (raw: unknown): Record<string, unknown> | null => {
+  const read = (raw: unknown): { view: Record<string, unknown>; operationId: unknown; privacyGeneration: unknown } | null => {
     if (!raw || typeof raw !== 'object') return null;
-    const view = (raw as { view?: unknown }).view;
-    return view !== null && typeof view === 'object'
-      ? (view as Record<string, unknown>)
-      : null;
+    const record = raw as { view?: unknown; operationId?: unknown; privacyGeneration?: unknown };
+    const view = record.view;
+    if (view === null || typeof view !== 'object') return null;
+    return {
+      view: view as Record<string, unknown>,
+      operationId: record.operationId,
+      privacyGeneration: record.privacyGeneration,
+    };
   };
-  const delayedView = read(delayed);
-  const freshView = read(fresh);
+  const delayedRead = read(delayed);
+  const freshRead = read(fresh);
   // Nothing was retrieved, or the revalidation found no recoverable view
   // (invalidated / superseded): the delayed response is NEVER adopted.
-  if (delayedView === null || freshView === null) return null;
+  if (delayedRead === null || freshRead === null) return null;
+  // The actual recovery contract (P5-N24): the FRESH retrieval must
+  // revalidate the SAME operation under the SAME privacy authority
+  // generation - otherwise the delayed response is stale and fails closed.
+  if (delayedRead.operationId !== freshRead.operationId) return null;
+  if (
+    typeof delayedRead.privacyGeneration !== 'number' ||
+    delayedRead.privacyGeneration !== freshRead.privacyGeneration
+  ) {
+    return null;
+  }
   // Adoption follows the REVALIDATED response - never the stale one.
-  return freshView;
+  return freshRead.view;
 }
