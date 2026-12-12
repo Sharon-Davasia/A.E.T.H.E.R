@@ -49,6 +49,10 @@ let replyHasAnswer = false;
 let currentOperationId: string | null = null;
 let currentPttInterval = 0;
 let currentPttLine = '';
+// P5-N22 (P1): the capture line's ACTUAL recognition operation binding
+// (from the authenticated release response notes).  A terminal event never
+// settles the line while unbound or under a different operation.
+let currentLineOperationId: string | null = null;
 
 type Theme = 'light' | 'dark';
 
@@ -214,13 +218,19 @@ function render(): void {
       // P5-N21 (P1): a terminal recognition outcome for the current
       // operation ends the capture line's processing claim (operation
       // bound; stale presentations never transition a newer line).
-      currentPttLine = captureLineAfterTerminalRecognition(
-        currentPttLine,
-        presentation,
-        currentOperationId,
-      );
-      if (presentation.settlement === null && currentPttLine !== '') {
-        paintSettlement(currentPttLine);
+      // P5-N22 (P1): the line settles ONLY under its OWN bound recognition
+      // operation.  An unrelated typed conversation or a previous
+      // recognition's terminal event must never mark a newer capture as
+      // settled while its operation is not yet bound.
+      if (currentLineOperationId !== null) {
+        currentPttLine = captureLineAfterTerminalRecognition(
+          currentPttLine,
+          presentation,
+          currentLineOperationId,
+        );
+        if (presentation.settlement === null && currentPttLine !== '') {
+          paintSettlement(currentPttLine);
+        }
       }
     }
     if (presentation.settlement !== null) paintSettlement(presentation.settlement);
@@ -332,6 +342,11 @@ function render(): void {
       if (pttPresentation !== null) {
         currentPttInterval = pttPresentation.intervalId;
         currentPttLine = pttPresentation.line;
+        // P5-N22 (P1): bind (or re-bind) the line's recognition operation
+        // from the authenticated lifecycle notes; a new capture starts
+        // unbound and is settled only by its own recognition.
+        const bound = (payload as { operationId?: unknown } | null)?.operationId;
+        currentLineOperationId = typeof bound === 'string' && bound.length > 0 ? bound : null;
         paintSettlement(currentPttLine);
       }
       void refresh();

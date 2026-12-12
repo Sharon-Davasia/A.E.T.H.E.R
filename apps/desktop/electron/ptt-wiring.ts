@@ -66,9 +66,21 @@ export function ptWireBackend(
    * interval phase, not by this note suppression.
    */
   const noteStale = (intervalId: number): boolean => highestSeen > intervalId;
-  const note = (state: string, intervalId: number, reason?: string): void => {
+  // P5-N22 (P1): each capture interval is bound to its ACTUAL recognition
+  // operation ID through the authenticated release response.  Presentation
+  // notes carry the binding so consumers can distinguish an unrelated
+  // conversation or a PREVIOUS recognition's terminal event from this
+  // capture's own recognition.
+  const boundOperations = new Map<number, string>();
+  const note = (state: string, intervalId: number, reason?: string, operationId?: string): void => {
     if (noteStale(intervalId)) return;
-    broadcast({ kind: 'voice-ptt', state, intervalId, reason: reason ?? null });
+    broadcast({
+      kind: 'voice-ptt',
+      state,
+      intervalId,
+      reason: reason ?? null,
+      operationId: operationId ?? boundOperations.get(intervalId) ?? null,
+    });
   };
 
   ptt.onEvent((event) => {
@@ -172,8 +184,13 @@ export function ptWireBackend(
             );
             return;
           }
-          note('released', intervalId);
           const operationId = response.operationId;
+          if (typeof operationId === 'string' && operationId.length > 0) {
+            // P5-N22 (P1): bind interval -> recognition operation BEFORE any
+            // further note for this interval is published.
+            boundOperations.set(intervalId, operationId);
+          }
+          note('released', intervalId);
           if (typeof operationId !== 'string' || operationId.length === 0) return;
           await conversationOps.adoptForRecognition(operationId, {
             text: typeof response.text === 'string' ? response.text : null,

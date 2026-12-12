@@ -236,12 +236,23 @@ function App(): React.JSX.Element {
       const ptt = describePttEvent(payload, voicePttTracked.current);
       if (ptt !== null) {
         voicePttTracked.current = ptt.intervalId;
+        // P5-N22 (P1): bind the capture line to its ACTUAL recognition
+        // operation (authenticated release-response binding).  A new
+        // capture starts unbound until its own release binds one.
+        const bound = (payload as { operationId?: unknown } | null)?.operationId;
+        voiceRecognitionTracked.current =
+          typeof bound === 'string' && bound.length > 0 ? bound : null;
         setVoiceCaptureLine(ptt.line);
         return;
       }
       const recognition = describeVoiceEvent(payload);
       if (recognition !== null && recognition.terminal) {
         const tracked = voiceRecognitionTracked.current;
+        // P5-N22 (P1): only the line's OWN recognition operation settles
+        // it.  An unrelated typed conversation or a previous recognition's
+        // terminal event must never mark a newer capture as settled while
+        // its operation is not yet bound.
+        if (tracked === null) return;
         setVoiceCaptureLine((line) =>
           line.length > 0 ? captureLineAfterTerminalRecognition(line, recognition, tracked) : line,
         );

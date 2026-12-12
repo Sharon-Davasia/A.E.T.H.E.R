@@ -157,7 +157,14 @@ def build_production_voice_service(
         microphone = DisabledMicrophone(reason="capture disabled by configuration")
     else:
         microphone = SoundDeviceMicrophone(
-            permissions, sample_rate_hz=config.sample_rate_hz, frame_ms=config.frame_ms
+            permissions,
+            sample_rate_hz=config.sample_rate_hz,
+            frame_ms=config.frame_ms,
+            # P5-N22 (P0-1): the production composition binds the SAME
+            # UTC-aware clock the service and permission controller use -
+            # frame timestamps, segmentation and release timestamps must be
+            # on one timeline.
+            clock=now,
         )
 
     if wake_engine == "openwakeword":

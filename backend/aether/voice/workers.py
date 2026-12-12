@@ -233,15 +233,18 @@ class CaptureWorker:
         self._thread.start()
 
     def stop(self, *, timeout_seconds: float = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS) -> bool:
-        """Stop the capture loop; True when the worker thread exited in time."""
+        """Stop the capture loop; True only when the worker thread has
+        VERIFIEDLY exited (joined) within the bound."""
         self._stop.set()
         thread = self._thread
         if thread is None:
             return True
         if thread is threading.current_thread():
-            # Called from inside the loop (e.g. an error path): request-only —
+            # Called from inside the loop (e.g. an error path): request-only -
             # a thread cannot join itself.  The loop exits at the next check.
-            return True
+            # P5-N22 (P0-2): a self-stop NEVER falsely establishes thread
+            # termination - the thread is still running until it returns.
+            return False
         thread.join(timeout=timeout_seconds)
         return not thread.is_alive()
 

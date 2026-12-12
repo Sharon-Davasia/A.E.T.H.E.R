@@ -20,8 +20,8 @@ Hard rules enforced here:
 from __future__ import annotations
 
 import contextlib
+import inspect
 import threading
-import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -192,20 +192,61 @@ class DispatchAdmission:
     admitted_at: datetime
 
 
+def _settlement_callback(
+    cb: Callable[..., None],
+) -> Callable[[BaseException | None, dict[str, object] | None], None]:
+    """Normalize settlement callbacks to the P5-N22 two-argument protocol.
+
+    Per-dispatch ``details`` are appended to the protocol; one-argument
+    consumers from earlier milestones keep working unchanged and are never
+    invoked twice."""
+    try:
+        params = inspect.signature(cb).parameters
+    except (TypeError, ValueError):
+        return cb  # type: ignore[return-value]
+    positional = [
+        param
+        for param in params.values()
+        if param.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if any(
+        param.kind is inspect.Parameter.VAR_POSITIONAL for param in params.values()
+    ) or len(positional) >= 2:
+        return cb  # type: ignore[return-value]
+
+    def _one(
+        error: BaseException | None, details: dict[str, object] | None = None
+    ) -> None:
+        cb(error)
+
+    return _one
+
+
 class _CaptureFinalization:
     """One natural-endpointing finalization and its owned recognition
     settlement (P5-N21, P0-2).  Settlement callbacks adopted by the later
     explicit release are held per record, so a superseding capture can
     never strand them."""
 
-    __slots__ = ("callbacks", "conversation_op", "error", "interval", "settled")
+    __slots__ = (
+        "callbacks",
+        "conversation_op",
+        "details",
+        "error",
+        "interval",
+        "settled",
+    )
 
     def __init__(self, interval: int | None) -> None:
         self.interval = interval
         self.settled = False
         self.error: BaseException | None = None
+        self.details: dict[str, object] | None = None
         self.conversation_op: str | None = None
-        self.callbacks: list[Callable[[BaseException | None], None]] = []
+        self.callbacks: list[
+            Callable[[BaseException | None, dict[str, object] | None], None]
+        ] = []
 
 
 class VoiceService:
@@ -292,7 +333,13 @@ class VoiceService:
         # P5-N21 (P0-2): a segment finalized by natural endpointing BEFORE
         # the explicit PTT release is owned here until its release adopts
         # the in-flight (or settled) recognition exactly once.
-        self._finalization_lock = threading.Lock()
+        # P5-N22 (P0-4): True while the capture teardown is in progress;
+        # a teardown-race read error never settles the interval.
+        self._capture_stopping = False
+        # P5-N22 (P0-4): the finalization protocol lock is reentrant -
+        # the interval handoff is ATOMIC across endpointing and explicit
+        # release (no scheduling-dependent polling).
+        self._finalization_lock = threading.RLock()
         self._finalization: _CaptureFinalization | None = None
         # Conversation-operation binding for the recognition currently
         # settling (written by the owned recognition worker immediately
@@ -583,7 +630,10 @@ class VoiceService:
         interval_id: int | None = None,
         captured_at: datetime | None = None,
         wait: bool = True,
-        on_settled: Callable[[BaseException | None], None] | None = None,
+        on_settled: Callable[
+            [BaseException | None, dict[str, object] | None], None
+        ]
+        | None = None,
     ) -> TranscriptionResult | None:
         """End push-to-talk capture: close the segment and recognize it.
 
@@ -591,6 +641,8 @@ class VoiceService:
         call returns immediately (the authenticated channel stays
         responsive); ``on_settled`` observes the completion outcome.
         """
+        if on_settled is not None:
+            on_settled = _settlement_callback(on_settled)
         session = self._require_session()
         if (
             interval_id is not None
@@ -612,16 +664,17 @@ class VoiceService:
             # owned interval settles truthfully on ONE recognition
             # lifecycle across both paths - never a duplicate dispatch and
             # never an operation left pending forever.
-            if self._adopt_with_retry(interval_id, on_settled):
+            if self._adopt_finalized_capture(interval_id, on_settled):
                 self._capture_interval_id = None
                 return None
             raise self._fail(
                 VoiceFailureCode.INVALID_STATE_TRANSITION,
                 "push-to-talk release without an active capture",
             )
-        self._capture_interval_id = None
         # Release ends capture exactly at the button: feed a final silent
-        # frame so endpointing closes the utterance deterministically.
+        # frame so endpointing closes the utterance deterministically.  The
+        # interval id is cleared only AFTER the atomic endpointing handoff
+        # below, so a racing natural endpoint always binds THIS interval.
         from aether.voice.audio.frames import make_frame, synth_silence
 
         frame = make_frame(
@@ -632,33 +685,40 @@ class VoiceService:
             synth_silence(self.config.silence_endpoint_ms, self.config.sample_rate_hz),
             captured_at=captured_at or self._clock(),
         )
-        try:
-            meta = segmenter.offer(frame)
-        except VadError as exc:
-            self._segmenter = None
-            self._stop_capture(cancel_recognition=False)
-            self._to_idle()
-            if exc.failure.code is VoiceFailureCode.STALE_EVENT:
-                # P5-N21 (P0-2): the segment was already finalized by
-                # natural endpointing (its dispatch won the race).  Adopt
-                # that recognition exactly as the already-finalized path.
-                if self._adopt_with_retry(interval_id, on_settled):
+        # P5-N22 (P0-4): the endpointing handoff is ATOMIC - this offer and
+        # the natural-endpointing offer in _offer_frame share the
+        # finalization lock, so whichever side finalizes the segment owns
+        # the record BEFORE the other side can observe the closed segment.
+        with self._finalization_lock:
+            try:
+                meta = segmenter.offer(frame)
+            except VadError as exc:
+                self._segmenter = None
+                self._stop_capture(cancel_recognition=False)
+                self._to_idle()
+                if exc.failure.code is VoiceFailureCode.STALE_EVENT:
+                    # The segment was already finalized by natural
+                    # endpointing (its dispatch won the atomic handoff).
+                    # Adopt that recognition exactly as the already-
+                    # finalized path.
+                    if self._adopt_finalized_capture(interval_id, on_settled):
+                        return None
+                    raise VoiceServiceError(exc.failure) from exc
+                if exc.failure.code in {
+                    VoiceFailureCode.UTTERANCE_TOO_SHORT,
+                    VoiceFailureCode.UTTERANCE_TOO_LONG,
+                }:
+                    self._record("segment_rejected", exc.failure.message, session.session_id)
+                    # P5-N15 (P0-2): a rejected segment SETTLES the release -
+                    # a released capture never leaves its operation pending
+                    # forever; the bounded operation result is an honest
+                    # unavailable outcome carrying the failure code.
+                    if on_settled is not None:
+                        on_settled(VoiceServiceError(exc.failure), None)
                     return None
                 raise VoiceServiceError(exc.failure) from exc
-            if exc.failure.code in {
-                VoiceFailureCode.UTTERANCE_TOO_SHORT,
-                VoiceFailureCode.UTTERANCE_TOO_LONG,
-            }:
-                self._record("segment_rejected", exc.failure.message, session.session_id)
-                # P5-N15 (P0-2): a rejected segment SETTLES the release -
-                # a released capture never leaves its operation pending
-                # forever; the bounded operation result is an honest
-                # unavailable outcome carrying the failure code.
-                if on_settled is not None:
-                    on_settled(VoiceServiceError(exc.failure))
-                return None
-            raise VoiceServiceError(exc.failure) from exc
-        self._segmenter = None
+            self._segmenter = None
+            self._capture_interval_id = None
         self._stop_capture(cancel_recognition=False)
         if meta is None:
             self._to_idle()
@@ -670,7 +730,8 @@ class VoiceService:
                             message="push-to-talk release captured no utterance",
                             component="voice.capture",
                         )
-                    )
+                    ),
+                    None,
                 )
             return None
         return self._transcribe_and_route(
@@ -719,6 +780,21 @@ class VoiceService:
             self._record(
                 "capture_error", str(exc)[:200], self._session.session_id if self._session else ""
             )
+            # P5-N22 (P0-4): a capture read failure settles ITS OWN interval
+            # with DEVICE_LOST (structured) - the interval's recognition
+            # operation adopts this settlement instead of an unrelated
+            # terminal state.  The segmenter is closed with the device so a
+            # later release adopts THIS settlement (never a bare
+            # no-utterance outcome over a dead device).
+            self._segmenter = None
+            self._settle_capture_failure(
+                VoiceFailure(
+                    code=VoiceFailureCode.DEVICE_LOST,
+                    message="the capture device failed while recording",
+                    component="voice.capture",
+                    retriable=True,
+                )
+            )
 
         self._capture = CaptureWorker(self._microphone, on_frame=self.push_frame, on_error=on_error)
         self._capture.start()
@@ -749,6 +825,7 @@ class VoiceService:
             _time.sleep(0.02)
 
     def _stop_capture(self, *, cancel_recognition: bool = True) -> bool:
+        self._capture_stopping = True
         """Stop the capture worker and close the actual capture stream.
 
         Cancellation is signalled to the recognition stage BEFORE waiting
@@ -796,8 +873,14 @@ class VoiceService:
         return settled
 
     def _open_capture(self, session: ListeningSession) -> None:
+        self._capture_stopping = False
         self._authorize(session)
         try:
+            # P5-N22 (P0-2): a new capture is admitted only after the
+            # adapter's previous stream reached VERIFIED closure - close()
+            # retries the underlying closure and, when it cannot be
+            # verified, the adapter refuses this new capture (fail-closed).
+            self._microphone.close()
             self._microphone.open(
                 session.session_id,
                 session.generation,
@@ -834,22 +917,6 @@ class VoiceService:
         settling (or the last one settled)."""
         return self._last_recognition_conversation_op
 
-    def _adopt_with_retry(
-        self,
-        interval_id: int | None,
-        on_settled: Callable[[BaseException | None], None] | None,
-    ) -> bool:
-        """Adopt the interval's finalization, retrying briefly while the
-        owning dispatch is still claiming it (P5-N21 (P0-2) race bound)."""
-        for _ in range(25):
-            if self._adopt_finalized_capture(interval_id, on_settled):
-                return True
-            if self._finalization is not None:
-                # A record exists but belongs to another interval: stale.
-                return False
-            time.sleep(0.002)
-        return False
-
     def finalization_pending_for(self, interval_id: int | None) -> bool:
         """True when THIS interval owns a finalized capture awaiting its
         explicit release (natural endpointing won the dispatch race)."""
@@ -858,34 +925,76 @@ class VoiceService:
             return record is not None and record.interval == interval_id
 
     def _begin_finalization(self, interval_id: int | None) -> _CaptureFinalization:
-        """Claim ownership of the finalized capture; returns its record."""
-        record = _CaptureFinalization(interval_id)
+        """Claim ownership of the finalized capture; returns its record.
+
+        P5-N22 (P0-4): an EXISTING record of the same interval is returned
+        as-is - ownership is claimed exactly once per interval and a second
+        arrival can never orphan the first record's callbacks."""
         with self._finalization_lock:
+            existing = self._finalization
+            if existing is not None and existing.interval == interval_id:
+                return existing
+            record = _CaptureFinalization(interval_id)
             self._finalization = record
-        return record
+            return record
+
+    def _settle_capture_failure(self, failure: VoiceFailure) -> None:
+        """Settle the ACTIVE capture interval with a structured device
+        failure (P5-N22, P0-4).  When no finalization record exists yet one
+        # is created for the interval so the later explicit release adopts
+        the failure; when the interval already settled, this is a no-op.
+        """
+        with self._finalization_lock:
+            interval = self._capture_interval_id
+            record = self._finalization
+            if record is not None and record.interval == interval:
+                # This interval already owns a finalized recognition: a late
+                # read error (e.g. the teardown race after endpointing) is
+                # counted as an event but NEVER clobbers the owned
+                # recognition settlement.
+                return
+            if interval is None or self._capture_stopping:
+                # Not a LIVE capture interval (the capture is stopping or
+                # already torn down - e.g. the teardown read race after the
+                # endpoint handoff): an event only, never a settlement.
+                return
+            target = self._begin_finalization(interval)
+        self._complete_finalization(target, VoiceServiceError(failure), None)
 
     def _complete_finalization(
-        self, record: _CaptureFinalization, error: BaseException | None
+        self,
+        record: _CaptureFinalization,
+        error: BaseException | None,
+        details: dict[str, object] | None = None,
     ) -> None:
         """Record the owned recognition settlement and release any adoption
         callbacks registered by the explicit release.  Settlement always
         reaches the record's own callbacks - even when a newer capture has
-        superseded it for ADOPTION purposes."""
+        superseded it for ADOPTION purposes - and settles the record exactly
+        once (a later arrival never re-settles it)."""
         with self._finalization_lock:
+            if record.settled:
+                return
             record.settled = True
             record.error = error
-            record.conversation_op = self._last_recognition_conversation_op
+            record.details = details
+            if isinstance(details, dict):
+                record.conversation_op = details.get("conversation_op")  # type: ignore[assignment]
+            else:
+                record.conversation_op = self._last_recognition_conversation_op
             callbacks = list(record.callbacks)
             record.callbacks = []
         for callback in callbacks:
-            self._last_recognition_conversation_op = record.conversation_op
             with contextlib.suppress(Exception):
-                callback(error)
+                callback(error, record.details)
 
     def _adopt_finalized_capture(
         self,
         interval_id: int | None,
-        on_settled: Callable[[BaseException | None], None] | None,
+        on_settled: Callable[
+            [BaseException | None, dict[str, object] | None], None
+        ]
+        | None,
     ) -> bool:
         """Adopt the owned finalized capture exactly once (explicit release).
 
@@ -903,57 +1012,72 @@ class VoiceService:
             self._finalization = None  # claim-once
             if record.settled:
                 error = record.error
-                conversation_op = record.conversation_op
+                details = record.details
                 settled = True
             else:
                 error = None
-                conversation_op = None
+                details = None
                 settled = False
             if not settled and on_settled is not None:
                 record.callbacks.append(on_settled)
         if settled and on_settled is not None:
-            self._last_recognition_conversation_op = conversation_op
             with contextlib.suppress(Exception):
-                on_settled(error)
+                on_settled(error, details)
         return True
 
     def _offer_frame(self, frame: AudioFrame) -> None:
         session = self._require_session()
-        segmenter = self._segmenter
-        if segmenter is None:
-            raise self._fail(
-                VoiceFailureCode.INVALID_STATE_TRANSITION,
-                "no active segmenter for captured frame",
-            )
-        try:
-            meta = segmenter.offer(frame)
-        except VadError as exc:
-            self._segmenter = None
-            self._stop_capture(cancel_recognition=False)
-            if exc.failure.code is VoiceFailureCode.UTTERANCE_TOO_LONG:
-                self._record("segment_rejected", exc.failure.message, session.session_id)
-                self._to_idle()
+        # P5-N22 (P0-4): the endpointing handoff is ATOMIC with the explicit
+        # release's final offer (shared finalization lock) - whichever side
+        # finalizes the segment owns the record BEFORE the other side can
+        # observe the closed segment.  No scheduling-dependent polling.
+        with self._finalization_lock:
+            segmenter = self._segmenter
+            if segmenter is None:
+                raise self._fail(
+                    VoiceFailureCode.INVALID_STATE_TRANSITION,
+                    "no active segmenter for captured frame",
+                )
+            try:
+                meta = segmenter.offer(frame)
+            except VadError as exc:
+                self._segmenter = None
+                self._stop_capture(cancel_recognition=False)
+                if exc.failure.code is VoiceFailureCode.UTTERANCE_TOO_LONG:
+                    self._record("segment_rejected", exc.failure.message, session.session_id)
+                    self._to_idle()
+                    return
+                raise VoiceServiceError(exc.failure) from exc
+            if meta is None:
                 return
-            raise VoiceServiceError(exc.failure) from exc
-        if meta is None:
-            return
-        segment = _last_segment(segmenter)
-        # P5-N21 (P0-2): natural endpointing finalizes the segment before
-        # the explicit release.  The dispatch is recorded as THIS capture's
-        # owned finalization BEFORE teardown, so a racing explicit release
-        # always finds its record and adopts the settlement instead of
-        # losing it.
-        finalized_interval = self._capture_interval_id
-        finalization = self._begin_finalization(finalized_interval)
-        self._segmenter = None
+            segment = _last_segment(segmenter)
+            # Natural endpointing finalizes the segment before the explicit
+            # release.  The dispatch is recorded as THIS capture's owned
+            # finalization BEFORE teardown, so a racing explicit release
+            # always finds its record and adopts the settlement instead of
+            # losing it.
+            finalized_interval = self._capture_interval_id
+            finalization = self._begin_finalization(finalized_interval)
+            self._segmenter = None
         self._stop_capture(cancel_recognition=False)
 
-        def _record(error: BaseException | None) -> None:
-            self._complete_finalization(finalization, error)
+        def _record(
+            error: BaseException | None,
+            details: dict[str, object] | None = None,
+        ) -> None:
+            self._complete_finalization(finalization, error, details)
 
         # Recognition runs on the owned worker: the capture loop must not
-        # block inside STT (item 1).
-        self._transcribe_and_route(session, meta, segment, wait=False, on_settled=_record)
+        # block inside STT (item 1).  P5-N22 (P0-1): an unexpected
+        # finalization exception must never bypass device cleanup or leave
+        # the recognition registry permanently pending - the owned record is
+        # settled on the error path before it propagates.
+        try:
+            self._transcribe_and_route(session, meta, segment, wait=False, on_settled=_record)
+        except BaseException as exc:
+            self._stop_capture(cancel_recognition=False)
+            self._complete_finalization(finalization, exc, None)
+            raise
 
     # ------------------------------------------------------------------
     # Recognition and intent (Work Packages B5, C1)
@@ -1055,7 +1179,10 @@ class VoiceService:
         *,
         mode: CommandMode | None = None,
         wait: bool = False,
-        on_settled: Callable[[BaseException | None], None] | None = None,
+        on_settled: Callable[
+            [BaseException | None, dict[str, object] | None], None
+        ]
+        | None = None,
     ) -> TranscriptionResult | None:
         """Validate, then run recognition on the OWNED recognition worker.
 
@@ -1066,6 +1193,8 @@ class VoiceService:
         consent and cancellation state are REVALIDATED before refinement,
         intent routing or any computer action (item 3).
         """
+        if on_settled is not None:
+            on_settled = _settlement_callback(on_settled)
         if self._lifecycle.state not in {
             VoiceLifecycleState.LISTENING,
             VoiceLifecycleState.TRANSCRIBING,
@@ -1113,6 +1242,8 @@ class VoiceService:
             nonlocal dispatched_conversation_op
             error: BaseException | None = None
             result: TranscriptionResult | None = None
+            presented_text: str | None = None
+            route_value: object | None = None
             try:
                 try:
                     result = self._stt.transcribe(
@@ -1173,6 +1304,10 @@ class VoiceService:
                 routed = self._router.route_transcript(result_for_intent)
                 self._apply_routing(session, routed)
                 dispatched_conversation_op = self._last_conversation_operation
+                # P5-N22 (P0-4): per-dispatch presentation capture - the
+                # settlement details never read another operation's text.
+                presented_text = self._last_presented_text
+                route_value = self._last_route
                 return result
             except BaseException as exc:
                 error = exc
@@ -1182,10 +1317,20 @@ class VoiceService:
                 # by THIS recognition's routing immediately before its
                 # settlement callback (the recognition stage has a single
                 # worker, so callbacks observe their own dispatch's binding).
+                # P5-N22 (P0-4): the settlement delivers THIS dispatch's
+                # details (transcript / presented / conversation_op) - no
+                # mutable global recognition/response fields contaminate
+                # another operation's adoption.
                 self._last_recognition_conversation_op = dispatched_conversation_op
+                details = {
+                    "transcript": result,
+                    "presented": presented_text,
+                    "route": route_value,
+                    "conversation_op": dispatched_conversation_op,
+                }
                 if on_settled is not None:
                     with contextlib.suppress(Exception):
-                        on_settled(error)
+                        on_settled(error, details)
 
         _, future = self._recognition_stage.submit(job_id, session.generation, run)
         self._last_recognition_future = future

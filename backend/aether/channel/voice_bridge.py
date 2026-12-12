@@ -1488,8 +1488,11 @@ class VoiceBridge:
             "recognition",
         )
 
-        def on_settled(error: BaseException | None) -> None:
-            self._settle_recognition(operation_id, error)
+        def on_settled(
+            error: BaseException | None,
+            details: dict[str, object] | None = None,
+        ) -> None:
+            self._settle_recognition(operation_id, error, details)
 
         try:
             service.ptt_release(interval_id=interval, wait=False, on_settled=on_settled)
@@ -1611,6 +1614,7 @@ class VoiceBridge:
         self,
         operation_id: str,
         error: BaseException | None,
+        details: dict[str, object] | None = None,
     ) -> None:
         """Deliver recognized text, assistant response and speech state.
 
@@ -1620,8 +1624,12 @@ class VoiceBridge:
         never updated (stale-completion races are rejected).
         """
         service = self._service
-        transcript = service.last_transcript
-        route = service.last_route
+        # P5-N22 (P0-4): THIS dispatch's details are authoritative - the
+        # mutable global recognition/response fields can carry ANOTHER
+        # operation's values and must not contaminate this settlement.
+        details = details or {}
+        transcript = details.get("transcript")
+        route = details.get("route")
         with self._conversation_lock:
             meta = self._conversation_meta.get(operation_id)
             current = self._conversation_results.get(operation_id)
@@ -1656,7 +1664,7 @@ class VoiceBridge:
                 # transcript or presented answer must never appear as this
                 # operation's outcome (stale transcript/response adoption).
                 "text": (transcript.text if transcript else None) if error is None else None,
-                "response": service.last_presented_text if error is None else None,
+                "response": (details.get("presented") if error is None else None),
                 "route": VoiceBridge._route_payload(route)["route"],
                 "speech": service.state.value,
             }
@@ -1842,12 +1850,32 @@ class VoiceBridge:
         operation that adopted it (the lifecycle the desktop polls).  The
         speech-job identity is shared so the live speech view refreshes
         under the recognition operation as well."""
+        # NOTE: callers invoke this while ALREADY holding
+        # ``self._conversation_lock`` (the original contract) - the lock is
+        # not reentrant, so it is never re-acquired here.
         adopter = self._conversation_adoptions.pop(operation_id, None)
         if adopter is None:
             return
         entry = self._conversation_results.get(operation_id)
         if entry is None:
             return
+        target = self._conversation_results.get(adopter)
+        # P5-N22 (P0-4): the publication boundary REVALIDATES the adopter's
+        # pending state and authority before copying the source outcome.
+        # A cancelled, expired, replaced or privacy-invalidated operation
+        # must NEVER be resurrected by a late source settlement.
+        if target is None or target.get("state") != "pending":
+            return
+        meta = self._conversation_meta.get(adopter)
+        live = self._service.session
+        if meta is not None:
+            if live is None:
+                # No live session authority: the adopter's operation
+                # authority (mic/session) is invalid or gone.
+                return
+            if meta[0] != live.session_id or meta[1] != live.generation:
+                # Superseded session/generation: stale authority.
+                return
         adopted = dict(entry)
         adopted["responsePending"] = False
         self._conversation_results[adopter] = adopted

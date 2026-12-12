@@ -64,6 +64,8 @@ export interface VoiceDesktopDeps {
 
 export interface VoiceDesktop {
   provider: VoiceProvider;
+  /** P5-N22 (P0-3): owned conversation lifecycle (IPC-closure test seam). */
+  conversationOps: ConversationOperationOwner;
   mediaPolicy: MediaPermissionPolicy;
   ptt: PushToTalkManager;
   ambient: AmbientWindowManager;
@@ -83,6 +85,10 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     deps.ipcHandle ?? ((channel, handler) => void ipcMain.handle(channel, handler as never));
   const mediaPolicy = new MediaPermissionPolicy();
   const provider = new VoiceProvider(mediaPolicy);
+  // P5-N22 (P0-3): microphone-derived snapshot authority - true only while
+  // a CURRENT consent grant is in force.  Revoke, disable and shutdown
+  // clear it synchronously with the privacy invalidation.
+  let microphoneDerivedAuthority = false;
   // P5-N14 (WP6): bounded capture duration.  Electron global shortcuts
   // report triggers, not key releases - this manager does NOT claim genuine
   // key-release semantics (no native evidence); the timeout is a safety
@@ -256,6 +262,12 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     local: () => MicStateView,
   ): { state: MicStateView; token: number } => {
     privacyEpoch += 1;
+    // P5-N22 (P0-3): microphone-derived snapshot recovery is invalidated
+    // IMMEDIATELY and synchronously - before any queued backend work.  A
+    // late recognition event can never restore it and a later
+    // reauthorization can never recover this authority generation's result.
+    microphoneDerivedAuthority = false;
+    conversationOps.markPrivacyInvalidated();
     // P5-N17: the pending privacy operation is OWNED by a settlement token.
     const token = provider.markPrivacyPending();
     ptt.cancel(reason);
@@ -472,6 +484,11 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
       if (remote && remote.status === 'ready') {
         // Granted-but-IDLE: recording starts only on verified capture
         // admission (voice-ptt wiring), never at consent.
+        // P5-N22 (P0-3): a FRESH consent grant opens a new privacy
+        // authority generation - previous generations' microphone results
+        // stay unrecoverable.
+        conversationOps.markPrivacyReauthorized();
+        microphoneDerivedAuthority = true;
         return { ...provider.grantConsent(), backend: remote };
       }
       const failure = provider.noteDeviceUnavailable(
@@ -535,10 +552,34 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     // view (one entry, bounded strings) for a Summon surface opened after
     // the result was broadcast.  A shutdown-invalidated world never
     // replays results.
+    // P5-N22 (P0-3): the snapshot carries its OPERATION PROVENANCE and
+    // PRIVACY-GENERATION binding.  A microphone-derived view is rejected
+    // when the microphone authority that admitted it is gone (revoke,
+    // disable, shutdown) or superseded (reauthorization is a NEW
+    // generation).  Late events can never restore an invalidated snapshot;
+    // ordinary typed interaction is never affected.
+    const snapshot = conversationOps.snapshotWithAuthority();
+    const base = {
+      status: 'ready',
+      operationId: snapshot.operationId,
+      provenance: snapshot.microphoneDerived ? 'voice-microphone' : 'typed',
+      privacyGeneration: snapshot.privacyGeneration,
+    };
     if (provider.shutdownPending) {
-      return { status: 'ready', view: null };
+      return { ...base, view: null };
     }
-    return { status: 'ready', view: conversationOps.snapshot() };
+    if (snapshot.view === null) {
+      return { ...base, view: null };
+    }
+    if (snapshot.microphoneDerived) {
+      if (!microphoneDerivedAuthority) {
+        return { ...base, view: null };
+      }
+      if (snapshot.privacyGeneration !== conversationOps.privacyGeneration) {
+        return { ...base, view: null };
+      }
+    }
+    return { ...base, view: snapshot.view };
   });
 
   handle('desktop:voice-ptt-disable', (event) => {
@@ -671,6 +712,9 @@ export function createVoiceDesktop(deps: VoiceDesktopDeps): VoiceDesktop {
     ptt,
     ambient,
     notifications,
+    // P5-N22 (P0-3): the owned conversation-operation lifecycle is exposed
+    // for the IPC-closure regression harness exactly like ``provider``.
+    conversationOps,
     shutdown(): void {
       // P5-N16 (P0-1): shutdown applies the SAME authority protocol -
       // synchronous invalidation first, so no pending authorization or

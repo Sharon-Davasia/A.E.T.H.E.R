@@ -154,6 +154,20 @@ interface ActiveOperation {
   cancelling: boolean;
 }
 
+/**
+ * P5-N22 (P0-3): provenance + privacy-generation authority for the
+ * recoverable recognition snapshot.  Microphone-derived results are bound
+ * to the privacy authority generation that admitted them and are dropped
+ * at invalidation (revoke, disable, shutdown); typed interaction is never
+ * affected.
+ */
+export interface ConversationSnapshotAuthority {
+  view: ConversationView | null;
+  operationId: string | null;
+  privacyGeneration: number;
+  microphoneDerived: boolean;
+}
+
 export class ConversationOperationOwner {
   private active: ActiveOperation | null = null;
   private generationCounter = 0;
@@ -162,6 +176,53 @@ export class ConversationOperationOwner {
   private readonly speechGraceMs: number;
   private lastTerminal: ConversationView | null = null;
   private lastView: ConversationView | null = null;
+  private emittingMicrophoneView = false;
+  // P5-N22 (P0-3): privacy authority generation + provenance binding of
+  // the recoverable snapshot.
+  private privacyAuthorityGeneration = 0;
+  private lastViewOperationId: string | null = null;
+  private lastViewMicrophoneDerived = false;
+
+  /** Current privacy authority generation (bumped at every invalidation). */
+  get privacyGeneration(): number {
+    return this.privacyAuthorityGeneration;
+  }
+
+  /**
+   * Invalidate microphone-derived snapshot recovery (revoke, disable,
+   * shutdown): the generation advances and any microphone-derived view is
+   * dropped immediately.  A late event can never restore it, and a later
+   * reauthorization can never recover a previous generation's result.
+   */
+  markPrivacyInvalidated(): void {
+    this.privacyAuthorityGeneration += 1;
+    if (this.lastViewMicrophoneDerived) {
+      this.lastView = null;
+      this.lastViewOperationId = null;
+      this.lastViewMicrophoneDerived = false;
+    }
+  }
+
+  /**
+   * Fresh reauthorization opens a NEW authority generation; results from
+   * earlier generations stay unrecoverable.
+   */
+  markPrivacyReauthorized(): void {
+    this.privacyAuthorityGeneration += 1;
+  }
+
+  /**
+   * Snapshot with provenance + privacy-generation binding (P0-3).  The
+   * plain ``snapshot()`` view accessor is unchanged for ordinary callers.
+   */
+  snapshotWithAuthority(): ConversationSnapshotAuthority {
+    return {
+      view: this.lastView,
+      operationId: this.lastViewOperationId,
+      privacyGeneration: this.privacyAuthorityGeneration,
+      microphoneDerived: this.lastViewMicrophoneDerived,
+    };
+  }
   private settlementWaiters: Array<(view: ConversationView | null) => void> = [];
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => number;
@@ -299,7 +360,7 @@ export class ConversationOperationOwner {
         failure: null, ackText,
       });
     }
-    const view = await this.collect(operationId, generation, text, null);
+    const view = await this.collect(operationId, generation, text, null, false);
     return { submitted: true, text, view, superseded: view.failure === 'superseded' };
   }
 
@@ -334,7 +395,9 @@ export class ConversationOperationOwner {
       state: 'generating', operationId, text: meta.text ?? null,
       response: null, speech: meta.speech ?? null, failure: null,
     });
-    return this.collect(operationId, generation, meta.text ?? null, meta.speech ?? null);
+    // P5-N22 (P0-3): recognition collection is MICROPHONE-DERIVED - its
+    // recovered snapshot is bound to the current privacy generation.
+    return this.collect(operationId, generation, meta.text ?? null, meta.speech ?? null, true);
   }
 
   /**
@@ -407,6 +470,10 @@ export class ConversationOperationOwner {
 
   private emit(view: ConversationView): void {
     this.lastView = view;
+    // P5-N22 (P0-3): every recovered view carries its operation provenance
+    // and the privacy authority generation in force when it was emitted.
+    this.lastViewOperationId = view.operationId;
+    this.lastViewMicrophoneDerived = this.emittingMicrophoneView;
     try {
       this.options.onState(view);
     } catch {
@@ -443,6 +510,23 @@ export class ConversationOperationOwner {
   }
 
   private async collect(
+    operationId: string,
+    generation: number,
+    text: string | null,
+    speech: string | null,
+    microphoneDerived = false,
+  ): Promise<ConversationView> {
+    // P5-N22 (P0-3): provenance for every view emitted during this
+    // collection (recognition views are microphone-derived).
+    this.emittingMicrophoneView = microphoneDerived;
+    try {
+      return await this.collectLoop(operationId, generation, text, speech);
+    } finally {
+      this.emittingMicrophoneView = false;
+    }
+  }
+
+  private async collectLoop(
     operationId: string,
     generation: number,
     text: string | null,
